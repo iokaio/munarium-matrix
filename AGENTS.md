@@ -50,7 +50,11 @@ supplement that coverage. Keep AGENTS.md and CLAUDE.md aligned.
 
 1. Confirm the working directory, Git remote, branch and working-tree status.
    Similar names do not make sibling repositories interchangeable: Matrix lived
-   in `iokaio/munarium` until 1.2.0 and moved here; the Server stays there. For
+   in `iokaio/munarium` until 1.2.0 and moved here; the Server stays there. This
+   repository may be checked out on its own or as the `matrix/` submodule of
+   `iokaio/munarium`; either way this file governs work in it, and its Git
+   remote, branch and status are this repository's, not the parent's. Commit and
+   push here first; the parent repository then moves its submodule pointer. For
    PR work, verify the actual base and head before reviewing, editing or pushing.
 2. Read the relevant implementation, tests, documentation and diff. Identify the
    expected behavior and the smallest coherent change that satisfies the request.
