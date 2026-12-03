@@ -44,6 +44,14 @@ clients ([clients/](clients/README.md)). Until 1.2.0 they lived in
 which stays there. The service, its container image and its clients share one
 version number from 1.2.0.
 
+`iokaio/munarium` includes this repository as a Git submodule at `matrix/`, so
+Server and Matrix can be read side by side from one checkout
+(`git clone --recurse-submodules https://github.com/iokaio/munarium.git`). The
+submodule is a pointer to a revision of this repository, not a copy: Matrix is
+still developed, reviewed, versioned and released here, under this repository's
+contribution rules and CI. Matrix and Server still share no crate or path
+dependency; they meet only at the versioned wire contract in [contract/](contract/).
+
 Matrix versions independently of Server (see
 [Server versions and verification](https://github.com/iokaio/munarium/blob/main/server/CONTAINER.md#versions-and-verification)).
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
