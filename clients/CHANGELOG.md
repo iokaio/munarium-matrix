@@ -1,16 +1,19 @@
 # Munarium Matrix clients — release notes
 
-The Python, .NET and Java clients for Munarium Matrix. Releases before 1.2.0
+The Python, .NET and Java clients for Munarium Matrix. Releases before 1.5.0
 were cut from `iokaio/munarium`, where these clients lived beside the Server
 clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
-## 1.2.0 — unreleased, the standalone repository
+## 1.5.0 — unreleased, the standalone repository
+
+Matrix 1.5.0 aligns with Munarium Server 1.5.0. Matrix 1.2 through 1.4 were
+never released.
 
 - The three clients move to `iokaio/munarium-matrix` and version with Matrix:
-  one number, 1.2.0, names the service, its container image and its clients.
-- No API change. The clients target Matrix 1.2.0, whose wire surface is
-  unchanged from 1.0.0, and support Matrix 1.2 and 1.0
-  ([compatibility.json](compatibility.json)).
+  one number, 1.5.0, names the service, container image, Helm app version and clients.
+- The clients' API is unchanged. The clients target Matrix 1.5.0 and support
+  Matrix 1.5 and 1.0 for the REST operations they expose. New server capabilities
+  are listed in the [compatibility notes](README.md#compatibility).
 - Package metadata (project, repository, SCM and changelog URLs) names this
   repository. Package ids are unchanged: `munarium-matrix` on PyPI,
   `Ioka.Munarium.Matrix.Client` on NuGet and

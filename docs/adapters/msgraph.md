@@ -4,7 +4,7 @@ The `munarium-matrix-docsource-msgraph` crate reads files from Microsoft Graph
 v1.0 in the public cloud. Its `GraphSource` constructor accepts `sharepoint` or
 `onedrive`. It emits document references and reads original file bytes,
 including Office formats. The crate implements the Matrix document-source
-worker interface. Built-in registration remains with the integrator.
+worker interface.
 
 ## Set up the source
 
@@ -189,13 +189,21 @@ maximum. Microsoft documents an IMDS update window of up to 70 seconds after
 a 410. Matrix stays within the call deadline and retry count, which can end the
 attempts sooner. Exhausted IMDS 404 and 410 retries return `unavailable`.
 Requests use the `NONISV|Munarium|Matrix/<version>` user agent.
-The qualification
-tier is a local Graph-shaped HTTP fake covering the foundation conformance
-suite and Graph-specific protocol cases. Microsoft's developer sandbox is an
-online subscription. No official local Graph emulator or live tenant was used.
-Live qualification still needs to confirm which continuation forms Graph
-returns for these collections and how tombstones are delivered during a scan
-with concurrent changes.
+
+## Live validation and registration
+
+**To be validated.** Foundation conformance and Graph protocol tests ran
+against a local Graph HTTP fake. SharePoint and OneDrive ship as reviewed
+libraries in 1.5. Built-in registration waits for live validation.
+
+Use a dedicated Microsoft 365 tenant with SharePoint Online and a OneDrive for
+Business work account. Register an Entra app for Microsoft Graph with admin
+consent. Test `Sites.Selected` with a `read` grant on the test site and confirm
+coverage on both workloads. The documented broader application permissions
+are `Files.Read.All` and `Sites.Read.All`. Run a first sync, incremental
+changes, rename and move, permission changes, deletion and throttling on both.
+Confirm what Graph returns for continuation and tombstones during concurrent
+changes. [Microsoft Graph selected permissions](https://learn.microsoft.com/en-us/graph/permissions-selected-overview)
 
 ## Documentation basis
 

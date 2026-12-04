@@ -238,7 +238,14 @@ Dropbox confirms that `include_deleted` controls already-deleted entries at
 the start of a listing. New deletions still appear in continuation results.
 [Dropbox developer support](https://community.dropbox.com/en/discussion/457381/help-understanding-how-files-list-folder-continue)
 
-## Open live qualification
+## Live validation and registration
+
+**To be validated.** Dropbox is registered in 1.5. Foundation conformance ran
+against a local Dropbox HTTP fake.
+
+Use dedicated Dropbox test accounts and a scoped Full Dropbox app configured
+as described in [Setup](#setup). Check first sync, incremental changes, rename
+and move, permission changes, deletion and throttling.
 
 Verify account and namespace selection in personal Dropbox and Business team
 spaces, inherited sharing visibility under real team policies, and recursive

@@ -1,15 +1,16 @@
 # Munarium Matrix — release notes
 
-## 1.2.0 — unreleased, the standalone repository
+## 1.5.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
 `clients/matrix-*`) to their own repository, `iokaio/munarium-matrix`, and the
-service, its container image and its clients take one version number, 1.2.0.
-Matrix 1.1 was never released; the number follows the clients' 1.1.1.
+service, container image, Helm app version and clients share version 1.5.0
+to align with Munarium Server 1.5.0. Matrix 1.1 through 1.4 were never released.
 
-- **Client wire compatibility.** Existing REST, gRPC and MCP operations
-  and refusal codes remain compatible with 1.0.0. The clients' existing API
-  is unchanged.
+- **Client wire compatibility.** The 1.5 clients support the REST operations
+  they expose on Matrix 1.5 and 1.0. Matrix 1.5 adds document-source REST
+  operations, asset types and refusal behavior. See the
+  [client compatibility notes](clients/README.md#compatibility).
 - Add an [Azure Cosmos DB for NoSQL source adapter](docs/adapters/cosmos.md) for
   snapshot and watermark materialization with `adapter: cosmos`. It reports read
   coverage and cannot detect deletions or execute Matrix query contracts.
@@ -25,14 +26,18 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   pages, blog posts and attachments in one space, with Markdown export,
   visible read-grant tracking and periodic deletion reconciliation. It retires
   prior uploads for verified invalid items, supersedes active enumeration
-  passes, and records export provenance.
+  passes, and records export provenance. Confluence is currently unregistered.
+  Live validation — **To be validated**.
 - Add a read-only [Dropbox document source](docs/adapters/dropbox.md) for
   personal and Business namespaces, with cursor-based changes, revision-checked
-  content and visible sharing grants.
+  content and visible sharing grants. Dropbox is registered in 1.5.
+  Live validation — **To be validated**.
 - Add the SharePoint Online and OneDrive document-source crate for Microsoft
   Graph v1.0. It supports drive delta, deletion and resynchronization, visible
-  sharing grants, and version-verified file downloads. The connector is
-  qualified against a local Graph HTTP fake and awaits worker registration.
+  sharing grants, and version-verified file downloads. Local tests use a Graph
+  HTTP fake. SharePoint and OneDrive ship unregistered in 1.5 pending live
+  validation. Live validation — **To be validated**.
+- Every document-source connector still awaits validation against a live vendor service.
 - Add the document-source interface, asset and sync worker for binary
   documents, with Matrix REST and CLI operations for sync, pass reset and
   operator denials. Document sync uses class-specific Server ingest targets
@@ -76,21 +81,23 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   and Google Cloud Storage. It lists a configured prefix and pins original
   bytes by ETag or GCS generation. Matrix tracks observed keys and detects
   deletions after a completed pass. Each prefix has one configured
-  authorization class. The built-in connectors use the Server target selected
-  by `spec.sourceClass`.
+  authorization class. All three are registered in 1.5 and use the Server
+  target selected by `spec.sourceClass`. Live validation — **To be validated**.
 - Add the Box document source crate for v1.5 with version-pinned reads and
   folder, ACL and deletion reconciliation. It requests retirement of prior
   uploads for verified files rejected as invalid and limits each folder to
-  one restart per reconciliation pass. Live read-only download qualification
-  is pending. See [Box setup and coverage](docs/adapters/box.md).
+  one restart per reconciliation pass. Box ships unregistered in 1.5 pending
+  live validation. Live validation — **To be validated**.
+  See [Box setup and coverage](docs/adapters/box.md).
 - Add the Google Drive document-source crate for My Drive folder trees and
   shared drives. It reads per-file grants, reports removals from the Drive
   change feed, verifies binary downloads and exports Google Docs, Sheets and
   Slides to Office formats with version checks and persisted export
   provenance. Matrix reconciles omissions after a completed Drive baseline
   or recovery pass. Both scope types run periodic reconciliation at a fixed
-  24-hour interval in the default connector configuration.
-- The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
+  24-hour interval in the default connector configuration. Google Drive ships
+  unregistered in 1.5 pending live validation. Live validation — **To be validated**.
+- The workspace, the Helm chart (`0.3.0`, app `1.5.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future
   contract version is re-vendored there from a published cut.

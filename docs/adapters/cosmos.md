@@ -58,6 +58,10 @@ The adapter cannot detect deletions. Declare `sync.deletes: { kind: unsupported 
 
 ## Verification
 
+**Live validation. To be validated.** Local tests cover protocol behavior.
+Validation against Azure Cosmos DB for NoSQL requires a dedicated Azure test
+account to verify data-plane authentication, RBAC, paging and throttling.
+
 The crate tests use axum fakes for exact response numbers, parameter binding, continuation, throttling, managed identity requests, delegation and partition-scope refusals, and batch coverage. The official Linux vNext emulator tier checks REST interoperability and does not enforce authentication. For that tier, set `CARGO_BUILD_JOBS=1` and `RUST_TEST_THREADS=2`, then run `cargo test -p munarium-matrix-adapter-cosmos --test emulator -- --ignored --nocapture`. It prints a skip reason if Docker is unavailable. Microsoft Artifact Registry image digests are `sha256:56ceb8385f33c873fddecb36a2ed6a9b13b44b083c68f2cc5629c96934035cd6` (AMD64) and `sha256:33cbb11869b805a0a7d8af16680ae5f57602268b6291ac86ff4c5d36975cb` (ARM64).
 
 ## Documentation basis

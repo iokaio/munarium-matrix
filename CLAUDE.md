@@ -50,7 +50,7 @@ supplement that coverage. Keep AGENTS.md and CLAUDE.md aligned.
 
 1. Confirm the working directory, Git remote, branch and working-tree status.
    Similar names do not make sibling repositories interchangeable: Matrix lived
-   in `iokaio/munarium` until 1.2.0 and moved here; the Server stays there. For
+   in `iokaio/munarium` before moving here. The Server stays there. For
    PR work, verify the actual base and head before reviewing, editing or pushing.
 2. Read the relevant implementation, tests, documentation and diff. Identify the
    expected behavior and the smallest coherent change that satisfies the request.
@@ -135,9 +135,8 @@ Rules for these files:
   fails; register a scenario, do not edit the table. Every cited conformance
   cycle has a results file, and `scripts/doclint.py` fails on a cycle the
   repository cannot show or a dead relative link in any Markdown file.
-- **One version from 1.2.0.** The service, its image, the Helm chart's
-  `appVersion` and the three clients share a major and minor version; a client
-  minor never runs ahead of the service minor it was qualified against.
+- **One version from 1.5.0.** The service, its image, the Helm chart's
+  `appVersion` and the three clients share one version number.
   `clients/check_compatibility.py` fails when manifests disagree.
 - Preserve declared query scopes, row filters, column masks and watermark
   semantics across every affected path. A read that escapes its declared scope,
@@ -163,7 +162,7 @@ its posture does not change in that program. Three integrations are planned and
 tracked in the public hub, `github.com/iokaio/munarium-platform`: registering
 approved query capabilities with Munarium Registry, accepting the platform's
 verified identity context, and assembling evidence packets for Munarium Council.
-They are not capabilities of 1.2.0. Do not implement a cross-component contract
+They are not capabilities of 1.5.0. Do not implement a cross-component contract
 here without the hub decision record that defines it; this repository may narrow
 what it accepts, it may not redefine what a platform contract means.
 

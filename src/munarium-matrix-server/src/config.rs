@@ -154,6 +154,8 @@ pub struct Config {
     pub boot_secret: String,
 }
 
+const DEFAULT_TARGET_SERVER_VERSION: &str = "1.5.0";
+
 fn env(key: &str) -> Option<String> {
     std::env::var(format!("MUNARIUM_MATRIX_{key}"))
         .ok()
@@ -252,7 +254,7 @@ impl Config {
             auth,
             server_url: env("SERVER_URL"),
             server_token_ref: env("SERVER_TOKEN_REF"),
-            target_server_version: env_or("TARGET_SERVER_VERSION", "1.0.0"),
+            target_server_version: env_or("TARGET_SERVER_VERSION", DEFAULT_TARGET_SERVER_VERSION),
             promotion_min_identity_precision: env_parse("PROMOTION_MIN_IDENTITY_PRECISION", 0.95)?,
             promotion_min_value_conformance: env_parse("PROMOTION_MIN_VALUE_CONFORMANCE", 0.99)?,
             admin_enabled: match env_or("ADMIN", "enabled").as_str() {
@@ -306,6 +308,32 @@ pub fn resolve_secret(reference: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_server_target_matches_server_1_5_across_patches() {
+        assert_eq!(DEFAULT_TARGET_SERVER_VERSION, "1.5.0");
+        for actual in ["1.5.0", "1.5.7"] {
+            assert_eq!(
+                crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some(actual)).as_str(),
+                "exact"
+            );
+        }
+    }
+
+    #[test]
+    fn default_server_target_reports_server_1_4_as_minor_behind() {
+        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("1.4.7"));
+        assert_eq!(verdict, crate::compat::Compatibility::MinorBehind);
+        assert_eq!(verdict.as_str(), "minor_behind");
+        assert!(!verdict.is_fatal());
+    }
+
+    #[test]
+    fn default_server_target_refuses_server_2() {
+        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("2.0.0"));
+        assert_eq!(verdict, crate::compat::Compatibility::MajorMismatch);
+        assert!(verdict.is_fatal());
+    }
 
     #[test]
     fn roles_parse_and_gate_the_right_planes() {

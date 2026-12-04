@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "munarium-matrix"
-version = "1.2.0"
+version = "1.5.0"
 description = "Python client for Munarium Matrix, the structured-evidence plane"
 readme = "README.md"
 requires-python = ">=3.10"

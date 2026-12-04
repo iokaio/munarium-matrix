@@ -179,7 +179,11 @@ separate two-retry limit. Retry delays respect `Retry-After` and AWS's
 `Retry-After` longer than the adapter's per-retry limit stops the current
 operation. Successful JSON responses require no checksum or request-ID header.
 
-## Local qualification
+## Verification
+
+**Live validation. To be validated.** Validation against Amazon DynamoDB
+requires a dedicated AWS test account to verify IAM, KMS, throughput and
+fleet coverage.
 
 The default crate tests use fictional values and an Axum fake. The official
 DynamoDB Local tier is opt-in. It seeds a disposable in-memory database,
@@ -195,8 +199,7 @@ cargo test -p munarium-matrix-adapter-dynamodb dynamodb_local -- --ignored --noc
 
 DynamoDB Local 3.3.2 pins `sha256:bc216b4351fab2299ed73511118405721ecc6e26d9a231344b08dc3e8bdddcaf`
 on amd64 and `sha256:446231fef0b932e294c58f308f83ba8a582eb87837c3d4a45b25a7994c623c93`
-on arm64. Local qualification covers protocol behavior. Live IAM, throughput,
-and fleet coverage are unverified.
+on arm64. Local qualification covers protocol behavior.
 
 The [conformance registry](../../conformance/SCENARIOS.md) includes DynamoDB's
 sealed replay declaration (G2) and refusals for Mode B and per-class

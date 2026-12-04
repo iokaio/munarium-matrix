@@ -157,10 +157,18 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   throttle when it cannot wait. A Drive HTTP 401 permits one token refresh
   and identity check.
 
-The connector is tested against a local Axum fake. Google has no documented
-official Drive API emulator and these tests use no live Drive accounts.
+## Live validation and registration
 
-## Open live qualification
+**To be validated.** Foundation conformance ran against a local Drive HTTP
+fake. Google Drive ships as a reviewed library in 1.5. Built-in registration
+waits for live validation.
+
+Use a dedicated Google Workspace test tenant with a My Drive folder and a
+shared drive. Enable Drive API v3 in a Google Cloud project and register a
+service account with `https://www.googleapis.com/auth/drive.readonly`. If using
+delegation, authorize that scope in Workspace for the test reader. Run a first
+sync, incremental changes, rename and move, permission changes, deletion and
+throttling for both scope types.
 
 Qualify folder moves within My Drive and across shared drives, especially
 whether a move produces entries for descendants and whether a removal
