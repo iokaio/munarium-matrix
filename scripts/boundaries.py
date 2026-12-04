@@ -16,10 +16,8 @@ three pushes while the laptop stayed green:
     graph".
   * the migration rule banned a retype on the laptop and not in CI.
 
-So: one implementation, one target, one answer everywhere. The target is the
-one that SHIPS (`x86_64-unknown-linux-musl`, the Dockerfile's), because the
-graph worth ruling on is the deployed graph, and pinning it is what stops a
-laptop and a runner from disagreeing again.
+The dependency checks resolve for musl, as the Dockerfile does, so laptops
+and runners see the same graph. The TLS rule covers both image architectures.
 
 Exit 1 on any violation, naming it. Stdlib only.
 """
@@ -35,6 +33,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # The graph that ships. Not the host's: see the docstring.
 TARGET = "x86_64-unknown-linux-musl"
+TLS_TARGETS = (TARGET, "aarch64-unknown-linux-musl")
 
 # Ground rule 1: matrix/ never depends on a server/ crate. The official Rust
 # client path-depends on three of them, so this also catches "just use the
@@ -85,8 +84,10 @@ CORE_ADAPTERS = {
 # defect this list exists to prevent -- add the job, then add the name here.
 ALLOWED_FEATURES: set[str] = set()
 
-# Ground rule 3: rustls only. Named exactly, never by prefix.
+# Ground rule 3: rustls with ring. Named exactly, never by prefix.
 TLS_BANNED = [
+    "aws-lc-rs",
+    "aws-lc-sys",
     "openssl",
     "openssl-sys",
     "openssl-macros",
@@ -103,9 +104,9 @@ TLS_BANNED = [
 TLS_ALLOWED = {"openssl-probe": "rustls-native-certs' CA-path finder; links nothing"}
 
 
-def tree(args: list[str]) -> list[str]:
+def tree(args: list[str], target: str = TARGET) -> list[str]:
     out = subprocess.run(
-        ["cargo", "tree", "--edges", "normal", "--prefix", "none", "--target", TARGET, *args],
+        ["cargo", "tree", "--locked", "--edges", "normal", "--prefix", "none", "--target", target, *args],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -113,7 +114,7 @@ def tree(args: list[str]) -> list[str]:
     if out.returncode != 0:
         print(out.stdout)
         print(out.stderr, file=sys.stderr)
-        sys.exit(f"cargo tree failed: {' '.join(args)}")
+        sys.exit(f"cargo tree failed for {target}: {' '.join(args)}")
     # "name v1.2.3 (path)" -> "name"
     return sorted({line.split()[0] for line in out.stdout.splitlines() if line.strip()})
 
@@ -190,9 +191,11 @@ def main() -> int:
         if crate in core:
             failures.append(f"munarium-matrix-core must not depend on {crate}")
 
-    for crate in TLS_BANNED:
-        if crate in workspace:
-            failures.append(f"{crate} entered the graph; rustls only (ground rule 3)")
+    for target in TLS_TARGETS:
+        graph = workspace if target == TARGET else tree(["--workspace"], target)
+        for crate in TLS_BANNED:
+            if crate in graph:
+                failures.append(f"{crate} entered the {target} graph; rustls with ring only (ground rule 3)")
 
     # The open/Enterprise line, made mechanical -- and checked where a mistake
     # would actually be made: in the source and the manifests.
@@ -226,7 +229,7 @@ def main() -> int:
     allowed = ", ".join(f"{k} ({v})" for k, v in TLS_ALLOWED.items() if k in workspace)
     print(
         f"boundaries: {len(workspace)} crates in the shipping graph ({TARGET}): "
-        f"no server crate, core is pure, rustls only, migrations additive; "
+        f"no server crate, core is pure, rustls with ring only on both musl targets, migrations additive; "
         f"exactly the {len(CORE_ADAPTERS)} core adapters, no Enterprise adapter named "
         f"anywhere in source or manifests, no unexercised Cargo feature"
         + (f"; allowed beside rustls: {allowed}" if allowed else "")

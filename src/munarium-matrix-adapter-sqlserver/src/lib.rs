@@ -203,6 +203,8 @@ impl SqlServerAdapter {
                 ),
             )
         })?;
+        // The driver reads the process default even for standalone adapter users.
+        munarium_matrix_adapter::install_crypto_provider();
         // Declares read-only intent on the wire. On a standalone server this is
         // accepted and does nothing; against an availability-group listener it
         // routes to a readable secondary, where a write is refused by the

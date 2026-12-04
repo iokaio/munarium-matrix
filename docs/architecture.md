@@ -69,11 +69,9 @@ official Rust client, which path-depends on three server crates.
 separately.** The server is a separate product with its own release cadence;
 Matrix asks nothing of it that is not already on its REST surface.
 
-**Ground rule 3: rustls only, named exactly, never by prefix.** No crate in
-the shipping graph may link OpenSSL. `openssl-probe` is allowed because it is
-`rustls-native-certs`' CA-path finder and links nothing, which is why the
-check matches the crate name exactly rather than a prefix — a prefix match
-would flag it as if `openssl` itself had entered the graph.
+**Ground rule 3: rustls with ring.** Both musl shipping graphs exclude
+OpenSSL, `aws-lc-rs` and `aws-lc-sys`. The check matches exact crate names
+so `rustls-native-certs` can use `openssl-probe` to find the CA bundle.
 
 **Ground rule 4: a claim that cannot fail is not a claim.** A property
 demonstrated once by hand and then left as a paragraph is not evidence; it

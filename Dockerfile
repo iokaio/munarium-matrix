@@ -20,7 +20,7 @@
 # is the drift net.
 #
 # Both architectures compile on the BUILDER's CPU (tonistiigi/xx supplies the
-# cross linker and target C libraries for aws-lc, ring and sqlite), the same
+# cross linker and target C libraries for ring and sqlite), the same
 # recipe as the Munarium Server image, so an arm64 build needs no emulation
 # for the compile. `xx-verify --static` proves each binary is static for the
 # requested target. build.rs scripts run on the builder, which is why the
