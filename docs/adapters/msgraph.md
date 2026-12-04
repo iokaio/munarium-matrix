@@ -32,17 +32,21 @@ document-source worker when that worker and its registry are available.
    audience configured in Entra. `Auth::ManagedIdentity` uses the platform's
    `IDENTITY_ENDPOINT` and rotating `IDENTITY_HEADER` on Azure Container Apps
    and App Service. When both variables are absent it uses Azure VM IMDS.
-   Supply a client ID to select a user-assigned identity. Managed identity
-   requires a token with a tenant claim matching the configured tenant. A
-   token without a readable tenant claim is refused. Use `.default` for the
-   Graph resource through Entra and assign only read-only roles.
+   Supply a client ID to select a user-assigned identity and configure the
+   site or drive that identity should read. Microsoft Graph authenticates the
+   access token, which can be opaque. Matrix accepts opaque and claimless tokens.
+   A readable JWT `tid` mismatch causes refusal as a best-effort consistency
+   check. Microsoft does not guarantee that claim for Graph tokens. The configured
+   site or drive remains the source binding. Use `.default` for the Graph
+   resource through Entra and assign only read-only roles.
 4. Set `allowHosts` to the exact required hosts. Include `graph.microsoft.com`,
    `login.microsoftonline.com` for Entra token exchange, and the tenant's actual
    content download hosts. For hosted managed identity include the local host
    from `IDENTITY_ENDPOINT`. For VM managed identity include `169.254.169.254`.
    Client secrets and assertions go only to Entra. Matrix checks Graph paging
-   links against the Graph origin and resource, and follows the Graph content
-   redirect without a bearer token. It refuses other redirects.
+   links against the Graph origin and configured resource before following the
+   vendor's path and query intact. Matrix follows the Graph content redirect
+   without a bearer token and refuses other redirects.
 
 ## Security notes
 
@@ -84,23 +88,30 @@ media types are outside byte coverage. The connector emits coverage skips for
 these when it can identify the item's path. It provides no format exports.
 
 Each `DocumentRef` records the Graph eTag, with cTag as a fallback. Microsoft
-documents a `302` and `If-None-Match` for `/content`. Its content API does not
-promise an `If-Match` precondition or a matching version marker on every
-download response. Matrix requires a byte response with an ETag matching the
-listed tag or the cTag from same-version metadata. When the byte response is
-pinned by cTag, Matrix re-reads both tags after download and refuses a change
-to either. It refuses a missing, weak or different marker as `version_changed`.
-Matrix checks the byte limit over the entire response and rechecks folder
-membership after a folder-scoped download.
+documents a `302` and `If-None-Match` for `/content`. Matrix checks both tags
+before and after downloading the bytes and refuses a change as `version_changed`.
+It verifies Graph's `file.hashes.quickXorHash` when returned. It also checks a
+supplied `sha256Hash`, which Microsoft lists as unsupported. A strong download
+ETag adds a check when Matrix recognizes it as the same Graph tag or as a
+revision of that file's eTag or cTag. Matrix accepts missing or unfamiliar
+download ETags when the metadata and available checksums agree. With no
+checksum, verification rests on metadata reads around the download. Those reads
+cannot establish an atomic snapshot. The precise download headers still need
+live-tenant qualification. Matrix checks the byte limit over the entire
+response and rechecks folder membership after a folder-scoped download.
 
 For changed files, Matrix reads every page of visible sharing permissions and
 emits `AccessChanged` when that visible grant set changes. Returned user and
 group grants retain their principal kinds. Anonymous, organization and named
 recipient links remain link principals, distinguished by scope and permission
-ID. A link principal is descriptive and still requires proof of the link's
-access conditions. The connector emits no unrestricted `Anyone` principal.
-Existing-access links grant nothing new. Matrix retains
-vendor IDs and discards share URLs and tokens. It does not expand groups.
+ID. Named-recipient link identities include a fingerprint of the sorted
+recipients, so revoking a recipient changes the reported ACL while retaining
+the link requirement. A missing scope or type produces an `unclassified` link
+principal that cannot authorize a read. A permission without a readable role
+produces no grant. A missing or null `preventsDownload` supplies no explicit
+restriction. Link principals require proof of their access conditions. Existing-access
+links grant nothing new, and Matrix excludes links marked download-blocked.
+Matrix discards share URLs and tokens. It does not expand groups.
 
 ACL coverage is best effort with unbounded lag. Graph may include inherited
 sharing permissions. SharePoint and OneDrive for Business do not reliably
@@ -120,11 +131,15 @@ requests for an in-scope file, and a metadata request per ancestor absent
 from the current batch's cache. A folder rename or move re-reads all tracked
 descendants. These calls set sync throughput and count against Graph throttling
 limits. Fetching bytes adds a metadata request, the content request and its
-redirect, and a post-download metadata check for cTag or folder-scoped reads.
+redirect, and a post-download metadata check.
 
-Graph and content requests honor `Retry-After` on 429 and 503. Matrix returns a
+Graph and content requests honor `Retry-After` on 429, 503 and 509. Matrix returns a
 typed throttling refusal with the requested delay when the retry budget cannot
-accommodate it. Graph 401 triggers one credential refresh. The qualification
+accommodate it. Graph 401 triggers one credential refresh. VM IMDS retries 404,
+410, 429, 5xx and request timeouts inside the call deadline, using exponential
+backoff starting at one second. Exhausted IMDS 404 and 410 retries return
+`unavailable`. Requests use the `NONISV|Munarium|Matrix/<version>` user agent.
+The qualification
 tier is a local Graph-shaped HTTP fake covering the foundation conformance
 suite and Graph-specific protocol cases. Microsoft's developer sandbox is an
 online subscription. No official local Graph emulator or live tenant was used.
@@ -136,12 +151,14 @@ Checked against Microsoft Learn on 3 December 2026.
 | Calls and behavior | Reference |
 |---|---|
 | `GET /sites/{site-id}/drives` and drive paging | [List available drives](https://learn.microsoft.com/en-us/graph/api/drive-list?view=graph-rest-1.0), [Site IDs](https://learn.microsoft.com/en-us/graph/api/resources/site?view=graph-rest-1.0), [Microsoft Graph paging](https://learn.microsoft.com/en-us/graph/paging) |
-| `GET /drives/{drive-id}/root/delta`, next and delta links, `deleted`, 410 recovery, and permission delta headers | [Drive item delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0), [Graph errors](https://learn.microsoft.com/en-us/graph/errors) |
+| `GET /drives/{drive-id}/root/delta`, opaque next and delta links, `deleted`, 410 recovery, and permission delta headers | [Drive item delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0), [Delta query](https://learn.microsoft.com/en-us/graph/delta-query-overview), [Deleted facet](https://learn.microsoft.com/en-us/graph/api/resources/deleted?view=graph-rest-1.0), [OneDrive and SharePoint errors](https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/errors?view=odsp-graph-online) |
 | `GET /drives/{drive-id}/items/{item-id}` and `/root`, metadata, file and folder facets and ancestry | [Get driveItem](https://learn.microsoft.com/en-us/graph/api/driveitem-get?view=graph-rest-1.0), [Drive item resource](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0), [Item reference](https://learn.microsoft.com/en-us/graph/api/resources/itemreference?view=graph-rest-1.0) |
-| `GET /drives/{drive-id}/items/{item-id}/content` and unauthenticated GET of its redirect | [Download drive item content](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0) |
+| `GET /drives/{drive-id}/items/{item-id}/content`, unauthenticated GET of its redirect, and file checksums | [Download drive item content](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0), [File hashes](https://learn.microsoft.com/en-us/graph/api/resources/hashes?view=graph-rest-1.0), [QuickXorHash](https://learn.microsoft.com/en-us/onedrive/developer/code-snippets/quickxorhash?view=odsp-graph-online) |
 | `GET /drives/{drive-id}/items/{item-id}/permissions`, roles, identities and link conditions | [List sharing permissions](https://learn.microsoft.com/en-us/graph/api/driveitem-list-permissions?view=graph-rest-1.0), [Permission](https://learn.microsoft.com/en-us/graph/api/resources/permission?view=graph-rest-1.0), [SharePoint identity set](https://learn.microsoft.com/en-us/graph/api/resources/sharepointidentityset?view=graph-rest-1.0), [Sharing link](https://learn.microsoft.com/en-us/graph/api/resources/sharinglink?view=graph-rest-1.0) |
 | Entra `POST /{tenant}/oauth2/v2.0/token`, certificate assertion and federation | [Client credentials grant](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow), [Certificate credentials](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials), [Workload identity federation](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation) |
 | Hosted managed identity `GET IDENTITY_ENDPOINT` with API version `2019-08-01` | [Container Apps REST endpoint](https://learn.microsoft.com/en-us/azure/container-apps/managed-identity#rest-endpoint-reference), [App Service REST endpoint](https://learn.microsoft.com/en-us/azure/app-service/overview-managed-identity#rest-endpoint-reference) |
-| IMDS `GET /metadata/identity/oauth2/token`, resource and tenant claim | [Acquire a VM managed identity token](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token), [Access token claims](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference), [Access tokens](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) |
-| Application consent, selected resource assignments and throttling | [Selected permissions](https://learn.microsoft.com/en-us/graph/permissions-selected-overview), [Graph permission reference](https://learn.microsoft.com/en-us/graph/permissions-reference), [Graph throttling](https://learn.microsoft.com/en-us/graph/throttling) |
+| IMDS `GET /metadata/identity/oauth2/token`, resource and retries | [Acquire a VM managed identity token](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token) |
+| Access token opacity and client behavior | [Microsoft identity platform access tokens](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) |
+| Application consent and selected resource assignments | [Selected permissions](https://learn.microsoft.com/en-us/graph/permissions-selected-overview), [Graph permission reference](https://learn.microsoft.com/en-us/graph/permissions-reference) |
+| 429, 503 and 509 throttling, retry delays, and traffic decoration | [Graph throttling](https://learn.microsoft.com/en-us/graph/throttling), [SharePoint Online throttling](https://learn.microsoft.com/en-us/sharepoint/dev/general-development/how-to-avoid-getting-throttled-or-blocked-in-sharepoint-online), [Scan guidance](https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/scan-guidance?view=odsp-graph-online), [OneDrive and SharePoint errors](https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/errors?view=odsp-graph-online) |
 | Qualification environment | [Microsoft 365 developer sandbox](https://learn.microsoft.com/en-us/office/developer-program/microsoft-365-developer-program-get-started) |

@@ -5,6 +5,7 @@
 
 mod auth;
 mod delta;
+mod hashes;
 mod http;
 mod model;
 
@@ -21,6 +22,7 @@ use munarium_matrix_docsource::{
     DocLimits, DocPosture, DocumentRef, DocumentSource, FetchedDocument, LogicalPath,
     ReadPrincipal, Result,
 };
+use percent_encoding::percent_decode_str;
 use reqwest::{
     header::{CONTENT_ENCODING, CONTENT_TYPE, ETAG, LOCATION},
     StatusCode, Url,
@@ -169,35 +171,31 @@ impl GraphSource {
         self.route(&parts)
     }
 
-    fn continuation(&self, value: &str, route: &Url, delta: bool) -> Result<Url> {
+    fn continuation(&self, value: &str, route: &Url) -> Result<Url> {
         let url = Url::parse(value).map_err(|_| DocError::Invalid)?;
+        // The production Graph origin is fixed to HTTPS. Bind the origin and
+        // resource, then send the vendor's path and query without rebuilding either.
         self.http.check_graph(&url)?;
-        let matching_delta = |path: &str| {
-            url.path() == path || url.path().strip_prefix(path).is_some_and(opaque_token)
-        };
-        let matching_path = url.path() == route.path()
-            || delta
-                && (matching_delta(route.path())
-                    || route
-                        .path()
-                        .strip_suffix("/root/delta")
-                        .is_some_and(|drive| matching_delta(&format!("{drive}/delta"))));
-        let opaque_query = delta && url.query().is_some_and(opaque_token);
-        if !matching_path
-            || !opaque_query
-                && url.query_pairs().any(|(key, val)| {
-                    !matches!(
-                        key.as_ref(),
-                        "$skiptoken"
-                            | "$deltatoken"
-                            | "$skip"
-                            | "$top"
-                            | "$select"
-                            | "token"
-                            | "skiptoken"
-                            | "deltatoken"
-                    ) || key == "token" && val.trim_matches('\'').eq_ignore_ascii_case("latest")
-                })
+        if !same_graph_resource(url.path(), route.path())
+            || url.query_pairs().any(|(key, val)| {
+                // Cursors must never carry a bearer credential.
+                key.eq_ignore_ascii_case("access_token") || is_latest(&key, &val)
+            })
+            || url.path_segments().into_iter().flatten().any(|segment| {
+                percent_decode_str(segment)
+                    .decode_utf8()
+                    .is_ok_and(|segment| {
+                        segment
+                            .split_once('(')
+                            .and_then(|(_, arguments)| arguments.strip_suffix(')'))
+                            .is_some_and(|arguments| {
+                                arguments
+                                    .split(',')
+                                    .filter_map(|argument| argument.split_once('='))
+                                    .any(|(key, value)| is_latest(key, value))
+                            })
+                    })
+            })
         {
             return Err(DocError::OutOfScope);
         }
@@ -239,7 +237,7 @@ impl GraphSource {
         let next = page
             .next
             .as_deref()
-            .map(|link| self.continuation(link, route, false))
+            .map(|link| self.continuation(link, route))
             .transpose()?;
         Ok(LibraryPage {
             ids: page.value.into_iter().map(|drive| drive.id).collect(),
@@ -346,10 +344,10 @@ impl GraphSource {
             let page: Collection<Permission> =
                 http::json(self.http.get(url, deadline).await?).await?;
             for permission in page.value {
-                permission.add_principals(drive, item, now, &mut principals);
+                permission.add_principals(drive, item, now, &mut principals)?;
             }
             match page.next {
-                Some(link) => url = self.continuation(&link, &route, false)?,
+                Some(link) => url = self.continuation(&link, &route)?,
                 None => return Ok(principals.into_values().collect()),
             }
         }
@@ -398,16 +396,14 @@ impl GraphSource {
             return Err(DocError::VersionChanged);
         }
         http::expect_ok(&response)?;
-        let observed = response
+        if let Some(tag) = response
             .headers()
             .get(ETAG)
             .and_then(|value| value.to_str().ok())
             .filter(|tag| tag.len() > 2 && tag.starts_with('"') && tag.ends_with('"'))
-            .ok_or(DocError::VersionChanged)?;
-        if observed != item.version && Some(observed) != metadata.ctag.as_deref() {
-            return Err(DocError::VersionChanged);
+        {
+            metadata.check_download_tag(tag)?;
         }
-        let pinned_by_ctag = Some(observed) != metadata.etag.as_deref();
         if response
             .headers()
             .get(CONTENT_ENCODING)
@@ -431,17 +427,23 @@ impl GraphSource {
         if item.size.is_some_and(|size| size != bytes.len() as u64) {
             return Err(DocError::VersionChanged);
         }
-        // A content tag does not establish the listed eTag on its own.
-        if pinned_by_ctag || self.folder_id().is_some() {
-            let current = self
-                .metadata(drive, id, deadline)
-                .await?
-                .ok_or(DocError::VersionChanged)?;
-            if pinned_by_ctag && (current.etag != metadata.etag || current.ctag != metadata.ctag) {
-                return Err(DocError::VersionChanged);
-            }
-            self.check_fetch_metadata(drive, item, &current, deadline)
-                .await?;
+        let current = self
+            .metadata(drive, id, deadline)
+            .await?
+            .ok_or(DocError::VersionChanged)?;
+        if current.etag != metadata.etag || current.ctag != metadata.ctag {
+            return Err(DocError::VersionChanged);
+        }
+        self.check_fetch_metadata(drive, item, &current, deadline)
+            .await?;
+        if let Some(hashes) = metadata.hashes() {
+            hashes.verify(&bytes)?;
+        }
+        if let Some(hashes) = current
+            .hashes()
+            .filter(|hashes| Some(*hashes) != metadata.hashes())
+        {
+            hashes.verify(&bytes)?;
         }
         let fetched = FetchedDocument {
             bytes,
@@ -531,15 +533,58 @@ fn valid_site_id(id: &str) -> bool {
         && Uuid::parse_str(site).is_ok()
 }
 
-fn opaque_token(value: &str) -> bool {
-    value
-        .strip_prefix("(token=")
-        .and_then(|value| value.strip_suffix(')'))
-        .is_some_and(|token| {
-            !token.is_empty()
-                && !token.contains(['/', '&'])
-                && !token.trim_matches('\'').eq_ignore_ascii_case("latest")
+fn same_graph_resource(candidate: &str, route: &str) -> bool {
+    let Some(candidate) = candidate.strip_prefix("/v1.0/") else {
+        return false;
+    };
+    let Some(route) = route.strip_prefix("/v1.0/") else {
+        return false;
+    };
+    let mut expected = route.split('/');
+    let mut actual = candidate.split('/');
+    let (Some(collection), Some(id), Some(actual_collection)) =
+        (expected.next(), expected.next(), actual.next())
+    else {
+        return false;
+    };
+    let Ok(actual_collection) = percent_decode_str(actual_collection).decode_utf8() else {
+        return false;
+    };
+    if collection == "drives" {
+        if let Some(key) = actual_collection
+            .strip_prefix("drives('")
+            .and_then(|key| key.strip_suffix("')"))
+        {
+            return key == id && actual.next().is_some();
+        }
+    }
+    if actual_collection != collection {
+        return false;
+    }
+    let Some(actual_id) = actual.next() else {
+        return false;
+    };
+    percent_decode_str(actual_id)
+        .decode_utf8()
+        .is_ok_and(|actual_id| {
+            if collection == "sites" {
+                actual_id.eq_ignore_ascii_case(id)
+            } else {
+                actual_id == id
+            }
         })
+        && actual.next().is_some()
+}
+
+fn is_latest(key: &str, value: &str) -> bool {
+    let key = key.trim().trim_start_matches('(');
+    (key.eq_ignore_ascii_case("token") || key.eq_ignore_ascii_case("$deltatoken"))
+        && value
+            .trim()
+            .trim_end_matches(')')
+            .trim()
+            .trim_matches('\'')
+            .eq_ignore_ascii_case("latest")
 }
 
 fn deadline(timeout: Duration) -> Result<Instant> {

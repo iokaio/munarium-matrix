@@ -1652,6 +1652,7 @@ dependencies = [
  "hex",
  "httpdate",
  "munarium-matrix-docsource",
+ "percent-encoding",
  "reqwest 0.12.28",
  "ring",
  "rsa",

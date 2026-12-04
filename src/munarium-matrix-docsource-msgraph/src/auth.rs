@@ -9,7 +9,7 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use munarium_matrix_docsource::{DocError, Result};
-use reqwest::{header::HeaderValue, StatusCode, Url};
+use reqwest::{header::HeaderValue, Response, StatusCode, Url};
 use ring::{
     rand::SystemRandom,
     signature::{RsaKeyPair, RSA_PSS_SHA256},
@@ -148,20 +148,23 @@ fn optional_env(name: &str) -> Result<Option<String>> {
 
 impl Credentials {
     pub(crate) async fn refresh(&self, http: &Http, deadline: Instant) -> Result<Token> {
-        let response = match &self.auth {
+        let reply = match &self.auth {
             Auth::ManagedIdentity { client_id } => match self.hosted.get()? {
                 Some((url, header)) => {
-                    http.hosted_identity(
-                        managed_url(url, "2019-08-01", *client_id)?,
-                        header,
-                        deadline,
-                    )
-                    .await?
+                    let response = http
+                        .hosted_identity(
+                            managed_url(url, "2019-08-01", *client_id)?,
+                            header,
+                            deadline,
+                        )
+                        .await?;
+                    token_reply(response).await?
                 }
                 None => {
                     http.imds(
                         managed_url(self.imds.clone(), "2018-02-01", *client_id)?,
                         deadline,
+                        token_reply,
                     )
                     .await?
                 }
@@ -209,13 +212,9 @@ impl Credentials {
                     }
                     Auth::ManagedIdentity { .. } => return Err(DocError::Invalid),
                 }
-                http.oauth(endpoint, &form, deadline).await?
+                token_reply(http.oauth(endpoint, &form, deadline).await?).await?
             }
         };
-        if response.status() == StatusCode::BAD_REQUEST {
-            return Err(DocError::Denied);
-        }
-        let reply: TokenReply = http::json(response).await?;
         if !reply.token_type.eq_ignore_ascii_case("Bearer") {
             return Err(DocError::Denied);
         }
@@ -224,6 +223,13 @@ impl Credentials {
         }
         Token::new(&reply.access_token, reply.lifetime()?)
     }
+}
+
+async fn token_reply(response: Response) -> Result<TokenReply> {
+    if response.status() == StatusCode::BAD_REQUEST {
+        return Err(DocError::Denied);
+    }
+    http::json(response).await
 }
 
 fn managed_url(mut url: Url, api_version: &str, client_id: Option<Uuid>) -> Result<Url> {
@@ -241,31 +247,37 @@ fn managed_url(mut url: Url, api_version: &str, client_id: Option<Uuid>) -> Resu
     Ok(url)
 }
 
-// Azure managed identity endpoints have no tenant argument. The claim is a consistency check on the
-// configured local endpoint's response. Graph still authenticates the token.
+// Graph tokens are opaque. Reject a readable mismatch as a consistency check
+// only. Pass opaque tokens through for Graph to authenticate.
 fn verify_managed_tenant(token: &str, expected: Uuid) -> Result<()> {
+    if let Some(tid) = readable_tenant(token) {
+        if tid.as_str().and_then(|tid| Uuid::parse_str(tid).ok()) != Some(expected) {
+            return Err(DocError::OutOfScope);
+        }
+    }
+    Ok(())
+}
+
+fn readable_tenant(token: &str) -> Option<serde_json::Value> {
     #[derive(Deserialize)]
     struct Claims {
-        tid: Uuid,
+        tid: Option<serde_json::Value>,
     }
 
     let mut parts = token.split('.');
     let (Some(header), Some(payload), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(DocError::Denied);
+        return None;
     };
     if header.is_empty() || signature.is_empty() {
-        return Err(DocError::Denied);
+        return None;
     }
-    let decoded = URL_SAFE_NO_PAD
-        .decode(payload)
-        .map_err(|_| DocError::Denied)?;
-    let claims: Claims = serde_json::from_slice(&decoded).map_err(|_| DocError::Denied)?;
-    if claims.tid != expected {
-        return Err(DocError::OutOfScope);
-    }
-    Ok(())
+    let header: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).ok()?).ok()?;
+    header.get("alg")?.as_str()?;
+    let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+    claims.tid
 }
 
 #[derive(Deserialize)]

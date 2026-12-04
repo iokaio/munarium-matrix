@@ -170,7 +170,11 @@ impl Script {
     }
 
     fn token_for(&mut self, tenant: Uuid, marker: &str) {
-        self.token = jwt(tenant, marker);
+        self.token_value(&jwt(tenant, marker));
+    }
+
+    fn token_value(&mut self, token: &str) {
+        self.token = token.to_owned();
         self.response(
             IMDS,
             None,
@@ -255,6 +259,7 @@ impl Script {
         assert_eq!(records.len(), self.expected.len());
         for (call, expected) in records.iter().zip(&self.expected) {
             assert_eq!(call.method, Method::GET);
+            assert_eq!(call.headers["user-agent"], http::USER_AGENT);
             let actual = self.fake.base_url.join(&call.path_and_query).unwrap();
             let wanted = self.fake.base_url.join(&expected.path).unwrap();
             assert_eq!(actual.path(), wanted.path());
@@ -317,18 +322,18 @@ impl ConnectorFixture for Fixture {
             "initial"
         });
         let poll = format!("{DELTA}?token=poll");
-        let next = format!("{DELTA}?$skiptoken=next");
+        let next = format!("{DELTA}?$skipToken=next");
         let done = format!("{DELTA}?token=done");
         match scenario {
             Pagination => {
-                let final_page = format!("{DELTA}?$skiptoken=final");
+                let final_page = "/v1.0/drives('drive')/root/microsoft.graph.delta(token='final')?$top=100&$select=id,file&vendorHint=opaque";
                 s.page(DELTA, vec![feed("a")], &next, true);
                 s.report("a", vec![]);
                 s.token("second");
-                s.page(&next, vec![feed("b")], &final_page, true);
+                s.page(&next, vec![feed("b")], final_page, true);
                 s.report("b", vec![]);
                 s.token("third");
-                s.page(&final_page, vec![feed("c")], &poll, false);
+                s.page(final_page, vec![feed("c")], &poll, false);
                 s.report("c", vec![]);
             }
             MidPageFailure => {
@@ -371,8 +376,11 @@ impl ConnectorFixture for Fixture {
             }
             VersionRace | Replacement => {
                 s.first("a", vec![]);
-                let first = if scenario == Replacement { "\"first\"" } else { "\"raced\"" };
-                s.content(tagged("a", "root-id", "report.txt", "\"first\""), Some(first), "text/plain", "one");
+                let before = tagged("a", "root-id", "report.txt", "\"first\"");
+                s.content(before.clone(), None, "text/plain", "one");
+                let mut after = before;
+                if scenario == VersionRace { after["eTag"] = json!("\"raced\""); }
+                s.item(after);
                 if scenario == Replacement {
                     s.page(&poll, vec![feed("a")], &done, false);
                     let mut newer = tagged("a", "root-id", "report.txt", "\"second\"");
@@ -439,9 +447,9 @@ fn upsert(page: &ChangePage) -> &DocumentRef {
 async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     let mut s = Script::start().await;
     let poll = format!("{DELTA}?token=poll");
-    let restart = format!("{DELTA}?token=fresh-enumeration");
+    let restart = "/v1.0/drives/drive/root/microsoft.graph.delta()?$deltatoken=";
     let next = format!("{DELTA}?$skiptoken=resume");
-    let done = format!("{DELTA}?(token='new-poll')");
+    let done = format!("{DELTA}?(token='new-poll')&$top=100&$select=id,file");
     s.token("initial");
     s.page(DELTA, vec![feed("a"), feed("b"), feed("c")], &poll, false);
     s.report("a", vec![]);
@@ -449,16 +457,13 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     s.acl("b", vec![]);
     s.item(tagged("c", "root-id", "c.txt", "\"first\""));
     s.acl("c", vec![]);
-    s.graph(
-        &poll,
-        with_header(
-            error(StatusCode::GONE, "resyncChangesApplyDifferences"),
-            "location",
-            &s.url(&restart),
-        ),
+    let mut expired = ScriptedResponse::json(
+        json!({"error":{"code":"resyncRequired","innererror":{"code":"resyncApplyDifferences"}}}),
     );
+    expired.status = StatusCode::GONE;
+    s.graph(&poll, with_header(expired, "location", &s.url(restart)));
     s.page(
-        &restart,
+        restart,
         vec![feed("a"), json!({"id":"b","deleted":{"state":"deleted"}})],
         &next,
         true,
@@ -516,7 +521,8 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
 async fn site_pages_libraries_and_checks_their_membership_on_fetch() {
     let mut s = Script::start().await;
     let libraries = format!("/v1.0/sites/{SITE}/drives");
-    let next_library = format!("{libraries}?$skiptoken=library-2");
+    let encoded_site = SITE.to_ascii_uppercase().replace(',', "%2C");
+    let next_library = format!("/v1.0/sites/{encoded_site}/drives?$skipToken=library-2");
     let second = "/v1.0/drives/second/root/delta";
     s.token("initial");
     s.json(&libraries, json!({"value": [{"id": "drive", "name": "Documents", "driveType":"documentLibrary"}], "@odata.nextLink":s.url(&next_library)}));
@@ -632,15 +638,17 @@ async fn permission_pages_preserve_source_principal_kinds_and_exclude_restricted
     s.item(tagged("a", "root-id", "report.txt", "\"first\""));
     s.item(folder("root-id", "root", None));
     let acl = "/v1.0/drives/drive/items/a/permissions";
-    let next = format!("{acl}?$skiptoken=permissions-2");
+    let next = format!("{acl}?$skipToken=permissions-2");
     s.json(acl, json!({"value": [
         {"id":"group-permission", "roles":["write"], "grantedToV2":{"group":{"id":"group-id"}},
-            "inheritedFrom":{"driveId":"drive", "id":"root-id"}},
+            "expirationDateTime":"0001-01-01T00:00:00Z"},
         {"id":"anon", "roles":["read"], "link":{"scope":"anonymous", "type":"view", "webUrl":"https://example.com/fictional-link"}},
         {"id":"org", "roles":["write"], "link":{"scope":"organization", "type":"edit"}}
     ], "@odata.nextLink":s.url(&next)}));
     s.json(&next, json!({"value": [
         grant("person"), grant("person"),
+        {"id":"site-person", "roles":["read"], "grantedToV2":{"siteUser":{"id":"7"}}},
+        {"id":"modern-site-group", "roles":["read"], "grantedToV2":{"sharePointGroup":{"id":"sharepoint-group-id"},"siteGroup":{"id":"6"}}},
         {"id":"sitegroup", "roles":["owner"], "grantedToV2":{"siteGroup":{"id":"5"}}},
         {"id":"expired", "roles":["read"], "expirationDateTime":"2000-01-01T00:00:00Z","grantedToV2":{"user":{"id":"expired-user"}}},
         {"id":"link-existing-access", "roles":["read"], "link":{"scope":"existingAccess", "type":"view"}},
@@ -656,7 +664,9 @@ async fn permission_pages_preserve_source_principal_kinds_and_exclude_restricted
         actual,
         [
             (PrincipalKind::User, "person"),
+            (PrincipalKind::User, "site-user:drive:7"),
             (PrincipalKind::Group, "group-id"),
+            (PrincipalKind::Group, "sharepoint-group-id"),
             (PrincipalKind::Group, "site-group:drive:5"),
             (PrincipalKind::Link, "anonymous:drive:a:anon"),
             (PrincipalKind::Link, "organization:drive:a:org"),
@@ -671,7 +681,7 @@ async fn permission_pages_preserve_source_principal_kinds_and_exclude_restricted
 }
 
 #[tokio::test]
-async fn retry_after_on_503_waits_and_over_budget_delay_is_returned() {
+async fn retry_after_on_503_waits_and_over_budget_509_delay_is_returned() {
     let mut s = Script::start().await;
     s.token("initial");
     s.graph(
@@ -687,11 +697,21 @@ async fn retry_after_on_503_waits_and_over_budget_delay_is_returned() {
     s.graph(
         &poll,
         with_header(
-            error(StatusCode::TOO_MANY_REQUESTS, "tooManyRequests"),
+            error(StatusCode::from_u16(509).unwrap(), "bandwidthLimitExceeded"),
             "retry-after",
             "20",
         ),
     );
+    for _ in 0..2 {
+        s.graph(
+            &poll,
+            with_header(
+                error(StatusCode::from_u16(509).unwrap(), "bandwidthLimitExceeded"),
+                "retry-after",
+                "invalid",
+            ),
+        );
+    }
     let source = s.source();
     let first = source.list_changes(None, LIMITS).await.unwrap();
     assert_eq!(
@@ -702,6 +722,14 @@ async fn retry_after_on_503_waits_and_over_budget_delay_is_returned() {
             retry_after: Duration::from_secs(20)
         })
     );
+    assert_eq!(
+        source
+            .list_changes(first.next_cursor.as_ref(), LIMITS)
+            .await,
+        Err(DocError::Throttled {
+            retry_after: Duration::ZERO
+        })
+    );
     assert!(
         s.fake.requests()[2].received_at - s.fake.requests()[1].received_at
             >= Duration::from_secs(1)
@@ -710,12 +738,13 @@ async fn retry_after_on_503_waits_and_over_budget_delay_is_returned() {
 }
 
 #[tokio::test]
-async fn content_rejects_missing_etag_and_streaming_overflow_preserves_no_partial_bytes() {
+async fn missing_download_etag_is_accepted_and_streaming_overflow_is_refused() {
     let mut s = Script::start().await;
     s.token("initial");
     s.first("a", vec![]);
     let metadata = tagged("a", "root-id", "report.txt", "\"first\"");
     s.content(metadata.clone(), None, "text/plain", "one");
+    s.item(metadata.clone());
     let chunks = tokio_stream::iter([Ok::<_, std::io::Error>("12345"), Ok("67890")]);
     s.content(
         metadata,
@@ -726,10 +755,7 @@ async fn content_rejects_missing_etag_and_streaming_overflow_preserves_no_partia
     let source = s.source();
     let first = source.list_changes(None, LIMITS).await.unwrap();
     let item = upsert(&first);
-    assert_eq!(
-        source.fetch(item, LIMITS).await,
-        Err(DocError::VersionChanged)
-    );
+    assert_eq!(source.fetch(item, LIMITS).await.unwrap().bytes, b"one");
     assert_eq!(
         source
             .fetch(
@@ -1077,6 +1103,7 @@ async fn office_content_is_unchanged_and_download_redirect_must_pass_egress() {
     s.item(folder("root-id", "root", None));
     s.acl("a", vec![]);
     s.content(docx.clone(), Some("\"first\""), mime, &b"PK\0"[..]);
+    s.item(docx.clone());
     s.item(docx);
     s.graph(
         "/v1.0/drives/drive/items/a/content",
@@ -1339,10 +1366,6 @@ async fn unusable_hosted_tokens_and_redirects_are_refused_before_graph() {
             json!({"access_token":token,"token_type":"Other","expires_on":expiry}),
             DocError::Denied,
         ),
-        (
-            json!({"access_token":"opaque","token_type":"Bearer","expires_on":expiry}),
-            DocError::Denied,
-        ),
     ]
     .into_iter()
     .map(|(body, reason)| (ScriptedResponse::json(body), reason))
@@ -1366,7 +1389,7 @@ async fn unusable_hosted_tokens_and_redirects_are_refused_before_graph() {
         assert_eq!(source.list_changes(None, LIMITS).await, Err(expected));
     }
     assert!(graph.requests().is_empty());
-    assert_eq!(platform.requests().len(), 6);
+    assert_eq!(platform.requests().len(), 5);
 }
 
 #[tokio::test]
@@ -1830,4 +1853,237 @@ async fn large_inventory_refuses_an_oversized_checkpoint_without_advancing() {
         }
     }
     panic!("oversized inventory returned a checkpoint");
+}
+
+#[test]
+fn continuations_preserve_opaque_routes_without_accepting_latest_or_other_origins() {
+    let source = GraphSource::new(Config {
+        kind: Kind::OneDrive,
+        tenant_id: TENANT,
+        scope: drive_scope(),
+        auth: Auth::ManagedIdentity { client_id: None },
+        allow_hosts: vec!["graph.microsoft.com".into()],
+    })
+    .unwrap();
+    let route = source.route(&["drives", "drive", "root", "delta"]).unwrap();
+    let opaque = "https://graph.microsoft.com/v1.0/drives('drive')/root/microsoft.graph.delta()?(token='old')&$top=100&vendorHint=%2F";
+    let parsed = Url::parse(opaque).unwrap();
+    assert_eq!(source.continuation(opaque, &route).unwrap(), parsed);
+    for link in [
+        "http://graph.microsoft.com/v1.0/drives/drive/delta?token=old",
+        "https://example.com/v1.0/drives/drive/delta?token=old",
+        "https://graph.microsoft.com/beta/drives/drive/delta?token=old",
+        "https://graph.microsoft.com/v1.0/drives('other')/delta()?token=old",
+        "https://graph.microsoft.com/v1.0/drives/drive/delta?$DeltaToken=Latest",
+        "https://graph.microsoft.com/v1.0/drives/drive/delta(token='latest')",
+        "https://graph.microsoft.com/v1.0/drives/drive/delta?(Token='latest')&$top=100",
+    ] {
+        assert_eq!(source.continuation(link, &route), Err(DocError::OutOfScope));
+    }
+}
+
+#[tokio::test]
+async fn incomplete_links_remain_unclassified_and_opaque_permission_ids_are_preserved() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.first("a", vec![
+        json!({"id":"missing-scope","roles":["read"],"link":{"type":"view"}}),
+        json!({"id":"missing-type","roles":["read"],"link":{"scope":"organization"}}),
+        json!({"id":"opaque+//==","roles":["read"],"link":{"scope":"organization","type":"view","preventsDownload":null}}),
+        json!({"id":"missing-role","link":{"scope":"anonymous","type":"view"}}),
+    ]);
+    let page = s.source().list_changes(None, LIMITS).await.unwrap();
+    let principals = &upsert(&page).read_principals;
+    assert_eq!(principals.len(), 3);
+    assert!(principals.iter().all(|p| p.kind == PrincipalKind::Link));
+    assert_eq!(principals[0].id, "organization:drive:a:opaque+//==");
+    assert!(principals[1..]
+        .iter()
+        .all(|p| p.id.starts_with("unclassified:drive:a:")));
+    assert_ne!(principals[1].id, principals[2].id);
+    s.verify();
+}
+
+#[tokio::test]
+async fn named_link_recipient_revocation_changes_acl_without_granting_direct_user_access() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    let poll = format!("{DELTA}?token=poll");
+    let next = format!("{DELTA}?token=next");
+    let done = format!("{DELTA}?token=done");
+    let permission = |field: &str, users: &[&str]| {
+        let identities: Vec<_> = users.iter().map(|id| json!({"user":{"id":id}})).collect();
+        json!({"id":"same-link","roles":["read"],"link":{"scope":"users","type":"view"},field:identities})
+    };
+    s.first("a", vec![permission("grantedToIdentitiesV2", &["b", "a"])]);
+    s.page(&poll, vec![feed("a")], &next, false);
+    s.report("a", vec![permission("grantedToIdentities", &["a", "b"])]);
+    s.page(&next, vec![feed("a")], &done, false);
+    s.report("a", vec![permission("grantedToIdentitiesV2", &["a"])]);
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let reorder = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(reorder.changes.is_empty());
+    let revoked = source
+        .list_changes(reorder.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let [DocChange::AccessChanged { item }] = revoked.changes.as_slice() else {
+        panic!("expected recipient removal")
+    };
+    assert_eq!(item.read_principals.len(), 1);
+    assert_eq!(item.read_principals[0].kind, PrincipalKind::Link);
+    assert!(item.read_principals[0].id.starts_with("users:drive:a:"));
+    assert!(item.read_principals[0].id.ends_with(":same-link"));
+    assert_ne!(upsert(&first).read_principals, item.read_principals);
+    s.verify();
+}
+
+#[tokio::test]
+async fn download_checks_graph_hashes_and_recognizable_strong_tags() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.page(
+        DELTA,
+        vec![feed("a")],
+        &format!("{DELTA}?token=poll"),
+        false,
+    );
+    let mut metadata = tagged(
+        "a",
+        "root-id",
+        "report.txt",
+        "\"{86EB4C8E-D20D-46B9-AD41-23B8868DDA8A},1\"",
+    );
+    metadata["file"]["hashes"] = json!({"quickXorHash":"b3BDGQAAAAAAAAAAAwAAAAAAAAA=", "sha256Hash":"7692C3AD3540BB803C020B3AEE66CD8887123234EA0C6E7143C0ADD73FF431ED"});
+    s.item(metadata.clone());
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    for tag in [
+        Some("\"{86eb4c8e-d20d-46b9-ad41-23b8868dda8a},1\""),
+        Some("\"cdn-specific-marker\""),
+        None,
+    ] {
+        s.content(metadata.clone(), tag, "text/plain", "one");
+        s.item(metadata.clone());
+    }
+    s.content(
+        metadata.clone(),
+        Some("\"{86eb4c8e-d20d-46b9-ad41-23b8868dda8a},2\""),
+        "text/plain",
+        "one",
+    );
+    for (key, wrong) in [
+        ("quickXorHash", "AAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned()),
+        ("sha256Hash", "00".repeat(32)),
+    ] {
+        let mut changed_hash = metadata.clone();
+        changed_hash["file"]["hashes"][key] = json!(wrong);
+        s.content(metadata.clone(), None, "text/plain", "one");
+        s.item(changed_hash);
+    }
+    s.content(metadata.clone(), None, "text/plain", "two");
+    s.item(metadata);
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            source.fetch(upsert(&first), LIMITS).await.unwrap().bytes,
+            b"one"
+        );
+    }
+    for _ in 0..4 {
+        assert_eq!(
+            source.fetch(upsert(&first), LIMITS).await,
+            Err(DocError::VersionChanged)
+        );
+    }
+    s.verify();
+}
+
+#[tokio::test]
+async fn managed_identity_passes_opaque_and_claimless_tokens_to_graph() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let no_tid = format!(
+        "{}.{}.fictional-signature",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#),
+        URL_SAFE_NO_PAD.encode("{}")
+    );
+    for token in ["opaque-fictional-token", no_tid.as_str()] {
+        s.token_value(token);
+        s.page(DELTA, vec![], &poll, false);
+        s.source().list_changes(None, LIMITS).await.unwrap();
+    }
+    s.verify();
+}
+
+#[tokio::test]
+async fn imds_retries_transient_statuses_and_exhausted_update_statuses_are_unavailable() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    for status in [
+        StatusCode::NOT_FOUND,
+        StatusCode::GONE,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        s.response(
+            IMDS,
+            None,
+            with_header(error(status, "temporarilyUnavailable"), "retry-after", "0"),
+        );
+        s.token("replacement");
+        s.page(DELTA, vec![], &poll, false);
+        s.source().list_changes(None, LIMITS).await.unwrap();
+    }
+    for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+        for _ in 0..2 {
+            s.response(IMDS, None, error(status, "updating"));
+        }
+        assert_eq!(
+            s.source().list_changes(None, LIMITS).await,
+            Err(DocError::Unavailable)
+        );
+    }
+    let requests = s.fake.requests();
+    for (first, second) in [(0, 1), (3, 4), (6, 7), (9, 10), (12, 13), (14, 15)] {
+        assert!(
+            requests[second].received_at - requests[first].received_at >= Duration::from_secs(1)
+        );
+    }
+    s.response(IMDS, None, error(StatusCode::GONE, "updating"));
+    let short = DocLimits {
+        timeout: Duration::from_millis(800),
+        ..LIMITS
+    };
+    assert_eq!(
+        s.source().list_changes(None, short).await,
+        Err(DocError::Unavailable)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn imds_retries_body_timeouts_without_spending_the_entire_operation_deadline() {
+    let mut s = Script::start().await;
+    let (_sender, receiver) =
+        tokio::sync::mpsc::channel::<std::result::Result<&'static str, std::io::Error>>(1);
+    s.response(
+        IMDS,
+        None,
+        ScriptedResponse::new(
+            StatusCode::OK,
+            axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+        ),
+    );
+    s.token("after-timeout");
+    s.page(DELTA, vec![], &format!("{DELTA}?token=poll"), false);
+    s.source().list_changes(None, LIMITS).await.unwrap();
+    let requests = s.fake.requests();
+    assert!(requests[1].received_at - requests[0].received_at >= Duration::from_secs(3));
+    s.verify();
 }

@@ -243,7 +243,7 @@ impl GraphSource {
         let route = self.route(&["sites", site_id, "drives"])?;
         let mut inventory = state.inventory.take().unwrap_or_default();
         let url = match inventory.next.take() {
-            Some(link) => self.continuation(&link, &route, false)?,
+            Some(link) => self.continuation(&link, &route)?,
             None => route.clone(),
         };
         inventory.visited.insert(url.to_string());
@@ -265,7 +265,7 @@ impl GraphSource {
         if response.status() == StatusCode::GONE {
             let restart = match response.headers().get(LOCATION) {
                 Some(link) => {
-                    self.continuation(link.to_str().map_err(|_| DocError::Invalid)?, route, true)?
+                    self.continuation(link.to_str().map_err(|_| DocError::Invalid)?, route)?
                 }
                 None => route.clone(),
             };
@@ -347,7 +347,7 @@ impl GraphSource {
             .append_pair("$top", GRAPH_PAGE_SIZE)
             .append_pair("$select", "id,file,folder,root,deleted,remoteItem,package");
         let mut url = match &state.link {
-            Some(link) => self.continuation(link, &route, true)?,
+            Some(link) => self.continuation(link, &route)?,
             None => route.clone(),
         };
         let page = match self.delta(&route, url.clone(), deadline).await? {
@@ -368,9 +368,9 @@ impl GraphSource {
             (None, Some(link)) => (link, true),
             _ => return Err(DocError::Invalid),
         };
-        let next = self.continuation(&next, &route, true)?;
+        let next_url = self.continuation(&next, &route)?;
         state.visited.insert(url.into());
-        if !terminal && state.visited.contains(next.as_str()) {
+        if !terminal && state.visited.contains(next_url.as_str()) {
             return Err(DocError::Invalid);
         }
 
@@ -425,7 +425,7 @@ impl GraphSource {
             );
         }
         Ok(DriveWork {
-            next: next.into(),
+            next,
             terminal,
             items: changed_files.into_iter().collect(),
         })

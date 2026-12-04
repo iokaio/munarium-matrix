@@ -14,6 +14,7 @@ chrono = { workspace = true }
 hex = { workspace = true }
 httpdate = "=1.0.3"
 munarium-matrix-docsource = { workspace = true }
+percent-encoding = "=2.3.2"
 reqwest = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }

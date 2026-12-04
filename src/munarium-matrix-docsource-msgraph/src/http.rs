@@ -2,6 +2,7 @@
 
 use std::{
     fmt,
+    future::Future,
     net::IpAddr,
     time::{Duration, SystemTime},
 };
@@ -21,6 +22,9 @@ use tokio::{sync::Mutex, time::Instant};
 use crate::auth::Credentials;
 
 const METADATA_LIMIT: u64 = 16 * 1024 * 1024;
+const IMDS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+const IMDS_MIN_BACKOFF: Duration = Duration::from_secs(1);
+pub(crate) const USER_AGENT: &str = concat!("NONISV|Munarium|Matrix/", env!("CARGO_PKG_VERSION"));
 
 pub(crate) struct Token {
     pub(crate) bearer: HeaderValue,
@@ -72,6 +76,7 @@ impl Http {
             .referer(false)
             .retry(reqwest::retry::never())
             .no_proxy()
+            .user_agent(USER_AGENT)
             .build()
             .map_err(|_| DocError::Invalid)?;
         Ok(Self {
@@ -159,7 +164,11 @@ impl Http {
         self.send(self.client.post(url).form(form), deadline).await
     }
 
-    pub(crate) async fn imds(&self, url: Url, deadline: Instant) -> Result<Response> {
+    pub(crate) async fn imds<T, F, Fut>(&self, url: Url, deadline: Instant, finish: F) -> Result<T>
+    where
+        F: Fn(Response) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
         // VM IMDS uses a fixed link-local endpoint.
         let mut endpoint = url.clone();
         endpoint.set_query(None);
@@ -171,7 +180,7 @@ impl Http {
             self.check(&url)?;
         }
         let request = self.client.get(url).header("metadata", "true");
-        self.send(request, deadline).await
+        self.send_with_retry(request, deadline, true, finish).await
     }
 
     pub(crate) async fn hosted_identity(
@@ -204,20 +213,49 @@ impl Http {
 
     // Keep Graph's 410, 404 and Location visible to the endpoint-specific caller.
     async fn send(&self, request: RequestBuilder, deadline: Instant) -> Result<Response> {
+        self.send_with_retry(request, deadline, false, |response| async { Ok(response) })
+            .await
+    }
+
+    async fn send_with_retry<T, F, Fut>(
+        &self,
+        request: RequestBuilder,
+        deadline: Instant,
+        imds: bool,
+        finish: F,
+    ) -> Result<T>
+    where
+        F: Fn(Response) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let initial = if imds {
+            self.retry.initial_backoff.max(IMDS_MIN_BACKOFF)
+        } else {
+            self.retry.initial_backoff
+        };
+        let max_backoff = if imds {
+            self.retry.max_backoff.max(IMDS_MIN_BACKOFF)
+        } else {
+            self.retry.max_backoff
+        };
         for attempt in 0..=self.retry.max_retries {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(DocError::Unavailable);
             }
-            let backoff = self
-                .retry
-                .initial_backoff
+            let backoff = initial
                 .saturating_mul(1 << attempt.min(31))
-                .min(self.retry.max_backoff);
+                .min(max_backoff);
+            // A single local IMDS attempt must leave time to retry a timeout.
+            let attempt_timeout = if imds {
+                remaining.min(IMDS_ATTEMPT_TIMEOUT)
+            } else {
+                remaining
+            };
             let (delay, error) = match request
                 .try_clone()
                 .ok_or(DocError::Invalid)?
-                .timeout(remaining)
+                .timeout(attempt_timeout)
                 .send()
                 .await
             {
@@ -225,16 +263,20 @@ impl Http {
                     if matches!(
                         response.status(),
                         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-                    ) =>
+                    ) || response.status().as_u16() == 509 =>
                 {
-                    let server_delay = response
-                        .headers()
-                        .get(RETRY_AFTER)
+                    let retry_after = response.headers().get(RETRY_AFTER);
+                    let server_delay = retry_after
                         .and_then(|header| header.to_str().ok())
                         .and_then(parse_retry_after);
-                    let delay = server_delay.unwrap_or(backoff);
+                    let delay = if imds {
+                        server_delay.unwrap_or_default().max(backoff)
+                    } else {
+                        server_delay.unwrap_or(backoff)
+                    };
                     let error = if response.status() == StatusCode::TOO_MANY_REQUESTS
                         || server_delay.is_some()
+                        || response.status().as_u16() == 509 && retry_after.is_some()
                     {
                         DocError::Throttled { retry_after: delay }
                     } else {
@@ -245,12 +287,24 @@ impl Http {
                 Ok(response) if response.status().is_server_error() => {
                     (backoff, DocError::Unavailable)
                 }
-                Ok(response) => return Ok(response),
-                Err(error) if error.is_timeout() => return Err(DocError::Unavailable),
+                Ok(response)
+                    if imds
+                        && matches!(
+                            response.status(),
+                            StatusCode::NOT_FOUND | StatusCode::GONE
+                        ) =>
+                {
+                    (backoff, DocError::Unavailable)
+                }
+                Ok(response) => match finish(response).await {
+                    Err(DocError::Unavailable) if imds => (backoff, DocError::Unavailable),
+                    result => return result,
+                },
+                Err(error) if error.is_timeout() && !imds => return Err(DocError::Unavailable),
                 Err(_) => (backoff, DocError::Unavailable),
             };
             if attempt == self.retry.max_retries
-                || delay > self.retry.max_backoff
+                || delay > max_backoff
                 || delay >= deadline.saturating_duration_since(Instant::now())
             {
                 return Err(error);
