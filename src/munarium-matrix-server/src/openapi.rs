@@ -206,6 +206,15 @@ mod tests {
 
 #[cfg(test)]
 mod drift {
+    fn served_paths() -> Vec<String> {
+        include_str!("rest.rs")
+            .split(".route(")
+            .skip(1)
+            .filter_map(|args| args.trim_start().strip_prefix('"'))
+            .filter_map(|path| path.split_once('"').map(|(path, _)| path.to_string()))
+            .collect()
+    }
+
     /// Every route the router serves is declared in the OpenAPI document, and
     /// every declared path is served.
     ///
@@ -220,16 +229,7 @@ mod drift {
     /// cannot be walked without standing three of them up.
     #[test]
     fn every_served_route_is_declared_and_every_declared_route_is_served() {
-        let src = include_str!("rest.rs");
-        let mut served: Vec<String> = Vec::new();
-        for line in src.lines() {
-            let line = line.trim();
-            let Some(rest) = line.strip_prefix(".route(\"") else {
-                continue;
-            };
-            let Some(end) = rest.find('"') else { continue };
-            served.push(rest[..end].to_string());
-        }
+        let served = served_paths();
         assert!(
             served.len() > 15,
             "the route scrape found only {} routes — the parser has drifted from rest.rs",
@@ -271,11 +271,7 @@ mod drift {
     #[test]
     fn the_docs_page_only_names_routes_that_answer() {
         let src = include_str!("rest.rs");
-        let served: Vec<String> = src
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix(".route(\"").map(str::to_string))
-            .filter_map(|r| r.find('"').map(|e| r[..e].to_string()))
-            .collect();
+        let served = served_paths();
 
         // The page writes `/v1/datasources/{name}/introspect|probe|sync` as one
         // token; split the alternation back out before comparing.
