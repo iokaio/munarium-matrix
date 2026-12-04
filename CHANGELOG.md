@@ -1,12 +1,5 @@
 # Munarium Matrix — release notes
 
-## Unreleased
-
-- Add the document-source interface, asset and sync worker for binary
-  documents. Document sync uses class-specific Server ingest targets and
-  records source deletions and ACL removals for operator denial in Server.
-  See [document sources](docs/adapters/document-sources.md).
-
 ## 1.2.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
@@ -21,6 +14,22 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   Graph v1.0. It supports drive delta, deletion and resynchronization, visible
   sharing grants, and version-verified file downloads. The connector is
   qualified against a local Graph HTTP fake and awaits worker registration.
+- Add the document-source interface, asset and sync worker for binary
+  documents, with Matrix REST and CLI operations for sync, pass reset and
+  operator denials. Document sync uses class-specific Server ingest targets
+  and records source deletions and ACL removals for operator denial in Server.
+  See [document sources](docs/adapters/document-sources.md).
+- Bind ACL-free document sources to a Server class with `sourceClass`. On the
+  first committed sync page after a class change, Matrix queues denials for
+  earlier uploads of that source under a different class. ACL-capable sources
+  require a non-empty `aclMapping`.
+- Add `KnownDocumentLookup::lookup_path` and `has_present_descendants` so
+  connectors can handle path-only file and folder deletions.
+- Unreleased migration 0009 changed in place for the document path index.
+  Recreate disposable developer databases that applied an earlier 0009
+  because the migration checksum changed.
+- Add the `invalid_asset` refusal code. The published cross-repository
+  contract under `contract/` keeps its existing version.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,

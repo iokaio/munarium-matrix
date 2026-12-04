@@ -28,6 +28,7 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 munarium-matrix-adapter-landing = { workspace = true }
+sqlx = { workspace = true }
 # The live tier seeds a memory version and a document-derived claim through the
 # server's OWN routes. Matrix's client deliberately cannot do either — it may
 # only propose connector claims — so the test reaches for raw HTTP rather than

@@ -1767,6 +1767,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 post(crate::document_sources::enqueue),
             )
             .route(
+                "/v1/document-sources/{name}/reset-pass",
+                post(crate::document_sources::reset_pass),
+            )
+            .route(
                 "/v1/document-denials",
                 get(crate::document_sources::list_denials),
             )
