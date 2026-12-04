@@ -82,9 +82,19 @@ source asset version and scope. Omitted items become pending deletion denials
 only when a pass completes. If cancellation interrupts completion, Matrix
 keeps the input cursor and the prior visit marks so the terminal page can be
 retried. Keep the pass ID and vendor paging position in the cursor to resume an
-interrupted pass. Matrix accepts an opening page when there is no active pass.
-A page marked `first` while a pass is active is refused, even if it names the
-same pass. If a cursor cannot resume the stored pass, use a Matrix management
+interrupted pass. A page with `complete: false` and `more: false` closes its
+pass, preserving its visit marks and returned cursor without inferring deletions.
+Use `complete: false` and `more: true` for a pass that can continue from the
+returned cursor after an interruption.
+
+To replace an active pass, override `DocumentSource::list_sync_page` and
+return `DocumentSyncPage::from(listing).superseding(old_pass_id)` on the first
+page of a new pass with a different ID. Matrix requires the supplied ID to
+match the active pass, drops the old pass without inferring deletions, and
+starts a fresh visit epoch. Ordinary opening pages require no active pass.
+The default `list_sync_page` delegates to `list_page_with_provenance`.
+
+If a cursor cannot resume the stored pass, use a Matrix management
 credential to run `mxctl reset-document-pass <name>` or send
 `POST /v1/document-sources/{name}/reset-pass`. This clears the active pass and
 its cursor and preserves item state and visit marks. A subsequent sync starts
@@ -122,7 +132,7 @@ returned cursors before a page publishes or advances its checkpoint. An
 oversized cursor returns `DocError::TooLarge`, mapped to `result_too_large`.
 Migration 0009 adds durable visit marks and principal digests to the existing
 PostgreSQL state. Cursor size stays independent of the number of documents.
-Unreleased migration 0009 changed in place to add and update the path index.
+Unreleased migration 0009 changed in place for the path index and provenance.
 Recreate disposable developer databases that applied an earlier version of
 0009 before running migrations again. Matrix rejects the old checksum.
 
@@ -145,6 +155,38 @@ download hosts it needs. The shared REST transport checks each request, uses
 HTTPS outside numeric loopback, binds its bearer to the configured origin, and
 leaves redirects for the connector to validate. Probe reports the identity and
 granted scopes and warns when read-only posture is unproven.
+
+## Record derived content provenance
+
+Connectors that export or transform documents can override
+`DocumentSource::list_page_with_provenance` to return a
+`DocumentListingWithProvenance`. The default wraps `list_page` with an empty
+provenance map. Key the map by the zero-based position of the `Upsert`, `Moved`
+or `AccessChanged` event in `listing.page.changes`.
+
+`DocumentProvenance` records `sourceItemId`, `sourceVersion`,
+`sourceMediaType`, `exportMediaType` and `exporterVersion`. The worker matches
+the first four against the listed item and its fetch media type. Optional
+`attributes` can hold up to 16 exporter-specific string pairs. Each core field,
+attribute key and attribute value can occupy at most 256 UTF-8 bytes. Use
+non-secret values. Matrix refuses an oversized declaration before any upload
+or cursor advancement.
+
+Server v1.4.0 bulk chunks use `IngestFileRequest`, which has no free-form
+metadata field. Matrix persists provenance with the committed upload status.
+Use a Matrix management credential to read
+`GET /v1/document-sources/{name}/status?itemId=<encoded-id>`. The response has
+`assetRef`, `itemId`, `serverPath` and `provenance`. A name resolves the
+current version, and `name@version` selects an applied version. The lookup
+is restricted to the caller's tenant and the asset's scope. An upload without
+recorded provenance has `provenance: null`. Missing and retired uploads
+return 404.
+[Server v1.4.0 ingest request types](https://github.com/iokaio/munarium/blob/25012c22087fbaa8ce29ddd68d2880d6e9499b1c/server/src/munarium-api-types/src/lib.rs#L1373-L1389)
+
+The worker commits supplied provenance even when the bytes already match
+the last upload. A new publication without provenance clears the previous
+record. Supply provenance on every derived publication, including a move that
+creates a new Server path.
 
 ## Map source access to Server classes
 

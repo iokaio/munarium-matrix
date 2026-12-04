@@ -24,7 +24,10 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   require a non-empty `aclMapping`.
 - Add `KnownDocumentLookup::lookup_path` and `has_present_descendants` so
   connectors can handle path-only file and folder deletions.
-- Unreleased migration 0009 changed in place for the document path index.
+- Persist bounded provenance for derived documents and expose it through
+  the Matrix management status API.
+- Unreleased migration 0009 changed in place for the document path index and
+  provenance storage.
   Recreate disposable developer databases that applied an earlier 0009
   because the migration checksum changed.
 - Add the `invalid_asset` refusal code. The published cross-repository

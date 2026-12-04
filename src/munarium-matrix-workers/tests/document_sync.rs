@@ -12,9 +12,10 @@ use std::{
 use chrono::Utc;
 use munarium_matrix_docsource::{
     principal_digest, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange,
-    DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, EnumerationPass,
-    FetchedDocument, KnownDocument, KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal,
-    Result, MAX_CURSOR_BYTES,
+    DocLimits, DocPosture, DocumentListing, DocumentListingWithProvenance, DocumentProvenance,
+    DocumentRef, DocumentSource, DocumentSyncPage, EnumerationPass, FetchedDocument, KnownDocument,
+    KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal, Result, MAX_CURSOR_BYTES,
+    MAX_PROVENANCE_FIELDS,
 };
 use munarium_matrix_server_client::{MockServer, ServerClient, ServerError};
 use munarium_matrix_store::{
@@ -50,7 +51,17 @@ struct Source {
     expected_known: Vec<(&'static str, Option<KnownDocument>)>,
     expected_paths: Vec<(&'static str, PathLookupResult)>,
     expected_descendants: Vec<(&'static str, bool)>,
+    provenance: BTreeMap<usize, DocumentProvenance>,
+    supersedes: Option<&'static str>,
+    unavailable_at: Option<&'static str>,
     cancel_on_fetch: Option<(String, Arc<AtomicBool>)>,
+}
+
+impl Source {
+    fn interrupted_at(mut self, cursor: &'static str) -> Self {
+        self.unavailable_at = Some(cursor);
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -99,7 +110,37 @@ impl DocumentSource for Source {
                 "{prefix}"
             );
         }
-        Ok(self.pages[cursor.map_or("", Cursor::as_str)].clone())
+        let cursor = cursor.map_or("", Cursor::as_str);
+        if self.unavailable_at == Some(cursor) {
+            return Err(munarium_matrix_docsource::DocError::Unavailable);
+        }
+        Ok(self.pages[cursor].clone())
+    }
+    async fn list_page_with_provenance(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListingWithProvenance> {
+        Ok(DocumentListingWithProvenance {
+            listing: self.list_page(cursor, limits, known).await?,
+            provenance: self.provenance.clone(),
+        })
+    }
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
+        let listed = self
+            .list_page_with_provenance(cursor, limits, known)
+            .await?;
+        let page = DocumentSyncPage::from(listed);
+        Ok(match self.supersedes {
+            Some(id) => page.superseding(id),
+            None => page,
+        })
     }
     async fn fetch(&self, item: &DocumentRef, _: DocLimits) -> Result<FetchedDocument> {
         if let Some((id, flag)) = &self.cancel_on_fetch {
@@ -108,7 +149,7 @@ impl DocumentSource for Source {
             }
         }
         Ok(FetchedDocument {
-            media_type: item.media_type.clone(),
+            media_type: item.fetch_media_type().into(),
             version: item.version.clone(),
             bytes: format!("content for {} {}", item.id, item.version).into_bytes(),
         })
@@ -170,6 +211,9 @@ fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection
         expected_known: Vec::new(),
         expected_paths: Vec::new(),
         expected_descendants: Vec::new(),
+        provenance: BTreeMap::new(),
+        supersedes: None,
+        unavailable_at: None,
         cancel_on_fetch: None,
     }
 }
@@ -243,6 +287,130 @@ async fn cursor(store: &MatrixStore, key: &DocumentSourceKey) -> Option<String> 
         .unwrap()
         .cursor()
         .map(str::to_owned)
+}
+
+fn derived_fixture() -> (DocumentRef, DocumentProvenance) {
+    let item = DocumentRef {
+        path: LogicalPath::new("manuals/derived.md").unwrap(),
+        media_type: "text/html".into(),
+        export_media_type: Some("text/markdown".into()),
+        ..item("derived", true)
+    };
+    let provenance = DocumentProvenance {
+        source_item_id: item.id.clone(),
+        source_version: item.version.clone(),
+        source_media_type: item.media_type.clone(),
+        export_media_type: item.fetch_media_type().into(),
+        exporter_version: "fixture-exporter-1".into(),
+        attributes: BTreeMap::from([("representation".into(), "storage".into())]),
+    };
+    (item, provenance)
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn derived_provenance_round_trips_in_the_committed_uploads_tenant() {
+    let store = store().await;
+    let key = key();
+    let neighbor = DocumentSourceKey {
+        tenant: new_id("docsrc-test"),
+        ..key.clone()
+    };
+    let mut spec = spec().spec;
+    spec.scope.media_types = vec!["text/markdown".into()];
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let (item, provenance) = derived_fixture();
+    let change = DocChange::Upsert { item: item.clone() };
+    let mut listing = setup(&[("", page(vec![change.clone()], "saved", false))]);
+    run_document_sync(&store, &neighbor, &listing, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    listing.provenance.insert(0, provenance.clone());
+    run_document_sync(&store, &key, &listing, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+
+    let scope = spec.scope.id.as_str();
+    let read_status = |partition| store.document_source_item_status(partition, scope, &item.id);
+    let status = read_status(&key).await.unwrap().unwrap();
+    assert_eq!(status.asset_ref, key.asset_ref);
+    assert_eq!(status.item_id, item.id);
+    assert_eq!(
+        serde_json::from_value::<DocumentProvenance>(status.provenance.unwrap()).unwrap(),
+        provenance
+    );
+    let other = read_status(&neighbor).await.unwrap().unwrap();
+    assert_ne!(other.server_path, status.server_path);
+    assert!(other.provenance.is_none());
+    assert!(store
+        .document_source_item_status(&key, "another-scope", &item.id)
+        .await
+        .unwrap()
+        .is_none());
+    let another_version = DocumentSourceKey {
+        asset_ref: "manuals@2".into(),
+        ..key.clone()
+    };
+    assert!(read_status(&another_version).await.unwrap().is_none());
+
+    let mut refreshed = provenance;
+    refreshed.exporter_version = "fixture-exporter-2".into();
+    let mut replay = setup(&[("saved", page(vec![change], "after-replay", false))]);
+    replay.provenance.insert(0, refreshed.clone());
+    let outcome = run_document_sync(&store, &key, &replay, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(outcome.meter.unchanged, 1);
+    assert_eq!(
+        read_status(&key).await.unwrap().unwrap().provenance,
+        Some(serde_json::to_value(refreshed).unwrap())
+    );
+
+    let deletion = setup(&[(
+        "after-replay",
+        page(
+            vec![DocChange::Delete {
+                id: item.id.clone(),
+                scope: spec.scope.id.clone(),
+            }],
+            "deleted",
+            false,
+        ),
+    )]);
+    run_document_sync(&store, &key, &deletion, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert!(read_status(&key).await.unwrap().is_none());
+    assert!(read_status(&neighbor).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn oversized_provenance_cannot_publish_or_advance_the_cursor() {
+    let store = store().await;
+    let key = key();
+    let mut spec = spec().spec;
+    spec.scope.media_types = vec!["text/markdown".into()];
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let (item, mut provenance) = derived_fixture();
+    provenance.attributes = (0..=MAX_PROVENANCE_FIELDS)
+        .map(|index| (format!("fixture-{index}"), "value".into()))
+        .collect();
+    let mut listing = setup(&[(
+        "",
+        page(vec![DocChange::Upsert { item }], "not-committed", false),
+    )]);
+    listing.provenance.insert(0, provenance);
+    let refused = run_document_sync(&store, &key, &listing, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "result_too_large");
+    assert_eq!(cursor(&store, &key).await, None);
+    assert_eq!(server.document_count(), 0);
 }
 
 fn class_assets() -> [(String, Asset); 2] {
@@ -780,24 +948,32 @@ async fn an_active_pass_cannot_restart_without_an_operator_reset() {
     let server = MockServer::new();
     let clients = client(&server);
     let cancel = AtomicBool::new(false);
-    for source in [
-        initial_enumeration(scope, &["keep", "gone"]),
-        full(&[(
+    run_document_sync(
+        &store,
+        &key,
+        &initial_enumeration(scope, &["keep", "gone"]),
+        &spec,
+        &clients,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let opening = full(&[(
+        "refresh",
+        scan(
             "refresh",
-            scan(
-                "refresh",
-                scope,
-                true,
-                false,
-                page(vec![], "resume", false),
-                &["keep"],
-            ),
-        )]),
-    ] {
-        run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
-            .await
-            .unwrap();
-    }
+            scope,
+            true,
+            false,
+            page(vec![], "resume", true),
+            &["keep"],
+        ),
+    )])
+    .interrupted_at("resume");
+    let interrupted = run_document_sync(&store, &key, &opening, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(interrupted.code, "source_unavailable");
     let restarted = full(&[(
         "resume",
         scan(
@@ -867,6 +1043,120 @@ async fn an_active_pass_cannot_restart_without_an_operator_reset() {
 
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn closed_or_superseded_passes_preserve_visits_without_authorizing_deletions() {
+    let store = store().await;
+    let spec = spec().spec;
+    let scope = &spec.scope.id;
+    let clients = client(&MockServer::new());
+    let cancel = AtomicBool::new(false);
+    for supersedes in [None, Some("old")] {
+        let key = key();
+        run_document_sync(
+            &store,
+            &key,
+            &initial_enumeration(scope, &["keep", "previous-only", "missing"]),
+            &spec,
+            &clients,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let old = full(&[(
+            "refresh",
+            scan(
+                "old",
+                scope,
+                true,
+                false,
+                page(vec![], "old-next", supersedes.is_some()),
+                &["previous-only"],
+            ),
+        )])
+        .interrupted_at("old-next");
+        let result = run_document_sync(&store, &key, &old, &spec, &clients, &cancel).await;
+        if supersedes.is_some() {
+            assert_eq!(result.unwrap_err().code, "source_unavailable");
+        } else {
+            result.unwrap();
+        }
+        let completed_cursor = cursor(&store, &key).await;
+        assert_eq!(completed_cursor.as_deref(), Some("old-next"));
+        let stored = store.begin_document_page(&key).await.unwrap();
+        assert_eq!(stored.enumeration_id(), supersedes);
+        drop(stored);
+        let visit: i64 = sqlx::query_scalar(
+            "SELECT seen_epoch FROM matrix.document_source_items
+             WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = 'previous-only'",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(visit, 2);
+
+        let opening = scan(
+            "new",
+            scope,
+            true,
+            false,
+            page(vec![], "new-next", true),
+            &["keep"],
+        );
+        let mut replacement = full(&[("old-next", opening.clone())]).interrupted_at("new-next");
+        replacement.supersedes = supersedes;
+        let interrupted = run_document_sync(&store, &key, &replacement, &spec, &clients, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(interrupted.code, "source_unavailable");
+        let mut stale = full(&[("new-next", opening)]);
+        stale.supersedes = supersedes;
+        let replay = run_document_sync(&store, &key, &stale, &spec, &clients, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(replay.code, "invalid_asset");
+        assert_eq!(cursor(&store, &key).await.as_deref(), Some("new-next"));
+        assert!(store
+            .list_document_denials(&key.tenant, "", 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let complete = full(&[
+            (
+                "new-next",
+                scan("new", scope, false, true, page(vec![], "ready", false), &[]),
+            ),
+            (
+                "ready",
+                scan(
+                    "recheck",
+                    scope,
+                    true,
+                    true,
+                    page(vec![], "done", false),
+                    &["keep"],
+                ),
+            ),
+        ]);
+        for _ in 0..2 {
+            run_document_sync(&store, &key, &complete, &spec, &clients, &cancel)
+                .await
+                .unwrap();
+        }
+        let events = store
+            .list_document_denials(&key.tenant, "", 10)
+            .await
+            .unwrap();
+        assert!(events.iter().all(|event| event.reason == "deleted"));
+        let mut removed: Vec<_> = events.iter().map(|event| event.item_id.as_str()).collect();
+        removed.sort_unstable();
+        assert_eq!(removed, ["missing", "previous-only"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn a_feed_can_baseline_report_deletes_and_rebaseline_after_expiry() {
     let store = store().await;
     let key = key();
@@ -915,7 +1205,7 @@ async fn a_feed_can_baseline_report_deletes_and_rebaseline_after_expiry() {
                 scope,
                 true,
                 false,
-                page(Vec::new(), "rebaseline-resume", false),
+                page(Vec::new(), "rebaseline-resume", true),
                 &["keep"],
             ),
             "rebaseline-resume",
@@ -950,10 +1240,17 @@ async fn a_feed_can_baseline_report_deletes_and_rebaseline_after_expiry() {
         ),
     ];
     for (input, listing, next, deleted) in phases {
-        let source = listings(&[(input, listing)], ChangeDetection::FeedWithDeletions);
-        run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
-            .await
-            .unwrap();
+        let interrupted = listing.page.more;
+        let mut source = listings(&[(input, listing)], ChangeDetection::FeedWithDeletions);
+        if interrupted {
+            source = source.interrupted_at(next);
+        }
+        let outcome = run_document_sync(&store, &key, &source, &spec, &clients, &cancel).await;
+        if interrupted {
+            assert_eq!(outcome.unwrap_err().code, "source_unavailable");
+        } else {
+            outcome.unwrap();
+        }
         assert_eq!(cursor(&store, &key).await.as_deref(), Some(next));
         let events = store
             .list_document_denials(&key.tenant, "", 10)
@@ -1083,10 +1380,11 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
             scope,
             true,
             false,
-            page(Vec::new(), "resume", false),
+            page(Vec::new(), "resume", true),
             &["keep"],
         ),
-    )]);
+    )])
+    .interrupted_at("resume");
     let kept = item("keep", true);
     first.expected_known = vec![
         (
@@ -1100,9 +1398,10 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
         ("neighbor", None),
         ("tenant-only", None),
     ];
-    run_document_sync(&store, &key, &first, &spec, &clients, &cancel)
+    let interrupted = run_document_sync(&store, &key, &first, &spec, &clients, &cancel)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(interrupted.code, "source_unavailable");
     assert_eq!(cursor(&store, &key).await.as_deref(), Some("resume"));
     assert!(store
         .list_document_denials(&key.tenant, "", 10)
@@ -1203,7 +1502,7 @@ async fn a_partial_enumeration_and_an_orphaned_completion_do_not_delete_items() 
     let orphan = full(&[(
         "next",
         scan(
-            "wrong-pass",
+            "partial",
             scope,
             false,
             true,

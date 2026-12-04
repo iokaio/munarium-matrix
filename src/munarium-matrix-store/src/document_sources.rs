@@ -8,7 +8,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use munarium_matrix_types::dto::PendingDocumentDenial;
+use munarium_matrix_types::dto::{DocumentSourceItemStatus, PendingDocumentDenial};
 use sqlx::{Acquire, Postgres, QueryBuilder, Transaction};
 
 use crate::{new_id, MatrixStore, Result, StoreError};
@@ -43,6 +43,7 @@ pub struct DocumentItemState {
     pub generation: i64,
     pub principal_digest: Option<String>,
     pub present: bool,
+    pub provenance: Option<serde_json::Value>,
 }
 
 #[derive(Debug)]
@@ -72,6 +73,7 @@ pub struct DocumentPage {
     scope_id: Option<String>,
     enumeration_id: Option<String>,
     enumeration_epoch: i64,
+    close_incomplete: bool,
 }
 
 pub struct DocumentEnumerationPage<'a> {
@@ -159,7 +161,38 @@ impl MatrixStore {
             scope_id,
             enumeration_id,
             enumeration_epoch,
+            close_incomplete: false,
         })
+    }
+
+    /// Read one committed upload in the caller's scoped asset partition.
+    pub async fn document_source_item_status(
+        &self,
+        key: &DocumentSourceKey,
+        scope: &str,
+        item_id: &str,
+    ) -> Result<Option<DocumentSourceItemStatus>> {
+        let found: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT item.server_path, item.provenance
+             FROM matrix.document_source_items item
+             JOIN matrix.document_source_cursors checkpoint USING (tenant_id, asset_ref)
+             WHERE item.tenant_id = $1 AND item.asset_ref = $2 AND checkpoint.scope_id = $3
+               AND item.item_id = $4 AND item.present AND item.server_path IS NOT NULL",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .bind(scope)
+        .bind(item_id)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(
+            found.map(|(server_path, provenance)| DocumentSourceItemStatus {
+                asset_ref: key.asset_ref.clone(),
+                item_id: item_id.into(),
+                server_path,
+                provenance,
+            }),
+        )
     }
 
     pub async fn list_document_denials(
@@ -261,7 +294,8 @@ async fn retire_superseded_document_classes(
                  LIMIT 256
              )
              UPDATE matrix.document_source_items AS item
-             SET server_path = NULL, mapped_class = NULL, content_hash = NULL, generation = generation + 1
+             SET server_path = NULL, mapped_class = NULL, content_hash = NULL,
+                 provenance = NULL, generation = generation + 1
              FROM previous
              WHERE item.tenant_id = $1 AND item.asset_ref = previous.asset_ref AND item.item_id = previous.item_id
              RETURNING previous.asset_ref, previous.item_id, previous.mapped_class, previous.server_path",
@@ -343,9 +377,14 @@ impl DocumentPage {
         Ok(())
     }
 
+    /// Close an incomplete pass on commit, preserving this page's visit marks.
+    pub fn close_incomplete_enumeration(&mut self) {
+        self.close_incomplete = true;
+    }
+
     pub async fn item(&mut self, id: &str) -> Result<Option<DocumentItemState>> {
         Ok(sqlx::query_as(
-            "SELECT path, version, content_hash, mapped_class, server_path, generation, principal_digest, present
+            "SELECT path, version, content_hash, mapped_class, server_path, generation, principal_digest, present, provenance
              FROM matrix.document_source_items WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = $3",
         )
         .bind(&self.key.tenant)
@@ -444,13 +483,14 @@ impl DocumentPage {
             sqlx::query(
                 "INSERT INTO matrix.document_source_items
                     (tenant_id, asset_ref, item_id, path, version, content_hash, mapped_class,
-                     server_path, generation, principal_digest, present)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     server_path, generation, principal_digest, present, provenance)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                  ON CONFLICT (tenant_id, asset_ref, item_id) DO UPDATE SET
                      path = EXCLUDED.path, version = EXCLUDED.version, content_hash = EXCLUDED.content_hash,
                      mapped_class = EXCLUDED.mapped_class, server_path = EXCLUDED.server_path,
                      generation = EXCLUDED.generation,
-                     principal_digest = EXCLUDED.principal_digest, present = EXCLUDED.present",
+                     principal_digest = EXCLUDED.principal_digest, present = EXCLUDED.present,
+                     provenance = EXCLUDED.provenance",
             )
             .bind(&self.key.tenant)
             .bind(&self.key.asset_ref)
@@ -463,6 +503,7 @@ impl DocumentPage {
             .bind(item.generation)
             .bind(&item.principal_digest)
             .bind(item.present)
+            .bind(&item.provenance)
             .execute(&mut *self.tx)
             .await?;
         }
@@ -491,7 +532,7 @@ impl DocumentPage {
                 self.enumeration_id = None;
             } else {
                 mark_seen(&mut self.tx, &self.key, self.enumeration_epoch, pass.seen).await?;
-                if cursor.is_none() {
+                if self.close_incomplete || cursor.is_none() {
                     self.enumeration_id = None;
                 }
             }
@@ -615,7 +656,7 @@ async fn delete_unseen(
             "UPDATE matrix.document_source_items
              SET present = false, principal_digest = NULL, content_hash = NULL,
                  generation = generation + CASE WHEN server_path IS NULL THEN 0 ELSE 1 END,
-                 mapped_class = NULL, server_path = NULL
+                 mapped_class = NULL, server_path = NULL, provenance = NULL
              WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = ANY($3)",
         )
         .bind(&key.tenant)

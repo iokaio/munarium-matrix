@@ -258,10 +258,18 @@ impl KnownItems {
         cursor: Option<&Cursor>,
         limits: DocLimits,
     ) -> Result<DocumentListing> {
-        let listing = source.list_page(cursor, limits, self).await?;
-        listing.validate(cursor, limits.max_items)?;
+        let listed = source.list_sync_page(cursor, limits, self).await?;
+        listed.validate(cursor, limits.max_items)?;
+        let superseded = listed.superseded_pass_id();
+        let listing = &listed.listing.listing;
         match (&listing.enumeration, &self.active) {
-            (Some(pass), None) if pass.first => {
+            (Some(pass), active)
+                if pass.first
+                    && active.as_ref().map(|active| active.id.as_str()) == superseded
+                    && active
+                        .as_ref()
+                        .is_none_or(|active| active.scope == pass.scope) =>
+            {
                 self.active = Some(ActivePass {
                     id: pass.id.clone(),
                     scope: pass.scope.clone(),
@@ -313,11 +321,11 @@ impl KnownItems {
                 self.items
                     .retain(|id, (scope, _)| *scope != pass.scope || active.seen.contains(id));
             }
-            if pass.complete || listing.page.next_cursor.is_none() {
+            if !listing.page.more {
                 self.active = None;
             }
         }
-        Ok(listing)
+        Ok(listed.listing.listing)
     }
 }
 
