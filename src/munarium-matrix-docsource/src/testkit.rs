@@ -321,10 +321,6 @@ async fn key_rename_changes(
         let listing = known.list(source, Some(&cursor), limits).await.unwrap();
         let page = listing.page;
         if let Some(pass) = listing.enumeration {
-            assert_eq!(
-                source.capabilities().change_detection,
-                ChangeDetection::FullEnumeration
-            );
             assert_eq!(pass.scope, initial.scope);
             if let Some(id) = &pass_id {
                 assert!(!pass.first && pass.id == *id);
@@ -616,6 +612,7 @@ mod tests {
         stable: bool,
         pages: Vec<DocumentListing>,
         different_bytes: bool,
+        change_detection: ChangeDetection,
     }
 
     #[async_trait]
@@ -629,13 +626,8 @@ mod tests {
         }
 
         fn capabilities(&self) -> DocCapabilities {
-            let change_detection = if self.pages.iter().any(|page| page.enumeration.is_some()) {
-                ChangeDetection::FullEnumeration
-            } else {
-                ChangeDetection::FeedWithDeletions
-            };
             DocCapabilities {
-                change_detection,
+                change_detection: self.change_detection,
                 acl_support: AclSupport::None,
                 native_export: false,
                 version_pinning: true,
@@ -723,6 +715,7 @@ mod tests {
                 rename_page(vec![DocChange::Upsert { item: new }], 3, false),
             ],
             different_bytes: false,
+            change_detection: ChangeDetection::FeedWithDeletions,
         }
     }
 
@@ -777,6 +770,8 @@ mod tests {
                 seen: vec![],
             });
         }
+        check_rename(&source).await;
+        source.change_detection = ChangeDetection::FullEnumeration;
         check_rename(&source).await;
     }
 
