@@ -39,6 +39,8 @@ fn schemas() -> serde_json::Value {
         AssetSummary,
         AssetListResponse,
         JobAccepted,
+        PendingDocumentDenial,
+        PendingDocumentDenials,
         JournalEntry,
         JournalListResponse,
         HealthDataResponse,
@@ -93,6 +95,31 @@ pub fn document() -> serde_json::Value {
         "/v1/datasources/{name}/planner/ask": { "post": { "summary": "Ask a conversational planner (Genie) a question; assist returns admitted SQL to run through a contract, evaluation records and admits nothing", "responses": { "200": { "description": "the proposal, its pin, and whether the plan is pinned" }, "422": { "description": "no planner surface, or nothing to admit" } } } },
         "/v1/assets": { "post": { "summary": "Apply any asset kind (YAML; kind sniffed by parsing)", "responses": { "200": { "description": "applied" }, "422": { "description": "validation findings" } } } },
         "/v1/assets/validate": { "post": { "summary": "Validate without applying — the same validators mxctl uses", "responses": { "200": { "description": "findings" } } } },
+        "/v1/document-sources": {
+          "get": { "summary": "List document sources (control role)", "responses": { "200": { "description": "assets" } } },
+          "post": { "summary": "Apply a document source (rw)", "responses": { "200": { "description": "applied" }, "422": { "description": "validation findings" } } }
+        },
+        "/v1/document-sources/{name}": {
+          "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+          "get": { "summary": "Read an applied document source (control role)", "responses": { "200": { "description": "asset YAML" }, "404": { "description": "not found" } } }
+        },
+        "/v1/document-sources/{name}/sync": {
+          "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+          "post": { "summary": "Enqueue document sync (rw)", "responses": { "202": { "description": "queued job id" }, "422": { "description": "connector unavailable in this build" } } }
+        },
+        "/v1/document-denials": {
+          "get": { "summary": "List pending document denials (mgmt)",
+            "parameters": [
+              { "name": "after", "in": "query", "schema": { "type": "string" } },
+              { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100 } }
+            ],
+            "responses": { "200": { "description": "pending denials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PendingDocumentDenials" } } } } }
+          }
+        },
+        "/v1/document-denials/{id}/acknowledge": {
+          "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+          "post": { "summary": "Acknowledge a document denial applied by the operator (mgmt)", "responses": { "200": { "description": "acknowledged" }, "404": { "description": "not found" } } }
+        },
         "/v1/datasources": {
           "get": { "summary": "List data sources", "responses": { "200": { "description": "assets" } } },
           "post": { "summary": "Apply a DataSource", "responses": { "200": { "description": "applied" } } }
@@ -179,6 +206,15 @@ mod tests {
 
 #[cfg(test)]
 mod drift {
+    fn served_paths() -> Vec<String> {
+        include_str!("rest.rs")
+            .split(".route(")
+            .skip(1)
+            .filter_map(|args| args.trim_start().strip_prefix('"'))
+            .filter_map(|path| path.split_once('"').map(|(path, _)| path.to_string()))
+            .collect()
+    }
+
     /// Every route the router serves is declared in the OpenAPI document, and
     /// every declared path is served.
     ///
@@ -193,16 +229,7 @@ mod drift {
     /// cannot be walked without standing three of them up.
     #[test]
     fn every_served_route_is_declared_and_every_declared_route_is_served() {
-        let src = include_str!("rest.rs");
-        let mut served: Vec<String> = Vec::new();
-        for line in src.lines() {
-            let line = line.trim();
-            let Some(rest) = line.strip_prefix(".route(\"") else {
-                continue;
-            };
-            let Some(end) = rest.find('"') else { continue };
-            served.push(rest[..end].to_string());
-        }
+        let served = served_paths();
         assert!(
             served.len() > 15,
             "the route scrape found only {} routes — the parser has drifted from rest.rs",
@@ -244,11 +271,7 @@ mod drift {
     #[test]
     fn the_docs_page_only_names_routes_that_answer() {
         let src = include_str!("rest.rs");
-        let served: Vec<String> = src
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix(".route(\"").map(str::to_string))
-            .filter_map(|r| r.find('"').map(|e| r[..e].to_string()))
-            .collect();
+        let served = served_paths();
 
         // The page writes `/v1/datasources/{name}/introspect|probe|sync` as one
         // token; split the alternation back out before comparing.

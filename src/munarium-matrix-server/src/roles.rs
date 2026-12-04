@@ -136,7 +136,11 @@ async fn sync_loop(state: Arc<AppState>) {
         match state.store.claim_sync_job(&worker, job_lease_secs()).await {
             Ok(Some(job)) => {
                 let id = job.id.clone();
-                let outcome = run_one_sync(&state, &job).await;
+                let outcome = if job.is_document {
+                    crate::document_sources::run_job(&state, &job).await
+                } else {
+                    run_one_sync(&state, &job).await
+                };
                 let (status, detail) = match &outcome {
                     Ok(()) => ("done", None),
                     Err(r) => {

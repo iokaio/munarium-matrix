@@ -40,10 +40,11 @@ impl EgressPolicy {
         if !url.username().is_empty()
             || url.password().is_some()
             || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-            || !self
-                .allow_hosts
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(host))
+            || !self.allow_hosts.iter().any(|allowed| {
+                allowed
+                    .trim_matches(['[', ']'])
+                    .eq_ignore_ascii_case(host.trim_matches(['[', ']']))
+            })
         {
             return Err(DocError::OutOfScope);
         }
@@ -300,9 +301,14 @@ impl HttpClient {
             *request.timeout_mut() = Some(deadline.saturating_duration_since(Instant::now()));
             let backoff = self.retry.backoff(retries);
             let (error, delay) = match self.client.execute(request).await {
-                Ok(response) => match response.status() {
+                Ok(mut response) => match response.status() {
                     status if status.is_success() || status.is_redirection() => {
-                        return Ok(HttpResponse(response))
+                        // A signed Location or vendor-specific cursor header
+                        // remains available to callers but redacted in Debug.
+                        for (_, value) in response.headers_mut() {
+                            value.set_sensitive(true);
+                        }
+                        return Ok(HttpResponse(response));
                     }
                     StatusCode::UNAUTHORIZED => match (auth, &token, refreshed) {
                         (Some(auth), Some((generation, _)), false) => {
