@@ -7,13 +7,15 @@ use munarium_matrix_docsource::{
     testkit::{
         assert_conformance, ConnectorFixture, FakeHttp, RecordedRequest, Scenario, ScriptedResponse,
     },
-    DocChange, PrincipalKind,
+    DocChange, KnownDocument, PrincipalKind,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
 use super::*;
-use crate::changes::{Observation, Scan};
+use crate::changes::{Observation, Scan, TombstoneLookup};
+
+impl TombstoneLookup for NoKnownDocuments {}
 
 const TOKEN: &str = "fictional-redaction-marker";
 const OLD: &str = "111111111abc";
@@ -714,12 +716,17 @@ async fn expired_cursor_requires_a_fresh_enumeration() {
     let deadline = Instant::now() + LIMITS.timeout;
     let Scan::Page {
         next, more: false, ..
-    } = source.scan(None, 32, deadline).await.unwrap()
+    } = source
+        .scan(None, 32, &mut NoKnownDocuments, deadline)
+        .await
+        .unwrap()
     else {
         panic!("expected first listing");
     };
     assert!(matches!(
-        source.scan(Some(&next), 32, deadline).await,
+        source
+            .scan(Some(&next), 32, &mut NoKnownDocuments, deadline)
+            .await,
         Ok(Scan::Reset)
     ));
     let Scan::Page {
@@ -727,7 +734,11 @@ async fn expired_cursor_requires_a_fresh_enumeration() {
         more: true,
         observations,
         enumeration: Some(pass),
-    } = source.scan(None, 32, deadline).await.unwrap()
+        ..
+    } = source
+        .scan(None, 32, &mut NoKnownDocuments, deadline)
+        .await
+        .unwrap()
     else {
         panic!("expected restarted listing");
     };
@@ -738,7 +749,10 @@ async fn expired_cursor_requires_a_fresh_enumeration() {
         observations,
         enumeration: Some(complete),
         ..
-    } = source.scan(Some(&next), 32, deadline).await.unwrap()
+    } = source
+        .scan(Some(&next), 32, &mut NoKnownDocuments, deadline)
+        .await
+        .unwrap()
     else {
         panic!("expected terminal listing");
     };
@@ -773,9 +787,10 @@ async fn approximate_page_limit_and_path_tombstone_survive_reopening() {
         more: true,
         observations,
         enumeration: Some(pass),
+        ..
     } = source(&fake, config())
         .unwrap()
-        .scan(None, 1, deadline)
+        .scan(None, 1, &mut NoKnownDocuments, deadline)
         .await
         .unwrap()
     else {
@@ -789,7 +804,11 @@ async fn approximate_page_limit_and_path_tombstone_survive_reopening() {
         more: false,
         observations,
         enumeration: Some(complete),
-    } = source.scan(Some(&next), 1, deadline).await.unwrap()
+        ..
+    } = source
+        .scan(Some(&next), 1, &mut NoKnownDocuments, deadline)
+        .await
+        .unwrap()
     else {
         panic!("expected tail of split page");
     };
@@ -798,14 +817,19 @@ async fn approximate_page_limit_and_path_tombstone_survive_reopening() {
     assert!(!complete.first && complete.complete);
     assert_eq!(pass.id, complete.id);
     assert!(matches!(
-        source.scan(Some(&next), 1, deadline).await,
+        source
+            .scan(Some(&next), 1, &mut NoKnownDocuments, deadline)
+            .await,
         Ok(Scan::Reset)
     ));
     let Scan::Page {
         more: true,
         observations,
         ..
-    } = source.scan(None, 1, deadline).await.unwrap()
+    } = source
+        .scan(None, 1, &mut NoKnownDocuments, deadline)
+        .await
+        .unwrap()
     else {
         panic!("expected moved file page");
     };
@@ -819,6 +843,209 @@ async fn approximate_page_limit_and_path_tombstone_survive_reopening() {
         .collect();
     assert_eq!(continuations, vec![json!({"cursor": "first"})]);
     assert_eq!(fake.remaining(), 0);
+}
+
+struct TombstoneInventory(KnownDocument);
+
+#[async_trait]
+impl KnownDocumentLookup for TombstoneInventory {
+    async fn lookup(&mut self, id: &str) -> Result<Option<KnownDocument>> {
+        Ok((id == ID).then(|| self.0.clone()))
+    }
+}
+
+#[async_trait]
+impl TombstoneLookup for TombstoneInventory {
+    async fn lookup_path(&mut self, path: &LogicalPath) -> Result<Option<(String, KnownDocument)>> {
+        Ok((&self.0.path == path).then(|| (ID.into(), self.0.clone())))
+    }
+
+    async fn has_known_descendants(&mut self, path: &LogicalPath) -> Result<Option<bool>> {
+        Ok(Some(
+            self.0
+                .path
+                .as_str()
+                .strip_prefix(path.as_str())
+                .is_some_and(|suffix| suffix.starts_with('/')),
+        ))
+    }
+}
+
+fn prior_file(path: &str) -> TombstoneInventory {
+    TombstoneInventory(KnownDocument {
+        path: LogicalPath::new(path.trim_start_matches('/')).unwrap(),
+        version: OLD.into(),
+        principal_digest: Some(principal_digest(&[])),
+    })
+}
+
+fn feed_position(connector: &DropboxSource) -> Cursor {
+    crate::position::Position::start(connector.scope_id(), LIMITS.max_items)
+        .advance("before".into(), false, &[()], 1)
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn file_tombstones_emit_scoped_deletes_and_unknown_paths_are_ignored() {
+    let mut replies = auth(TOKEN);
+    replies.push(list(vec![deleted("/ol")], "unknown", true));
+    replies.push(list(
+        vec![deleted(PATH), deleted(PATH), deleted("/ol")],
+        "after",
+        false,
+    ));
+    replies.push(error(StatusCode::CONFLICT, json!({
+        "error_summary": "path/not_found/", "error": {".tag": "path", "path": {".tag": "not_found"}}
+    })));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let cursor = feed_position(&connector);
+    let unknown = connector
+        .list_with_tombstone_lookup(
+            Some(&cursor),
+            LIMITS.max_items,
+            &mut prior_file(PATH),
+            Instant::now() + LIMITS.timeout,
+        )
+        .await
+        .unwrap();
+    assert!(unknown.enumeration.is_none() && unknown.page.more);
+    assert!(unknown.page.changes.is_empty() && unknown.page.skipped.is_empty());
+    let listing = connector
+        .list_with_tombstone_lookup(
+            unknown.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            &mut prior_file(PATH),
+            Instant::now() + LIMITS.timeout,
+        )
+        .await
+        .unwrap();
+    assert!(listing.enumeration.is_none() && listing.page.skipped.is_empty());
+    assert_eq!(
+        listing.page.changes,
+        [DocChange::Delete {
+            id: ID.into(),
+            scope: connector.scope_id().into()
+        }]
+    );
+    let requests = fake.requests();
+    assert_eq!(
+        requests.last().unwrap().path_and_query,
+        "/2/files/get_metadata"
+    );
+    assert_eq!(body(requests.last().unwrap()), json!({"path": ID}));
+    read_only(&requests, false);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn tombstoned_folder_with_known_descendants_starts_a_new_pass() {
+    let mut replies = auth(TOKEN);
+    replies.push(list(vec![deleted("/old")], "delta", false));
+    replies.push(list(vec![], "rebaseline", false));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let cursor = feed_position(&connector);
+    let listing = connector
+        .list_with_tombstone_lookup(
+            Some(&cursor),
+            LIMITS.max_items,
+            &mut prior_file(PATH),
+            Instant::now() + LIMITS.timeout,
+        )
+        .await
+        .unwrap();
+    assert!(listing.page.changes.is_empty() && listing.page.skipped.is_empty());
+    let pass = listing.enumeration.unwrap();
+    assert!(pass.first && pass.complete);
+    assert_eq!(pass.scope, connector.scope_id());
+    assert_eq!(
+        fake.requests().last().unwrap().path_and_query,
+        "/2/files/list_folder"
+    );
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_rename_across_provider_pages_emits_only_the_move() {
+    let mut replies = auth(TOKEN);
+    replies.push(list(vec![deleted(PATH)], "next", true));
+    replies.push(ScriptedResponse::json(file(ID, "/new/report.txt", NEW)));
+    replies.push(list(vec![file(ID, "/new/report.txt", NEW)], "after", false));
+    replies.extend(acl(&["dbid:reader"]));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let cursor = feed_position(&connector);
+    let mut known = prior_file(PATH);
+    let deadline = Instant::now() + LIMITS.timeout;
+    let first = connector
+        .list_with_tombstone_lookup(Some(&cursor), 1, &mut known, deadline)
+        .await
+        .unwrap();
+    assert!(first.enumeration.is_none() && first.page.more && first.page.changes.is_empty());
+    let cursor = first.page.next_cursor.unwrap();
+    assert!(!cursor.as_str().contains(ID));
+    let second = connector
+        .list_with_tombstone_lookup(Some(&cursor), 1, &mut known, deadline)
+        .await
+        .unwrap();
+    assert!(second.enumeration.is_none());
+    assert!(
+        matches!(second.page.changes.as_slice(), [DocChange::Moved { item, old_path }]
+        if item.id == ID && item.path.as_str() == "new/report.txt" && item.version == NEW
+        && old_path.as_str() == "old/report.txt")
+    );
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn tombstone_verification_checks_the_live_id_and_scope() {
+    let folder =
+        json!({".tag": "folder", "id": "id:report", "path_lower": "/old/folder", "name": "folder"});
+    let mut missing_path = file(ID, PATH, OLD);
+    missing_path.as_object_mut().unwrap().remove("path_lower");
+    for (metadata, expected_error) in [
+        (folder, Some(DocError::Invalid)),
+        (file("id:other", PATH, NEW), Some(DocError::OutOfScope)),
+        (file(ID, "/other/report.txt", NEW), None),
+        (missing_path, None),
+    ] {
+        let needs_pass = metadata.get("path_lower").is_none();
+        let mut replies = auth(TOKEN);
+        replies.push(list(vec![deleted(PATH)], "next", false));
+        replies.push(ScriptedResponse::json(metadata));
+        if needs_pass {
+            replies.push(list(vec![], "rebaseline", false));
+        }
+        let fake = FakeHttp::start(replies).await;
+        let mut settings = config();
+        settings.folder_path = "/old".into();
+        let connector = source(&fake, settings).unwrap();
+        let cursor = feed_position(&connector);
+        let result = connector
+            .list_with_tombstone_lookup(
+                Some(&cursor),
+                LIMITS.max_items,
+                &mut prior_file("report.txt"),
+                Instant::now() + LIMITS.timeout,
+            )
+            .await;
+        if let Some(expected) = expected_error {
+            assert_eq!(result, Err(expected));
+        } else if needs_pass {
+            let listing = result.unwrap();
+            assert!(listing.page.changes.is_empty());
+            assert!(listing.enumeration.unwrap().complete);
+        } else {
+            let listing = result.unwrap();
+            assert!(listing.enumeration.is_none());
+            assert!(
+                matches!(listing.page.changes.as_slice(), [DocChange::Delete { id, .. }] if id == ID)
+            );
+        }
+        assert_eq!(fake.remaining(), 0);
+    }
 }
 
 #[tokio::test]

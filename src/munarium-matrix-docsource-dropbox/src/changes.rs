@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
-    DocumentRef, EnumerationPass, KnownDocumentLookup, Result,
+    DocumentRef, EnumerationPass, KnownDocument, KnownDocumentLookup, LogicalPath, Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -35,6 +35,7 @@ pub(crate) enum Entry {
 pub(crate) enum Observation {
     File(DocumentRef),
     Skip(DocSkip),
+    Delete(String),
 }
 
 pub(crate) enum Scan {
@@ -42,10 +43,44 @@ pub(crate) enum Scan {
         observations: Vec<Observation>,
         next: Cursor,
         more: bool,
+        idle: bool,
         enumeration: Option<EnumerationPass>,
     },
     Reset,
 }
+
+enum Tombstone {
+    Ignore,
+    Delete(String),
+    Rebaseline,
+}
+
+// Adapt the worker's path queries here when the foundation exposes them.
+#[async_trait::async_trait]
+pub(crate) trait TombstoneLookup: KnownDocumentLookup {
+    async fn lookup_path(
+        &mut self,
+        _path: &LogicalPath,
+    ) -> Result<Option<(String, KnownDocument)>> {
+        Ok(None)
+    }
+
+    /// `None` means this lookup cannot distinguish a missing path from a folder.
+    async fn has_known_descendants(&mut self, _path: &LogicalPath) -> Result<Option<bool>> {
+        Ok(None)
+    }
+}
+
+struct WorkerLookup<'a>(&'a mut dyn KnownDocumentLookup);
+
+#[async_trait::async_trait]
+impl KnownDocumentLookup for WorkerLookup<'_> {
+    async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>> {
+        self.0.lookup(item_id).await
+    }
+}
+
+impl TombstoneLookup for WorkerLookup<'_> {}
 
 impl DropboxSource {
     pub(crate) async fn list_work(
@@ -55,20 +90,39 @@ impl DropboxSource {
         known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
     ) -> Result<DocumentListing> {
-        let mut scan = self.scan(cursor, max_items, deadline).await?;
+        self.list_with_tombstone_lookup(cursor, max_items, &mut WorkerLookup(known), deadline)
+            .await
+    }
+
+    pub(crate) async fn list_with_tombstone_lookup(
+        &self,
+        cursor: Option<&Cursor>,
+        max_items: usize,
+        known: &mut dyn TombstoneLookup,
+        deadline: Instant,
+    ) -> Result<DocumentListing> {
+        let mut scan = self.scan(cursor, max_items, known, deadline).await?;
         if matches!(scan, Scan::Reset)
-            || matches!(&scan, Scan::Page { enumeration: None, more: false, observations, .. } if observations.is_empty())
+            || matches!(
+                &scan,
+                Scan::Page {
+                    enumeration: None,
+                    more: false,
+                    idle: true,
+                    ..
+                }
+            )
         {
-            // Dropbox supplies paths for tombstones and its file feed omits
-            // sharing-only changes. Reconcile against a fresh inventory in
-            // both cases, with no synthetic IDs or connector-owned history.
-            scan = self.scan(None, max_items, deadline).await?;
+            // Reconcile unresolved tombstones and recheck sharing-only changes
+            // via the worker's inventory.
+            scan = self.scan(None, max_items, known, deadline).await?;
         }
         let Scan::Page {
             observations,
             next,
             more,
             mut enumeration,
+            ..
         } = scan
         else {
             return Err(DocError::Unavailable);
@@ -82,6 +136,10 @@ impl DropboxSource {
         let mut seen = BTreeSet::new();
         for observation in observations {
             match observation {
+                Observation::Delete(id) => page.changes.push(DocChange::Delete {
+                    id,
+                    scope: self.scope.clone(),
+                }),
                 Observation::Skip(skip) => {
                     if enumeration.is_none() || skip.id.is_some() {
                         page.skipped.push(skip);
@@ -145,6 +203,7 @@ impl DropboxSource {
         &self,
         cursor: Option<&Cursor>,
         max_items: usize,
+        known: &mut dyn TombstoneLookup,
         deadline: Instant,
     ) -> Result<Scan> {
         if max_items == 0 {
@@ -190,20 +249,48 @@ impl DropboxSource {
             Err(error) => return Err(error),
         };
         let end = offset.saturating_add(max_items).min(listing.entries.len());
-        for entry in &listing.entries[offset..end] {
+        let entries = &listing.entries[offset..end];
+        let mut tombstones = BTreeSet::new();
+        let mut deleted_ids = BTreeSet::new();
+        for entry in entries {
             if let VendorRecord::Item(Entry::Deleted {
                 path_lower: Some(path),
             }) = entry
             {
-                match self.logical_path(path) {
-                    Ok(_) => return Ok(Scan::Reset),
-                    Err(DocError::Invalid) => {}
-                    Err(error) => return Err(error),
+                if tombstones.contains(path.as_str()) {
+                    continue;
                 }
+                let tombstone = match self.logical_path(path) {
+                    Ok(path) if matches!(position.phase, Phase::Feed) => {
+                        self.resolve_tombstone(&path, known, deadline).await?
+                    }
+                    Ok(_) => Tombstone::Rebaseline,
+                    Err(DocError::Invalid) => continue,
+                    Err(error) => return Err(error),
+                };
+                match tombstone {
+                    Tombstone::Ignore => {}
+                    Tombstone::Delete(id) => {
+                        deleted_ids.insert(id);
+                    }
+                    Tombstone::Rebaseline => return Ok(Scan::Reset),
+                }
+                tombstones.insert(path.as_str());
             }
         }
-        let mut observations = Vec::new();
-        for entry in &listing.entries[offset..end] {
+        let mut observations: Vec<_> = deleted_ids
+            .iter()
+            .cloned()
+            .map(Observation::Delete)
+            .collect();
+        for entry in entries {
+            match entry {
+                VendorRecord::Item(Entry::Deleted {
+                    path_lower: Some(path),
+                }) if tombstones.contains(path.as_str()) => continue,
+                VendorRecord::Item(Entry::File(file)) if deleted_ids.contains(&file.id) => continue,
+                _ => {}
+            }
             if let Some(observation) = self.observe(entry, deadline).await? {
                 if matches!(&observation, Observation::Skip(DocSkip { id: None, .. })) {
                     // An unidentified record may be a previously known file.
@@ -227,11 +314,51 @@ impl DropboxSource {
             seen: Vec::new(),
         });
         Ok(Scan::Page {
+            idle: observations.is_empty() && tombstones.is_empty(),
             observations,
             next,
             more,
             enumeration,
         })
+    }
+
+    async fn resolve_tombstone(
+        &self,
+        path: &LogicalPath,
+        known: &mut dyn TombstoneLookup,
+        deadline: Instant,
+    ) -> Result<Tombstone> {
+        let Some((id, prior)) = known.lookup_path(path).await? else {
+            return Ok(match known.has_known_descendants(path).await? {
+                Some(false) => Tombstone::Ignore,
+                Some(true) | None => Tombstone::Rebaseline,
+            });
+        };
+        if prior.path != *path || !qualified_id(&id, "id:") {
+            return Err(DocError::Invalid);
+        }
+        // A rename's new metadata can arrive on another page. Confirm the
+        // ID no longer resolves inside the scope before emitting a deletion.
+        let Some(entry) = self.lookup_metadata(&id, deadline).await? else {
+            return Ok(Tombstone::Delete(id));
+        };
+        let Entry::File(file) = entry else {
+            return Err(DocError::Invalid);
+        };
+        if file.id != id {
+            return Err(DocError::OutOfScope);
+        }
+        Ok(
+            match file
+                .path_lower
+                .as_deref()
+                .map(|path| self.logical_path(path))
+            {
+                Some(Ok(_)) => Tombstone::Ignore,
+                Some(Err(DocError::OutOfScope)) => Tombstone::Delete(id),
+                _ => Tombstone::Rebaseline,
+            },
+        )
     }
 
     async fn observe(

@@ -167,17 +167,8 @@ impl DropboxSource {
     }
 
     pub(crate) async fn metadata(&self, path: &str, deadline: Instant) -> Result<Option<File>> {
-        let entry: crate::changes::Entry = match self
-            .api
-            .rpc(Route::Metadata, json!({"path": path}), deadline)
-            .await
-        {
-            Ok(entry) => entry,
-            Err(error) if error.is_conflict("path", Some("not_found")) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        match entry {
-            crate::changes::Entry::File(mut file) => {
+        match self.lookup_metadata(path, deadline).await? {
+            Some(crate::changes::Entry::File(mut file)) => {
                 if file
                     .path_lower
                     .as_deref()
@@ -191,6 +182,22 @@ impl DropboxSource {
                 Ok(Some(file))
             }
             _ => Ok(None),
+        }
+    }
+
+    pub(crate) async fn lookup_metadata(
+        &self,
+        locator: &str,
+        deadline: Instant,
+    ) -> Result<Option<crate::changes::Entry>> {
+        match self
+            .api
+            .rpc(Route::Metadata, json!({"path": locator}), deadline)
+            .await
+        {
+            Ok(entry) => Ok(Some(entry)),
+            Err(error) if error.is_conflict("path", Some("not_found")) => Ok(None),
+            Err(error) => Err(error.into()),
         }
     }
 
