@@ -25,10 +25,14 @@ pub(crate) enum AzureToken {
 
 impl AzureToken {
     pub(crate) fn from_env() -> Result<Self> {
-        let client_id = env("AZURE_CLIENT_ID")?;
-        if let Some(file) = env("AZURE_FEDERATED_TOKEN_FILE")? {
+        Self::from_settings(env)
+    }
+
+    pub(crate) fn from_settings(setting: impl Fn(&str) -> Result<Option<String>>) -> Result<Self> {
+        let client_id = setting("AZURE_CLIENT_ID")?;
+        if let Some(file) = setting("AZURE_FEDERATED_TOKEN_FILE")? {
             let client_id = client_id.ok_or(DocError::Invalid)?;
-            let tenant = env("AZURE_TENANT_ID")?.ok_or(DocError::Invalid)?;
+            let tenant = setting("AZURE_TENANT_ID")?.ok_or(DocError::Invalid)?;
             if !tenant
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
@@ -36,7 +40,7 @@ impl AzureToken {
             {
                 return Err(DocError::Invalid);
             }
-            let authority = env("AZURE_AUTHORITY_HOST")?
+            let authority = setting("AZURE_AUTHORITY_HOST")?
                 .unwrap_or_else(|| "https://login.microsoftonline.com".into());
             let authority = url(&authority)?;
             if authority.scheme() != "https" || authority.path() != "/" {
@@ -51,8 +55,11 @@ impl AzureToken {
                 token_file: file.into(),
             });
         }
-        let (endpoint, identity_header) = if let Some(endpoint) = env("IDENTITY_ENDPOINT")? {
-            (url(&endpoint)?, Some(Secret::Env("IDENTITY_HEADER")))
+        let (endpoint, identity_header) = if let Some(endpoint) = setting("IDENTITY_ENDPOINT")? {
+            (
+                endpoint_url(&endpoint)?,
+                Some(Secret::Env("IDENTITY_HEADER")),
+            )
         } else {
             (url(VM_IMDS)?, None)
         };
@@ -65,6 +72,11 @@ impl AzureToken {
 
     pub(crate) fn route(&self) -> AuthRoute {
         match self {
+            Self::Managed {
+                endpoint,
+                identity_header: None,
+                ..
+            } => AuthRoute::AzureImds(endpoint.clone()),
             Self::Managed { endpoint, .. } => AuthRoute::Get(endpoint.clone()),
             Self::Federated { endpoint, .. } => AuthRoute::Post(endpoint.clone()),
         }

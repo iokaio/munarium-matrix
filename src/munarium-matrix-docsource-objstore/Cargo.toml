@@ -27,9 +27,10 @@ object_store = { version = "=0.14.1", default-features = false, features = ["azu
 percent-encoding = "=2.3.2"
 quick-xml = { version = "=0.41.0", features = ["serialize"] }
 reqwest = { version = "=0.13.4", default-features = false, features = ["rustls-no-provider", "http2"] }
-ring = "0.17"
+ring = "=0.17.14"
 rustls = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
 munarium-matrix-docsource = { workspace = true, features = ["testkit"] }
+rsa = { version = "=0.9.10", default-features = false, features = ["std", "getrandom"] }

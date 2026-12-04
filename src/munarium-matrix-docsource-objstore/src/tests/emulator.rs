@@ -373,7 +373,7 @@ async fn fake_gcs_server() {
         id: "report.txt".into(),
         scope: reader.scope.clone(),
         path: LogicalPath::new("report.txt").unwrap(),
-        version: format!("\"{}\"", seeded["etag"].as_str().unwrap()),
+        version: seeded["generation"].as_str().unwrap().to_owned(),
         size: Some(DATA.len() as u64),
         media_type: "text/plain".into(),
         modified_at: Utc::now(),

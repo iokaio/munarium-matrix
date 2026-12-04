@@ -90,12 +90,15 @@ impl GoogleToken {
         match config {
             GcsAuth::Metadata => Ok(Self::Metadata(url(GCS_METADATA)?)),
             GcsAuth::ServiceAccount { credential_ref } => {
-                if !["env:", "file:"].iter().any(|prefix| {
-                    credential_ref
-                        .strip_prefix(prefix)
-                        .is_some_and(|value| !value.is_empty())
-                }) {
-                    return Err(DocError::Invalid);
+                match credential_ref.split_once(':') {
+                    Some(("env", name))
+                        if !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                            && !name.as_bytes()[0].is_ascii_digit() => {}
+                    Some(("file", path)) if !path.trim().is_empty() && !path.contains('\0') => {}
+                    _ => return Err(DocError::Invalid),
                 }
                 Ok(Self::Key {
                     endpoint: url(GCS_OAUTH)?,
@@ -139,10 +142,17 @@ impl GoogleToken {
 
     async fn request(&self) -> Result<HttpRequest> {
         match self {
-            Self::Metadata(url) => http::Request::get(url.as_str())
-                .header("Metadata-Flavor", "Google")
-                .body(HttpRequestBody::empty())
-                .map_err(|_| DocError::Invalid),
+            Self::Metadata(endpoint) => {
+                let mut endpoint = endpoint.clone();
+                endpoint
+                    .query_pairs_mut()
+                    .append_pair("scopes", GCS_SCOPE)
+                    .append_pair("enforce_scopes", "true");
+                http::Request::get(endpoint.as_str())
+                    .header("Metadata-Flavor", "Google")
+                    .body(HttpRequestBody::empty())
+                    .map_err(|_| DocError::Invalid)
+            }
             Self::Key {
                 endpoint,
                 reference,

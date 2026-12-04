@@ -21,45 +21,80 @@ pub(crate) enum AwsIdentity {
 
 impl AwsIdentity {
     pub(crate) fn from_env(region: &str) -> Result<Self> {
-        match (env("AWS_WEB_IDENTITY_TOKEN_FILE")?, env("AWS_ROLE_ARN")?) {
+        Self::from_settings(region, env)
+    }
+
+    pub(crate) fn from_settings(
+        region: &str,
+        setting: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<Self> {
+        match (
+            setting("AWS_WEB_IDENTITY_TOKEN_FILE")?,
+            setting("AWS_ROLE_ARN")?,
+        ) {
             (Some(file), Some(role)) => {
                 return Ok(Self::Web {
                     endpoint: url(&format!("https://sts.{region}.amazonaws.com"))?,
                     file: file.into(),
                     role,
-                    session: env("AWS_ROLE_SESSION_NAME")?
+                    session: setting("AWS_ROLE_SESSION_NAME")?
                         .unwrap_or_else(|| "MatrixDocumentSource".into()),
                 })
             }
             (None, None) => (),
             _ => return Err(DocError::Invalid),
         }
-        let endpoint = if let Some(relative) = env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")? {
-            if !relative.starts_with('/') || relative.starts_with("//") || relative.contains('\\') {
+        if let Some(relative) = setting("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")? {
+            if !relative.starts_with('/')
+                || relative.starts_with("//")
+                || relative.contains('\\')
+                || relative.bytes().any(|byte| byte.is_ascii_control())
+            {
                 return Err(DocError::Invalid);
             }
-            endpoint_url(&format!("http://169.254.170.2{relative}"))?
-        } else if let Some(full) = env("AWS_CONTAINER_CREDENTIALS_FULL_URI")? {
-            endpoint_url(&full)?
-        } else {
-            return Ok(Self::ImdsV2(url("http://169.254.169.254")?));
+            return Ok(Self::Container {
+                endpoint: endpoint_url(&format!("http://169.254.170.2{relative}"))?,
+                authorization: None,
+            });
+        }
+        if let Some(full) = setting("AWS_CONTAINER_CREDENTIALS_FULL_URI")? {
+            let endpoint = endpoint_url(&full)?;
+            if !crate::wire::aws_container_host(&endpoint) {
+                return Err(DocError::OutOfScope);
+            }
+            let authorization =
+                if let Some(file) = setting("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")? {
+                    Some(Secret::File(file.into()))
+                } else {
+                    setting("AWS_CONTAINER_AUTHORIZATION_TOKEN")?
+                        .map(|_| Secret::Env("AWS_CONTAINER_AUTHORIZATION_TOKEN"))
+                };
+            return Ok(Self::Container {
+                endpoint,
+                authorization,
+            });
+        }
+        if setting("AWS_EC2_METADATA_DISABLED")?
+            .is_some_and(|disabled| disabled.eq_ignore_ascii_case("true"))
+        {
+            return Err(DocError::Denied);
+        }
+        let endpoint = match setting("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE")?
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("ipv4") => "http://169.254.169.254",
+            Some("ipv6") => "http://[fd00:ec2::254]",
+            _ => return Err(DocError::Invalid),
         };
-        let authorization = if let Some(file) = env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")? {
-            Some(Secret::File(file.into()))
-        } else {
-            env("AWS_CONTAINER_AUTHORIZATION_TOKEN")?
-                .map(|_| Secret::Env("AWS_CONTAINER_AUTHORIZATION_TOKEN"))
-        };
-        Ok(Self::Container {
-            endpoint,
-            authorization,
-        })
+        Ok(Self::ImdsV2(url(endpoint)?))
     }
 
     pub(crate) fn route(&self) -> AuthRoute {
         match self {
-            Self::Web { endpoint, .. } => AuthRoute::Post(endpoint.clone()),
-            Self::Container { endpoint, .. } => AuthRoute::GetExact(endpoint.clone()),
+            Self::Web { endpoint, .. } => AuthRoute::AwsSts(endpoint.clone()),
+            Self::Container { endpoint, .. } => AuthRoute::AwsContainer(endpoint.clone()),
             Self::ImdsV2(endpoint) => AuthRoute::AwsImds(endpoint.clone()),
         }
     }

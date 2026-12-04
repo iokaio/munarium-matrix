@@ -23,7 +23,7 @@ use object_store::{
     gcp::GoogleCloudStorageBuilder,
     list::{PaginatedListOptions, PaginatedListStore},
     path::Path,
-    Attribute, GetOptions, GetResult, ObjectMeta, ObjectStore, RetryConfig,
+    Attribute, GetOptions, GetResult, ObjectStore, RetryConfig,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,9 @@ use tokio::sync::Mutex;
 
 pub use auth::GcsAuth;
 use auth::{AwsIdentity, AzureToken, Credentials, GoogleToken};
-use wire::{within_timeout, AuthRoute, Failure, ListRequest, ListedNames, PinnedMeta, Wire};
+use wire::{
+    within_timeout, AuthRoute, Failure, ListRequest, ListedObject, ListedPage, PinnedMeta, Wire,
+};
 
 const MAX_PAGE_SIZE: usize = 1000;
 const MAX_CURSOR_BYTES: usize = 64 * 1024;
@@ -110,8 +112,10 @@ impl ObjectDocumentSource {
         };
         let (kind, data, auth, open_store): (_, _, _, Box<OpenStore>) = match store {
             Store::Azure { account, container } => {
-                validate_name(&account)?;
-                validate_name(&container)?;
+                if !(3..=24).contains(&account.len()) || !account.bytes().all(name_byte) {
+                    return Err(DocError::Invalid);
+                }
+                validate_name(Kind::AzBlob, &container)?;
                 let endpoint = format!("https://{account}.blob.core.windows.net");
                 let data = auth::url(&format!("{endpoint}/{container}"))?;
                 let builder = MicrosoftAzureBuilder::new()
@@ -137,18 +141,30 @@ impl ObjectDocumentSource {
                 )
             }
             Store::S3 { bucket, region } => {
-                validate_name(&bucket)?;
-                validate_name(&region)?;
-                let endpoint = if region == "us-east-1" {
-                    "https://s3.amazonaws.com".to_string()
+                validate_name(Kind::S3, &bucket)?;
+                if !ordinary_name(&region, 63, b"-")
+                    || ["cn-", "us-gov-", "eusc-"]
+                        .iter()
+                        .any(|prefix| region.starts_with(prefix))
+                {
+                    return Err(DocError::Invalid);
+                }
+                // The AWS wildcard certificate covers one bucket label.
+                let virtual_hosted = !bucket.contains('.');
+                let (endpoint, data) = if virtual_hosted {
+                    let endpoint = format!("https://{bucket}.s3.{region}.amazonaws.com");
+                    let data = auth::url(&endpoint)?;
+                    (endpoint, data)
                 } else {
-                    format!("https://s3.{region}.amazonaws.com")
+                    let endpoint = format!("https://s3.{region}.amazonaws.com");
+                    let data = auth::url(&format!("{endpoint}/{bucket}"))?;
+                    (endpoint, data)
                 };
-                let data = auth::url(&format!("{endpoint}/{bucket}"))?;
                 let builder = AmazonS3Builder::new()
                     .with_bucket_name(bucket)
                     .with_region(&region)
                     .with_endpoint(endpoint)
+                    .with_virtual_hosted_style_request(virtual_hosted)
                     .with_retry(retry);
                 let auth = AwsIdentity::from_env(&region)?;
                 (
@@ -161,7 +177,7 @@ impl ObjectDocumentSource {
                 )
             }
             Store::Gcs { bucket, auth } => {
-                validate_name(&bucket)?;
+                validate_name(Kind::Gcs, &bucket)?;
                 let endpoint = "https://storage.googleapis.com";
                 let data = auth::url(&format!("{endpoint}/{bucket}"))?;
                 let tokens = GoogleToken::new(auth)?;
@@ -252,9 +268,8 @@ impl ObjectDocumentSource {
     {
         self.wire.check_data()?;
         let store = self.store.lock().await.clone();
-        match operation(store.clone()).await.map_err(Failure::from_store) {
-            Ok(value) => Ok(value),
-            Err(Failure::Unauthorized) => {
+        let result = match operation(store.clone()).await.map_err(Failure::from_store) {
+            Err(Failure::Unauthorized | Failure::RefreshThenInvalid) => {
                 let refreshed = {
                     let mut current = self.store.lock().await;
                     if Arc::ptr_eq(&current, &store) {
@@ -263,9 +278,21 @@ impl ObjectDocumentSource {
                     }
                     current.clone()
                 };
-                operation(refreshed)
+                operation(refreshed).await.map_err(Failure::from_store)
+            }
+            result => result,
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(Failure::Missing) => {
+                // HEAD has no error body. Use a scoped list to distinguish a
+                // missing object from an unavailable container.
+                let store = self.store.lock().await.clone();
+                store
+                    .list_paginated(Some(&self.prefix), self.list_options(None, 1))
                     .await
-                    .map_err(|error| Failure::from_store(error).document())
+                    .map_err(|error| Failure::from_store(error).document())?;
+                Err(DocError::VersionChanged)
             }
             Err(error) => Err(error.document()),
         }
@@ -274,13 +301,13 @@ impl ObjectDocumentSource {
     async fn get(
         &self,
         key: &Path,
-        version: &str,
+        etag: Option<&str>,
         meta: PinnedMeta,
         head: bool,
     ) -> Result<GetResult> {
         self.read(|store| async move {
             let mut opts = GetOptions {
-                if_match: Some(version.to_owned()),
+                if_match: etag.map(str::to_owned),
                 head,
                 ..Default::default()
             };
@@ -290,38 +317,93 @@ impl ObjectDocumentSource {
         .await
     }
 
-    async fn reference(
-        &self,
-        meta: &ObjectMeta,
-        path: LogicalPath,
-        version: &str,
-    ) -> Result<DocumentRef> {
-        let head = self
-            .get(
-                &meta.location,
-                version,
-                PinnedMeta {
-                    size: meta.size,
-                    modified: meta.last_modified,
-                },
-                true,
-            )
-            .await?;
-        verify_version(version, &etag(self.kind, head.meta.e_tag.as_deref())?)?;
-        if meta.size != head.meta.size {
-            return Err(DocError::VersionChanged);
-        }
+    async fn reference(&self, listed: &ListedObject, path: LogicalPath) -> Result<DocumentRef> {
+        let listed_version = if self.kind == Kind::Gcs {
+            listed.generation.map(|generation| generation.to_string())
+        } else {
+            listed.etag.clone()
+        };
+        let (version, size, modified_at, media_type) =
+            match (listed_version, listed.size, listed.modified) {
+                (Some(version), Some(size), Some(modified))
+                    if listed.media.is_some() || self.kind != Kind::AzBlob =>
+                {
+                    (
+                        version,
+                        size,
+                        modified,
+                        parse_media(listed.media.as_deref(), listed.encoding.as_deref())?,
+                    )
+                }
+                (version, _, _) => {
+                    let key = Path::parse(&listed.key).map_err(|_| DocError::Invalid)?;
+                    let head = self
+                        .get(
+                            &key,
+                            if listed.generation.is_some() {
+                                None
+                            } else {
+                                listed.etag.as_deref()
+                            },
+                            PinnedMeta {
+                                size: listed.size,
+                                modified: listed.modified,
+                                generation: listed.generation,
+                            },
+                            true,
+                        )
+                        .await?;
+                    let observed = self.version(&head)?;
+                    if let Some(version) = version {
+                        verify_version(&version, &observed)?;
+                    }
+                    if listed.size.is_some_and(|size| size != head.meta.size) {
+                        return Err(DocError::VersionChanged);
+                    }
+                    (
+                        observed,
+                        head.meta.size,
+                        listed.modified.unwrap_or(head.meta.last_modified),
+                        media_type(&head)?,
+                    )
+                }
+            };
         Ok(DocumentRef {
             id: path.as_str().to_owned(),
             scope: self.scope.clone(),
             path,
-            version: version.to_owned(),
-            size: Some(meta.size),
-            media_type: media_type(&head)?,
-            modified_at: meta.last_modified,
+            version,
+            size: Some(size),
+            media_type,
+            modified_at,
             read_principals: Vec::new(),
             export_media_type: None,
         })
+    }
+
+    fn list_options(&self, page_token: Option<String>, max_keys: usize) -> PaginatedListOptions {
+        let mut opts = PaginatedListOptions {
+            max_keys: Some(max_keys),
+            page_token,
+            ..Default::default()
+        };
+        opts.extensions.insert(ListRequest(self.prefix.clone()));
+        opts
+    }
+
+    fn version(&self, result: &GetResult) -> Result<String> {
+        if self.kind == Kind::Gcs {
+            Ok(generation(
+                result
+                    .meta
+                    .version
+                    .as_deref()
+                    .ok_or(DocError::VersionChanged)?,
+            )?
+            .to_string())
+        } else {
+            etag(self.kind, result.meta.e_tag.as_deref())
+        }
     }
 
     async fn scan(&self, cursor: Option<&Cursor>, max_items: usize) -> Result<ChangePage> {
@@ -332,12 +414,7 @@ impl ObjectDocumentSource {
         let token = self.decode_position(cursor)?;
         let page = self
             .read(|store| {
-                let mut opts = PaginatedListOptions {
-                    max_keys: Some(MAX_PAGE_SIZE.min(max_items)),
-                    page_token: token.clone(),
-                    ..Default::default()
-                };
-                opts.extensions.insert(ListRequest(self.prefix.clone()));
+                let opts = self.list_options(token.clone(), MAX_PAGE_SIZE.min(max_items));
                 async move { store.list_paginated(Some(&self.prefix), opts).await }
             })
             .await?;
@@ -355,10 +432,10 @@ impl ObjectDocumentSource {
         let listed = page
             .result
             .extensions
-            .get::<ListedNames>()
+            .get::<ListedPage>()
             .ok_or(DocError::Invalid)?;
-        if page.result.objects.len() != listed.names.len()
-            || listed.names.len() + listed.skipped.len() > MAX_PAGE_SIZE.min(max_items)
+        if !page.result.objects.is_empty()
+            || listed.items.len() + listed.skipped.len() > MAX_PAGE_SIZE.min(max_items)
             || !page.result.common_prefixes.is_empty()
         {
             return Err(DocError::Invalid);
@@ -366,23 +443,16 @@ impl ObjectDocumentSource {
         let mut page_keys = BTreeSet::new();
         let mut changes = Vec::new();
         let mut skipped = listed.skipped.clone();
-        for (raw, meta) in listed.names.iter().zip(&page.result.objects) {
-            let rel = raw.strip_prefix(&self.prefix).ok_or(DocError::OutOfScope)?;
+        for item in &listed.items {
+            let rel = item
+                .key
+                .strip_prefix(&self.prefix)
+                .ok_or(DocError::OutOfScope)?;
             if !page_keys.insert(rel) {
                 return Err(DocError::Invalid);
             }
-            let path = match logical_path(rel) {
-                Ok(path) if raw == meta.location.as_ref() => path,
-                _ => {
-                    skipped.push(DocSkip {
-                        id: None,
-                        reason: DocError::Invalid,
-                    });
-                    continue;
-                }
-            };
-            let version = etag(self.kind, meta.e_tag.as_deref())?;
-            match self.reference(meta, path, &version).await {
+            let path = logical_path(rel)?;
+            match self.reference(item, path).await {
                 Ok(item) => changes.push(DocChange::Upsert { item }),
                 Err(reason @ (DocError::UnsupportedMedia | DocError::VersionChanged)) => {
                     skipped.push(DocSkip {
@@ -442,8 +512,13 @@ impl ObjectDocumentSource {
         if item.export_media_type.is_some() {
             return Err(DocError::UnsupportedMedia);
         }
-        let version = etag(self.kind, Some(&item.version))?;
-        verify_version(&item.version, &version)?;
+        let (etag, generation) = if self.kind == Kind::Gcs {
+            (None, Some(generation(&item.version)?))
+        } else {
+            let version = etag(self.kind, Some(&item.version))?;
+            verify_version(&item.version, &version)?;
+            (Some(version), None)
+        };
         let size = item.size.ok_or(DocError::Invalid)?;
         if size > max_bytes {
             return Err(DocError::TooLarge);
@@ -454,17 +529,22 @@ impl ObjectDocumentSource {
         let result = self
             .get(
                 &key,
-                &version,
+                etag.as_deref(),
                 PinnedMeta {
-                    size,
-                    modified: item.modified_at,
+                    size: Some(size),
+                    modified: Some(item.modified_at),
+                    generation,
                 },
                 false,
             )
             .await?;
-        verify_version(&version, &etag(self.kind, result.meta.e_tag.as_deref())?)?;
-        let media_type = media_type(&result)?;
-        if media_type != item.media_type {
+        let version = self.version(&result)?;
+        verify_version(&item.version, &version)?;
+        let observed_media = media_type(&result)?;
+        if item.media_type != OCTET_STREAM
+            && result.attributes.get(&Attribute::ContentType).is_some()
+            && observed_media != item.media_type
+        {
             return Err(DocError::UnsupportedMedia);
         }
         if result.meta.size > max_bytes {
@@ -491,7 +571,7 @@ impl ObjectDocumentSource {
         }
         Ok(FetchedDocument {
             bytes,
-            media_type,
+            media_type: item.media_type.clone(),
             version,
         })
     }
@@ -508,8 +588,7 @@ impl DocumentSource for ObjectDocumentSource {
 
     fn capabilities(&self) -> DocCapabilities {
         DocCapabilities {
-            // The current worker API lacks an authoritative pass boundary.
-            change_detection: ChangeDetection::None,
+            change_detection: ChangeDetection::FullEnumeration,
             acl_support: AclSupport::None,
             native_export: false,
             version_pinning: true,
@@ -517,14 +596,11 @@ impl DocumentSource for ObjectDocumentSource {
     }
 
     async fn probe(&self) -> Result<DocPosture> {
+        let timeout = if self.kind == Kind::AzBlob { 70 } else { 10 };
         within_timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(timeout),
             self.read(|store| async move {
-                let mut opts = PaginatedListOptions {
-                    max_keys: Some(1),
-                    ..Default::default()
-                };
-                opts.extensions.insert(ListRequest(self.prefix.clone()));
+                let opts = self.list_options(None, 1);
                 store.list_paginated(Some(&self.prefix), opts).await
             }),
         )
@@ -552,17 +628,57 @@ struct CursorPosition {
     token: Option<String>,
 }
 
-fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || !name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
-        })
-        || name.starts_with('.')
-        || name.ends_with('.')
-    {
+fn name_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit()
+}
+
+fn ordinary_name(name: &str, max_len: usize, punctuation: &[u8]) -> bool {
+    (3..=max_len).contains(&name.len())
+        && name.as_bytes().first().copied().is_some_and(name_byte)
+        && name.as_bytes().last().copied().is_some_and(name_byte)
+        && name
+            .bytes()
+            .all(|byte| name_byte(byte) || punctuation.contains(&byte))
+}
+
+fn validate_name(kind: Kind, name: &str) -> Result<()> {
+    let valid = match kind {
+        Kind::AzBlob => {
+            matches!(name, "$root" | "$web" | "$logs")
+                || ordinary_name(name, 63, b"-") && !name.contains("--")
+        }
+        Kind::S3 => {
+            ordinary_name(name, 63, b".-")
+                && !name.contains("..")
+                && !is_ip_name(name)
+                && !["xn--", "sthree-", "amzn-s3-demo-"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                && !["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+        Kind::Gcs => {
+            ordinary_name(name, 222, b".-_")
+                && name
+                    .split('.')
+                    .all(|label| !label.is_empty() && label.len() <= 63)
+                && !is_ip_name(name)
+                && !name.starts_with("goog")
+                && !["google", "g00gle", "go0gle", "g0ogle"]
+                    .iter()
+                    .any(|word| name.contains(word))
+        }
+    };
+    if !valid {
         return Err(DocError::Invalid);
     }
     Ok(())
+}
+
+fn is_ip_name(name: &str) -> bool {
+    let mut labels = name.split('.');
+    labels.clone().count() == 4 && labels.all(|label| label.parse::<u8>().is_ok())
 }
 
 fn logical_path(path: &str) -> Result<LogicalPath> {
@@ -599,19 +715,34 @@ fn etag(kind: Kind, value: Option<&str>) -> Result<String> {
     Ok(format!("\"{inner}\""))
 }
 
+fn generation(value: &str) -> Result<u64> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|generation| *generation > 0 && generation.to_string() == value)
+        .ok_or(DocError::VersionChanged)
+}
+
+const OCTET_STREAM: &str = "application/octet-stream";
+
 fn media_type(result: &GetResult) -> Result<String> {
-    if result
-        .attributes
-        .get(&Attribute::ContentEncoding)
-        .is_some_and(|value| !value.as_ref().eq_ignore_ascii_case("identity"))
-    {
+    parse_media(
+        result
+            .attributes
+            .get(&Attribute::ContentType)
+            .map(AsRef::as_ref),
+        result
+            .attributes
+            .get(&Attribute::ContentEncoding)
+            .map(AsRef::as_ref),
+    )
+}
+
+fn parse_media(declared: Option<&str>, encoding: Option<&str>) -> Result<String> {
+    if encoding.is_some_and(|value| !value.eq_ignore_ascii_case("identity")) {
         return Err(DocError::UnsupportedMedia);
     }
-    let declared = result
-        .attributes
-        .get(&Attribute::ContentType)
-        .map(AsRef::as_ref)
-        .unwrap_or("application/octet-stream");
+    let declared = declared.unwrap_or(OCTET_STREAM);
     let mime: mime::Mime = declared.parse().map_err(|_| DocError::UnsupportedMedia)?;
     if mime.type_() == mime::STAR || mime.subtype() == mime::STAR {
         return Err(DocError::UnsupportedMedia);

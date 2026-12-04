@@ -141,17 +141,49 @@ fn xml(status: StatusCode, body: impl Into<String>) -> ScriptedResponse {
 }
 
 fn listing(kind: Kind, objects: &[(&str, &str, u64)], next: Option<&str>) -> ScriptedResponse {
+    listing_fields(kind, objects, next, false)
+}
+
+fn sparse_listing(
+    kind: Kind,
+    objects: &[(&str, &str, u64)],
+    next: Option<&str>,
+) -> ScriptedResponse {
+    listing_fields(kind, objects, next, true)
+}
+
+fn listing_fields(
+    kind: Kind,
+    objects: &[(&str, &str, u64)],
+    next: Option<&str>,
+    sparse: bool,
+) -> ScriptedResponse {
     let next = next.map(quick_xml::escape::escape);
     let mut entries = String::new();
     for (name, tag, size) in objects {
         let name = quick_xml::escape::escape(*name);
         if kind == Kind::AzBlob {
+            let media = if sparse {
+                ""
+            } else {
+                "<Content-Type>text/plain</Content-Type>"
+            };
             entries.push_str(&format!(
-                "<Blob><Name>{PREFIX}{name}</Name><Properties><Last-Modified>{DATE}</Last-Modified><Etag>{tag}</Etag><Content-Length>{size}</Content-Length><Content-Type>text/plain</Content-Type></Properties></Blob>"
+                "<Blob><Name>{PREFIX}{name}</Name><Properties><Last-Modified>{DATE}</Last-Modified><Etag>{tag}</Etag><Content-Length>{size}</Content-Length>{media}</Properties></Blob>"
             ));
         } else {
+            let modified = if sparse {
+                ""
+            } else {
+                "<LastModified>2026-12-03T17:00:00.000Z</LastModified>"
+            };
+            let generation = if kind == Kind::Gcs {
+                format!("<Generation>{}</Generation>", generation_for(tag))
+            } else {
+                String::new()
+            };
             entries.push_str(&format!(
-                "<Contents><Key>{PREFIX}{name}</Key><LastModified>2026-12-03T17:00:00.000Z</LastModified><ETag>\"{tag}\"</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                "<Contents><Key>{PREFIX}{name}</Key>{generation}{modified}<ETag>\"{tag}\"</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass></Contents>"
             ));
         }
     }
@@ -184,7 +216,15 @@ fn tag(kind: Kind, version: u8) -> &'static str {
     }
 }
 
-fn object(tag: &str, size: u64, body: &'static str) -> ScriptedResponse {
+fn generation_for(etag: &str) -> &'static str {
+    if etag == tag(Kind::Gcs, 2) {
+        "1360887759327001"
+    } else {
+        "1360887759327000"
+    }
+}
+
+fn object(kind: Kind, tag: &str, size: u64, body: &'static str) -> ScriptedResponse {
     let mut response = ScriptedResponse::new(StatusCode::OK, body);
     response
         .headers
@@ -192,6 +232,11 @@ fn object(tag: &str, size: u64, body: &'static str) -> ScriptedResponse {
     response
         .headers
         .insert(header::ETAG, format!("\"{tag}\"").parse().unwrap());
+    if kind == Kind::Gcs {
+        response
+            .headers
+            .insert("x-goog-generation", generation_for(tag).parse().unwrap());
+    }
     response.headers.insert(
         header::CONTENT_TYPE,
         "text/plain; charset=utf-8".parse().unwrap(),
@@ -203,6 +248,15 @@ fn object(tag: &str, size: u64, body: &'static str) -> ScriptedResponse {
 }
 
 fn vendor_error(kind: Kind, status: StatusCode, code: &str) -> ScriptedResponse {
+    let code = match (kind, code) {
+        (Kind::AzBlob, "PreconditionFailed") => "ConditionNotMet",
+        (Kind::AzBlob, "NoSuchKey") => "BlobNotFound",
+        (Kind::AzBlob, "InternalError") => "OperationTimedOut",
+        (Kind::AzBlob, "AccessDenied") => "AuthorizationFailure",
+        (Kind::Gcs, "ServerBusy") => "ServiceUnavailable",
+        (Kind::Gcs, "PermissionDenied") => "AccessDenied",
+        _ => code,
+    };
     let mut response = xml(
         status,
         format!(
@@ -214,6 +268,12 @@ fn vendor_error(kind: Kind, status: StatusCode, code: &str) -> ScriptedResponse 
             .headers
             .insert("x-ms-error-code", code.parse().unwrap());
     }
+    response
+}
+
+fn head_error(kind: Kind, status: StatusCode, code: &str) -> ScriptedResponse {
+    let mut response = vendor_error(kind, status, code);
+    response.body = axum::body::Body::empty();
     response
 }
 
@@ -250,7 +310,12 @@ fn position(request: &RecordedRequest, kind: Kind) -> Option<String> {
 
 fn assert_pinned(request: &RecordedRequest, method: Method, item: &DocumentRef) {
     assert_eq!(request.method, method);
-    assert_eq!(request.headers[header::IF_MATCH], item.version);
+    if item.scope.starts_with("gcs:") {
+        assert_eq!(request.headers[wire::GCS_GENERATION_MATCH], item.version);
+        assert!(!request.headers.contains_key(header::IF_MATCH));
+    } else {
+        assert_eq!(request.headers[header::IF_MATCH], item.version);
+    }
     let path = percent_encoding::percent_decode_str(&request.path_and_query)
         .decode_utf8()
         .unwrap();
@@ -263,12 +328,12 @@ async fn pages_resume_from_opaque_tokens_and_never_send_a_write() {
     for kind in KINDS {
         let v = tag(kind, 1);
         let fake = FakeHttp::start([
-            listing(kind, &[("a & b.txt", v, 3)], Some(OPAQUE_TOKEN)),
-            object(v, 3, ""),
-            listing(kind, &[("next.txt", v, 3)], Some("token/two")),
-            object(v, 3, ""),
-            listing(kind, &[("last.txt", v, 3)], None),
-            object(v, 3, ""),
+            sparse_listing(kind, &[("a & b.txt", v, 3)], Some(OPAQUE_TOKEN)),
+            object(kind, v, 3, ""),
+            sparse_listing(kind, &[("next.txt", v, 3)], Some("token/two")),
+            object(kind, v, 3, ""),
+            sparse_listing(kind, &[("last.txt", v, 3)], None),
+            object(kind, v, 3, ""),
         ])
         .await;
         let mut cursor = None;
@@ -323,18 +388,18 @@ async fn failed_page_replays_from_the_same_position() {
     for kind in KINDS {
         let v = tag(kind, 1);
         let fake = FakeHttp::start([
-            listing(kind, &[("old.txt", v, 3)], None),
-            object(v, 3, ""),
-            listing(kind, &[("first.txt", v, 3)], Some("next")),
-            object(v, 3, ""),
-            listing(kind, &[("second.txt", v, 3), ("third.txt", v, 3)], None),
-            object(v, 3, ""),
-            vendor_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
-            vendor_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
-            vendor_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
-            listing(kind, &[("second.txt", v, 3), ("third.txt", v, 3)], None),
-            object(v, 3, ""),
-            object(v, 3, ""),
+            sparse_listing(kind, &[("old.txt", v, 3)], None),
+            object(kind, v, 3, ""),
+            sparse_listing(kind, &[("first.txt", v, 3)], Some("next")),
+            object(kind, v, 3, ""),
+            sparse_listing(kind, &[("second.txt", v, 3), ("third.txt", v, 3)], None),
+            object(kind, v, 3, ""),
+            head_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+            head_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+            head_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+            sparse_listing(kind, &[("second.txt", v, 3), ("third.txt", v, 3)], None),
+            object(kind, v, 3, ""),
+            object(kind, v, 3, ""),
         ])
         .await;
         let connector = source(kind, &fake);
@@ -372,19 +437,19 @@ async fn terminal_positions_restart_and_emit_only_current_keys() {
     for kind in KINDS {
         let v = tag(kind, 1);
         let fake = FakeHttp::start([
-            listing(kind, &[("old/report.txt", v, 3)], None),
-            object(v, 3, ""),
-            listing(kind, &[("new/report.txt", v, 3)], None),
-            object(v, 3, ""),
-            listing(kind, &[("new/report.txt", v, 3)], None),
-            object(v, 3, ""),
+            sparse_listing(kind, &[("old/report.txt", v, 3)], None),
+            object(kind, v, 3, ""),
+            sparse_listing(kind, &[("new/report.txt", v, 3)], None),
+            object(kind, v, 3, ""),
+            sparse_listing(kind, &[("new/report.txt", v, 3)], None),
+            object(kind, v, 3, ""),
             listing(kind, &[], None),
         ])
         .await;
         let connector = source(kind, &fake);
         assert_eq!(
             connector.capabilities().change_detection,
-            ChangeDetection::None
+            ChangeDetection::FullEnumeration
         );
         let limits = DocLimits {
             max_items: 1,
@@ -427,14 +492,14 @@ async fn metadata_pin_replacement_and_byte_budget_are_enforced() {
         let a = tag(kind, 1);
         let b = tag(kind, 2);
         let fake = FakeHttp::start([
-            listing(kind, &[("item.txt", a, 3)], None),
-            object(a, 3, ""),
-            object(a, 3, "old"),
+            sparse_listing(kind, &[("item.txt", a, 3)], None),
+            object(kind, a, 3, ""),
+            object(kind, a, 3, "old"),
             vendor_error(kind, StatusCode::PRECONDITION_FAILED, "PreconditionFailed"),
-            listing(kind, &[("item.txt", b, 3)], None),
-            object(b, 3, ""),
-            object(b, 3, "new"),
-            object(a, 3, "bad"),
+            sparse_listing(kind, &[("item.txt", b, 3)], None),
+            object(kind, b, 3, ""),
+            object(kind, b, 3, "new"),
+            object(kind, a, 3, "bad"),
         ])
         .await;
         let connector = source(kind, &fake);
@@ -486,7 +551,7 @@ async fn chunked_download_checks_every_byte_against_the_budget() {
     let kind = Kind::Gcs;
     let tag = tag(kind, 1);
     let chunked = |chunks: [&'static [u8]; 2]| {
-        let mut response = object(tag, 3, "");
+        let mut response = object(kind, tag, 3, "");
         response.headers.remove(header::CONTENT_LENGTH);
         response.body = Body::from_stream(stream::iter(
             chunks.map(|chunk| Ok::<_, std::io::Error>(Bytes::from_static(chunk))),
@@ -494,8 +559,8 @@ async fn chunked_download_checks_every_byte_against_the_budget() {
         response
     };
     let fake = FakeHttp::start([
-        listing(kind, &[("item.txt", tag, 3)], None),
-        object(tag, 3, ""),
+        sparse_listing(kind, &[("item.txt", tag, 3)], None),
+        object(kind, tag, 3, ""),
         chunked([b"o", b"ld"]),
         chunked([b"ov", b"er"]),
     ])
@@ -519,14 +584,14 @@ async fn downloads_binary_bytes_with_the_declared_media_type() {
     for kind in KINDS {
         let version = tag(kind, 1);
         let size = BINARY.len() as u64;
-        let mut head = object(version, size, "");
+        let mut head = object(kind, version, size, "");
         head.headers
             .insert(header::CONTENT_TYPE, "application/pdf".parse().unwrap());
-        let mut download = object(version, size, "");
+        let mut download = object(kind, version, size, "");
         download.headers = head.headers.clone();
         download.body = Body::from(BINARY);
         let fake = FakeHttp::start([
-            listing(kind, &[("report.pdf", version, size)], None),
+            sparse_listing(kind, &[("report.pdf", version, size)], None),
             head,
             download,
         ])
@@ -551,16 +616,16 @@ async fn conditional_success_proves_version_with_optional_response_headers_absen
             response.headers.remove(header::LAST_MODIFIED);
             response
         };
-        let mut wrong_type = object(version, 3, "old");
+        let mut wrong_type = object(kind, version, 3, "old");
         wrong_type
             .headers
             .insert(header::CONTENT_TYPE, "application/pdf".parse().unwrap());
         let fake = FakeHttp::start([
-            listing(kind, &[("report.txt", version, 3)], None),
-            omit_optional(object(version, 3, "")),
-            omit_optional(object(version, 3, "old")),
+            sparse_listing(kind, &[("report.txt", version, 3)], None),
+            object(kind, version, 3, ""),
+            omit_optional(object(kind, version, 3, "old")),
             wrong_type,
-            object(version, 2, "ol"),
+            object(kind, version, 2, "ol"),
             vendor_error(kind, StatusCode::NOT_FOUND, "NoSuchKey"),
         ])
         .await;
@@ -588,8 +653,8 @@ async fn conditional_success_proves_version_with_optional_response_headers_absen
 async fn malformed_cursors_limits_and_unpinnable_refs_stop_before_data_requests() {
     let kind = Kind::S3;
     let fake = FakeHttp::start([
-        listing(kind, &[("report.txt", tag(kind, 1), 3)], None),
-        object(tag(kind, 1), 3, ""),
+        sparse_listing(kind, &[("report.txt", tag(kind, 1), 3)], None),
+        object(kind, tag(kind, 1), 3, ""),
     ])
     .await;
     let connector = source(kind, &fake);
@@ -660,8 +725,11 @@ async fn listing_cannot_return_a_sibling_prefix_and_redirects_are_never_followed
 async fn scope_and_allow_hosts_fail_before_network_activity() {
     for kind in KINDS {
         let v = tag(kind, 1);
-        let fake =
-            FakeHttp::start([listing(kind, &[("item.txt", v, 3)], None), object(v, 3, "")]).await;
+        let fake = FakeHttp::start([
+            sparse_listing(kind, &[("item.txt", v, 3)], None),
+            object(kind, v, 3, ""),
+        ])
+        .await;
         let connector = source(kind, &fake);
         let page = connector.list_changes(None, LIMITS).await.unwrap();
         let mut item = upsert(&page).clone();
@@ -700,12 +768,12 @@ async fn scope_and_allow_hosts_fail_before_network_activity() {
 async fn invalid_paths_and_content_encodings_do_not_alias_documents() {
     for kind in KINDS {
         let v = tag(kind, 1);
-        let mut encoded = object(v, 3, "");
+        let mut encoded = object(kind, v, 3, "");
         encoded
             .headers
             .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
         let fake = FakeHttp::start([
-            listing(kind, &[("directory/", v, 0), ("encoded.txt", v, 3)], None),
+            sparse_listing(kind, &[("directory/", v, 0), ("encoded.txt", v, 3)], None),
             encoded,
         ])
         .await;
@@ -738,24 +806,27 @@ async fn optional_listing_fields_do_not_hide_other_records_or_the_next_position(
         let body = if kind == Kind::AzBlob {
             format!("<EnumerationResults><Blobs><Blob><Name>{PREFIX}incomplete.txt</Name></Blob><Blob><Name>{PREFIX}good.txt</Name><Properties><Last-Modified>{DATE}</Last-Modified><Content-Type>text/plain</Content-Type><Content-Length>3</Content-Length><Etag>{version}</Etag></Properties></Blob></Blobs><NextMarker>opaque-next</NextMarker></EnumerationResults>")
         } else {
-            format!("<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>opaque-next</NextContinuationToken><Contents><Key>{PREFIX}incomplete.txt</Key></Contents><Contents><Key>{PREFIX}good.txt</Key><LastModified>2026-12-03T17:00:00Z</LastModified><Size>3</Size><ETag>\"{version}\"</ETag></Contents></ListBucketResult>")
+            let generation = if kind == Kind::Gcs {
+                format!("<Generation>{}</Generation>", generation_for(version))
+            } else {
+                String::new()
+            };
+            format!("<ListBucketResult><IsTruncated>true</IsTruncated><KeyCount>2</KeyCount><NextContinuationToken>opaque-next</NextContinuationToken><Contents><Key>{PREFIX}incomplete.txt</Key></Contents><Contents><Key>{PREFIX}good.txt</Key>{generation}<LastModified>2026-12-03T17:00:00Z</LastModified><Size>3</Size><ETag>\"{version}\"</ETag></Contents></ListBucketResult>")
         };
         let fake = FakeHttp::start([
             xml(StatusCode::OK, body),
-            object(version, 3, ""),
+            object(kind, version, 3, ""),
             listing(kind, &[], None),
         ])
         .await;
         let connector = source(kind, &fake);
         let page = connector.list_changes(None, LIMITS).await.unwrap();
-        assert_eq!(upsert(&page).id, "good.txt");
-        assert_eq!(
-            page.skipped,
-            [DocSkip {
-                id: Some("incomplete.txt".into()),
-                reason: DocError::Invalid
-            }]
+        assert_eq!(page.changes.len(), 2);
+        assert!(
+            matches!(&page.changes[0], DocChange::Upsert { item } if item.id == "incomplete.txt")
         );
+        assert!(matches!(&page.changes[1], DocChange::Upsert { item } if item.id == "good.txt"));
+        assert!(page.skipped.is_empty());
         assert!(page.more);
         let terminal = connector
             .list_changes(page.next_cursor.as_ref(), LIMITS)
@@ -764,8 +835,263 @@ async fn optional_listing_fields_do_not_hide_other_records_or_the_next_position(
         assert!(!terminal.more);
         let requests = fake.requests();
         assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].method, Method::HEAD);
+        let path = fake.base_url.join(&requests[1].path_and_query).unwrap();
+        assert!(percent_encoding::percent_decode_str(path.path())
+            .decode_utf8()
+            .unwrap()
+            .ends_with("incomplete.txt"));
         assert_eq!(position(&requests[2], kind).as_deref(), Some("opaque-next"));
     }
+}
+
+#[test]
+fn names_follow_provider_rules() {
+    for (kind, valid, invalid) in [
+        (
+            Kind::AzBlob,
+            &["reports", "fi-xture", "$root"][..],
+            &["Aaa", "aa", "a--b", "a.b", "a_b", "-ab", "ab-"][..],
+        ),
+        (
+            Kind::S3,
+            &["reports", "fixture.example.com", "bucket-2"][..],
+            &[
+                "Aaa",
+                "a_b",
+                "abc..def",
+                "127.0.0.1",
+                "xn--fixture",
+                "sthree-fixture",
+                "amzn-s3-demo-fixture",
+                "fixture-s3alias",
+                "fixture--ol-s3",
+                "fixture.mrap",
+                "fixture--x-s3",
+                "fixture--table-s3",
+            ][..],
+        ),
+        (
+            Kind::Gcs,
+            &["foo_bar.example.com", "fixture", "a-b"][..],
+            &[
+                "aa",
+                "_name",
+                "Aaa",
+                "127.0.0.1",
+                "goog-fixture",
+                "my-google-fixture",
+                "my-g00gle-fixture",
+                "a..bc",
+            ][..],
+        ),
+    ] {
+        for name in valid {
+            assert_eq!(validate_name(kind, name), Ok(()), "{}: {name}", kind.name());
+        }
+        for name in invalid {
+            assert_eq!(
+                validate_name(kind, name),
+                Err(DocError::Invalid),
+                "{}: {name}",
+                kind.name()
+            );
+        }
+        assert_eq!(validate_name(kind, &"a".repeat(64)), Err(DocError::Invalid));
+    }
+}
+
+#[tokio::test]
+async fn complete_listing_needs_no_head_and_s3_multipart_etags_stay_opaque() {
+    let multipart = "881f7881ac1bc144a2672e45babb8839-4";
+    for kind in KINDS {
+        let v = if kind == Kind::S3 {
+            multipart
+        } else {
+            tag(kind, 1)
+        };
+        let fake = FakeHttp::start([
+            listing(kind, &[("report.txt", v, 3)], None),
+            object(kind, v, 3, "old"),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let page = connector.list_changes(None, LIMITS).await.unwrap();
+        let item = upsert(&page);
+        assert_eq!(item.size, Some(3));
+        assert_eq!(fake.requests().len(), 1);
+        assert_eq!(connector.fetch(item, LIMITS).await.unwrap().bytes, b"old");
+        let calls = fake.requests();
+        assert_pinned(&calls[1], Method::GET, item);
+        if kind == Kind::S3 {
+            assert_eq!(item.version, format!("\"{multipart}\""));
+        }
+    }
+}
+
+#[tokio::test]
+async fn gcs_fetch_requires_the_served_generation_even_if_etag_matches() {
+    let kind = Kind::Gcs;
+    let v = tag(kind, 1);
+    let mut other = object(kind, v, 3, "new");
+    other.headers.insert(
+        "x-goog-generation",
+        generation_for(tag(kind, 2)).parse().unwrap(),
+    );
+    let mut missing = object(kind, v, 3, "old");
+    missing.headers.remove("x-goog-generation");
+    let fake = FakeHttp::start([
+        listing(kind, &[("report.txt", v, 3)], None),
+        other,
+        missing,
+        object(kind, "changed-metadata-etag", 3, "old"),
+    ])
+    .await;
+    let connector = source(kind, &fake);
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    let item = upsert(&page);
+    assert_eq!(item.version, generation_for(v));
+    assert_eq!(
+        connector.fetch(item, LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    assert_eq!(
+        connector.fetch(item, LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    assert_eq!(connector.fetch(item, LIMITS).await.unwrap().bytes, b"old");
+    for request in &fake.requests()[1..] {
+        assert_pinned(request, Method::GET, item);
+    }
+}
+
+#[tokio::test]
+async fn missing_store_and_missing_object_have_distinct_outcomes() {
+    for (kind, missing_store) in [
+        (Kind::AzBlob, "ContainerNotFound"),
+        (Kind::Gcs, "NoSuchBucket"),
+        (Kind::S3, "NoSuchBucket"),
+    ] {
+        let v = tag(kind, 1);
+        let fake = FakeHttp::start([
+            listing(kind, &[("report.txt", v, 3)], None),
+            vendor_error(kind, StatusCode::NOT_FOUND, missing_store),
+            vendor_error(kind, StatusCode::NOT_FOUND, "NoSuchKey"),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let page = connector.list_changes(None, LIMITS).await.unwrap();
+        let item = upsert(&page);
+        assert_eq!(
+            connector.fetch(item, LIMITS).await,
+            Err(DocError::Unavailable)
+        );
+        assert_eq!(
+            connector.fetch(item, LIMITS).await,
+            Err(DocError::VersionChanged)
+        );
+    }
+    let kind = Kind::S3;
+    let v = tag(kind, 1);
+    let fake = FakeHttp::start([
+        sparse_listing(kind, &[("report.txt", v, 3)], None),
+        head_error(kind, StatusCode::NOT_FOUND, "NoSuchKey"),
+        vendor_error(kind, StatusCode::NOT_FOUND, "NoSuchBucket"),
+        sparse_listing(kind, &[("report.txt", v, 3)], None),
+        head_error(kind, StatusCode::NOT_FOUND, "NoSuchKey"),
+        listing(kind, &[], None),
+    ])
+    .await;
+    let connector = source(kind, &fake);
+    assert_eq!(
+        connector.list_changes(None, LIMITS).await,
+        Err(DocError::Unavailable)
+    );
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(page.skipped[0].reason, DocError::VersionChanged);
+}
+
+#[tokio::test]
+async fn omitted_azure_marker_ends_the_pass_and_inconsistent_key_count_refuses_the_page() {
+    let fake = FakeHttp::start([xml(
+        StatusCode::OK,
+        "<EnumerationResults><Blobs/></EnumerationResults>",
+    )])
+    .await;
+    assert!(
+        !source(Kind::AzBlob, &fake)
+            .list_changes(None, LIMITS)
+            .await
+            .unwrap()
+            .more
+    );
+    for kind in [Kind::S3, Kind::Gcs] {
+        let fake = FakeHttp::start([xml(StatusCode::OK, "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>")]).await;
+        assert_eq!(
+            source(kind, &fake).list_changes(None, LIMITS).await,
+            Err(DocError::Invalid)
+        );
+    }
+}
+
+#[tokio::test]
+async fn s3_empty_head_503_throttles_and_request_timeout_retries() {
+    let kind = Kind::S3;
+    let v = tag(kind, 1);
+    let fake = FakeHttp::start([
+        vendor_error(kind, StatusCode::BAD_REQUEST, "RequestTimeout"),
+        sparse_listing(kind, &[("report.txt", v, 3)], None),
+        head_error(kind, StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
+        head_error(kind, StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
+        head_error(kind, StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
+    ])
+    .await;
+    let connector = source(kind, &fake);
+    assert_eq!(
+        connector.list_changes(None, LIMITS).await,
+        Err(DocError::Throttled {
+            retry_after: Duration::from_secs(1)
+        })
+    );
+    let calls = fake.requests();
+    assert_eq!(calls.len(), 5);
+    assert!(calls[2..]
+        .iter()
+        .all(|request| request.method == Method::HEAD));
+}
+
+#[tokio::test]
+async fn retry_after_is_capped_at_five_minutes() {
+    let kind = Kind::S3;
+    let mut busy = vendor_error(kind, StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
+    busy.headers
+        .insert(header::RETRY_AFTER, "654321".parse().unwrap());
+    let fake = FakeHttp::start([busy]).await;
+    let connector = source(kind, &fake);
+    assert_eq!(
+        connector.list_changes(None, LIMITS).await,
+        Err(DocError::Throttled {
+            retry_after: Duration::from_secs(300)
+        })
+    );
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn gcs_retry_without_server_delay_waits_at_least_one_second() {
+    let kind = Kind::Gcs;
+    let fake = FakeHttp::start([
+        vendor_error(kind, StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
+        listing(kind, &[], None),
+    ])
+    .await;
+    source(kind, &fake)
+        .list_changes(None, LIMITS)
+        .await
+        .unwrap();
+    let calls = fake.requests();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].received_at.duration_since(calls[0].received_at) >= Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -865,8 +1191,8 @@ async fn gcs_refreshes_once_after_rejection_and_keeps_auth_on_its_route() {
         google_token("fictional-old-token"),
         vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
         google_token("fictional-new-token"),
-        listing(kind, &[("new.txt", v, 3)], None),
-        object(v, 3, ""),
+        sparse_listing(kind, &[("new.txt", v, 3)], None),
+        object(kind, v, 3, ""),
         vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
         google_token(MARKER),
         vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
@@ -893,7 +1219,18 @@ async fn gcs_refreshes_once_after_rejection_and_keeps_auth_on_its_route() {
     let calls = fake.requests();
     for index in [0, 2, 6] {
         assert_eq!(calls[index].method, Method::GET);
-        assert_eq!(calls[index].path_and_query, metadata.path());
+        let endpoint = fake.base_url.join(&calls[index].path_and_query).unwrap();
+        assert_eq!(endpoint.path(), metadata.path());
+        assert_eq!(
+            endpoint.query_pairs().collect::<Vec<_>>(),
+            [
+                (
+                    "scopes".into(),
+                    "https://www.googleapis.com/auth/devstorage.read_only".into()
+                ),
+                ("enforce_scopes".into(), "true".into()),
+            ]
+        );
         assert_eq!(calls[index].headers["metadata-flavor"], "Google");
         assert!(!calls[index].headers.contains_key(header::AUTHORIZATION));
     }
@@ -1023,13 +1360,13 @@ async fn incomplete_or_repeated_continuation_refuses_the_page() {
     for kind in KINDS {
         let v = tag(kind, 1);
         let invalid = if kind == Kind::AzBlob {
-            "<EnumerationResults><Blobs/></EnumerationResults>"
+            "<EnumerationResults><NextMarker/></EnumerationResults>"
         } else {
             "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
         };
         let fake = FakeHttp::start([
-            listing(kind, &[("item.txt", v, 3)], None),
-            object(v, 3, ""),
+            sparse_listing(kind, &[("item.txt", v, 3)], None),
+            object(kind, v, 3, ""),
             xml(StatusCode::OK, invalid),
             listing(kind, &[], Some("repeat")),
             listing(kind, &[], Some("repeat")),
@@ -1137,22 +1474,22 @@ impl ConnectorFixture for Foundation {
         let w = tag(kind, 2);
         let replies = match scenario {
             Scenario::Pagination => vec![
-                listing(kind, &[("one.txt", v, 3)], Some("one")),
-                object(v, 3, ""),
-                listing(kind, &[("two.txt", v, 3)], Some("two")),
-                object(v, 3, ""),
-                listing(kind, &[("three.txt", v, 3)], None),
-                object(v, 3, ""),
+                sparse_listing(kind, &[("one.txt", v, 3)], Some("one")),
+                object(kind, v, 3, ""),
+                sparse_listing(kind, &[("two.txt", v, 3)], Some("two")),
+                object(kind, v, 3, ""),
+                sparse_listing(kind, &[("three.txt", v, 3)], None),
+                object(kind, v, 3, ""),
             ],
             Scenario::MidPageFailure => vec![
-                listing(kind, &[("one.txt", v, 3)], Some("one")),
-                object(v, 3, ""),
-                listing(kind, &[("two.txt", v, 3)], None),
-                vendor_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
-                vendor_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
-                vendor_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
-                listing(kind, &[("two.txt", v, 3)], None),
-                object(v, 3, ""),
+                sparse_listing(kind, &[("one.txt", v, 3)], Some("one")),
+                object(kind, v, 3, ""),
+                sparse_listing(kind, &[("two.txt", v, 3)], None),
+                head_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+                head_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+                head_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+                sparse_listing(kind, &[("two.txt", v, 3)], None),
+                object(kind, v, 3, ""),
             ],
             Scenario::Throttled => (0..3)
                 .map(|_| {
@@ -1168,53 +1505,56 @@ impl ConnectorFixture for Foundation {
                 google_token("fictional-first"),
                 vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
                 google_token("fictional-second"),
-                listing(kind, &[("item.txt", v, 3)], None),
-                object(v, 3, ""),
+                sparse_listing(kind, &[("item.txt", v, 3)], None),
+                object(kind, v, 3, ""),
                 vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
                 google_token(MARKER),
                 vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
             ],
             Scenario::Rename => vec![
-                listing(kind, &[("old/report.txt", v, 3)], None),
-                object(v, 3, ""),
-                listing(kind, &[("new/report.txt", v, 3)], None),
-                object(v, 3, ""),
+                sparse_listing(kind, &[("old/report.txt", v, 3)], None),
+                object(kind, v, 3, ""),
+                sparse_listing(kind, &[("new/report.txt", v, 3)], None),
+                object(kind, v, 3, ""),
             ],
             Scenario::VersionRace => vec![
-                listing(kind, &[("item.txt", v, 3)], None),
-                object(v, 3, ""),
+                sparse_listing(kind, &[("item.txt", v, 3)], None),
+                object(kind, v, 3, ""),
                 vendor_error(kind, StatusCode::PRECONDITION_FAILED, "PreconditionFailed"),
             ],
             Scenario::Replacement => vec![
-                listing(kind, &[("item.txt", v, 3)], None),
-                object(v, 3, ""),
-                object(v, 3, "old"),
-                listing(kind, &[("item.txt", w, 3)], None),
-                object(w, 3, ""),
-                object(w, 3, "new"),
+                sparse_listing(kind, &[("item.txt", v, 3)], None),
+                object(kind, v, 3, ""),
+                object(kind, v, 3, "old"),
+                sparse_listing(kind, &[("item.txt", w, 3)], None),
+                object(kind, w, 3, ""),
+                object(kind, w, 3, "new"),
             ],
             Scenario::Deletion => vec![
-                listing(kind, &[("item.txt", v, 3)], None),
-                object(v, 3, ""),
+                sparse_listing(kind, &[("item.txt", v, 3)], None),
+                object(kind, v, 3, ""),
                 listing(kind, &[], None),
             ],
             Scenario::AclRemoval => vec![
-                listing(kind, &[("item.txt", v, 3)], None),
-                object(v, 3, ""),
-                listing(kind, &[("item.txt", v, 3)], None),
-                object(v, 3, ""),
+                sparse_listing(kind, &[("item.txt", v, 3)], None),
+                object(kind, v, 3, ""),
+                sparse_listing(kind, &[("item.txt", v, 3)], None),
+                object(kind, v, 3, ""),
             ],
             Scenario::WrongScope | Scenario::Oversize => {
-                vec![listing(kind, &[("item.txt", v, 3)], None), object(v, 3, "")]
+                vec![
+                    sparse_listing(kind, &[("item.txt", v, 3)], None),
+                    object(kind, v, 3, ""),
+                ]
             }
             Scenario::UnsupportedMedia => {
-                let mut encoded = object(v, 3, "");
+                let mut encoded = object(kind, v, 3, "");
                 encoded
                     .headers
                     .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
-                vec![listing(kind, &[("item.txt", v, 3)], None), encoded]
+                vec![sparse_listing(kind, &[("item.txt", v, 3)], None), encoded]
             }
-            Scenario::InvalidPath => vec![listing(kind, &[("directory/", v, 0)], None)],
+            Scenario::InvalidPath => vec![sparse_listing(kind, &[("directory/", v, 0)], None)],
             Scenario::WrongHost => vec![],
             Scenario::Redaction => vec![vendor_error(kind, StatusCode::FORBIDDEN, "AccessDenied")],
         };
@@ -1273,8 +1613,8 @@ impl ConnectorFixture for Foundation {
             }
             Scenario::Replacement | Scenario::VersionRace => {
                 assert_eq!(
-                    calls[2].headers[header::IF_MATCH],
-                    format!("\"{}\"", tag(Kind::Gcs, 1))
+                    calls[2].headers[wire::GCS_GENERATION_MATCH],
+                    generation_for(tag(Kind::Gcs, 1))
                 );
             }
             _ => (),

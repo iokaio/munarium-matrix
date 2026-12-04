@@ -18,8 +18,8 @@ and persisted cursor between syncs.
 | Source | Identity and grant | Data host for `allowHosts` |
 |---|---|---|
 | Azure Blob | Grant **Storage Blob Data Reader** on the container. Container Apps and App Service managed identity use `IDENTITY_ENDPOINT` and `IDENTITY_HEADER` with API version `2019-08-01`. Azure VM IMDS is the fallback. Set `AZURE_CLIENT_ID` for a user-assigned identity. Workload identity uses `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE`. | `<account>.blob.core.windows.net` |
-| Amazon S3 | Grant `s3:ListBucket` on the bucket, with an `s3:prefix` condition when possible, and `s3:GetObject` on the covered keys. Supply a region. The connector checks web identity (`AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, optional `AWS_ROLE_SESSION_NAME`), ECS task credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`), EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`), then EC2 IMDSv2. A configured container endpoint also accepts `AWS_CONTAINER_AUTHORIZATION_TOKEN` when the file variable is absent. | `s3.amazonaws.com` for `us-east-1`, otherwise `s3.<region>.amazonaws.com` |
-| Google Cloud Storage | Grant `roles/storage.objectViewer` on the bucket. Use the metadata server for Compute Engine or GKE Workload Identity Federation, or exchange a projected OIDC token for a federated principal with a direct bucket grant. An optional service-account key uses an `env:NAME` or `file:PATH` reference. Key and direct federation token requests use `devstorage.read_only`. For Compute Engine metadata, provision an instance with the Cloud Storage read-only access scope. | `storage.googleapis.com` |
+| Amazon S3 | Grant `s3:ListBucket` on the bucket, with an `s3:prefix` condition when possible, and `s3:GetObject` on the covered keys. Supply a region. The connector checks web identity (`AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, optional `AWS_ROLE_SESSION_NAME`), ECS task credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`), EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`), then EC2 IMDSv2. A full URI also accepts `AWS_CONTAINER_AUTHORIZATION_TOKEN` when the file variable is absent. | `<bucket>.s3.<region>.amazonaws.com`, or `s3.<region>.amazonaws.com` for names with dots |
+| Google Cloud Storage | Grant `roles/storage.objectViewer` on the bucket. Use the metadata server for Compute Engine or GKE Workload Identity Federation, or exchange a projected OIDC token for a federated principal with a direct bucket grant. An optional service-account key uses an `env:NAME` or `file:PATH` reference. All three routes request `devstorage.read_only`. For Compute Engine, give the instance the Cloud Storage read-only access scope. | `storage.googleapis.com` |
 
 Include the selected credential host in `allowHosts` as well. Azure uses
 `login.microsoftonline.com` by default for workload identity, or the host in
@@ -27,10 +27,17 @@ Include the selected credential host in `allowHosts` as well. Azure uses
 identity. S3 uses `sts.<region>.amazonaws.com`, the configured container
 credential endpoint, `169.254.170.2` for ECS relative URIs or
 `169.254.169.254` for EC2. For EKS Pod Identity, use `169.254.170.23`
-or `[fd00:ec2::23]` for the corresponding address family. GCS uses `metadata.google.internal`,
+or `[fd00:ec2::23]` for the corresponding address family. A full container
+URI is limited to those container addresses and loopback. Set
+`AWS_EC2_METADATA_DISABLED=true` to disable the IMDS fallback or
+`AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE=IPv6` to use `[fd00:ec2::254]`.
+GCS uses `metadata.google.internal`,
 `sts.googleapis.com` or `oauth2.googleapis.com`. The connector uses HTTPS
 for cloud data, permits HTTP on selected local identity routes, and blocks
-redirects and requests to other hosts.
+redirects and requests to other hosts. GCE and GKE metadata requests carry
+`scopes=https://www.googleapis.com/auth/devstorage.read_only` and
+`enforce_scopes=true`. Provision read-only IAM even when the metadata server
+enforces the OAuth scope.
 
 The probe confirms that a listing succeeds. Effective cloud permissions are
 verified by the operator through the grants above. The connector issues
@@ -45,21 +52,34 @@ concurrent changes can appear on a later scan. A denied, interrupted or
 malformed page leaves the cursor at its previous position. A new scan starts
 at the beginning of the prefix after a terminal page.
 
-Deletion detection is unavailable with the current worker interface. A
-change of key appears as an upsert for the new key. The planned worker pass
-API will compare a completed listing with durable item state. Until that
-integration, there is no deletion propagation or lag bound.
+The connector declares full enumeration. With the worker pass interface
+connected, the document-source worker compares the current keys with its
+durable item state at the end of a successful pass and detects deletions by
+set difference. The deletion
+detection lag is bounded by the interval between successful full passes.
+A new key is a new document identity. A key change appears as an upsert
+for the new key and a deletion for the old key when the pass completes.
 
-The connector uses the key as the document identity within the source. It
-checks metadata and downloads with `If-Match`. A successful conditional read
-proves the listed version. If the response includes an ETag, the connector
-checks that it agrees. The returned media type comes from object metadata and
-the bytes stay in their original format. The connector reports individual
-skips for incomplete metadata, unrepresentable paths, unpinnable versions,
-unsupported media types and content encodings other than identity. The cursor
-stores the provider's opaque paging token and a source-scope binding. The
-connector passes the token back to the same configured prefix and refuses
-serialized cursors over 64 KiB.
+Azure and S3 pin downloads with `If-Match`. The connector compares any
+returned ETag and verifies the byte count. If a successful read omits an
+ETag, the SDK receives the requested ETag as a compatibility fallback.
+This relies on the store honoring `If-Match`. A store that ignores the
+condition and omits the ETag cannot supply independent version evidence.
+
+GCS uses the XML API exposed by `object_store` so all three providers share
+the bounded transport and pagination path. The listed `Generation` is the
+version. If it is missing from an entry, the connector reads
+`x-goog-generation` with HEAD. Downloads send
+`x-goog-if-generation-match` and must return the requested generation.
+
+The connector uses the listing's size, timestamp and version. It issues a
+HEAD only to recover missing metadata. Azure normally supplies the media
+type in its listing. S3 and GCS listings lack a media type, so complete
+listing records use `application/octet-stream`. The original bytes are
+preserved. Unsupported encodings or media types are refused when known.
+Entries without a representable key or usable version are reported as
+skips. The cursor stores the opaque paging token and a source-scope
+binding. Serialized cursors over 64 KiB are refused.
 
 ACL support is **none**. Assign every object under a prefix to the same
 configured Matrix class. The connector reads neither IAM nor bucket,
@@ -67,20 +87,32 @@ container or per-object access policies and emits no source principals.
 There is no ACL lag bound. A source-side permission change can deny a
 connector read, but it produces no per-object ACL event.
 
-The connector retries transient HTTP failures up to twice, using exponential
-backoff with jitter within the operation deadline. It waits for `Retry-After`
-or Azure's `x-ms-retry-after-ms` when supplied. If the delay would exceed the
-deadline, the connector returns it to the caller. A final throttling response
-without a delay returns one second. Retry the page from its current cursor.
-The connector refreshes credentials and retries once after an HTTP 401 or a
-recognized S3 expired-credential error.
+The connector retries transient HTTP failures up to twice within the
+operation deadline. GCS adds up to one second of jitter to its exponential
+delay. The connector honors `Retry-After` or Azure's
+`x-ms-retry-after-ms` up to five minutes. If the delay would exceed the
+deadline, it returns the delay to the caller. A final throttling response
+without a delay returns one second. Retry from the current page cursor.
+A 401 or recognized S3 expired-credential error triggers one credential
+refresh. An empty S3 HEAD 400 also triggers one refresh and becomes an
+invalid request if repeated. An S3 HEAD 503 uses the throttling backoff.
 
-The connector uses Azure public Blob endpoints, general-purpose S3 buckets
-in the standard AWS partition, and the GCS XML API. Scope binds the configured
-endpoint, namespace, prefix and class. Use narrowly scoped credentials when a
-bucket name could be reassigned. Historical versions, provider-side ACL
-reconciliation, S3 directory buckets and GCS service account impersonation
-are outside this connector's coverage.
+Azure VM IMDS uses a separate budget of five retries, starting at two
+seconds with a 32-second backoff ceiling. It retries 404 and 410 along with
+transient failures. Microsoft documents a recovery window of up to 70
+seconds for a 410. Allow up to 70 seconds in the operation timeout for that
+window. The connector's probe uses a 70-second deadline.
+
+The connector uses Azure public Blob endpoints and general-purpose S3
+buckets in the standard AWS partition. S3 uses the regional endpoint even
+for `us-east-1`. Bucket names with dots use path-style requests because the
+AWS wildcard TLS certificate covers only one bucket label. The pinned
+`object_store` listing sends no `encoding-type` parameter, so a key that
+makes the response invalid XML can prevent the page from completing.
+Scope binds the configured endpoint, namespace, prefix and class. Use
+narrowly scoped credentials when a bucket name could be reassigned.
+Historical versions, provider-side ACL reconciliation, S3 directory buckets
+and GCS service-account impersonation are outside the connector's coverage.
 
 ## Local verification
 
@@ -90,10 +122,12 @@ tiers with `cargo test -p munarium-matrix-docsource-objstore tests::emulator -- 
 The Docker tests seed disposable loopback-only stores and remove their
 containers on exit. Azurite and MinIO exercise listing, downloads, and a
 fresh snapshot after an object is removed. The pinned fake-gcs-server omits
-the required XML `IsTruncated`
-field, so its tier checks that the connector refuses the listing and
+the required XML `IsTruncated` field. Its tier checks that the connector refuses the listing and
 exercises fetch and disappearance separately. The Axum fixtures exercise
-GCS snapshot pagination with the documented XML. Cloud IAM and
+GCS snapshot pagination and generation checks with the documented XML.
+MinIO Community Edition distributes source builds. The disposable MinIO
+tier uses the pinned legacy image while the official repositories deny
+anonymous manifest access. Cloud IAM and
 hosted-account behavior require separate live qualification.
 
 ## Documentation basis
@@ -104,9 +138,10 @@ The following sources were checked on **2026-12-03**.
 |---|---|
 | Azure container listing, blob metadata and bytes, conditional headers | [List Blobs](https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs), [Get Blob Properties](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob-properties), [Get Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob), [conditional headers](https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations) |
 | Azure managed identity and workload token exchange | [Container Apps managed identity](https://learn.microsoft.com/en-us/azure/container-apps/managed-identity), [App Service managed identity](https://learn.microsoft.com/en-us/azure/app-service/overview-managed-identity#rest-endpoint-reference), [VM managed identity token](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token), [AKS Workload ID](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview), [client credentials with a federated assertion](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow) |
-| Azure throttling and local emulator | [Storage REST error codes](https://learn.microsoft.com/rest/api/storageservices/common-rest-api-error-codes), [Blob Storage retry policy](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-retry-policy), [Azure SDK retry headers](https://github.com/Azure/azure-sdk-for-js/blob/main/sdk/core/core-rest-pipeline/CHANGELOG.md), [Azurite](https://learn.microsoft.com/en-us/azure/storage/common/storage-use-azurite) |
-| S3 bucket listing, object metadata and bytes, throttling | [ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html), [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html), [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [S3 error codes](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html), [AWS retry behavior](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html) |
-| AWS credential exchanges | [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html), [container credential endpoint](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html), [EKS Pod Identity Agent](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html), [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html), [instance role credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html) |
-| GCS XML listing, metadata and download | [List objects](https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-list), [HEAD object](https://docs.cloud.google.com/storage/docs/xml-api/head-object), [Download an object](https://docs.cloud.google.com/storage/docs/xml-api/get-object-download), [XML request and response headers](https://docs.cloud.google.com/storage/docs/xml-api/reference-headers), [transcoding](https://docs.cloud.google.com/storage/docs/transcoding), [retry strategy](https://docs.cloud.google.com/storage/docs/retry-strategy) |
-| GCS credentials and authorization | [Compute Engine metadata tokens](https://docs.cloud.google.com/compute/docs/access/authenticate-workloads), [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity), [STS token exchange](https://cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token), [service-account OAuth](https://developers.google.com/identity/protocols/oauth2/service-account), [Cloud Storage IAM roles](https://docs.cloud.google.com/storage/docs/access-control/iam-roles) |
-| Local S3 and GCS emulation | [MinIO cluster write probe](https://github.com/minio/minio/blob/master/docs/metrics/healthcheck/README.md), [fake-gcs-server](https://github.com/fsouza/fake-gcs-server) |
+| Azure throttling and local emulator | [Storage REST error codes](https://learn.microsoft.com/en-us/rest/api/storageservices/common-rest-api-error-codes), [Blob Storage retry policy](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-retry-policy), [Blob service error codes](https://learn.microsoft.com/en-us/rest/api/storageservices/blob-service-error-codes), [Azurite](https://learn.microsoft.com/en-us/azure/storage/common/storage-use-azurite) |
+| S3 bucket listing, object metadata and bytes, throttling | [ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html), [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html), [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [S3 error codes](https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html), [AWS retry behavior](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html), [virtual hosting](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html) |
+| AWS credential exchanges | [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html), [container credential endpoint](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html), [EKS Pod Identity Agent](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html), [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html), [instance role credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html), [IMDS provider settings](https://docs.aws.amazon.com/sdkref/latest/guide/feature-imds-credentials.html) |
+| GCS XML listing, metadata and download | [List objects](https://cloud.google.com/storage/docs/xml-api/get-bucket-list), [HEAD object](https://cloud.google.com/storage/docs/xml-api/head-object), [Download an object](https://cloud.google.com/storage/docs/xml-api/get-object-download), [XML request and response headers](https://cloud.google.com/storage/docs/xml-api/reference-headers), [transcoding](https://cloud.google.com/storage/docs/transcoding), [retry strategy](https://cloud.google.com/storage/docs/retry-strategy) |
+| GCS credentials and authorization | [Compute Engine metadata tokens](https://cloud.google.com/compute/docs/access/authenticate-workloads), [restrict metadata scopes](https://cloud.google.com/compute/docs/metadata/querying-metadata#obtain-specific-oauth2-access-tokens), [GKE Workload Identity Federation](https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity), [STS token exchange](https://cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token), [service-account OAuth](https://developers.google.com/identity/protocols/oauth2/service-account), [Cloud Storage IAM roles](https://cloud.google.com/storage/docs/access-control/iam-roles) |
+| Container and bucket names | [Azure names](https://learn.microsoft.com/en-us/rest/api/storageservices/naming-and-referencing-containers--blobs--and-metadata), [S3 bucket names](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html), [GCS bucket names](https://cloud.google.com/storage/docs/buckets#naming) |
+| Local S3 and GCS emulation | [MinIO distribution](https://github.com/minio/minio#source-only-distribution), [MinIO cluster write probe](https://github.com/minio/minio/blob/master/docs/metrics/healthcheck/README.md), [fake-gcs-server](https://github.com/fsouza/fake-gcs-server) |
