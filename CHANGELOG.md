@@ -6,9 +6,6 @@
   documents. Document sync uses class-specific Server ingest targets and
   records source deletions and ACL removals for operator denial in Server.
   See [document sources](docs/adapters/document-sources.md).
-- Add the [Confluence Cloud document source](docs/adapters/confluence.md) for
-  pages, blog posts and attachments in one space, with Markdown export,
-  visible read-grant tracking and periodic deletion reconciliation.
 
 ## 1.2.0 — unreleased, the standalone repository
 
@@ -17,6 +14,9 @@ Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
 service, its container image and its clients take one version number, 1.2.0.
 Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 
+- Add the [Confluence Cloud document source](docs/adapters/confluence.md) for
+  pages, blog posts and attachments in one space, with Markdown export,
+  visible read-grant tracking and periodic deletion reconciliation.
 - **No wire change.** The REST, gRPC and MCP surfaces, the contract under
   `contract/` (VERSION unchanged), the asset grammar and the refusal registry
   are the 1.0.0 ones. The clients' API is unchanged.

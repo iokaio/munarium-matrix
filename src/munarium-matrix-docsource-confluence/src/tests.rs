@@ -14,6 +14,7 @@ use reqwest::{header, Method, StatusCode};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::auth::SCOPES;
 
 const MARKER: &str = "fictional-confluence-redaction-marker";
 const DATE: &str = "2026-12-01T05:06:07Z";
@@ -29,7 +30,7 @@ const FULL_PARENTS: &[(&str, &str)] = &[
     ("space-id", "42"),
     ("status", "current"),
     ("sort", "modified-date"),
-    ("limit", "100"),
+    ("limit", "32"),
 ];
 const PAGE_SEARCH_STATUS: &[(&str, &str)] = &[
     ("status", "current"),
@@ -100,6 +101,20 @@ enum ExpectedAuth {
 }
 
 impl Script {
+    fn expect_v2_page_limit_from(&mut self, start: usize, limit: &str) {
+        for call in &mut self.calls[start..] {
+            if matches!(
+                call.path.as_str(),
+                "/wiki/api/v2/pages" | "/wiki/api/v2/blogposts"
+            ) || call.path.ends_with("/attachments")
+            {
+                if let Some(value) = call.query.get_mut("limit") {
+                    *value = vec![limit.to_owned()];
+                }
+            }
+        }
+    }
+
     fn call(&mut self, path: &str, query: &[(&str, &str)], reply: ScriptedResponse) {
         let mut expected = BTreeMap::<_, Vec<_>>::new();
         for &(key, value) in query {
@@ -161,7 +176,7 @@ impl Script {
         let mut query = vec![
             ("status", "current"),
             ("sort", "modified-date"),
-            ("limit", "100"),
+            ("limit", "32"),
         ];
         if incremental {
             query.extend([("status", "archived"), ("status", "trashed")]);
@@ -464,7 +479,7 @@ impl ConnectorFixture for Fixture {
                     &[
                         ("status", "current"),
                         ("sort", "modified-date"),
-                        ("limit", "100"),
+                        ("limit", "32"),
                     ],
                     problem(StatusCode::SERVICE_UNAVAILABLE),
                 );
@@ -1126,12 +1141,19 @@ async fn oauth_accepts_documented_blog_scope_and_implied_read_scopes() {
         &["read:content.permission:confluence", "search:confluence"],
     ]
     .concat();
-    s.refresh("refresh-a", "access-a", "refresh-b", &granted.join(" "));
+    let token_scopes = [granted.as_slice(), &["offline_access", "search:confluence"]].concat();
+    let resource_scopes = [granted.as_slice(), &["read:group:confluence"]].concat();
+    s.refresh(
+        "refresh-a",
+        "access-a",
+        "refresh-b",
+        &token_scopes.join(" "),
+    );
     s.json(
         "/oauth/token/accessible-resources",
         &[],
         json!([
-            {"id":uuid::Uuid::nil(),"scopes":granted}
+            {"id":uuid::Uuid::nil(),"scopes":resource_scopes}
         ]),
     );
     s.scope();
@@ -1145,6 +1167,9 @@ async fn oauth_accepts_documented_blog_scope_and_implied_read_scopes() {
         .await
         .unwrap();
     assert!(result.read_only_proven);
+    let mut expected = granted;
+    expected.sort_unstable();
+    assert_eq!(result.granted_scopes, expected);
     site.verify();
 }
 
@@ -1260,34 +1285,40 @@ async fn pagination_reads_multi_link_headers_and_prefers_body_on_gateway() {
 
 #[tokio::test]
 async fn legacy_cursor_offsets_restart_with_a_fresh_full_pass() {
-    let mut s = Script::default();
-    s.begin(vec![]);
-    s.parent("51", "First", vec![], None, Some("old-query"));
-    s.begin(vec![]);
-    s.parent("52", "Fresh", vec![], None, None);
-    let site = s.start().await;
-    let source = site.open(None, true, Duration::ZERO).unwrap();
-    let first = source
-        .list_page(None, LIMITS, &mut NoKnownDocuments)
-        .await
-        .unwrap();
-    assert!(first.page.more);
-    let old_id = first.enumeration.unwrap().id;
-    let mut saved: Value = serde_json::from_str(first.page.next_cursor.unwrap().as_str()).unwrap();
-    saved["format"] = json!(3);
-    let last = source
-        .list_page(
-            Some(&Cursor::new(saved.to_string())),
-            LIMITS,
-            &mut NoKnownDocuments,
-        )
-        .await
-        .unwrap();
-    let pass = last.enumeration.unwrap();
-    assert!(pass.first && pass.complete);
-    assert_ne!(pass.id, old_id);
-    assert_eq!(upsert(&last.page).id, "pages:52");
-    site.verify();
+    for format in [3, 4, 5] {
+        let mut s = Script::default();
+        s.begin(vec![]);
+        s.parent("51", "First", vec![], None, Some("old-query"));
+        s.begin(vec![]);
+        s.parent("52", "Fresh", vec![], None, None);
+        let site = s.start().await;
+        let source = site.open(None, true, Duration::ZERO).unwrap();
+        let first = source
+            .list_page(None, LIMITS, &mut NoKnownDocuments)
+            .await
+            .unwrap();
+        assert!(first.page.more);
+        let old_id = first.enumeration.unwrap().id;
+        let mut saved: Value =
+            serde_json::from_str(first.page.next_cursor.unwrap().as_str()).unwrap();
+        saved["format"] = json!(format);
+        let pass = saved["pass"].as_object_mut().unwrap();
+        pass.remove("incomplete");
+        pass.insert("unidentified".into(), json!(false));
+        let last = source
+            .list_page(
+                Some(&Cursor::new(saved.to_string())),
+                LIMITS,
+                &mut NoKnownDocuments,
+            )
+            .await
+            .unwrap();
+        let pass = last.enumeration.unwrap();
+        assert!(pass.first && pass.complete);
+        assert_ne!(pass.id, old_id);
+        assert_eq!(upsert(&last.page).id, "pages:52");
+        site.verify();
+    }
 }
 
 #[tokio::test]
@@ -1506,9 +1537,60 @@ async fn missing_attachment_waits_for_authoritative_enumeration() {
 }
 
 #[tokio::test]
+async fn incremental_search_skips_custom_content_attachments_and_keeps_reading() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parent("51", "Parent", vec![], None, None);
+    s.begin(vec![]);
+    s.json(
+        "/wiki/rest/api/search",
+        SEARCH,
+        envelope(vec![
+            json!({"content":{"id":"att81","type":"attachment","status":"current"}}),
+            json!({"content":{"id":"52","type":"page","status":"current"}}),
+        ]),
+    );
+    let mut custom = attachment("custom.txt", 1);
+    custom["pageId"] = Value::Null;
+    custom["customContentId"] = json!("91");
+    s.json("/wiki/api/v2/attachments/81", &[], custom);
+    s.json(
+        "/wiki/api/v2/pages/52",
+        PAGE_SEARCH_STATUS,
+        content("52", "Later", 1),
+    );
+    s.restriction("pages", "52", "OPEN");
+    s.children_with_status("pages", "52", vec![], true);
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::from_secs(3600)).unwrap();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let later = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(upsert(&later).id, "pages:52");
+    assert_eq!(
+        later.skipped,
+        [munarium_matrix_docsource::DocSkip {
+            id: Some("attachments:81".into()),
+            reason: DocError::UnsupportedMedia,
+        }]
+    );
+    assert!(!later.more);
+    site.verify();
+}
+
+#[tokio::test]
 async fn successful_quota_responses_support_structured_and_legacy_reset_formats() {
     let reset = Utc::now() + chrono::TimeDelta::minutes(2);
     for (headers, max_delay) in [
+        (
+            vec![(
+                "ratelimit",
+                format!(r#""tenant-app-quota";r=0;t={}"#, u64::MAX),
+            )],
+            900,
+        ),
         (
             vec![(
                 "ratelimit",
@@ -1594,9 +1676,12 @@ async fn changed_parent_page_cannot_complete_a_deletion_pass() {
     s.begin(vec![]);
     s.parents("pages", None, vec![first.clone(), second.clone()], None);
     s.restriction("pages", "51", "OPEN");
-    s.children("pages", "51", vec![]);
+    s.children("pages", "51", vec![attachment("child.txt", 1)]);
+    s.expect_v2_page_limit_from(0, "2");
+    let resume = s.calls.len();
     s.begin(vec![]);
     s.parents("pages", None, vec![second.clone()], None);
+    s.expect_v2_page_limit_from(resume, "2");
     s.begin(vec![]);
     s.parents("pages", None, vec![second], None);
     s.restriction("pages", "52", "OPEN");
@@ -1605,20 +1690,17 @@ async fn changed_parent_page_cannot_complete_a_deletion_pass() {
     let site = s.start().await;
     let source = site.open(None, true, Duration::from_secs(3600)).unwrap();
     let mut known = NoKnownDocuments;
-    let opening = source
-        .list_page(
-            None,
-            DocLimits {
-                max_items: 1,
-                ..LIMITS
-            },
-            &mut known,
-        )
-        .await
-        .unwrap();
-    assert_eq!(upsert(&opening.page).id, "pages:51");
+    let limits = DocLimits {
+        max_items: 2,
+        ..LIMITS
+    };
+    let opening = source.list_page(None, limits, &mut known).await.unwrap();
+    assert_eq!(opening.page.changes.len(), 2);
+    assert!(
+        matches!(&opening.page.changes[1], DocChange::Upsert { item } if item.id == "pages:51")
+    );
     let interrupted = source
-        .list_page(opening.page.next_cursor.as_ref(), LIMITS, &mut known)
+        .list_page(opening.page.next_cursor.as_ref(), limits, &mut known)
         .await
         .unwrap();
     let interrupted_pass = interrupted.enumeration.unwrap();
@@ -1642,27 +1724,34 @@ async fn reordered_attachments_cannot_complete_a_deletion_pass() {
     let first = attachment("first.txt", 1);
     let mut second = attachment("second.txt", 1);
     second["id"] = json!("att82");
-    for rows in [vec![first.clone(), second.clone()], vec![second, first]] {
+    let parents = vec![content("50", "Earlier", 1), content("51", "Parent", 1)];
+    for (step, rows) in [vec![first.clone(), second.clone()], vec![second, first]]
+        .into_iter()
+        .enumerate()
+    {
         s.begin(vec![]);
-        s.parents("pages", None, vec![content("51", "Parent", 1)], None);
+        s.parents("pages", None, parents.clone(), None);
+        if step == 0 {
+            s.restriction("pages", "50", "OPEN");
+            s.children("pages", "50", vec![]);
+        }
         s.restriction("pages", "51", "OPEN");
         s.children("pages", "51", rows);
     }
+    s.expect_v2_page_limit_from(0, "2");
     let site = s.start().await;
     let source = site.open(None, true, Duration::ZERO).unwrap();
-    let opening = source
-        .list_changes(
-            None,
-            DocLimits {
-                max_items: 1,
-                ..LIMITS
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(upsert(&opening).id, "attachments:81");
+    let limits = DocLimits {
+        max_items: 2,
+        ..LIMITS
+    };
+    let opening = source.list_changes(None, limits).await.unwrap();
+    assert_eq!(opening.changes.len(), 2);
+    assert!(
+        matches!(&opening.changes[1], DocChange::Upsert { item } if item.id == "attachments:81")
+    );
     let next = source
-        .list_page(opening.next_cursor.as_ref(), LIMITS, &mut NoKnownDocuments)
+        .list_page(opening.next_cursor.as_ref(), limits, &mut NoKnownDocuments)
         .await
         .unwrap();
     assert!(!next.enumeration.unwrap().complete && !next.page.more);
@@ -1738,9 +1827,14 @@ async fn attachment_pages_resume_at_item_limit_and_keep_vendor_query_intact() {
     let mut last_child = attachment("Third.txt", 1);
     last_child["id"] = json!("att83");
     let query = "position=a%2Fb+%7E&flags=red&flags=blue";
-    for step in 0..4 {
+    let parents = vec![content("50", "Earlier", 1), content("51", "Parent", 1)];
+    for step in 0..3 {
         s.begin(vec![]);
-        s.parents("pages", None, vec![content("51", "Parent", 1)], None);
+        s.parents("pages", None, parents.clone(), None);
+        if step == 0 {
+            s.restriction("pages", "50", "OPEN");
+            s.children("pages", "50", vec![]);
+        }
         s.restriction("pages", "51", "OPEN");
         if step < 2 {
             let mut body = envelope(vec![attachment("First.txt", 1), next_child.clone()]);
@@ -1750,11 +1844,11 @@ async fn attachment_pages_resume_at_item_limit_and_keep_vendor_query_intact() {
                 &[
                     ("status", "current"),
                     ("sort", "modified-date"),
-                    ("limit", "100"),
+                    ("limit", "2"),
                 ],
                 body,
             );
-        } else if step == 2 {
+        } else {
             s.json(
                 "/wiki/api/v2/pages/51/attachments",
                 &[("position", "a/b ~"), ("flags", "red"), ("flags", "blue")],
@@ -1762,23 +1856,23 @@ async fn attachment_pages_resume_at_item_limit_and_keep_vendor_query_intact() {
             );
         }
     }
+    s.expect_v2_page_limit_from(0, "2");
     s.begin(vec![]);
     s.blogs();
     let site = s.start().await;
     let mut previous = None;
     let mut pass_id = None;
-    for id in [
-        "attachments:81",
-        "attachments:82",
-        "attachments:83",
-        "pages:51",
+    for expected in [
+        &["pages:50", "attachments:81"][..],
+        &["attachments:82"],
+        &["attachments:83", "pages:51"],
     ] {
         let source = site.open(None, true, Duration::ZERO).unwrap();
         let listing = source
             .list_page(
                 previous.as_ref(),
                 DocLimits {
-                    max_items: 1,
+                    max_items: 2,
                     ..LIMITS
                 },
                 &mut NoKnownDocuments,
@@ -1787,8 +1881,10 @@ async fn attachment_pages_resume_at_item_limit_and_keep_vendor_query_intact() {
             .unwrap();
         let pass = listing.enumeration.unwrap();
         let page = listing.page;
-        assert_eq!(page.changes.len(), 1);
-        assert_eq!(upsert(&page).id, id);
+        assert_eq!(page.changes.len(), expected.len());
+        for (change, expected_id) in page.changes.iter().zip(expected) {
+            assert!(matches!(change, DocChange::Upsert { item } if item.id == *expected_id));
+        }
         assert_eq!(pass.scope, upsert(&page).scope);
         assert!(page.more && !pass.complete && pass.seen.is_empty());
         assert_eq!(pass.first, previous.is_none());
@@ -1831,6 +1927,7 @@ async fn worker_lookup_distinguishes_unchanged_from_missing_acl_digest() {
     let grants = vec![grant("user", "reader"), grant("group", "readers")];
     s.begin(grants.clone());
     s.parent("51", "Known", vec![], None, Some("next"));
+    s.expect_v2_page_limit_from(0, "1");
     s.begin(grants);
     s.parent("52", "Learn", vec![], Some("next"), None);
     let site = s.start().await;
@@ -2046,7 +2143,7 @@ async fn unversioned_parent_still_exposes_children_and_unknown_status_never_dele
         .list_page(None, LIMITS, &mut NoKnownDocuments)
         .await
         .unwrap();
-    assert!(listing.enumeration.unwrap().complete);
+    assert!(!listing.enumeration.unwrap().complete);
     assert_eq!(listing.page.changes.len(), 1);
     assert_eq!(upsert(&listing.page).id, "attachments:81");
     assert_eq!(
@@ -2059,6 +2156,100 @@ async fn unversioned_parent_still_exposes_children_and_unknown_status_never_dele
         })
     );
     site.verify();
+}
+
+#[tokio::test]
+async fn skipped_parent_with_live_attachments_cannot_authorize_deletions() {
+    for (field, invalid) in [
+        ("title", json!({"unexpected":"object"})),
+        ("status", json!("unknown")),
+        ("parentId", json!("invalid")),
+    ] {
+        let mut s = Script::default();
+        s.begin(vec![]);
+        s.parent("51", "Parent", vec![attachment("live.txt", 1)], None, None);
+        s.begin(vec![]);
+        let mut parent = content("51", "Parent", 1);
+        parent[field] = invalid;
+        s.parents("pages", None, vec![parent], Some("later"));
+        s.begin(vec![]);
+        s.parent("52", "Readable", vec![], Some("later"), None);
+        let site = s.start().await;
+        let mut known = NoKnownDocuments;
+        let source = site.open(None, true, Duration::ZERO).unwrap();
+        let initial = source.list_page(None, LIMITS, &mut known).await.unwrap();
+        assert!(initial.enumeration.unwrap().complete);
+        assert_eq!(upsert(&initial.page).id, "attachments:81");
+        let skipped = source
+            .list_page(initial.page.next_cursor.as_ref(), LIMITS, &mut known)
+            .await
+            .unwrap();
+        let skipped_pass = skipped.enumeration.unwrap();
+        assert!(skipped_pass.first && !skipped_pass.complete && skipped.page.more);
+        assert_eq!(skipped.page.skipped[0].id.as_deref(), Some("pages:51"));
+        assert!(skipped.page.changes.is_empty());
+        let reopened = site.open(None, true, Duration::ZERO).unwrap();
+        let tail = reopened
+            .list_page(skipped.page.next_cursor.as_ref(), LIMITS, &mut known)
+            .await
+            .unwrap();
+        let tail_pass = tail.enumeration.unwrap();
+        assert_eq!(tail_pass.id, skipped_pass.id);
+        assert!(
+            !tail_pass.complete && !tail.page.more,
+            "{field} skip must withhold deletion comparison"
+        );
+        assert_eq!(tail.page.changes.len(), 1);
+        assert_eq!(upsert(&tail.page).id, "pages:52");
+        site.verify();
+    }
+}
+
+#[tokio::test]
+async fn zero_interval_scans_fully_even_if_checkpoint_is_in_the_future() {
+    let mut s = Script::default();
+    for _ in 0..2 {
+        s.begin(vec![]);
+        s.parent("51", "Parent", vec![], None, None);
+    }
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let mut state: Value = serde_json::from_str(first.next_cursor.unwrap().as_str()).unwrap();
+    state["full_at"] = json!(Utc::now() + chrono::TimeDelta::hours(1));
+    let cursor = Cursor::try_new(state.to_string()).unwrap();
+    let next = source
+        .list_page(Some(&cursor), LIMITS, &mut NoKnownDocuments)
+        .await
+        .unwrap();
+    assert!(next.enumeration.unwrap().complete);
+    site.verify();
+}
+
+#[tokio::test]
+async fn v2_parent_and_child_page_limits_are_clamped_to_the_worker_budget() {
+    for (max_items, limit) in [(2, "2"), (200, "100")] {
+        let mut s = Script::default();
+        s.begin(vec![]);
+        s.parent("51", "Parent", vec![], None, None);
+        s.expect_v2_page_limit_from(0, limit);
+        let site = s.start().await;
+        let source = site.open(None, true, Duration::ZERO).unwrap();
+        let result = source
+            .list_page(
+                None,
+                DocLimits {
+                    max_items,
+                    ..LIMITS
+                },
+                &mut NoKnownDocuments,
+            )
+            .await
+            .unwrap();
+        assert!(result.enumeration.unwrap().complete);
+        assert_eq!(upsert(&result.page).id, "pages:51");
+        site.verify();
+    }
 }
 
 #[tokio::test]
@@ -2270,6 +2461,33 @@ async fn attachment_download_preserves_typed_throttling_and_outages_on_each_hop(
         );
     }
     site.verify();
+}
+
+#[tokio::test]
+async fn first_download_hop_accepts_303_and_307_and_checks_the_destination() {
+    for status in [StatusCode::SEE_OTHER, StatusCode::TEMPORARY_REDIRECT] {
+        let mut s = Script::default();
+        s.begin(vec![]);
+        s.parent(
+            "51",
+            "Parent",
+            vec![attachment("report.txt", 1)],
+            None,
+            None,
+        );
+        s.fetch_attachment("1", "abc", "/binary");
+        let redirect = s.replies.len() - 2;
+        s.replies[redirect].status = status;
+        s.fetch_attachment("1", "abc", "https://example.com/blocked");
+        s.replies.last_mut().unwrap().status = status;
+        let site = s.start().await;
+        let source = site.open(None, true, Duration::ZERO).unwrap();
+        let page = source.list_changes(None, LIMITS).await.unwrap();
+        let item = upsert(&page);
+        assert_eq!(source.fetch(item, LIMITS).await.unwrap().bytes, b"abc");
+        assert_eq!(source.fetch(item, LIMITS).await, Err(DocError::OutOfScope));
+        site.verify();
+    }
 }
 
 #[tokio::test]

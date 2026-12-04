@@ -23,7 +23,7 @@ mod markdown;
 mod scan;
 
 pub use auth::{Authentication, OAuthRefreshStore, SecretRef};
-use auth::{OAuth, SCOPES, TIMEOUT};
+use auth::{OAuth, TIMEOUT};
 
 #[derive(Clone)]
 pub enum SpaceSelector {
@@ -64,7 +64,7 @@ pub struct Confluence {
 
 enum RequestAuth {
     Basic { email: SecretRef, token: SecretRef },
-    OAuth,
+    OAuth(Arc<OAuth>),
 }
 
 tokio::task_local! {
@@ -146,26 +146,25 @@ impl Confluence {
                     return Err(DocError::Invalid);
                 };
                 egress.check(&token_endpoint)?;
-                http = http.clone().with_token_provider(
-                    base.clone(),
-                    Arc::new(OAuth {
-                        http,
-                        endpoint: token_endpoint,
-                        resources_endpoint,
-                        cloud_id,
-                        client_id,
-                        client_secret,
-                        refresh_tokens,
-                    }),
-                )?;
-                RequestAuth::OAuth
+                let oauth = Arc::new(OAuth {
+                    http: http.clone(),
+                    endpoint: token_endpoint,
+                    resources_endpoint,
+                    cloud_id,
+                    client_id,
+                    client_secret,
+                    refresh_tokens,
+                    verified_scopes: Mutex::new(Vec::new()),
+                });
+                http = http.with_token_provider(base.clone(), oauth.clone())?;
+                RequestAuth::OAuth(oauth)
             }
         };
         let tenant = hex::encode(Sha256::digest(base.as_str()));
         let binding = hex::encode(Sha256::digest(format!(
             "{tenant}\n{selector}\n{}\n{}",
             config.credential_identity,
-            matches!(auth, RequestAuth::OAuth)
+            matches!(auth, RequestAuth::OAuth(_))
         )));
         Ok(Self {
             base,
@@ -214,7 +213,7 @@ impl DocumentSource for Confluence {
     async fn probe(&self) -> Result<DocPosture> {
         within(TIMEOUT, async {
             let space = self.resolve_space().await?;
-            let oauth = matches!(self.auth, RequestAuth::OAuth);
+            let oauth = matches!(self.auth, RequestAuth::OAuth(_));
             let warning = if oauth {
                 "Confluence ACL coverage depends on visible user and group grants."
             } else {
@@ -222,10 +221,9 @@ impl DocumentSource for Confluence {
             };
             Ok(DocPosture {
                 identity: self.scope(&space.id),
-                granted_scopes: if oauth {
-                    SCOPES.iter().map(|scope| (*scope).to_owned()).collect()
-                } else {
-                    vec![]
+                granted_scopes: match &self.auth {
+                    RequestAuth::OAuth(provider) => provider.verified_scopes.lock().await.clone(),
+                    RequestAuth::Basic { .. } => vec![],
                 },
                 read_only_proven: oauth,
                 warning: Some(warning.to_owned()),

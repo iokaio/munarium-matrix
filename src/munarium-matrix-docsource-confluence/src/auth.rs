@@ -13,6 +13,7 @@ use reqwest::{
     Method, Url,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SCOPES: &[&str] = &[
@@ -112,6 +113,7 @@ pub(crate) struct OAuth {
     pub(crate) client_id: String,
     pub(crate) client_secret: SecretRef,
     pub(crate) refresh_tokens: Arc<dyn OAuthRefreshStore>,
+    pub(crate) verified_scopes: Mutex<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -204,6 +206,15 @@ impl TokenProvider for OAuth {
         if !resource.scopes.iter().all(|scope| read_only(scope)) {
             return Err(DocError::Denied);
         }
+        let mut verified: Vec<_> = resource
+            .scopes
+            .iter()
+            .filter(|scope| granted.contains(&scope.as_str()))
+            .cloned()
+            .collect();
+        verified.sort_unstable();
+        verified.dedup();
+        *self.verified_scopes.lock().await = verified;
         Ok(access)
     }
 }

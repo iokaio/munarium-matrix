@@ -46,7 +46,8 @@ replicas. Matrix checks the access token's scopes and the configured site's entr
 in Atlassian's accessible-resource response before calling the space API. A 401
 on an authenticated read permits one refresh and replay. Atlassian may return
 additional implied read scopes. Matrix accepts read, read-only and search
-scopes and refuses write or administrative grants.
+scopes and refuses write or administrative grants. The OAuth probe reports the
+scopes verified in both the token grant and the configured site's entry.
 
 | Read scope | Used for |
 | --- | --- |
@@ -75,8 +76,9 @@ scopes and refuses write or administrative grants.
   `Content-Type`, Matrix requires the versioned metadata to provide the media
   type and byte count. If a historical version is inaccessible, fetch refuses it.
 - Full scans page through current pages, blogs and attachments in modification
-  order. Matrix prefers the response body's next link and uses the `Link`
-  header when the body omits it. The continued request stays on the verified tenant route.
+  order. Initial listing requests use the worker's item limit, capped at 100.
+  Matrix prefers the response body's next link and uses the `Link` header when
+  the body omits it. The continued request stays on the verified tenant route.
   Between scans, CQL reads recent changes with a 24-hour cushion for the
   searching account's time zone and another 15 minutes for minute precision
   and search-index delay. The CQL context requests current and archived
@@ -87,8 +89,9 @@ scopes and refuses write or administrative grants.
   to the worker. The worker compares sets after both collections and all their
   attachment listings finish and withdraws missing items, including attachments
   under archived or trashed parents. Items with unusable metadata and a known
-  ID count as observed skips. A missing ID makes the traversal incomplete for
-  deletion comparison, while other readable records can still be applied.
+  ID count as observed skips. A missing ID or a skipped parent whose attachments
+  were not listed makes the pass incomplete for deletion comparison. Matrix can
+  still apply other readable records and skips attachments on custom content.
   A disappearance can mean a move outside the configured space, reduced account
   visibility, or a purge. When the order or membership changes on a page Matrix
   resumes partway through, it ends the pass without comparing sets. A later
@@ -169,7 +172,7 @@ downloads.
 | `GET /wiki/api/v2/pages`, `GET /wiki/api/v2/pages/{id}` with `version` and `body-format` | [Pages](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-page/) |
 | `GET /wiki/api/v2/blogposts`, `GET /wiki/api/v2/blogposts/{id}` | [Blog posts](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-blog-post/) |
 | `GET /wiki/api/v2/pages/{id}/attachments`, `GET /wiki/api/v2/blogposts/{id}/attachments`, `GET /wiki/api/v2/attachments/{id}` | [Attachments](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-attachment/) |
-| `GET /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download?version=…` and the returned 302 | [Original attachment download](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content---attachments/#api-wiki-rest-api-content-id-child-attachment-attachmentid-download-get) |
+| `GET /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download?version=…` and the documented 302. Matrix also accepts other download redirects, including 303 and 307, after checking the destination. | [Original attachment download](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content---attachments/#api-wiki-rest-api-content-id-child-attachment-attachmentid-download-get) |
 | `GET /wiki/api/v2/spaces/{id}/permissions` | [Space permissions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-space-permissions/) |
 | `GET …/{id}/restriction-state` and `GET …/{id}/permissions` for pages, blogs, folders, databases and whiteboards | [Content permissions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-content-permissions/) |
 | `GET …/{id}/ancestors` and continuation through the highest returned ancestor | [Ancestors](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-ancestors/) |

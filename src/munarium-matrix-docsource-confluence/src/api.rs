@@ -187,6 +187,10 @@ impl Attachment {
             _ => Err(DocError::OutOfScope),
         }
     }
+
+    pub(crate) fn is_custom_content(&self) -> bool {
+        self.page_id.is_none() && self.blog_post_id.is_none() && self.custom_content_id.is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -601,7 +605,7 @@ impl Confluence {
         let path = format!("rest/api/content/{parent}/child/attachment/{id}/download");
         let mut url = self.url(&path, &[("version", version)])?;
         let mut response = self.get(url.clone(), Read::Download).await?;
-        if response.status() != StatusCode::FOUND {
+        if !response.status().is_redirection() {
             return Err(DocError::VersionChanged);
         }
         for _ in 0..REDIRECTS {
@@ -691,7 +695,7 @@ fn quota_reset(headers: &header::HeaderMap, now: DateTime<Utc>) -> Option<DateTi
                 if let Some((key, value)) = parameter.split_once('=') {
                     match key.trim() {
                         "r" => remaining = value.trim().parse::<u64>().ok(),
-                        "t" => seconds = value.trim().parse::<i64>().ok(),
+                        "t" => seconds = value.trim().parse::<u64>().ok(),
                         _ => {}
                     }
                 }
@@ -699,7 +703,8 @@ fn quota_reset(headers: &header::HeaderMap, now: DateTime<Utc>) -> Option<DateTi
             if remaining != Some(0) {
                 return None;
             }
-            now.checked_add_signed(TimeDelta::try_seconds(seconds?)?)
+            let delay = Duration::from_secs(seconds?.min(MAX_QUOTA_DELAY.as_secs()));
+            now.checked_add_signed(TimeDelta::from_std(delay).ok()?)
         });
     legacy
         .into_iter()

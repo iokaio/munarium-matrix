@@ -18,7 +18,7 @@ use crate::{
     Confluence,
 };
 
-const CURSOR_FORMAT: u8 = 5;
+const CURSOR_FORMAT: u8 = 6;
 // CQL interprets the UTC-looking literal in the searcher's configured zone.
 const OVERLAP: TimeDelta = TimeDelta::minutes(24 * 60 + 15);
 
@@ -39,8 +39,9 @@ struct Pass {
     phase: Phase,
     position: PagePosition,
     children: Option<ChildrenPosition>,
-    /// An item with no usable ID prevents authoritative comparison of this pass.
-    unidentified: bool,
+    /// Unidentified items or unvisited subtrees prevent deletion comparison.
+    #[serde(default)]
+    incomplete: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,9 +113,9 @@ impl Confluence {
         }
         match checkpoint.format {
             CURSOR_FORMAT => {}
-            3 | 4 => {
-                // Earlier cursors lack the page digest or refer to a different
-                // listing query. Supersede their partial visit marks.
+            3..=5 => {
+                // Older passes may have skipped a parent's attachment listing
+                // without marking the traversal incomplete. Supersede their visits.
                 checkpoint.format = CURSOR_FORMAT;
                 checkpoint.pass = None;
                 checkpoint.full_at = None;
@@ -173,11 +174,12 @@ impl Confluence {
         let first = state.pass.is_none();
         let mut pass = state.pass.take().unwrap_or_else(|| {
             let now = Utc::now();
-            let full = state.full_at.is_none_or(|at| {
-                (now - at)
-                    .to_std()
-                    .is_ok_and(|age| age >= self.full_scan_interval)
-            });
+            let full = self.full_scan_interval.is_zero()
+                || state.full_at.is_none_or(|at| {
+                    (now - at)
+                        .to_std()
+                        .is_ok_and(|age| age >= self.full_scan_interval)
+                });
             Pass {
                 id: uuid::Uuid::now_v7(),
                 started: now,
@@ -188,13 +190,15 @@ impl Confluence {
                 },
                 position: PagePosition::default(),
                 children: None,
-                unidentified: false,
+                incomplete: false,
             }
         });
         let full = pass.phase != Phase::Incremental;
         let mut output = Output::new(known, scope, max_items, full);
         let (more, stable) = 'pages: loop {
-            let page = self.parent_page(&space, &pass, state.watermark).await?;
+            let page = self
+                .parent_page(&space, &pass, state.watermark, max_items)
+                .await?;
             if !pass.position.confirm(&page.rows)
                 || pass.position.index > page.rows.len()
                 || (pass.children.is_some() && pass.position.index == page.rows.len())
@@ -235,7 +239,7 @@ impl Confluence {
                             )
                             .await?;
                     }
-                    Listing::Skip(skip) => output.emit(Observed::Skip(skip)).await?,
+                    Listing::Skip(skip) => output.skip_parent(skip).await?,
                 }
                 pass.position.index += 1;
             }
@@ -259,19 +263,19 @@ impl Confluence {
             }
             break (false, true);
         };
-        pass.unidentified |= output.unidentified;
+        pass.incomplete |= output.incomplete;
         let enumeration = full.then(|| EnumerationPass {
             id: pass.id.to_string(),
             scope: output.scope.clone(),
             first,
-            complete: !more && stable && !pass.unidentified,
+            complete: !more && stable && !pass.incomplete,
             seen: std::mem::take(&mut output.seen),
         });
         if more {
             state.pass = Some(pass);
         } else {
             if full {
-                state.full_at = (stable && !pass.unidentified).then_some(pass.started);
+                state.full_at = (stable && !pass.incomplete).then_some(pass.started);
             }
             if stable {
                 state.watermark = Some(pass.started);
@@ -285,9 +289,11 @@ impl Confluence {
         space: &Space,
         pass: &Pass,
         watermark: Option<DateTime<Utc>>,
+        max_items: usize,
     ) -> Result<Slice<Value>> {
         let next = pass.position.next.as_deref();
         if pass.phase == Phase::Incremental {
+            let limit = max_items.clamp(1, 10).to_string();
             let from = watermark
                 .and_then(|at| at.checked_sub_signed(OVERLAP))
                 .ok_or(DocError::Invalid)?;
@@ -301,16 +307,17 @@ impl Confluence {
                             "cqlcontext",
                             r#"{"contentStatuses":["current","archived"]}"#,
                         ),
-                        ("limit", "10"),
+                        ("limit", &limit),
                     ],
                     next,
                 )
                 .await;
         }
+        let limit = max_items.clamp(1, 100).to_string();
         let query = [
             ("space-id", space.id.as_str()),
             ("sort", "modified-date"),
-            ("limit", "100"),
+            ("limit", limit.as_str()),
             ("status", "current"),
         ];
         let resource = if pass.phase == Phase::Pages {
@@ -349,6 +356,10 @@ impl Confluence {
         }
         if kind == Kind::Attachment {
             return match self.attachment(&hit.content.id, &[]).await {
+                Ok(attachment) if attachment.is_custom_content() => Ok(Listing::Skip(DocSkip {
+                    id: Some(kind.document_id(&hit.content.id)),
+                    reason: DocError::UnsupportedMedia,
+                })),
                 Ok(attachment) => match attachment.parent() {
                     Ok(_) => Ok(Listing::Attachment(attachment)),
                     Err(DocError::Invalid) => Ok(Listing::Skip(invalid(Some(
@@ -423,7 +434,7 @@ impl Confluence {
         if deleted.is_err() || matches!(&item.parent_id, ParentId::Item(id) if !numeric_id(id)) {
             children.take();
             output
-                .emit(Observed::Skip(invalid(Some(kind.document_id(&item.id)))))
+                .skip_parent(invalid(Some(kind.document_id(&item.id))))
                 .await?;
             return Ok(true);
         }
@@ -466,10 +477,11 @@ impl Confluence {
         position: &mut ChildrenPosition,
     ) -> Result<bool> {
         let path = format!("api/v2/{}/{}/attachments", kind.collection(), parent.id);
+        let limit = output.max_items.clamp(1, 100).to_string();
         let mut query = vec![
             ("status", "current"),
             ("sort", "modified-date"),
-            ("limit", "100"),
+            ("limit", limit.as_str()),
         ];
         if !output.full_scan {
             query.extend([("status", "archived"), ("status", "trashed")]);
@@ -683,7 +695,7 @@ struct Output<'a> {
     scope: String,
     max_items: usize,
     full_scan: bool,
-    unidentified: bool,
+    incomplete: bool,
     changes: Vec<DocChange>,
     skipped: Vec<DocSkip>,
     seen: Vec<String>,
@@ -702,7 +714,7 @@ impl<'a> Output<'a> {
             scope,
             max_items,
             full_scan,
-            unidentified: false,
+            incomplete: false,
             changes: Vec::new(),
             skipped: Vec::new(),
             seen: Vec::new(),
@@ -712,6 +724,12 @@ impl<'a> Output<'a> {
 
     fn full(&self) -> bool {
         self.changes.len() + self.skipped.len() + self.seen.len() >= self.max_items
+    }
+
+    async fn skip_parent(&mut self, skip: DocSkip) -> Result<()> {
+        // A known parent ID marks only that document, not its unvisited attachments.
+        self.incomplete |= self.full_scan;
+        self.emit(Observed::Skip(skip)).await
     }
 
     async fn emit(&mut self, observed: Observed) -> Result<()> {
@@ -753,7 +771,7 @@ impl<'a> Output<'a> {
                 if self.full_scan {
                     let Some(id) = &skip.id else {
                         // A skip without an identity cannot act as a visit mark.
-                        self.unidentified = true;
+                        self.incomplete = true;
                         return Ok(());
                     };
                     if !self.visited.insert(id.clone()) {
