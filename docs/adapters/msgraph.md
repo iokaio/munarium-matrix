@@ -13,8 +13,8 @@ document-source worker when that worker and its registry are available.
    For OneDrive for Business, supply the user's drive ID. Add a folder item ID
    to a drive scope to cover that folder's descendants. The connector scans the
    containing drive's delta feed so it can detect moves into and out of scope.
-   It reads drive metadata outside that folder to resolve ancestry. Permission and content
-   calls for files require in-scope membership.
+   It reads drive metadata outside that folder to resolve ancestry. Permission
+   and content calls for files require in-scope membership.
 2. Grant the application read access. Prefer the Microsoft Graph application
    permission `Sites.Selected` with a `read` assignment on the selected site
    collection. The administrator makes that assignment outside Matrix. The
@@ -34,9 +34,8 @@ document-source worker when that worker and its registry are available.
    and App Service. When both variables are absent it uses Azure VM IMDS.
    Supply a client ID to select a user-assigned identity. Managed identity
    requires a token with a tenant claim matching the configured tenant. A
-   token without a readable tenant claim is refused. Use `.default` for the Graph resource through Entra
-   and assign only read-only roles. Matrix does not prove effective Entra roles
-   or site-grant posture from an access token.
+   token without a readable tenant claim is refused. Use `.default` for the
+   Graph resource through Entra and assign only read-only roles.
 4. Set `allowHosts` to the exact required hosts. Include `graph.microsoft.com`,
    `login.microsoftonline.com` for Entra token exchange, and the tenant's actual
    content download hosts. For hosted managed identity include the local host
@@ -45,15 +44,30 @@ document-source worker when that worker and its registry are available.
    links against the Graph origin and resource, and follows the Graph content
    redirect without a bearer token. It refuses other redirects.
 
+## Security notes
+
+Read-only posture rests on the operator's Entra role and site-grant configuration.
+Probe verifies that the configured identity can read the scope. It cannot prove
+its effective Graph roles or whether its site grants also permit writes.
+
+Hosted managed identity has a cleartext HTTP exception for the platform-provided
+`IDENTITY_ENDPOINT` on private, link-local or loopback hosts explicitly listed in
+`allowHosts`. Matrix sends `X-IDENTITY-HEADER` only to that token endpoint and
+refuses redirects. The VM IMDS exception is limited to its fixed endpoint.
+
 ## Change, content and access coverage
 
 Graph delta returns the latest state it reports for an item. Matrix checkpoints
 site library discovery and splits Graph pages into bounded batches of item
 reads. A durable cursor holds each drive's continuation or terminal delta link,
-its file inventory, any unread IDs from the current page and pending events.
-Cursor size grows with the drive inventory, including IDs
-and ancestry outside a selected folder. Persist the cursor only after applying
-the entire Matrix page. A `410 Gone` starts a replacement enumeration. Matrix
+compact item state, unread IDs from the current page and pending deletion IDs.
+Item state includes IDs, versions, ancestry, last reported paths and hashes
+used to detect metadata and ACL changes. The current cursor format is capped
+at 64 KiB of UTF-8. An incoming or newly generated cursor over that limit
+returns a typed `too_large` refusal, so a large scope can stop advancing even
+with small pages. The compact format requires a fresh checkpoint for any
+source using the earlier format. Persist the cursor only after applying the
+entire Matrix page. A `410 Gone` starts a replacement enumeration. Matrix
 reports missing items only after Graph supplies a new terminal delta link. It
 also reports Graph `deleted` facets and files that leave the configured folder
 or the visible library set. A removal from coverage may reflect lost visibility.
@@ -73,10 +87,11 @@ Each `DocumentRef` records the Graph eTag, with cTag as a fallback. Microsoft
 documents a `302` and `If-None-Match` for `/content`. Its content API does not
 promise an `If-Match` precondition or a matching version marker on every
 download response. Matrix requires a byte response with an ETag matching the
-listed tag or the cTag from same-version metadata. It refuses a missing, weak
-or different marker as `version_changed`. Downloads without a matching marker
-are a known coverage gap. Matrix checks the byte limit over the entire response
-and rechecks folder membership after a folder-scoped download.
+listed tag or the cTag from same-version metadata. When the byte response is
+pinned by cTag, Matrix re-reads both tags after download and refuses a change
+to either. It refuses a missing, weak or different marker as `version_changed`.
+Matrix checks the byte limit over the entire response and rechecks folder
+membership after a folder-scoped download.
 
 For changed files, Matrix reads every page of visible sharing permissions and
 emits `AccessChanged` when that visible grant set changes. Returned user and
@@ -87,18 +102,25 @@ access conditions. The connector emits no unrestricted `Anyone` principal.
 Existing-access links grant nothing new. Matrix retains
 vendor IDs and discards share URLs and tokens. It does not expand groups.
 
-Graph may include inherited sharing permissions, but SharePoint and OneDrive
-for Business do not reliably identify their origin, and nonowners can see only
-permissions that apply to the caller. Matrix does not reconstruct effective
+ACL coverage is best effort with unbounded lag. Graph may include inherited
+sharing permissions. SharePoint and OneDrive for Business do not reliably
+identify their origin, and nonowners can see only permissions that apply to
+the caller. Matrix does not reconstruct effective
 site, library or group entitlements from that partial view. Microsoft documents
 sharing-change delta headers with permission processing that requires
 `Sites.FullControl.All`. Matrix omits those headers and re-reads permissions
 for changed items and known descendants of a changed folder. ACL-only changes,
 expiries and directory membership changes can remain invisible until a later
-item refresh or full enumeration. There is no guaranteed ACL lag bound. A
-partial ACL page fails the whole Matrix page. The downstream worker needs an
-authorized retention and retrieval policy to apply denial events to historical
-copies.
+item refresh or full enumeration. A partial ACL page fails the whole Matrix
+page. The downstream worker needs an authorized retention and retrieval policy
+to apply denial events to historical copies.
+
+Each changed file costs one Graph metadata request, one or more permission
+requests for an in-scope file, and a metadata request per ancestor absent
+from the current batch's cache. A folder rename or move re-reads all tracked
+descendants. These calls set sync throughput and count against Graph throttling
+limits. Fetching bytes adds a metadata request, the content request and its
+redirect, and a post-download metadata check for cTag or folder-scoped reads.
 
 Graph and content requests honor `Retry-After` on 429 and 503. Matrix returns a
 typed throttling refusal with the requested delay when the retry budget cannot

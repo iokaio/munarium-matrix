@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::{
-    http,
+    fingerprint, http,
     model::{Collection, DriveItem},
     valid_component, Folder, GraphSource, Scope,
 };
 
-const CURSOR_VERSION: u8 = 1;
+const CURSOR_VERSION: u8 = 2;
+pub(crate) const CURSOR_MAX_BYTES: usize = 64 * 1024;
 const GRAPH_PAGE_SIZE: &str = "100";
 const ITEM_READS_PER_PAGE: usize = 32;
 
@@ -27,7 +28,7 @@ struct State {
     inventory: Option<Inventory>,
     /// Drives remaining in this poll, including any in-progress vendor page.
     remaining: VecDeque<String>,
-    pending: VecDeque<Event>,
+    pending_deletions: VecDeque<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -72,16 +73,41 @@ struct DriveWork {
 #[derive(Serialize, Deserialize)]
 struct Tracked {
     ancestors: Vec<String>,
-    published: Option<DocumentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published: Option<Published>,
 }
 
 #[derive(Serialize, Deserialize)]
-enum Event {
-    Change(DocChange),
-    Skip { id: String, reason: SkipReason },
+struct Published {
+    version: String,
+    path: LogicalPath,
+    acl_hash: String,
+    metadata_hash: String,
 }
 
-#[derive(Serialize, Deserialize)]
+impl Published {
+    fn from_item(item: &DocumentRef) -> Result<Self> {
+        Ok(Self {
+            version: item.version.clone(),
+            path: item.path.clone(),
+            acl_hash: fingerprint(&item.read_principals)?,
+            metadata_hash: fingerprint(&(&item.media_type, item.size, item.modified_at))?,
+        })
+    }
+}
+
+struct Output {
+    max_items: usize,
+    changes: Vec<DocChange>,
+    skipped: Vec<DocSkip>,
+}
+
+impl Output {
+    fn full(&self) -> bool {
+        self.changes.len().saturating_add(self.skipped.len()) >= self.max_items
+    }
+}
+
 enum SkipReason {
     Invalid,
     UnsupportedMedia,
@@ -118,6 +144,9 @@ impl GraphSource {
         let started = Instant::now();
         let defer_at = started + deadline.saturating_duration_since(started) / 2;
         let mut state: State = match cursor {
+            Some(cursor) if cursor.as_str().len() > CURSOR_MAX_BYTES => {
+                return Err(DocError::TooLarge)
+            }
             Some(cursor) => serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?,
             None => State {
                 version: CURSOR_VERSION,
@@ -125,20 +154,27 @@ impl GraphSource {
                 drives: BTreeMap::new(),
                 inventory: None,
                 remaining: VecDeque::new(),
-                pending: VecDeque::new(),
+                pending_deletions: VecDeque::new(),
             },
         };
         if state.version != CURSOR_VERSION || state.binding != self.cursor_binding {
             return Err(DocError::OutOfScope);
         }
-        if state.pending.is_empty() && state.remaining.is_empty() {
+        let mut output = Output {
+            max_items: limits.max_items,
+            changes: Vec::new(),
+            skipped: Vec::new(),
+        };
+        if state.pending_deletions.is_empty() && state.remaining.is_empty() {
             if let Some(drives) = self.inventory(&mut state, deadline).await? {
                 state.drives.retain(|id, drive| {
                     if drives.contains(id) {
                         return true;
                     }
-                    for item in std::mem::take(&mut drive.files).into_values() {
-                        state.pending.extend(item.published.map(deleted));
+                    for (file_id, item) in &drive.files {
+                        if item.published.is_some() {
+                            state.pending_deletions.push_back(format!("{id}:{file_id}"));
+                        }
                     }
                     false
                 });
@@ -148,7 +184,7 @@ impl GraphSource {
                 state.remaining.extend(drives);
             }
         }
-        if state.pending.is_empty() {
+        if state.pending_deletions.is_empty() {
             if let Some(drive) = state.remaining.front() {
                 if !valid_component(drive) {
                     return Err(DocError::OutOfScope);
@@ -158,8 +194,8 @@ impl GraphSource {
                     .apply_delta(
                         drive,
                         drive_state,
-                        &mut state.pending,
-                        limits.max_items,
+                        &mut state.pending_deletions,
+                        &mut output,
                         defer_at,
                         deadline,
                     )
@@ -169,26 +205,25 @@ impl GraphSource {
                 }
             }
         }
-        let mut changes = Vec::new();
-        let mut skipped = Vec::new();
-        for event in state
-            .pending
-            .drain(..limits.max_items.min(state.pending.len()))
-        {
-            match event {
-                Event::Change(change) => changes.push(change),
-                Event::Skip { id, reason } => skipped.push(DocSkip {
-                    id: Some(id),
-                    reason: reason.into(),
-                }),
-            }
+        while !output.full() {
+            let Some(id) = state.pending_deletions.pop_front() else {
+                break;
+            };
+            output.changes.push(DocChange::Delete {
+                id,
+                scope: self.scope_id.clone(),
+            });
         }
-        let more =
-            state.inventory.is_some() || !state.pending.is_empty() || !state.remaining.is_empty();
+        let more = state.inventory.is_some()
+            || !state.pending_deletions.is_empty()
+            || !state.remaining.is_empty();
         let next_cursor = serde_json::to_string(&state).map_err(|_| DocError::Invalid)?;
+        if next_cursor.len() > CURSOR_MAX_BYTES {
+            return Err(DocError::TooLarge);
+        }
         let page = ChangePage {
-            changes,
-            skipped,
+            changes: output.changes,
+            skipped: output.skipped,
             next_cursor: Some(Cursor::new(next_cursor)),
             more,
         };
@@ -243,8 +278,8 @@ impl GraphSource {
         &self,
         drive: &str,
         state: &mut DriveState,
-        events: &mut VecDeque<Event>,
-        max_items: usize,
+        pending_deletions: &mut VecDeque<String>,
+        output: &mut Output,
         defer_at: Instant,
         deadline: Instant,
     ) -> Result<bool> {
@@ -254,8 +289,8 @@ impl GraphSource {
             None => self.prepare_delta(drive, state, deadline).await?,
         };
         let mut folders = BTreeMap::new();
-        for index in 0..max_items.min(ITEM_READS_PER_PAGE) {
-            if events.len() >= max_items || (index > 0 || !resuming) && Instant::now() >= defer_at {
+        for index in 0..output.max_items.min(ITEM_READS_PER_PAGE) {
+            if output.full() || (index > 0 || !resuming) && Instant::now() >= defer_at {
                 break;
             }
             let Some(id) = work.items.pop_front() else {
@@ -264,8 +299,13 @@ impl GraphSource {
             if !valid_component(&id) {
                 return Err(DocError::OutOfScope);
             }
-            self.refresh_item(drive, &id, state, &mut folders, events, deadline)
-                .await?;
+            if !self
+                .refresh_item(drive, &id, state, &mut folders, output, deadline)
+                .await?
+            {
+                work.items.push_front(id);
+                break;
+            }
         }
         if !work.items.is_empty() {
             state.work = Some(work);
@@ -283,8 +323,8 @@ impl GraphSource {
                             .iter()
                             .any(|ancestor| state.tombstones.contains(ancestor))
                 };
-                if absent {
-                    events.extend(item.published.take().map(deleted));
+                if absent && item.published.is_some() {
+                    pending_deletions.push_back(format!("{drive}:{id}"));
                 }
                 !absent
             });
@@ -397,9 +437,9 @@ impl GraphSource {
         id: &str,
         state: &mut DriveState,
         folders: &mut BTreeMap<String, Folder>,
-        events: &mut VecDeque<Event>,
+        output: &mut Output,
         deadline: Instant,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // A GET may see a later update than delta. A 404 alone is insufficient
         // to distinguish deletion, lost permission and a visibility race.
         let metadata = self
@@ -411,7 +451,8 @@ impl GraphSource {
             seen.insert(id.to_owned());
         }
         let item_id = format!("{drive}:{id}");
-        let published = match location.path {
+        let mut skip = None;
+        let current = match location.path {
             None => None,
             Some(path) => match document_fields(&metadata, path) {
                 Ok((path, version, media_type)) => Some(DocumentRef {
@@ -426,23 +467,35 @@ impl GraphSource {
                     export_media_type: None,
                 }),
                 Err(reason) => {
-                    events.push_back(Event::Skip {
-                        id: item_id,
-                        reason,
-                    });
+                    skip = Some(reason);
                     None
                 }
             },
         };
-        let previous = state.files.insert(
-            id.to_owned(),
-            Tracked {
-                ancestors: location.ancestors,
-                published: published.clone(),
-            },
-        );
-        record(previous.and_then(|old| old.published), published, events);
-        Ok(())
+        let tracked = state.files.entry(id.to_owned()).or_insert(Tracked {
+            ancestors: Vec::new(),
+            published: None,
+        });
+        tracked.ancestors = location.ancestors;
+        if let Some(item) = current {
+            return record(&mut tracked.published, item, output);
+        }
+        if tracked.published.take().is_some() {
+            output.changes.push(DocChange::Delete {
+                id: item_id.clone(),
+                scope: self.scope_id.clone(),
+            });
+        }
+        if let Some(reason) = skip {
+            if output.full() {
+                return Ok(false);
+            }
+            output.skipped.push(DocSkip {
+                id: Some(item_id),
+                reason: reason.into(),
+            });
+        }
+        Ok(true)
     }
 }
 
@@ -456,42 +509,42 @@ fn document_fields(
     Ok((path, version.to_owned(), media.to_owned()))
 }
 
-fn deleted(item: DocumentRef) -> Event {
-    Event::Change(DocChange::Delete {
-        id: item.id,
-        scope: item.scope,
-    })
-}
-
+// A small page may split the changes for one file. Keep the old fields for
+// unapplied changes and re-read that ID when the next page starts.
 fn record(
-    previous: Option<DocumentRef>,
-    current: Option<DocumentRef>,
-    events: &mut VecDeque<Event>,
-) {
-    let Some(item) = current else {
-        events.extend(previous.map(deleted));
-        return;
+    published: &mut Option<Published>,
+    item: DocumentRef,
+    output: &mut Output,
+) -> Result<bool> {
+    let current = Published::from_item(&item)?;
+    let Some(previous) = published else {
+        *published = Some(current);
+        output.changes.push(DocChange::Upsert { item });
+        return Ok(true);
     };
-    let Some(previous) = previous else {
-        events.push_back(Event::Change(DocChange::Upsert { item }));
-        return;
-    };
-    if previous.read_principals != item.read_principals {
-        events.push_back(Event::Change(DocChange::AccessChanged {
+    if previous.acl_hash != current.acl_hash {
+        previous.acl_hash = current.acl_hash;
+        output
+            .changes
+            .push(DocChange::AccessChanged { item: item.clone() });
+    }
+    if previous.path != current.path {
+        if output.full() {
+            return Ok(false);
+        }
+        let old_path = std::mem::replace(&mut previous.path, current.path);
+        output.changes.push(DocChange::Moved {
             item: item.clone(),
-        }));
+            old_path,
+        });
     }
-    if previous.path != item.path {
-        events.push_back(Event::Change(DocChange::Moved {
-            item: item.clone(),
-            old_path: previous.path,
-        }));
+    if previous.version != current.version || previous.metadata_hash != current.metadata_hash {
+        if output.full() {
+            return Ok(false);
+        }
+        previous.version = current.version;
+        previous.metadata_hash = current.metadata_hash;
+        output.changes.push(DocChange::Upsert { item });
     }
-    if previous.version != item.version
-        || previous.media_type != item.media_type
-        || previous.size != item.size
-        || previous.modified_at != item.modified_at
-    {
-        events.push_back(Event::Change(DocChange::Upsert { item }));
-    }
+    Ok(true)
 }

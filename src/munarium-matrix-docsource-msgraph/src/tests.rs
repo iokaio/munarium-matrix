@@ -380,7 +380,8 @@ impl ConnectorFixture for Fixture {
                     s.item(newer.clone());
                     s.item(folder("root-id", "root", None));
                     s.acl("a", vec![]);
-                    s.content(newer, Some("\"new-content\""), "application/octet-stream", "two");
+                    s.content(newer.clone(), Some("\"new-content\""), "application/octet-stream", "two");
+                    s.item(newer);
                 }
             }
             Deletion => {
@@ -1682,4 +1683,151 @@ async fn unreadable_and_oversized_credential_files_never_reach_the_token_endpoin
         );
     }
     assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn matching_download_ctag_cannot_hide_an_etag_change() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.first("a", vec![]);
+    let before = tagged("a", "root-id", "report.txt", "\"first\"");
+    s.content(before.clone(), before["cTag"].as_str(), "text/plain", "two");
+    let mut after = before;
+    after["eTag"] = json!("\"changed-during-download\"");
+    s.item(after);
+
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        source.fetch(upsert(&first), LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn compact_checkpoint_retains_unemitted_file_changes_without_document_refs() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.first("a", vec![grant("user-removed-from-item")]);
+    s.page(&poll, vec![feed("a")], &done, false);
+    for _ in 0..3 {
+        s.item(tagged("a", "root-id", "moved.txt", "\"second\""));
+        s.item(folder("root-id", "root", None));
+        s.acl("a", vec![]);
+    }
+
+    let source = s.source();
+    let limits = DocLimits {
+        max_items: 1,
+        ..LIMITS
+    };
+    let first = source.list_changes(None, limits).await.unwrap();
+    let cursor = first.next_cursor.as_ref().unwrap().as_str();
+    for not_persisted in [
+        "user-removed-from-item",
+        "readPrincipals",
+        "mediaType",
+        "modifiedAt",
+        "text/plain",
+    ] {
+        assert!(!cursor.contains(not_persisted));
+    }
+    let acl = source
+        .list_changes(first.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert!(acl.more);
+    assert!(
+        matches!(&acl.changes[..], [DocChange::AccessChanged { item }] if item.read_principals.is_empty())
+    );
+    let moved = source
+        .list_changes(acl.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert!(moved.more);
+    assert!(
+        matches!(&moved.changes[..], [DocChange::Moved { old_path, item }] if old_path.as_str() == "report.txt" && item.path.as_str() == "moved.txt")
+    );
+    let replaced = source
+        .list_changes(moved.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert!(!replaced.more);
+    assert_eq!(upsert(&replaced).version, "\"second\"");
+    s.verify();
+}
+
+#[tokio::test]
+async fn large_inventory_refuses_an_oversized_checkpoint_without_advancing() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    let source = s.source();
+    let cap = crate::delta::CURSOR_MAX_BYTES;
+    assert_eq!(
+        source
+            .list_changes(Some(&Cursor::new("é".repeat(cap / 2 + 1))), LIMITS)
+            .await,
+        Err(DocError::TooLarge)
+    );
+    assert!(s.fake.requests().is_empty());
+
+    let mut cursor: Option<Cursor> = None;
+    let mut listed = 0;
+    for page in 0..16 {
+        let request = if page == 0 {
+            DELTA.into()
+        } else {
+            format!("{DELTA}?$skiptoken={page}")
+        };
+        let next = format!("{DELTA}?$skiptoken={}", page + 1);
+        let ids: Vec<_> = (0..32)
+            .map(|index| {
+                format!(
+                    "fictional-drive-item-{page:02}-{index:02}-{}",
+                    "x".repeat(48)
+                )
+            })
+            .collect();
+        s.page(
+            &request,
+            ids.iter().map(|id| feed(id)).collect(),
+            &next,
+            true,
+        );
+        for (index, id) in ids.iter().enumerate() {
+            s.item(tagged(
+                id,
+                "root-id",
+                &format!("report-{page:02}-{index:02}.txt"),
+                "\"first\"",
+            ));
+            if index == 0 {
+                s.item(folder("root-id", "root", None));
+            }
+            s.acl(id, vec![]);
+        }
+        match source.list_changes(cursor.as_ref(), LIMITS).await {
+            Ok(page) => {
+                assert_eq!(page.changes.len(), 32);
+                assert!(page.more);
+                cursor = page.next_cursor;
+                assert!(cursor.as_ref().unwrap().as_str().len() <= cap);
+                listed += page.changes.len();
+            }
+            Err(DocError::TooLarge) => {
+                assert!(
+                    listed >= 128,
+                    "a substantial inventory should fit in the compact checkpoint"
+                );
+                assert_eq!(s.fake.remaining(), 0);
+                s.verify();
+                return;
+            }
+            Err(reason) => panic!("unexpected listing refusal {reason:?}"),
+        }
+    }
+    panic!("oversized inventory returned a checkpoint");
 }

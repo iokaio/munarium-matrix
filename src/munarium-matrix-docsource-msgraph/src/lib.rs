@@ -401,16 +401,13 @@ impl GraphSource {
         let observed = response
             .headers()
             .get(ETAG)
-            .and_then(|value| value.to_str().ok());
-        let pinned = observed.is_some_and(|tag| {
-            tag.starts_with('"')
-                && tag.ends_with('"')
-                && tag.len() > 2
-                && (tag == item.version || Some(tag) == metadata.ctag.as_deref())
-        });
-        if !pinned {
+            .and_then(|value| value.to_str().ok())
+            .filter(|tag| tag.len() > 2 && tag.starts_with('"') && tag.ends_with('"'))
+            .ok_or(DocError::VersionChanged)?;
+        if observed != item.version && Some(observed) != metadata.ctag.as_deref() {
             return Err(DocError::VersionChanged);
         }
+        let pinned_by_ctag = Some(observed) != metadata.etag.as_deref();
         if response
             .headers()
             .get(CONTENT_ENCODING)
@@ -434,11 +431,15 @@ impl GraphSource {
         if item.size.is_some_and(|size| size != bytes.len() as u64) {
             return Err(DocError::VersionChanged);
         }
-        if self.folder_id().is_some() {
+        // A content tag does not establish the listed eTag on its own.
+        if pinned_by_ctag || self.folder_id().is_some() {
             let current = self
                 .metadata(drive, id, deadline)
                 .await?
                 .ok_or(DocError::VersionChanged)?;
+            if pinned_by_ctag && (current.etag != metadata.etag || current.ctag != metadata.ctag) {
+                return Err(DocError::VersionChanged);
+            }
             self.check_fetch_metadata(drive, item, &current, deadline)
                 .await?;
         }
