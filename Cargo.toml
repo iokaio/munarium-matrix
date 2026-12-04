@@ -6,6 +6,7 @@ members = [
     "src/munarium-matrix-core",
     "src/munarium-matrix-adapter",
     "src/munarium-matrix-docsource",
+    "src/munarium-matrix-docsource-box",
     "src/munarium-matrix-adapter-landing",
     "src/munarium-matrix-adapter-postgres",
     "src/munarium-matrix-adapter-mysql",
@@ -37,6 +38,7 @@ munarium-matrix-types = { path = "src/munarium-matrix-types" }
 munarium-matrix-core = { path = "src/munarium-matrix-core" }
 munarium-matrix-adapter = { path = "src/munarium-matrix-adapter" }
 munarium-matrix-docsource = { path = "src/munarium-matrix-docsource" }
+munarium-matrix-docsource-box = { path = "src/munarium-matrix-docsource-box" }
 munarium-matrix-adapter-landing = { path = "src/munarium-matrix-adapter-landing" }
 munarium-matrix-adapter-postgres = { path = "src/munarium-matrix-adapter-postgres" }
 munarium-matrix-adapter-mysql = { path = "src/munarium-matrix-adapter-mysql" }
