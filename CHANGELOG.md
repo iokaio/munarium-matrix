@@ -1,9 +1,5 @@
 # Munarium Matrix — release notes
 
-## 1.5 — unreleased
-
-- Add an [Azure Cosmos DB for NoSQL source adapter](docs/adapters/cosmos.md) for snapshot and watermark materialization. The adapter reports its read coverage and cannot detect deletions or execute Matrix query contracts.
-
 ## 1.2.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
@@ -12,8 +8,11 @@ service, its container image and its clients take one version number, 1.2.0.
 Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 
 - **No wire change.** The REST, gRPC and MCP surfaces, the contract under
-  `contract/` (VERSION unchanged), the asset grammar and the refusal registry
-  are the 1.0.0 ones. The clients' API is unchanged.
+  `contract/` (VERSION unchanged), and the refusal registry are the 1.0.0 ones.
+  The clients' API is unchanged.
+- Add an [Azure Cosmos DB for NoSQL source adapter](docs/adapters/cosmos.md) for
+  snapshot and watermark materialization with `adapter: cosmos`. It reports read
+  coverage and cannot detect deletions or execute Matrix query contracts.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,

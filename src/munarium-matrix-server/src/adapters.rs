@@ -71,28 +71,10 @@ pub trait AdapterFactory: Send + Sync {
     ) -> Result<Box<dyn SourceAdapter>, Refusal>;
 }
 
-struct CosmosFactory;
-
-#[async_trait::async_trait]
-impl AdapterFactory for CosmosFactory {
-    async fn open(
-        &self,
-        _state: &AppState,
-        doc: &DataSourceDoc,
-    ) -> Result<Box<dyn SourceAdapter>, Refusal> {
-        Ok(Box::new(
-            munarium_matrix_adapter_cosmos::CosmosAdapter::from_source(
-                doc,
-                crate::config::resolve_secret,
-            )?,
-        ))
-    }
-}
-
 /// The adapters a build carries beyond the ones core links directly.
 ///
-/// A host supplies its registry at startup. A kind absent from the registry
-/// and the built-in runtime dispatch is refused by name.
+/// Empty in a stock core build, which is the honest default: a stock build
+/// refuses every kind it cannot serve, by name.
 #[derive(Default)]
 pub struct AdapterRegistry {
     factories: HashMap<AdapterKind, Arc<dyn AdapterFactory>>,
@@ -101,12 +83,6 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn stock() -> Self {
-        let mut registry = Self::new();
-        registry.register(AdapterKind::Cosmos, Arc::new(CosmosFactory));
-        registry
     }
 
     /// Register a factory for one kind. A second registration for the same kind
@@ -168,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_registry_is_empty_and_says_so() {
+    fn a_stock_registry_is_empty_and_says_so() {
         let r = AdapterRegistry::new();
         assert!(r.is_empty());
         assert!(r.kinds().is_empty());

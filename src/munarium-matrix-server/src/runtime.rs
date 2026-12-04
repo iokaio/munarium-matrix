@@ -376,6 +376,12 @@ pub async fn open_adapter(
                 )),
             }
         }
+        AdapterKind::Cosmos => Ok(Box::new(
+            munarium_matrix_adapter_cosmos::CosmosAdapter::from_source(
+                doc,
+                crate::config::resolve_secret,
+            )?,
+        )),
         // Every other kind: whatever this build registered, else a refusal that
         // names what would serve it. The Enterprise adapters are not in this
         // repository; they reach the runtime through `adapters::AdapterRegistry`
