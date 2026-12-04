@@ -15,22 +15,31 @@ An interrupted or partial enumeration provides no deletion evidence. A
 connector with snapshot or watermark reads and no authoritative set comparison
 must declare no deletion detection.
 
-| Asset connector | Store | Status |
-|---|---|---|
-| `sharepoint` | SharePoint Online | Registration slot |
-| `onedrive` | OneDrive | Registration slot |
-| `gdrive` | Google Drive | Registration slot |
-| `box` | Box | Registration slot |
-| `dropbox` | Dropbox | Registration slot |
-| `confluence` | Confluence Cloud | Registration slot |
-| `azblob` | Azure Blob Storage | Registration slot |
-| `s3` | Amazon S3 | Registration slot |
-| `gcs` | Google Cloud Storage | Registration slot |
+| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Verification |
+|---|---|---|---|---|---|---|
+| `sharepoint` | SharePoint Online | — | — | — | — | Not run |
+| `onedrive` | OneDrive | — | — | — | — | Not run |
+| `gdrive` | Google Drive | — | — | — | — | Not run |
+| `box` | Box | — | — | — | — | Not run |
+| `dropbox` | Dropbox | — | — | — | — | Not run |
+| `confluence` | Confluence Cloud | — | — | — | — | Not run |
+| `azblob` | Azure Blob Storage | — | — | — | — | Not run |
+| `s3` | Amazon S3 | — | — | — | — | Not run |
+| `gcs` | Google Cloud Storage | — | — | — | — | Not run |
+
+A dash leaves a capability open for the connector's qualification. Record the
+connector's declared capabilities and the tests that exercised them in its row
+when registering it.
 
 Core accepts the grammar for every listed connector. Scheduling a sync for a
 connector that the build lacks returns `adapter_not_available` and names the
 connector. Each connector's documentation specifies vendor calls, permission
 scopes, and tested coverage.
+
+Implement `DocumentConnectorFactory` and add one registration call in the
+matching slot. For SharePoint, make `registry` mutable and add
+`registry.register(DocumentConnector::Sharepoint, Arc::new(factory));`
+in [`DocumentConnectorRegistry::builtins`](../../src/munarium-matrix-server/src/document_sources.rs).
 
 Connector crates enable the `munarium-matrix-docsource/testkit` feature in
 dev-dependencies. A fixture implements `ConnectorFixture` with vendor-shaped

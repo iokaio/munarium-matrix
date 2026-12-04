@@ -55,13 +55,17 @@ pub struct DocumentConnectorRegistry {
 impl DocumentConnectorRegistry {
     pub fn builtins() -> Self {
         let registry = Self::default();
-        // Connector units add one registry.register(kind, factory) call each.
-        // Sharepoint / Onedrive: Microsoft Graph
-        // Gdrive: Google Drive
-        // Box: Box
-        // Dropbox: Dropbox
-        // Confluence: Confluence Cloud
-        // Azblob / S3 / Gcs: object stores
+        // When adding the first factory, make registry mutable. Replace each
+        // slot with one call, e.g. registry.register(DocumentConnector::Sharepoint, Arc::new(factory)).
+        // DocumentConnector::Sharepoint — SharePoint Online (Microsoft Graph)
+        // DocumentConnector::Onedrive — OneDrive (Microsoft Graph)
+        // DocumentConnector::Gdrive — Google Drive
+        // DocumentConnector::Box — Box
+        // DocumentConnector::Dropbox — Dropbox
+        // DocumentConnector::Confluence — Confluence Cloud
+        // DocumentConnector::Azblob — Azure Blob Storage
+        // DocumentConnector::S3 — Amazon S3
+        // DocumentConnector::Gcs — Google Cloud Storage
         registry
     }
 
