@@ -5,26 +5,29 @@
 
 mod acl;
 mod auth;
+mod paging;
 mod scan;
+mod transport;
 
 use std::{collections::BTreeSet, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use munarium_matrix_docsource::{
-    http::{EgressPolicy, HttpClient, HttpResponse, RetryPolicy},
+    http::{EgressPolicy, RetryPolicy},
     AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError, DocLimits,
     DocPosture, DocumentRef, DocumentSource, FetchedDocument, Result,
 };
 use reqwest::{
-    header::{LOCATION, RETRY_AFTER},
-    Method, StatusCode, Url,
+    header::{AUTHORIZATION, LOCATION},
+    Method, Response, StatusCode, Url,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 
-use auth::{Credentials, Identity};
+use auth::Credentials;
+use transport::Transport;
 
 const VERSION: &str = "box@0.1.0";
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
@@ -63,11 +66,11 @@ pub type SecretResolver = dyn Fn(&str) -> Result<String> + Send + Sync;
 pub struct BoxSource {
     config: BoxConfig,
     api: Url,
-    egress: EgressPolicy,
-    http: HttpClient,
-    retry: RetryPolicy,
+    http: Transport,
+    credentials: Credentials,
     scope: String,
     reconcile_interval: Duration,
+    folder_cache: Mutex<scan::FolderCache>,
 }
 
 impl fmt::Debug for BoxSource {
@@ -120,23 +123,17 @@ impl BoxSource {
             config.user_id,
             hex::encode(Sha256::digest(scope_key))
         );
-        let egress = EgressPolicy::new(config.allow_hosts.clone());
-        let http = HttpClient::new(egress.clone(), retry)?;
-        let provider = Credentials {
-            http: http.clone(),
-            egress: egress.clone(),
-            base,
-            config: config.clone(),
-            resolve,
-        };
+        let http = Transport::new(EgressPolicy::new(config.allow_hosts.clone()), retry)?;
+        http.check(&api)?;
+        let credentials = Credentials::new(http.clone(), base, config.clone(), resolve);
         Ok(Self {
             config,
-            api: api.clone(),
-            egress,
-            http: http.with_token_provider(api, Arc::new(provider))?,
-            retry,
+            api,
+            http,
+            credentials,
             scope,
             reconcile_interval,
+            folder_cache: Mutex::default(),
         })
     }
 
@@ -144,17 +141,26 @@ impl BoxSource {
         self.api.join(path).map_err(|_| DocError::Invalid)
     }
 
-    async fn get(
-        &self,
-        path: &str,
-        query: &impl Serialize,
-        deadline: Instant,
-    ) -> Result<HttpResponse> {
-        let request = self
-            .http
-            .request(Method::GET, self.api_url(path)?)
-            .query(query);
-        self.http.send(request, remaining(deadline)?).await
+    async fn get(&self, path: &str, query: &impl Serialize, deadline: Instant) -> Result<Response> {
+        let url = self.api_url(path)?;
+        self.http.check(&url)?;
+        if url.origin() != self.api.origin() {
+            return Err(DocError::OutOfScope);
+        }
+        let mut rejected = None;
+        loop {
+            let token = self.credentials.token(rejected.as_ref(), deadline).await?;
+            let request = self
+                .http
+                .request(Method::GET, url.clone())
+                .query(query)
+                .header(AUTHORIZATION, token.bearer.clone());
+            let response = self.http.send(request, deadline).await?;
+            if response.status() != StatusCode::UNAUTHORIZED || rejected.is_some() {
+                return Ok(response);
+            }
+            rejected = Some(token);
+        }
     }
 
     async fn json<T: DeserializeOwned>(
@@ -163,24 +169,17 @@ impl BoxSource {
         query: &impl Serialize,
         deadline: Instant,
     ) -> Result<T> {
-        let response = self.get(path, query, deadline).await?;
-        if response.status().is_redirection() && response.headers().contains_key(LOCATION) {
-            self.redirect(&response)?;
-        }
-        if response.status() != StatusCode::OK {
-            return Err(DocError::Invalid);
-        }
-        response.json(METADATA_LIMIT).await
+        transport::json(self.get(path, query, deadline).await?, METADATA_LIMIT).await
     }
 
-    fn redirect(&self, response: &HttpResponse) -> Result<Url> {
+    fn redirect(&self, response: &Response) -> Result<Url> {
         let location = response
             .headers()
             .get(LOCATION)
             .and_then(|h| h.to_str().ok())
             .ok_or(DocError::Invalid)?;
         let url = Url::parse(location).map_err(|_| DocError::OutOfScope)?;
-        self.egress.check(&url)?;
+        self.http.check(&url)?;
         Ok(url)
     }
 
@@ -189,49 +188,30 @@ impl BoxSource {
         id: &str,
         version: &str,
         deadline: Instant,
-    ) -> Result<HttpResponse> {
+    ) -> Result<Response> {
         let path = format!("files/{id}/content");
         let mut retries = 0;
         loop {
             self.verify_file_scope(id, deadline).await?;
-            let response = self
-                .get(&path, &[("version", version)], deadline)
-                .await
-                .map_err(|error| {
-                    // The shared client maps a missing pinned version's 404 to
-                    // Invalid. The separately checked file ID is still in scope.
-                    if error == DocError::Invalid {
-                        DocError::VersionChanged
-                    } else {
-                        error
-                    }
-                })?;
+            let response = self.get(&path, &[("version", version)], deadline).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Err(DocError::VersionChanged);
+            }
             let response = if response.status() == StatusCode::FOUND {
                 let url = self.redirect(&response)?;
                 let request = self.http.request(Method::GET, url);
-                self.http
-                    .send_without_token(request, remaining(deadline)?)
-                    .await?
+                self.http.send(request, deadline).await?
             } else {
                 response
             };
             if response.status() != StatusCode::ACCEPTED {
                 return Ok(response);
             }
-            let retry_after = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<f64>().ok())
-                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-                .ok_or(DocError::Unavailable)?;
-            if retries >= self.retry.max_retries
-                || retry_after > self.retry.max_backoff
-                || retry_after >= remaining(deadline)?
-            {
-                return Err(DocError::Throttled { retry_after });
-            }
-            tokio::time::sleep(retry_after).await;
+            let delay = transport::retry_after(response.headers())
+                .unwrap_or_else(|| self.http.backoff(retries));
+            self.http
+                .wait_to_retry(retries, Some(delay), deadline)
+                .await?;
             retries += 1;
         }
     }
@@ -258,9 +238,9 @@ impl BoxSource {
         }
         let response = self.download_response(&item.id, version, deadline).await?;
         if response.status() != StatusCode::OK {
-            return Err(DocError::Invalid);
+            return Err(transport::status_error(response.status()));
         }
-        let bytes = response.bytes(max_bytes).await?;
+        let bytes = transport::bytes(response, max_bytes).await?;
         if !hex::encode(Sha1::digest(&bytes)).eq_ignore_ascii_case(sha)
             || item.size.is_some_and(|size| size != bytes.len() as u64)
         {
@@ -297,21 +277,21 @@ impl DocumentSource for BoxSource {
     }
 
     async fn probe(&self) -> Result<DocPosture> {
-        let identity: Identity = self
-            .json(
-                "users/me",
-                &[("fields", "id,enterprise")],
-                deadline(Duration::from_secs(30))?,
-            )
-            .await?;
-        identity.verify(&self.config)?;
+        let deadline = deadline(Duration::from_secs(30))?;
+        let token = tokio::time::timeout_at(deadline, self.credentials.token(None, deadline))
+            .await
+            .map_err(|_| DocError::Unavailable)??;
+        let write_capable = token.scopes.iter().any(|scope| scope == "root_readwrite");
+        let warning = if write_capable {
+            "Box reports root_readwrite, a write-capable app scope. Use a dedicated service account with only Viewer collaboration on the target folders."
+        } else {
+            "Verify Box app scopes in the Developer Console. Prefer root_readonly. If downloads require root_readwrite, use a dedicated service account with only Viewer collaboration on the target folders."
+        };
         Ok(DocPosture {
             identity: format!("box:{}:{}", self.config.enterprise_id, self.config.user_id),
-            granted_scopes: Vec::new(),
+            granted_scopes: token.scopes.clone(),
             read_only_proven: false,
-            warning: Some(
-                "Verify root_readonly as the only scope in the Box Developer Console".into(),
-            ),
+            warning: Some(warning.into()),
         })
     }
 

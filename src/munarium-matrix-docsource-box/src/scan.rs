@@ -6,6 +6,7 @@ use munarium_matrix_docsource::{
     ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentRef, LogicalPath, PrincipalKind,
     ReadPrincipal, Result,
 };
+use reqwest::StatusCode;
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,11 +14,14 @@ use tokio::time::Instant;
 
 use crate::{
     acl::{normalize, Grantee, SharedLink},
-    advance_marker, media_type, valid_id, valid_sha1, BoxSource,
+    media_type,
+    paging::{Marker, Traversal},
+    transport, valid_id, valid_sha1, BoxSource, METADATA_LIMIT,
 };
 
-const FOLDER_FIELDS: &str = "id,type,shared_link,path_collection,item_status";
-const FILE_FIELDS: &str = "id,type,name,size,modified_at,file_version,sha1,owned_by,shared_link,path_collection,item_status,is_accessible_via_shared_link";
+const FOLDER_FIELDS: &str = "id,type,shared_link,path_collection,item_status,trashed_at";
+// Box's owned_by field is a User (Mini) resource that includes login.
+const FILE_FIELDS: &str = "id,type,name,size,modified_at,file_version,sha1,owned_by,shared_link,path_collection,item_status,trashed_at,is_accessible_via_shared_link";
 pub(crate) const MAX_CURSOR_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
@@ -46,7 +50,23 @@ impl<T> MarkerPage<T> {
 struct Events {
     entries: Option<Vec<IgnoredAny>>,
     chunk_size: Option<usize>,
-    next_stream_position: Option<String>,
+    next_stream_position: Option<StreamPosition>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StreamPosition {
+    Text(String),
+    Integer(i64),
+}
+
+impl From<StreamPosition> for String {
+    fn from(position: StreamPosition) -> Self {
+        match position {
+            StreamPosition::Text(value) => value,
+            StreamPosition::Integer(value) => value.to_string(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,6 +75,7 @@ struct Folder {
     #[serde(rename = "type")]
     kind: String,
     item_status: Option<String>,
+    trashed_at: Option<DateTime<Utc>>,
     path_collection: Option<PathCollection>,
     shared_link: Option<SharedLink>,
 }
@@ -67,6 +88,7 @@ struct Entry {
     name: Option<String>,
     path_collection: Option<PathCollection>,
     item_status: Option<String>,
+    trashed_at: Option<DateTime<Utc>>,
     size: Option<u64>,
     modified_at: Option<DateTime<Utc>>,
     sha1: Option<String>,
@@ -118,6 +140,7 @@ struct FileScope {
     kind: String,
     path_collection: Option<PathCollection>,
     item_status: Option<String>,
+    trashed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,10 +194,20 @@ struct Scan {
     items: ScanItems,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Traversal {
-    todo: VecDeque<FolderPage>,
-    folders: BTreeSet<String>,
+#[derive(Default)]
+pub(crate) struct FolderCache {
+    pass: Option<(Option<String>, Option<DateTime<Utc>>)>,
+    ancestors: Vec<(String, Vec<ReadPrincipal>)>,
+}
+
+impl FolderCache {
+    fn select_pass(&mut self, state: &State, starting: bool) {
+        let pass = (state.position.clone(), state.reconciled_at);
+        if starting || self.pass.as_ref() != Some(&pass) {
+            self.ancestors.clear();
+            self.pass = Some(pass);
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -191,6 +224,7 @@ enum Observation {
         item: Result<DocumentRef>,
     },
     Skipped(DocSkip),
+    FolderRestarted,
 }
 
 impl ScanItems {
@@ -205,6 +239,10 @@ impl ScanItems {
             Observation::Skipped(skip) => {
                 self.incomplete |= skip.reason != DocError::UnsupportedMedia;
                 skipped.push(skip);
+                return Ok(());
+            }
+            Observation::FolderRestarted => {
+                self.incomplete = true;
                 return Ok(());
             }
         };
@@ -234,23 +272,6 @@ impl ScanItems {
 }
 
 #[derive(Serialize, Deserialize)]
-struct FolderPage {
-    chain: Vec<String>,
-    marker: Option<String>,
-    seen_markers: BTreeSet<String>,
-}
-
-impl FolderPage {
-    fn new(chain: Vec<String>) -> Self {
-        Self {
-            chain,
-            marker: None,
-            seen_markers: BTreeSet::new(),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
 struct Fingerprint {
     path: LogicalPath,
     content: String,
@@ -272,21 +293,27 @@ fn fingerprint(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
+fn listing_signature(entries: &[Value]) -> Result<String> {
+    let order: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.get("type"), entry.get("id")))
+        .collect();
+    fingerprint(&order)
+}
+
 impl BoxSource {
     pub(crate) async fn verify_file_scope(&self, id: &str, deadline: Instant) -> Result<()> {
         let file: FileScope = self
             .json(
                 &format!("files/{id}"),
-                &[("fields", "id,type,path_collection,item_status")],
+                &[("fields", "id,type,path_collection,item_status,trashed_at")],
                 deadline,
             )
             .await?;
         if file.id != id
             || file.kind != "file"
-            || file
-                .item_status
-                .as_deref()
-                .is_some_and(|status| status != "active")
+            || file.item_status.as_deref() != Some("active")
+            || file.trashed_at.is_some()
             || !file
                 .path_collection
                 .ok_or(DocError::OutOfScope)?
@@ -308,32 +335,28 @@ impl BoxSource {
         let mut state = State::from_cursor(&self.scope, cursor)?;
         let mut changes = Vec::new();
         let mut skipped = Vec::new();
-        if state.scan.is_none() && self.reconcile(&mut state, deadline).await? {
+        let starting = state.scan.is_none() && self.reconcile(&mut state, deadline).await?;
+        if starting {
             state.scan = Some(Scan {
-                traversal: Traversal {
-                    todo: self
-                        .config
-                        .folder_ids
-                        .iter()
-                        .map(|id| FolderPage::new(vec![id.clone()]))
-                        .collect(),
-                    folders: self.config.folder_ids.iter().cloned().collect(),
-                },
+                traversal: Traversal::start(&self.config.folder_ids),
                 items: ScanItems::default(),
             });
         }
-        if let Some(scan) = &mut state.scan {
+        if state.scan.is_some() {
+            let mut cache = self.folder_cache.lock().await;
+            cache.select_pass(&state, starting);
+            let scan = state.scan.as_mut().ok_or(DocError::Invalid)?;
             // A folder-only response may open a new frame without producing
             // a document. Bound that traversal work for an individual call.
             for _ in 0..8 {
                 if !scan.items.pending.is_empty()
                     || !skipped.is_empty()
-                    || scan.traversal.todo.is_empty()
+                    || scan.traversal.is_empty()
                 {
                     break;
                 }
                 for observation in self
-                    .scan_page(&mut scan.traversal, max_items, deadline)
+                    .scan_page(&mut scan.traversal, &mut cache, max_items, deadline)
                     .await?
                 {
                     scan.items
@@ -346,7 +369,7 @@ impl BoxSource {
                     .pending
                     .drain(..available.min(scan.items.pending.len())),
             );
-            if scan.traversal.todo.is_empty() && scan.items.pending.is_empty() {
+            if scan.traversal.is_empty() && scan.items.pending.is_empty() {
                 if !scan.items.incomplete {
                     while changes.len() < available {
                         let Some((id, _)) = state.prior.pop_first() else {
@@ -380,72 +403,112 @@ impl BoxSource {
     }
 
     async fn reconcile(&self, state: &mut State, deadline: Instant) -> Result<bool> {
-        let initial = state.position.is_none();
-        let position = state.position.as_deref().unwrap_or("now");
-        let (events, reset) = match self.events(position, deadline).await {
-            // A rejected retained cursor can be recovered only with a fresh
-            // baseline. Keep the old inventory until the new scan completes.
-            Err(DocError::Invalid) if !initial => (self.events("now", deadline).await?, true),
-            result => (result?, initial),
+        let Some(position) = state.position.as_deref() else {
+            state.position = self.events_tip(deadline).await?;
+            return Ok(true);
         };
+        let Some(events) = self.events(position, deadline).await? else {
+            state.position = self.events_tip(deadline).await?;
+            return Ok(true);
+        };
+        let activity = events.entries.is_some_and(|entries| !entries.is_empty())
+            || events.chunk_size.is_some_and(|size| size > 0);
+        if activity {
+            // Enumeration covers the backlog, so catch up to the tip before
+            // reading the tree instead of revisiting a chunk on every pass.
+            let tip = self.events_tip(deadline).await?;
+            state.position = tip.or_else(|| events.next_stream_position.map(Into::into));
+            return Ok(true);
+        }
         let due = state.reconciled_at.is_none_or(|last| {
             (Utc::now() - last).to_std().unwrap_or_default() >= self.reconcile_interval
         });
-        let activity = events.entries.is_some_and(|entries| !entries.is_empty())
-            || events.chunk_size.is_some_and(|size| size > 0);
-        if let Some(position) = events.next_stream_position {
+        if let Some(position) = events.next_stream_position.map(Into::into) {
             state.position = Some(position);
         }
-        Ok(reset || activity || due)
+        Ok(due)
     }
 
-    async fn events(&self, position: &str, deadline: Instant) -> Result<Events> {
-        self.json(
-            "events",
-            &[
-                ("stream_type", "changes"),
-                ("stream_position", position),
-                ("limit", "100"),
-            ],
-            deadline,
-        )
-        .await
+    async fn events_tip(&self, deadline: Instant) -> Result<Option<String>> {
+        let event_page = self
+            .events("now", deadline)
+            .await?
+            .ok_or(DocError::Invalid)?;
+        Ok(event_page.next_stream_position.map(Into::into))
+    }
+
+    async fn events(&self, position: &str, deadline: Instant) -> Result<Option<Events>> {
+        let response = self
+            .get(
+                "events",
+                &[
+                    ("stream_type", "changes"),
+                    ("stream_position", position),
+                    ("limit", "100"),
+                ],
+                deadline,
+            )
+            .await?;
+        if response.status() == StatusCode::BAD_REQUEST {
+            return if transport::rejects_parameter(response, "stream_position").await? {
+                Ok(None)
+            } else {
+                Err(DocError::Invalid)
+            };
+        }
+        transport::json(response, METADATA_LIMIT).await.map(Some)
     }
 
     async fn scan_page(
         &self,
         traversal: &mut Traversal,
+        cache: &mut FolderCache,
         max_items: usize,
         deadline: Instant,
     ) -> Result<Vec<Observation>> {
-        let mut frame = traversal.todo.pop_front().ok_or(DocError::Invalid)?;
-        let inherited = self.folder_grants(&frame.chain, deadline).await?;
-        let id = frame.chain.last().ok_or(DocError::Invalid)?;
-        let limit = max_items.min(100);
-        let page_size = limit.to_string();
-        let mut query = vec![
-            ("usemarker", "true"),
-            ("limit", &page_size),
-            ("fields", FILE_FIELDS),
-        ];
-        if let Some(marker) = &frame.marker {
-            query.push(("marker", marker));
-        }
-        let page: MarkerPage<Value> = self
-            .json(&format!("folders/{id}/items"), &query, deadline)
+        let frame = traversal.current()?.clone();
+        let chain = traversal.chain();
+        let inherited = self.folder_grants(&chain, cache, deadline).await?;
+        let (mut token, mut offset, limit, replay_signature) = match frame.marker {
+            Marker::Page(token) => (token, 0, max_items.min(1000), None),
+            Marker::Within {
+                token,
+                offset,
+                limit,
+                signature,
+            } => (token, offset, limit, Some(signature)),
+            Marker::Complete => return Err(DocError::Invalid),
+        };
+        let mut page = self
+            .folder_page(&frame.id, token.as_deref(), limit, deadline)
             .await?;
-        let (entries, next_marker) = page.into_parts()?;
-        if entries.len() > limit {
+        let mut observations = Vec::new();
+        let changed = match (&page, replay_signature) {
+            (Some((entries, _)), Some(signature)) => listing_signature(entries)? != signature,
+            _ => false,
+        };
+        if changed || page.is_none() {
+            if token.take().is_some() {
+                page = self.folder_page(&frame.id, None, limit, deadline).await?;
+            }
+            offset = 0;
+            observations.push(Observation::FolderRestarted);
+        }
+        let (entries, next_marker) = page.ok_or(DocError::Invalid)?;
+        if entries.len() > limit || offset > entries.len() {
             return Err(DocError::Invalid);
         }
-        let mut observations = Vec::new();
-        for raw in entries {
+        let count = entries.len();
+        let mut visited = offset;
+        let mut child = None;
+        for raw in entries.iter().skip(offset).take(max_items) {
+            visited += 1;
             let id = raw
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| valid_id(id))
                 .map(str::to_owned);
-            let Ok(entry) = serde_json::from_value::<Entry>(raw) else {
+            let Ok(entry) = Entry::deserialize(raw) else {
                 observations.push(Observation::Skipped(DocSkip {
                     id,
                     reason: DocError::Invalid,
@@ -454,19 +517,17 @@ impl BoxSource {
             };
             let scope_ok = entry.path_collection.as_ref().is_none_or(|path| {
                 path.folders().is_ok_and(|folders| {
-                    folders.len() >= frame.chain.len()
-                        && folders[folders.len() - frame.chain.len()..]
+                    folders.len() >= chain.len()
+                        && folders[folders.len() - chain.len()..]
                             .iter()
                             .map(|parent| &parent.id)
-                            .eq(&frame.chain)
+                            .eq(&chain)
                 })
             });
             if id.is_none()
                 || !scope_ok
-                || entry
-                    .item_status
-                    .as_deref()
-                    .is_some_and(|status| status != "active")
+                || entry.item_status.as_deref() != Some("active")
+                || entry.trashed_at.is_some()
             {
                 observations.push(Observation::Skipped(DocSkip {
                     id,
@@ -476,16 +537,12 @@ impl BoxSource {
             }
             match entry.kind.as_str() {
                 "folder" => {
-                    if !traversal.folders.insert(entry.id.clone()) {
-                        observations.push(Observation::Skipped(DocSkip {
-                            id,
-                            reason: DocError::Invalid,
-                        }));
+                    if let Err(reason) = traversal.check_child(&entry.id, &self.config.folder_ids) {
+                        observations.push(Observation::Skipped(DocSkip { id, reason }));
                         continue;
                     }
-                    let mut chain = frame.chain.clone();
-                    chain.push(entry.id);
-                    traversal.todo.push_back(FolderPage::new(chain));
+                    child = Some(entry.id);
+                    break;
                 }
                 "web_link" => observations.push(Observation::Skipped(DocSkip {
                     id: Some(format!("web_link:{}", entry.id)),
@@ -494,9 +551,7 @@ impl BoxSource {
                 "file" => {
                     observations.push(Observation::File {
                         id: entry.id.clone(),
-                        item: self
-                            .document(entry, &frame.chain, &inherited, deadline)
-                            .await?,
+                        item: self.document(entry, &chain, &inherited, deadline).await?,
                     });
                 }
                 _ => observations.push(Observation::Skipped(DocSkip {
@@ -505,24 +560,68 @@ impl BoxSource {
                 })),
             }
         }
-        frame.marker = advance_marker(&mut frame.seen_markers, next_marker)?;
-        if frame.marker.is_some() {
-            traversal.todo.push_front(frame);
-        }
+        let marker = if visited < count {
+            Marker::Within {
+                token,
+                offset: visited,
+                limit,
+                signature: listing_signature(&entries)?,
+            }
+        } else {
+            Marker::next(token, next_marker)?
+        };
+        traversal.advance(marker, child, &self.config.folder_ids)?;
         Ok(observations)
+    }
+
+    // None denotes Box explicitly rejecting the supplied marker.
+    async fn folder_page(
+        &self,
+        id: &str,
+        marker: Option<&str>,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Option<(Vec<Value>, Option<String>)>> {
+        let page_size = limit.to_string();
+        let mut query = vec![
+            ("usemarker", "true"),
+            ("limit", &page_size),
+            ("fields", FILE_FIELDS),
+        ];
+        if let Some(marker) = marker {
+            query.push(("marker", marker));
+        }
+        let response = self
+            .get(&format!("folders/{id}/items"), &query, deadline)
+            .await?;
+        if marker.is_some() && response.status() == StatusCode::BAD_REQUEST {
+            return if transport::rejects_parameter(response, "marker").await? {
+                Ok(None)
+            } else {
+                Err(DocError::Invalid)
+            };
+        }
+        let page: MarkerPage<Value> = transport::json(response, METADATA_LIMIT).await?;
+        page.into_parts().map(Some)
     }
 
     async fn folder_grants(
         &self,
         chain: &[String],
+        cache: &mut FolderCache,
         deadline: Instant,
     ) -> Result<Vec<ReadPrincipal>> {
         let root = chain.first().ok_or(DocError::Invalid)?;
         if !self.config.folder_ids.contains(root) || !chain.iter().all(|id| valid_id(id)) {
             return Err(DocError::OutOfScope);
         }
-        let mut grants = Vec::new();
-        for (index, id) in chain.iter().enumerate() {
+        let shared = chain
+            .iter()
+            .zip(&cache.ancestors)
+            .take_while(|(id, (cached, _))| *id == cached)
+            .count();
+        cache.ancestors.truncate(shared);
+        for (index, id) in chain.iter().enumerate().skip(shared) {
             let folder: Folder = self
                 .json(
                     &format!("folders/{id}"),
@@ -542,10 +641,8 @@ impl BoxSource {
                 .ok_or(DocError::OutOfScope)?;
             if folder.id != *id
                 || folder.kind != "folder"
-                || folder
-                    .item_status
-                    .as_deref()
-                    .is_some_and(|status| status != "active")
+                || folder.item_status.as_deref() != Some("active")
+                || folder.trashed_at.is_some()
                 || !ancestors[prefix..].iter().map(|entry| &entry.id).eq(ids)
                 || ancestors[..prefix]
                     .iter()
@@ -553,10 +650,15 @@ impl BoxSource {
             {
                 return Err(DocError::OutOfScope);
             }
-            grants.extend(self.collaborators("folder", id, deadline).await?);
+            let mut grants = self.collaborators("folder", id, deadline).await?;
             grants.extend(folder.shared_link.and_then(|link| link.principal()));
+            cache.ancestors.push((id.clone(), grants));
         }
-        Ok(grants)
+        Ok(cache
+            .ancestors
+            .iter()
+            .flat_map(|(_, grants)| grants.iter().cloned())
+            .collect())
     }
 
     // The inner error describes an individual unsupported item. A failed

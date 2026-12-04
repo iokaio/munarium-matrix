@@ -9,11 +9,10 @@ use std::{
 
 use axum::body::{Body, Bytes};
 use munarium_matrix_docsource::{
-    http::TokenProvider,
     testkit::{assert_conformance, ConnectorFixture, FakeHttp, Scenario, ScriptedResponse},
     DocChange, PrincipalKind, ReadPrincipal,
 };
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{json, Value};
 
 use super::*;
@@ -21,7 +20,7 @@ use super::*;
 const ROOT: &str = "100";
 const MARKER: &str = "fictional-value-to-redact";
 const CONTENT: &str = "old bytes";
-const FILE_FIELDS: &str = "id,type,name,size,modified_at,file_version,sha1,owned_by,shared_link,path_collection,item_status,is_accessible_via_shared_link";
+const FILE_FIELDS: &str = "id,type,name,size,modified_at,file_version,sha1,owned_by,shared_link,path_collection,item_status,trashed_at,is_accessible_via_shared_link";
 const LIMITS: DocLimits = DocLimits {
     max_items: 32,
     max_bytes: 1024 * 1024,
@@ -43,6 +42,7 @@ struct Script {
     tokens: usize,
     subject: BoxSubject,
     resolved: Arc<AtomicUsize>,
+    cached_folders: Vec<String>,
 }
 
 impl Script {
@@ -54,6 +54,7 @@ impl Script {
             tokens: 0,
             subject: BoxSubject::ServiceAccount,
             resolved: Arc::new(AtomicUsize::new(0)),
+            cached_folders: Vec::new(),
         }
     }
 
@@ -95,6 +96,7 @@ impl Script {
     }
 
     fn token_response(&mut self, response: ScriptedResponse) {
+        self.cached_folders.clear();
         self.tokens += 1;
         self.bearer = self.tokens;
         self.token_attempt(response);
@@ -151,6 +153,7 @@ impl Script {
     }
 
     fn event_request(&mut self, from: &str, response: ScriptedResponse) {
+        self.cached_folders.clear();
         self.request(
             "/2.0/events",
             &[
@@ -179,18 +182,28 @@ impl Script {
                 "chunk_size":entries.len(), "entries":entries, "next_stream_position":next
             })),
         );
+        if !types.is_empty() && from != "now" {
+            self.events("now", next, &[]);
+        }
     }
 
     fn folder_info(&mut self, id: &str, parents: &[(&str, &str)], link: Value) {
-        self.get(&format!("/2.0/folders/{id}"), &[("fields", "id,type,shared_link,path_collection,item_status")],
-            json!({"type":"folder", "id":id, "item_status":"active", "path_collection":path(parents), "shared_link":link}));
+        self.get(&format!("/2.0/folders/{id}"), &[("fields", "id,type,shared_link,path_collection,item_status,trashed_at")],
+            json!({"type":"folder", "id":id, "etag":"1", "item_status":"active", "path_collection":path(parents), "shared_link":link}));
     }
 
     fn folder_page(&mut self, frame: FolderFixture<'_>, entries: Vec<Value>) {
-        for (index, (id, _)) in frame.chain.iter().enumerate().skip(1) {
+        let chain = &frame.chain[1..];
+        let shared = chain
+            .iter()
+            .zip(&self.cached_folders)
+            .take_while(|((id, _), cached)| id == cached)
+            .count();
+        for (index, (id, _)) in frame.chain.iter().enumerate().skip(1 + shared) {
             self.folder_info(id, &frame.chain[..index], Value::Null);
             self.collabs("folder", id, Vec::new());
         }
+        self.cached_folders = chain.iter().map(|(id, _)| (*id).to_owned()).collect();
         self.items(frame, entries);
     }
 
@@ -253,8 +266,8 @@ impl Script {
     fn file_scope(&mut self, id: &str, parents: &[(&str, &str)]) {
         self.get(
             &format!("/2.0/files/{id}"),
-            &[("fields", "id,type,path_collection,item_status")],
-            json!({"type":"file","id":id,"item_status":"active","path_collection":path(parents)}),
+            &[("fields", "id,type,path_collection,item_status,trashed_at")],
+            json!({"type":"file","id":id,"etag":"1","item_status":"active","path_collection":path(parents)}),
         );
     }
 
@@ -384,22 +397,22 @@ fn path(parents: &[(&str, &str)]) -> Value {
 fn file(id: &str, version: &str, content: &str, name: &str, parents: &[(&str, &str)]) -> Value {
     let sha1 = hex::encode(Sha1::digest(content.as_bytes()));
     json!({
-        "type":"file", "id":id, "name":name, "item_status":"active", "size":content.len(),
+        "type":"file", "id":id, "etag":"1", "name":name, "item_status":"active", "size":content.len(),
         "modified_at":"2026-12-01T12:00:00Z", "file_version":{"type":"file_version","id":version,"sha1":sha1},
-        "sha1":sha1, "owned_by":{"type":"user","id":"301"}, "shared_link":null,
+        "sha1":sha1, "owned_by":{"type":"user","id":"301","login":"user-301@example.com"}, "shared_link":null,
         "is_accessible_via_shared_link":false, "path_collection":path(parents)
     })
 }
 
 fn folder(id: &str, name: &str, parents: &[(&str, &str)]) -> Value {
-    json!({"type":"folder","id":id,"name":name,"item_status":"active","path_collection":path(parents)})
+    json!({"type":"folder","id":id,"etag":"1","name":name,"item_status":"active","path_collection":path(parents)})
 }
 
 fn collab(kind: &str, id: &str, grantee: (&str, &str), role: &str, status: &str) -> Value {
     let item = (status == "accepted").then(|| json!({"type":kind,"id":id}));
     json!({
         "type":"collaboration", "id":grantee.1, "item":item,
-        "accessible_by":{"type":grantee.0,"id":grantee.1}, "role":role, "status":status,"expires_at":null
+        "accessible_by":{"type":grantee.0,"id":grantee.1,"login":format!("user-{}@example.com",grantee.1)}, "role":role, "status":status,"expires_at":null
     })
 }
 
@@ -433,6 +446,16 @@ fn failure(status: StatusCode, code: &str) -> ScriptedResponse {
             r#"Bearer realm="Service", error="invalid_token""#.parse().unwrap(),
         );
     }
+    response
+}
+
+fn invalid_parameter(name: &str) -> ScriptedResponse {
+    let mut response = ScriptedResponse::json(json!({
+        "type":"error", "status":400, "code":"invalid_parameter",
+        "context_info":{"errors":[{"reason":"invalid_parameter","name":name,"message":"Invalid value"}]},
+        "message":"Invalid request", "request_id":"fictional-request"
+    }));
+    response.status = StatusCode::BAD_REQUEST;
     response
 }
 
@@ -638,13 +661,6 @@ async fn verifies_managed_identity_and_reports_unattested_app_scopes() {
     let mut script = Script::new().await;
     script.subject = BoxSubject::ManagedUser;
     script.login();
-    script.get(
-        "/2.0/users/me",
-        &[("fields", "id,enterprise")],
-        json!({
-            "id":"92", "type":"user", "enterprise":{"type":"enterprise","id":"91"}
-        }),
-    );
     let config = script.config();
     let source = script.open();
     let posture = source.probe().await.unwrap();
@@ -683,6 +699,228 @@ async fn refuses_a_reported_write_scope() {
 }
 
 #[tokio::test]
+async fn probe_reports_box_download_scope_and_viewer_control() {
+    let mut script = Script::new().await;
+    script.token_response(ScriptedResponse::json(json!({
+        "access_token":format!("{MARKER}-token-1"), "expires_in":3600, "token_type":"bearer",
+        "restricted_to":[{"scope":"root_readwrite"}, {"scope":"item_read","object":{"type":"folder","id":ROOT}}]
+    })));
+    script.get(
+        "/2.0/users/me",
+        &[("fields", "id,enterprise")],
+        json!({"id":"92","enterprise":{"id":"91"}}),
+    );
+    let posture = script.open().probe().await.unwrap();
+    assert!(!posture.read_only_proven);
+    assert_eq!(posture.granted_scopes, ["root_readwrite", "item_read"]);
+    let warning = posture.warning.unwrap();
+    assert!(warning.contains("write-capable") && warning.contains("only Viewer"));
+    assert_eq!(
+        auth::refresh_after(Duration::from_secs(3600)),
+        Duration::from_secs(3540)
+    );
+    assert_eq!(
+        auth::refresh_after(Duration::from_secs(20)),
+        Duration::from_secs(10)
+    );
+    script.verify();
+}
+
+#[tokio::test]
+async fn retains_an_exact_integer_event_position_and_catches_up_to_the_tip() {
+    let mut script = Script::new().await;
+    script.login();
+    script.event_request(
+        "now",
+        ScriptedResponse::json(json!({
+            "next_stream_position": 1152922976252290886_i64, "entries":[]
+        })),
+    );
+    script.folder_page(root(None, None), Vec::new());
+    script.event_request(
+        "1152922976252290886",
+        ScriptedResponse::json(json!({
+            "entries":[{"event_type":"ITEM_UPLOAD"}], "next_stream_position":1152922976252290887_i64
+        })),
+    );
+    script.events("now", "opaque-tip+/?a=%", &[]);
+    script.folder_page(root(None, None), Vec::new());
+    script.events("opaque-tip+/?a=%", "opaque-tip+/?a=%", &[]);
+    let source = script.open_with(script.config(), Duration::from_secs(900), 0);
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let next = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(!next.more);
+    assert!(source
+        .list_changes(next.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap()
+        .changes
+        .is_empty());
+    script.verify();
+}
+
+#[tokio::test]
+async fn restarts_the_affected_folder_after_box_rejects_its_marker() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    script.folder_page(
+        root(None, Some("expired")),
+        vec![file("201", "601", CONTENT, "first.txt", ROOT_PATH)],
+    );
+    script.collabs("file", "201", Vec::new());
+    script.request(
+        "/2.0/folders/100/items",
+        &[
+            ("usemarker", "true"),
+            ("limit", "32"),
+            ("fields", FILE_FIELDS),
+            ("marker", "expired"),
+        ],
+        invalid_parameter("marker"),
+        true,
+    );
+    script.items(
+        root(None, None),
+        vec![file("202", "602", CONTENT, "second.txt", ROOT_PATH)],
+    );
+    script.collabs("file", "202", Vec::new());
+    let source = script.open();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let recovered = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(listed(&recovered).id, "202");
+    assert_eq!(recovered.changes.len(), 1);
+    assert!(!recovered.more);
+    script.verify();
+}
+
+#[tokio::test]
+async fn resumes_siblings_by_replaying_a_box_page_at_the_original_limit() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    let siblings = vec![
+        folder("101", "first", ROOT_PATH),
+        folder("102", "second", ROOT_PATH),
+    ];
+    script.folder_page(root(None, None), siblings.clone());
+    let first_path = &[("0", "All Files"), (ROOT, "Projects"), ("101", "first")];
+    script.folder_page(
+        FolderFixture {
+            chain: first_path,
+            marker: None,
+            next: None,
+            limit: "32",
+        },
+        vec![file("201", "601", CONTENT, "report.txt", first_path)],
+    );
+    script.collabs("file", "201", Vec::new());
+    script.folder_page(root(None, None), siblings);
+    let second_path = &[("0", "All Files"), (ROOT, "Projects"), ("102", "second")];
+    script.folder_page(
+        FolderFixture {
+            chain: second_path,
+            marker: None,
+            next: None,
+            limit: "1",
+        },
+        vec![file("202", "602", CONTENT, "report.txt", second_path)],
+    );
+    script.collabs("file", "202", Vec::new());
+    let source = script.open();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    assert!(first.more);
+    assert_eq!(listed(&first).id, "201");
+    let second = source
+        .list_changes(
+            first.next_cursor.as_ref(),
+            DocLimits {
+                max_items: 1,
+                ..LIMITS
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed(&second).id, "202");
+    assert!(!second.more);
+    script.verify();
+}
+
+#[tokio::test]
+async fn requests_boxs_largest_listing_page_when_the_caller_allows_it() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    script.folder_page(
+        FolderFixture {
+            limit: "1000",
+            ..root(None, None)
+        },
+        Vec::new(),
+    );
+    let page = script
+        .open()
+        .list_changes(
+            None,
+            DocLimits {
+                max_items: 1001,
+                ..LIMITS
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!page.more);
+    script.verify();
+}
+
+#[tokio::test]
+async fn honors_http_date_on_a_box_server_error() {
+    let mut script = Script::new().await;
+    script.login();
+    let mut busy = failure(StatusCode::BAD_GATEWAY, "bad_gateway");
+    let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(2));
+    busy.headers.insert(RETRY_AFTER, date.parse().unwrap());
+    script.event_request("now", busy);
+    script.events("now", "10", &[]);
+    script.folder_page(root(None, None), Vec::new());
+    let source = script.open_with(script.config(), Duration::ZERO, 1);
+    assert!(!source.list_changes(None, LIMITS).await.unwrap().more);
+    let calls = script.fake.requests();
+    assert!(calls[3].received_at - calls[2].received_at >= Duration::from_millis(500));
+    script.verify();
+}
+
+#[tokio::test]
+async fn retries_unready_download_with_a_malformed_retry_header() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    script.root_file("201", "601", CONTENT, Vec::new());
+    script.file_scope("201", ROOT_PATH);
+    let mut waiting = ScriptedResponse::new(StatusCode::ACCEPTED, Body::empty());
+    waiting
+        .headers
+        .insert(RETRY_AFTER, "ask-later".parse().unwrap());
+    script.content_request("601", waiting);
+    script.file_scope("201", ROOT_PATH);
+    script.content_request("601", binary(Body::from(CONTENT)));
+    script.file_scope("201", ROOT_PATH);
+    let source = script.open_with(script.config(), Duration::ZERO, 1);
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        source.fetch(listed(&page), LIMITS).await.unwrap().bytes,
+        CONTENT.as_bytes()
+    );
+    script.verify();
+}
+
+#[tokio::test]
 async fn checks_configured_api_egress_before_credentials() {
     let script = Script::new().await;
     let mut config = script.config();
@@ -702,7 +940,7 @@ fn shared_link(name: &str, access: &str, permission: &str) -> Value {
     json!({
         "url":format!("https://app.box.com/s/{MARKER}/{name}"), "access":"open",
         "effective_access":access, "effective_permission":permission,
-        "is_password_enabled":false, "unshared_at":null
+        "is_password_enabled":false, "unshared_at":null, "one_time_passcode":{"mode":"none"}
     })
 }
 
@@ -720,11 +958,9 @@ async fn paginates_effective_acls_and_removes_inherited_collaborations_and_links
         "viewer uploader",
         "accepted",
     );
-    script.folder_info(ROOT, &ROOT_PATH[..1], root_link.clone());
-    script.collabs("folder", ROOT, vec![group.clone()]);
-    script.items(root(None, None), vec![folder("101", "current", ROOT_PATH)]);
     script.folder_info(ROOT, &ROOT_PATH[..1], root_link);
     script.collabs("folder", ROOT, vec![group]);
+    script.items(root(None, None), vec![folder("101", "current", ROOT_PATH)]);
     script.folder_info(
         "101",
         ROOT_PATH,
@@ -765,6 +1001,8 @@ async fn paginates_effective_acls_and_removes_inherited_collaborations_and_links
     );
     let mut expired = collab("file", "201", ("user", "404"), "viewer", "accepted");
     expired["expires_at"] = json!("2020-01-01T00:00:00Z");
+    let mut inactive = collab("file", "201", ("user", "407"), "viewer", "accepted");
+    inactive["accessible_by"]["is_active"] = false.into();
     script.collaboration_page(
         "file",
         "201",
@@ -773,6 +1011,7 @@ async fn paginates_effective_acls_and_removes_inherited_collaborations_and_links
             1000,
             vec![
                 expired,
+                inactive,
                 collab("file", "201", ("user", "405"), "viewer", "pending"),
                 collab("file", "201", ("user", "406"), "uploader", "accepted"),
             ],
@@ -780,11 +1019,7 @@ async fn paginates_effective_acls_and_removes_inherited_collaborations_and_links
         )),
     );
 
-    script.events(
-        "10",
-        "11",
-        &["COLLAB_REMOVE_COLLABORATOR", "ITEM_SHARED_UNSHARE"],
-    );
+    script.events("10", "10", &[]);
     script.folder_page(root(None, None), vec![folder("101", "current", ROOT_PATH)]);
     entry["shared_link"] = shared_link("file", "collaborators", "can_preview");
     script.folder_page(
@@ -807,8 +1042,8 @@ async fn paginates_effective_acls_and_removes_inherited_collaborations_and_links
     let grants = &listed(&first).read_principals;
     assert_eq!(grants.len(), 6);
     for (kind, id) in [
-        (PrincipalKind::User, "301"),
-        (PrincipalKind::User, "402"),
+        (PrincipalKind::User, "user-301@example.com"),
+        (PrincipalKind::User, "user-402@example.com"),
         (PrincipalKind::Group, "401"),
     ] {
         assert!(grants.contains(&ReadPrincipal {
@@ -845,7 +1080,8 @@ async fn missing_or_rejected_events_are_reconciled_without_admin_scopes() {
     script.events("now", "10", &[]);
     script.root_file("201", "601", CONTENT, Vec::new());
     script.events("10", "10", &[]);
-    script.event_request("10", failure(StatusCode::BAD_REQUEST, "invalid_parameter"));
+    script.event_request("10", invalid_parameter("limit"));
+    script.event_request("10", invalid_parameter("stream_position"));
     script.events("now", "20", &[]);
     script.folder_page(root(None, None), Vec::new());
     let source = script.open_with(script.config(), Duration::from_secs(900), 0);
@@ -855,6 +1091,10 @@ async fn missing_or_rejected_events_are_reconciled_without_admin_scopes() {
         .await
         .unwrap();
     assert!(idle.changes.is_empty() && !idle.more);
+    assert_eq!(
+        source.list_changes(idle.next_cursor.as_ref(), LIMITS).await,
+        Err(DocError::Invalid)
+    );
     let recovery = source
         .list_changes(idle.next_cursor.as_ref(), LIMITS)
         .await
@@ -877,8 +1117,6 @@ async fn incomplete_scans_do_not_emit_deletes_or_advance_a_failed_page() {
     script.root_file("201", "601", CONTENT, Vec::new());
     script.events("10", "10", &[]);
     script.folder_page(root(None, Some("second")), Vec::new());
-    script.folder_info(ROOT, &ROOT_PATH[..1], Value::Null);
-    script.collabs("folder", ROOT, Vec::new());
     script.request(
         "/2.0/folders/100/items",
         &[
@@ -1203,7 +1441,10 @@ async fn returns_retry_after_when_previous_requests_used_the_wait_budget() {
     script.events("now", "10", &[]);
     script.request(
         "/2.0/folders/100",
-        &[("fields", "id,type,shared_link,path_collection,item_status")],
+        &[(
+            "fields",
+            "id,type,shared_link,path_collection,item_status,trashed_at",
+        )],
         throttle("2"),
         true,
     );
@@ -1225,14 +1466,19 @@ async fn returns_retry_after_when_previous_requests_used_the_wait_budget() {
 async fn checks_token_endpoint_egress_before_resolving_the_secret() {
     let script = Script::new().await;
     let egress = EgressPolicy::new(script.config().allow_hosts);
-    let provider = Credentials {
-        http: HttpClient::new(egress.clone(), RetryPolicy::default()).unwrap(),
-        egress,
-        base: "https://outside.example.com/".parse().unwrap(),
-        config: script.config(),
-        resolve: Arc::new(|_| panic!("resolved a secret for a disallowed token origin")),
-    };
-    assert_eq!(provider.refresh().await.unwrap_err(), DocError::OutOfScope);
+    let provider = Credentials::new(
+        Transport::new(egress, RetryPolicy::default()).unwrap(),
+        "https://outside.example.com/".parse().unwrap(),
+        script.config(),
+        Arc::new(|_| panic!("resolved a secret for a disallowed token origin")),
+    );
+    assert_eq!(
+        provider
+            .token(None, deadline(LIMITS.timeout).unwrap())
+            .await
+            .unwrap_err(),
+        DocError::OutOfScope
+    );
     script.verify();
 }
 
@@ -1362,6 +1608,14 @@ fn refuses_to_record_password_protected_and_expired_links() {
             .principal()
             .is_none());
     }
+    for mode in ["open", "allowlist", "future-otp-mode"] {
+        let mut link = shared_link("otp", "open", "can_download");
+        link["one_time_passcode"]["mode"] = mode.into();
+        assert!(serde_json::from_value::<acl::SharedLink>(link)
+            .unwrap()
+            .principal()
+            .is_none());
+    }
 }
 
 #[tokio::test]
@@ -1465,6 +1719,37 @@ async fn checks_current_scope_before_retrying_an_unready_download() {
 }
 
 #[tokio::test]
+async fn refuses_unproved_active_status_and_ignores_unrelated_download_errors() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    script.root_file("201", "601", CONTENT, Vec::new());
+    let metadata = json!({"id":"201","type":"file","etag":"1","path_collection":path(ROOT_PATH)});
+    script.get(
+        "/2.0/files/201",
+        &[("fields", "id,type,path_collection,item_status,trashed_at")],
+        metadata.clone(),
+    );
+    let mut trashed = metadata;
+    trashed["item_status"] = "active".into();
+    trashed["trashed_at"] = "2026-12-01T12:30:00Z".into();
+    script.get(
+        "/2.0/files/201",
+        &[("fields", "id,type,path_collection,item_status,trashed_at")],
+        trashed,
+    );
+    script.file_scope("201", ROOT_PATH);
+    script.content_request("601", invalid_parameter("range"));
+    let source = script.open();
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    let item = listed(&page);
+    assert_eq!(source.fetch(item, LIMITS).await, Err(DocError::OutOfScope));
+    assert_eq!(source.fetch(item, LIMITS).await, Err(DocError::OutOfScope));
+    assert_eq!(source.fetch(item, LIMITS).await, Err(DocError::Invalid));
+    script.verify();
+}
+
+#[tokio::test]
 async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incomplete_pass() {
     let mut script = Script::new().await;
     let stream = "opaque /?Stream_Position=+%&";
@@ -1489,14 +1774,9 @@ async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incom
         stream,
         ScriptedResponse::json(json!({"entries":[{"type":"event"}]})),
     );
+    script.events("now", stream, &[]);
     let mut optional = file("203", "603", CONTENT, "third.txt", ROOT_PATH);
-    for field in [
-        "size",
-        "item_status",
-        "owned_by",
-        "shared_link",
-        "path_collection",
-    ] {
+    for field in ["size", "owned_by", "shared_link", "path_collection"] {
         optional.as_object_mut().unwrap().remove(field);
     }
     let malformed = json!({"type":"file","id":"201","modified_at":42});
@@ -1536,7 +1816,7 @@ async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incom
         listed(&incomplete).read_principals,
         vec![ReadPrincipal {
             kind: PrincipalKind::User,
-            id: "401".into()
+            id: "user-401@example.com".into()
         }]
     );
     assert_eq!(incomplete.skipped[0].id.as_deref(), Some("201"));

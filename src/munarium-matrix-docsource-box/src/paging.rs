@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A depth-first Box listing position. Ancestors are the only retained frames.
+
+use munarium_matrix_docsource::{DocError, Result};
+use serde::{Deserialize, Serialize};
+
+const MAX_FOLDER_DEPTH: usize = 100;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Traversal {
+    next_root: usize,
+    stack: Vec<FolderFrame>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct FolderFrame {
+    pub(crate) id: String,
+    pub(crate) marker: Marker,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) enum Marker {
+    Page(Option<String>),
+    // Box resumes at the page boundary. To enter a child immediately and
+    // revisit the remaining siblings, retain the offset into that page.
+    Within {
+        token: Option<String>,
+        offset: usize,
+        limit: usize,
+        signature: String,
+    },
+    Complete,
+}
+
+impl Marker {
+    pub(crate) fn next(token: Option<String>, next: Option<String>) -> Result<Self> {
+        match next.filter(|next| !next.is_empty()) {
+            Some(next) if token.as_ref() == Some(&next) => Err(DocError::Invalid),
+            Some(next) => Ok(Self::Page(Some(next))),
+            None => Ok(Self::Complete),
+        }
+    }
+}
+
+impl Traversal {
+    pub(crate) fn start(roots: &[String]) -> Self {
+        let mut traversal = Self {
+            next_root: 0,
+            stack: Vec::new(),
+        };
+        traversal.settle(roots);
+        traversal
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    pub(crate) fn current(&self) -> Result<&FolderFrame> {
+        if self.stack.len() > MAX_FOLDER_DEPTH {
+            return Err(DocError::TooLarge);
+        }
+        self.stack.last().ok_or(DocError::Invalid)
+    }
+
+    pub(crate) fn chain(&self) -> Vec<String> {
+        self.stack.iter().map(|frame| frame.id.clone()).collect()
+    }
+
+    pub(crate) fn check_child(&self, child: &str, roots: &[String]) -> Result<()> {
+        if self.stack.len() >= MAX_FOLDER_DEPTH {
+            return Err(DocError::TooLarge);
+        }
+        if roots.iter().any(|root| root == child)
+            || self.stack.iter().any(|frame| frame.id == child)
+        {
+            return Err(DocError::Invalid);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        marker: Marker,
+        child: Option<String>,
+        roots: &[String],
+    ) -> Result<()> {
+        self.stack.last_mut().ok_or(DocError::Invalid)?.marker = marker;
+        if let Some(id) = child {
+            self.stack.push(FolderFrame {
+                id,
+                marker: Marker::Page(None),
+            });
+        }
+        self.settle(roots);
+        Ok(())
+    }
+
+    fn settle(&mut self, roots: &[String]) {
+        while self
+            .stack
+            .last()
+            .is_some_and(|frame| matches!(frame.marker, Marker::Complete))
+        {
+            self.stack.pop();
+        }
+        if self.stack.is_empty() {
+            if let Some(id) = roots.get(self.next_root) {
+                self.next_root += 1;
+                self.stack.push(FolderFrame {
+                    id: id.clone(),
+                    marker: Marker::Page(None),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::MAX_CURSOR_BYTES;
+
+    #[test]
+    fn depth_first_paging_fits_over_five_thousand_files_and_one_thousand_siblings() {
+        let roots = vec!["10".into()];
+        let mut traversal = Traversal::start(&roots);
+        let mut files = 0;
+        let mut largest = 0;
+        // Exercise a page boundary in the parent and in every child. A
+        // worker-side inventory is independent of these paging positions.
+        for sibling in 0..1100 {
+            assert_eq!(traversal.current().unwrap().id, "10");
+            let marker = if sibling == 1099 {
+                Marker::Complete
+            } else if sibling == 999 {
+                Marker::next(None, Some("opaque-page#2".into())).unwrap()
+            } else {
+                Marker::Within {
+                    token: (sibling >= 1000).then(|| "opaque-page#2".into()),
+                    offset: (sibling + 1) % 1000,
+                    limit: 1000,
+                    signature: "a".repeat(64),
+                }
+            };
+            let child = (sibling + 100).to_string();
+            traversal.check_child(&child, &roots).unwrap();
+            traversal
+                .advance(marker, Some(child.clone()), &roots)
+                .unwrap();
+            assert_eq!(traversal.current().unwrap().id, child);
+            for file in 0..5 {
+                files += 1;
+                let marker = if file == 4 {
+                    Marker::Complete
+                } else {
+                    Marker::Page(Some(format!("opaque/{sibling}/{file}?+%=!")))
+                };
+                traversal.advance(marker, None, &roots).unwrap();
+                let encoded = serde_json::to_vec(&traversal).unwrap();
+                largest = largest.max(encoded.len());
+                traversal = serde_json::from_slice(&encoded).unwrap();
+            }
+        }
+        assert!(traversal.is_empty() && files > 5000);
+        assert!(largest <= MAX_CURSOR_BYTES);
+    }
+}

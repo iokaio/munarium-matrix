@@ -17,6 +17,12 @@ pub(crate) struct SharedLink {
     effective_permission: Option<String>,
     is_password_enabled: Option<bool>,
     unshared_at: Option<DateTime<Utc>>,
+    one_time_passcode: Option<SharedLinkOtp>,
+}
+
+#[derive(Deserialize)]
+struct SharedLinkOtp {
+    mode: Option<String>,
 }
 
 impl SharedLink {
@@ -30,6 +36,11 @@ impl SharedLink {
         };
         if url.is_empty()
             || self.is_password_enabled != Some(false)
+            || self
+                .one_time_passcode
+                .as_ref()
+                .and_then(|otp| otp.mode.as_deref())
+                .is_some_and(|mode| mode != "none")
             || self.unshared_at.is_some_and(|time| time <= Utc::now())
             || !matches!(
                 self.effective_permission.as_deref(),
@@ -51,18 +62,26 @@ impl SharedLink {
 #[derive(Deserialize)]
 pub(crate) struct Grantee {
     id: Option<String>,
+    login: Option<String>,
+    is_active: Option<bool>,
     #[serde(rename = "type")]
     kind: Option<String>,
 }
 
 impl Grantee {
     pub(crate) fn principal(self) -> Option<ReadPrincipal> {
-        let kind = match self.kind.as_deref()? {
-            "user" => PrincipalKind::User,
-            "group" => PrincipalKind::Group,
+        if self.is_active == Some(false) {
+            return None;
+        }
+        let (kind, id) = match self.kind.as_deref()? {
+            "user" => (
+                PrincipalKind::User,
+                self.login
+                    .filter(|login| !login.is_empty() && !login.chars().any(char::is_whitespace))?,
+            ),
+            "group" => (PrincipalKind::Group, self.id.filter(|id| valid_id(id))?),
             _ => return None,
         };
-        let id = self.id.filter(|id| valid_id(id))?;
         Some(ReadPrincipal { kind, id })
     }
 }
@@ -117,6 +136,8 @@ impl BoxSource {
         if kind == "folder" && id == "0" {
             return Ok(Vec::new());
         }
+        // Request the grantee resource, including login and active status
+        // for Box's User (Collaborations) representation.
         let fields = "item,accessible_by,role,status,expires_at";
         let path = format!("{kind}s/{id}/collaborations");
         let mut marker: Option<String> = None;

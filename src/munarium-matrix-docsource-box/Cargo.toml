@@ -12,10 +12,11 @@ munarium-matrix-docsource = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
+httpdate = "=1.0.3"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha1 = "=0.10.7"
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 

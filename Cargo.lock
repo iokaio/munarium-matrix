@@ -1649,6 +1649,7 @@ dependencies = [
  "axum 0.8.9",
  "chrono",
  "hex",
+ "httpdate",
  "munarium-matrix-docsource",
  "reqwest 0.12.28",
  "serde",
