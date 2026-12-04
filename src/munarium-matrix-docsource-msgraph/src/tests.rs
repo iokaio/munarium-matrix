@@ -467,7 +467,7 @@ fn upsert(page: &ChangePage) -> &DocumentRef {
 }
 
 #[derive(Default)]
-struct WorkerState(BTreeMap<String, KnownDocument>, Vec<LogicalPath>);
+struct WorkerState(BTreeMap<String, KnownDocument>);
 
 #[async_trait]
 impl KnownDocumentLookup for WorkerState {
@@ -476,7 +476,6 @@ impl KnownDocumentLookup for WorkerState {
     }
 
     async fn has_present_descendants(&mut self, prefix: &LogicalPath) -> Result<bool> {
-        self.1.push(prefix.clone());
         Ok(self.0.values().any(|known| {
             known
                 .path
@@ -828,11 +827,8 @@ async fn a_confirmed_restoration_allows_the_same_id_to_trigger_recovery_again() 
     let done = format!("{DELTA}?token=done");
     let tombstone = || vec![json!({"id":"a","file":{},"deleted":{}})];
     s.token("initial");
-    for restored in [false, true] {
+    for _ in 0..2 {
         s.page(DELTA, vec![feed("a")], &second, true);
-        if restored {
-            s.item(tagged("a", "root-id", "report.txt", "\"first\""));
-        }
         s.report("a", vec![]);
         s.page(&second, tombstone(), &done, false);
         s.graph(
@@ -860,6 +856,54 @@ async fn a_confirmed_restoration_allows_the_same_id_to_trigger_recovery_again() 
     assert!(pass.first && pass.complete && !last.page.more);
     assert_ne!(pass.id, current.id);
     assert!(pass.seen.is_empty() && last.page.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn a_folder_restored_as_an_ancestor_can_be_deleted_again() {
+    let mut s = Script::start().await;
+    let second = format!("{DELTA}?$skipToken=second");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    for _ in 0..2 {
+        // Delta returns the child first. Only the ancestry lookup observes
+        // the parent as live before its next tombstone arrives.
+        s.page(DELTA, vec![feed("a")], &second, true);
+        s.item(tagged("a", "parent", "report.txt", "\"first\""));
+        s.item(folder("parent", "Parent", Some("root-id")));
+        s.item(folder("root-id", "root", None));
+        s.acl("a", vec![]);
+        s.page(
+            &second,
+            vec![json!({"id":"parent","folder":{},"deleted":{}})],
+            &done,
+            false,
+        );
+        s.graph(
+            "/v1.0/drives/drive/items/parent",
+            error(StatusCode::NOT_FOUND, "itemNotFound"),
+        );
+    }
+    s.page(DELTA, vec![], &done, false);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let restored = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let active = restored.enumeration.unwrap();
+    assert!(active.first && !active.complete && restored.page.more);
+    assert_eq!(active.seen, ["drive:a"]);
+    let last = known
+        .list(&source, restored.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let replacement = last.enumeration.unwrap();
+    assert!(replacement.first && replacement.complete && !last.page.more);
+    assert_ne!(replacement.id, active.id);
+    assert!(replacement.seen.is_empty() && last.page.changes.is_empty());
     s.verify();
 }
 
@@ -959,67 +1003,102 @@ async fn folder_feed_deletes_only_known_file_tombstones() {
 }
 
 #[tokio::test]
-async fn facetless_outside_tombstones_only_restart_with_known_descendants() {
-    for has_descendants in [false, true] {
-        let mut s = Script::start().await;
-        let poll = format!("{DELTA}?token=poll");
-        let done = format!("{DELTA}?token=done");
-        s.token("initial");
-        s.page(DELTA, vec![], &poll, false);
-        s.page(
-            &poll,
-            vec![json!({
-                "id":"outside","name":"Outside","deleted":{},
-                "parentReference":{"driveId":"drive","id":"root-id"}
-            })],
-            &done,
-            false,
-        );
-        s.graph(
-            "/v1.0/drives/drive/items/outside",
-            error(StatusCode::NOT_FOUND, "itemNotFound"),
-        );
-        s.item(folder("root-id", "root", None));
-        if has_descendants {
-            s.page(DELTA, vec![], &done, false);
-        }
+async fn facetless_tombstone_for_selected_folder_ancestor_restarts() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.page(
+        DELTA,
+        vec![feed("a")],
+        &format!("{DELTA}?token=poll"),
+        false,
+    );
+    s.item(tagged("a", "selected", "report.txt", "\"first\""));
+    s.item(folder("selected", "Selected", Some("parent")));
+    s.item(folder("parent", "Parent", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    verify_folder_tombstone_recovery(
+        s,
+        "report.txt",
+        json!({"id":"parent","name":"Parent","deleted":{},
+            "parentReference":{"driveId":"drive","id":"root-id"}}),
+    )
+    .await;
+}
 
-        let source = managed(
-            &s.fake,
-            Scope::Drive {
-                drive_id: "drive".into(),
-                folder_id: Some("selected".into()),
-            },
-        );
-        let mut known = WorkerState::default();
-        let first = known.list(&source, None, LIMITS).await.unwrap();
-        let known_path = if has_descendants {
-            "Outside/report.txt"
-        } else {
-            "Outside-other/report.txt"
-        };
-        known.0.insert(
-            "drive:retained".into(),
-            KnownDocument {
-                path: LogicalPath::new(known_path).unwrap(),
-                version: "\"first\"".into(),
-                principal_digest: None,
-            },
-        );
-        let listed = known
-            .list(&source, first.page.next_cursor.as_ref(), LIMITS)
-            .await
-            .unwrap();
-        assert_eq!(known.1, [LogicalPath::new("Outside").unwrap()]);
-        assert!(
-            !listed.page.more && listed.page.changes.is_empty() && listed.page.skipped.is_empty()
-        );
-        assert_eq!(listed.enumeration.is_some(), has_descendants);
-        if let Some(pass) = listed.enumeration {
-            assert!(pass.first && pass.complete && pass.seen.is_empty());
+#[tokio::test]
+async fn facetless_tombstone_for_moved_then_deleted_subfolder_restarts() {
+    for remote_archive in [false, true] {
+        let mut s = Script::start().await;
+        s.token("initial");
+        let mut initial = vec![feed("a")];
+        if remote_archive {
+            let mut archive = folder("archive", "Archive", Some("root-id"));
+            archive["remoteItem"] = json!({"id":"shortcut-target"});
+            initial.push(archive);
         }
-        s.verify();
+        s.page(DELTA, initial, &format!("{DELTA}?token=poll"), false);
+        s.item(tagged("a", "sub", "report.txt", "\"first\""));
+        s.item(folder("sub", "Sub", Some("selected")));
+        s.item(folder("selected", "Selected", Some("root-id")));
+        s.item(folder("root-id", "root", None));
+        s.acl("a", vec![]);
+        if remote_archive {
+            let mut archive = folder("archive", "Archive", Some("root-id"));
+            archive["remoteItem"] = json!({"id":"shortcut-target"});
+            s.item(archive);
+        }
+        verify_folder_tombstone_recovery(
+            s,
+            "Sub/report.txt",
+            json!({"id":"sub","name":"Sub","deleted":{},
+                "parentReference":{"driveId":"drive","id":"archive"}}),
+        )
+        .await;
     }
+}
+
+async fn verify_folder_tombstone_recovery(mut s: Script, known_path: &str, tombstone: Value) {
+    let poll = format!("{DELTA}?token=poll");
+    let done = format!("{DELTA}?token=done");
+    let id = tombstone["id"].as_str().unwrap().to_owned();
+    s.page(&poll, vec![tombstone], &done, false);
+    s.graph(
+        &format!("/v1.0/drives/drive/items/{id}"),
+        error(StatusCode::NOT_FOUND, "itemNotFound"),
+    );
+    s.page(DELTA, vec![], &done, false);
+    s.page(&done, vec![], &done, false);
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let initial = first.enumeration.unwrap();
+    assert_eq!(upsert(&first.page).path.as_str(), known_path);
+    let listed = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = listed
+        .enumeration
+        .expect("tombstone must start a replacement pass");
+    assert_ne!(pass.id, initial.id);
+    assert!(pass.first && pass.complete && !listed.page.more);
+    assert!(
+        pass.seen.is_empty() && listed.page.changes.is_empty() && listed.page.skipped.is_empty()
+    );
+    let resumed = known
+        .list(&source, listed.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(resumed.enumeration.is_none());
+    s.verify();
 }
 
 #[tokio::test]
@@ -1145,6 +1224,38 @@ async fn contradictory_cursor_phases_are_refused_before_a_graph_request() {
         source.list_changes(Some(&cursor), LIMITS).await,
         Err(DocError::Invalid)
     );
+    s.verify();
+}
+
+#[tokio::test]
+async fn inconsistent_restart_recovery_is_refused_before_a_graph_request() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.page(DELTA, vec![], &format!("{DELTA}?token=poll"), false);
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let original: Value = serde_json::from_str(first.next_cursor.unwrap().as_str()).unwrap();
+    let active = json!(Uuid::from_u128(42));
+    let markers: Vec<_> = (0..4).map(|index| format!("{index:064x}")).collect();
+    let cases = [
+        (Value::Null, json!({"restarts":1,"confirmed_gone":[]})),
+        (
+            Value::Null,
+            json!({"restarts":0,"confirmed_gone":[markers[0]]}),
+        ),
+        (active.clone(), json!({"restarts":4,"confirmed_gone":[]})),
+        (active, json!({"restarts":3,"confirmed_gone":markers})),
+    ];
+    for (pass, recovery) in cases {
+        let mut invalid = original.clone();
+        invalid["pass"] = pass;
+        invalid["recovery"] = recovery;
+        let cursor = Cursor::try_new(invalid.to_string()).unwrap();
+        assert_eq!(
+            source.list_changes(Some(&cursor), LIMITS).await,
+            Err(DocError::Invalid)
+        );
+    }
     s.verify();
 }
 

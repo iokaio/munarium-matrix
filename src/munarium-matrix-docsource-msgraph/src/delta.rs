@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     fingerprint, http,
     model::{Collection, DriveItem},
-    valid_component, Continuation, Folder, GraphSource, ItemAddress, Scope,
+    valid_component, Continuation, Folder, GraphSource, Scope,
 };
 
 const CURSOR_VERSION: u8 = 3;
@@ -250,6 +250,16 @@ impl State {
         }
     }
 
+    fn valid_recovery(&self) -> bool {
+        let Recovery {
+            restarts,
+            confirmed_gone,
+        } = &self.recovery;
+        *restarts <= MAX_RESTARTS
+            && confirmed_gone.len() <= MAX_RESTARTS
+            && (self.pass.is_some() || (*restarts == 0 && confirmed_gone.is_empty()))
+    }
+
     fn set_drives(&mut self, drives: BTreeSet<String>) {
         if self.links.keys().ne(drives.iter()) {
             if self.pass.is_none() {
@@ -340,8 +350,9 @@ impl GraphSource {
             }
             None => (State::baseline(&self.cursor_binding), None),
         };
-        if state.inventory.is_some()
-            && (state.work.is_some() || !matches!(self.scope, Scope::Site { .. }))
+        if !state.valid_recovery()
+            || state.inventory.is_some()
+                && (state.work.is_some() || !matches!(self.scope, Scope::Site { .. }))
             || state.pass.is_some()
                 && state
                     .work
@@ -532,14 +543,14 @@ impl GraphSource {
             // entry in this drive, including entries processed on this page.
             let earlier_pages = work.cycle.span != 0 || work.position.index != 0;
             let mut still_gone = false;
+            let mut restored_metadata = None;
             if !confirmed_gone.is_empty() {
                 let key = fingerprint(&(drive, &entry.id))?;
                 if confirmed_gone.contains(&key) {
-                    still_gone = matches!(entry.kind, EntryKind::Deleted { .. })
-                        || self
-                            .metadata(drive, &entry.id, out.deadline)
-                            .await?
-                            .is_none();
+                    if !matches!(entry.kind, EntryKind::Deleted { .. }) {
+                        restored_metadata = self.metadata(drive, &entry.id, out.deadline).await?;
+                    }
+                    still_gone = restored_metadata.is_none();
                     if !still_gone {
                         confirmed_gone.remove(&key);
                     }
@@ -552,12 +563,20 @@ impl GraphSource {
                     false
                 }
                 EntryKind::File => {
-                    self.refresh_item(drive, &entry.id, &mut folders, out)
+                    self.refresh_item(drive, &entry.id, restored_metadata, &mut folders, out)
                         .await?;
+                    // A descendant can prove a folder live before Graph
+                    // emits the folder itself in delta.
+                    for ancestor in folders.keys() {
+                        if confirmed_gone.is_empty() {
+                            break;
+                        }
+                        confirmed_gone.remove(&fingerprint(&(drive, ancestor))?);
+                    }
                     false
                 }
                 EntryKind::Deleted { .. } if !out.pass || earlier_pages => {
-                    self.tombstone(drive, entry, &mut folders, out).await?
+                    self.tombstone(drive, entry, out).await?
                 }
                 _ => false,
             };
@@ -667,7 +686,10 @@ impl GraphSource {
             }
             frame.offset.index += 1;
             match item.kind {
-                EntryKind::File => self.refresh_item(drive, &item.id, folders, out).await?,
+                EntryKind::File => {
+                    self.refresh_item(drive, &item.id, None, folders, out)
+                        .await?
+                }
                 EntryKind::Folder => {
                     if stack.iter().any(|frame| frame.id == item.id) {
                         return Err(DocError::Invalid);
@@ -684,13 +706,7 @@ impl GraphSource {
         Ok(Progress::Done)
     }
 
-    async fn tombstone(
-        &self,
-        drive: &str,
-        entry: &Entry,
-        folders: &mut BTreeMap<String, Folder>,
-        out: &mut Listing<'_>,
-    ) -> Result<bool> {
+    async fn tombstone(&self, drive: &str, entry: &Entry, out: &mut Listing<'_>) -> Result<bool> {
         let EntryKind::Deleted { folder, file } = entry.kind else {
             return Err(DocError::Invalid);
         };
@@ -708,17 +724,6 @@ impl GraphSource {
         if self.metadata(drive, id, out.deadline).await?.is_some() {
             return Ok(false);
         }
-        if !out.pass
-            && !folder
-            && !file
-            && !known
-            && self.folder_id().is_some_and(|selected| selected != id)
-            && self
-                .untracked_outside_folder(drive, entry, folders, out)
-                .await?
-        {
-            return Ok(false);
-        }
         if out.pass || may_be_folder {
             // Restart to discard visit marks for a deleted file or for
             // descendants that a folder tombstone omitted.
@@ -733,35 +738,11 @@ impl GraphSource {
         Ok(false)
     }
 
-    async fn untracked_outside_folder(
-        &self,
-        drive: &str,
-        entry: &Entry,
-        folders: &mut BTreeMap<String, Folder>,
-        out: &mut Listing<'_>,
-    ) -> Result<bool> {
-        let (Some(name), Some(parent)) = (&entry.name, &entry.parent) else {
-            return Ok(false);
-        };
-        let address = ItemAddress {
-            id: &entry.id,
-            name,
-            parent,
-        };
-        match self
-            .locate_address(drive, address, folders, out.deadline)
-            .await
-        {
-            Ok((Ok(path), false)) => Ok(!out.known.has_present_descendants(&path).await?),
-            Ok(_) | Err(DocError::Invalid | DocError::Unavailable) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     async fn refresh_item(
         &self,
         drive: &str,
         id: &str,
+        restored_metadata: Option<DriveItem>,
         folders: &mut BTreeMap<String, Folder>,
         out: &mut Listing<'_>,
     ) -> Result<()> {
@@ -771,10 +752,13 @@ impl GraphSource {
         }
         // A 404 alone is insufficient to distinguish a visibility race
         // from deletion. Refuse the page without advancing the checkpoint.
-        let metadata = self
-            .metadata(drive, id, out.deadline)
-            .await?
-            .ok_or(DocError::Unavailable)?;
+        let metadata = match restored_metadata {
+            Some(metadata) => metadata,
+            None => self
+                .metadata(drive, id, out.deadline)
+                .await?
+                .ok_or(DocError::Unavailable)?,
+        };
         let location = self.locate(drive, &metadata, folders, out.deadline).await?;
         let Some(path) = location.path else {
             if !out.pass && out.known.lookup(&item_id).await?.is_some() {

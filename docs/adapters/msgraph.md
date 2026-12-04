@@ -98,11 +98,10 @@ terminal delta link. Changed items and skips count as observations. Unchanged
 items contribute only their IDs. On incremental feed pages, the connector
 emits explicit deletions for confirmed file tombstones and known files that
 move out of the configured folder. For a folder scope, a file tombstone needs
-a matching item already known to Matrix. A facetless tombstone with a
-verifiable path outside the selected folder can be skipped when Matrix
-has no known descendants under that path. When Graph omits the name or
-enough ancestry to resolve the path, Matrix keeps the conservative
-replacement pass. A removal from coverage can reflect lost
+a matching item already known to Matrix. An unknown tombstone without a
+file or folder facet starts a replacement pass. Graph gives no prior parent
+to establish whether a moved folder had descendants in scope.
+A removal from coverage can reflect lost
 visibility. Detection lag depends on Graph publication, the poll schedule
 and, for omission-based deletions, successful completion of a pass. Applying
 the denial to Server is an operator action.
