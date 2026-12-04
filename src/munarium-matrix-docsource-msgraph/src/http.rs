@@ -233,11 +233,7 @@ impl Http {
         } else {
             self.retry.initial_backoff
         };
-        let max_backoff = if imds {
-            self.retry.max_backoff.max(IMDS_MIN_BACKOFF)
-        } else {
-            self.retry.max_backoff
-        };
+        let max_backoff = self.retry.max_backoff;
         for attempt in 0..=self.retry.max_retries {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

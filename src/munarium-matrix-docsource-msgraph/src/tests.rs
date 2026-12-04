@@ -39,6 +39,28 @@ fn open(
     auth: Auth,
     allow_hosts: Vec<String>,
 ) -> GraphSource {
+    open_with_retry(
+        fake,
+        kind,
+        scope,
+        auth,
+        allow_hosts,
+        RetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::from_secs(4),
+        },
+    )
+}
+
+fn open_with_retry(
+    fake: &FakeHttp,
+    kind: Kind,
+    scope: Scope,
+    auth: Auth,
+    allow_hosts: Vec<String>,
+    retry: RetryPolicy,
+) -> GraphSource {
     GraphSource::open(
         Config {
             kind,
@@ -56,11 +78,7 @@ fn open(
                 header: None,
             },
         },
-        RetryPolicy {
-            max_retries: 1,
-            initial_backoff: Duration::ZERO,
-            max_backoff: Duration::from_secs(4),
-        },
+        retry,
     )
     .unwrap()
 }
@@ -522,7 +540,7 @@ async fn site_pages_libraries_and_checks_their_membership_on_fetch() {
     let mut s = Script::start().await;
     let libraries = format!("/v1.0/sites/{SITE}/drives");
     let encoded_site = SITE.to_ascii_uppercase().replace(',', "%2C");
-    let next_library = format!("/v1.0/sites/{encoded_site}/drives?$skipToken=library-2");
+    let next_library = format!("/v1.0/sites/{encoded_site}/drives/?$skipToken=library-2");
     let second = "/v1.0/drives/second/root/delta";
     s.token("initial");
     s.json(&libraries, json!({"value": [{"id": "drive", "name": "Documents", "driveType":"documentLibrary"}], "@odata.nextLink":s.url(&next_library)}));
@@ -638,7 +656,7 @@ async fn permission_pages_preserve_source_principal_kinds_and_exclude_restricted
     s.item(tagged("a", "root-id", "report.txt", "\"first\""));
     s.item(folder("root-id", "root", None));
     let acl = "/v1.0/drives/drive/items/a/permissions";
-    let next = format!("{acl}?$skipToken=permissions-2");
+    let next = format!("{acl}/?$skipToken=permissions-2");
     s.json(acl, json!({"value": [
         {"id":"group-permission", "roles":["write"], "grantedToV2":{"group":{"id":"group-id"}},
             "expirationDateTime":"0001-01-01T00:00:00Z"},
@@ -1865,21 +1883,88 @@ fn continuations_preserve_opaque_routes_without_accepting_latest_or_other_origin
         allow_hosts: vec!["graph.microsoft.com".into()],
     })
     .unwrap();
-    let route = source.route(&["drives", "drive", "root", "delta"]).unwrap();
+    let drive = Continuation::DriveDelta("drive");
     let opaque = "https://graph.microsoft.com/v1.0/drives('drive')/root/microsoft.graph.delta()?(token='old')&$top=100&vendorHint=%2F";
     let parsed = Url::parse(opaque).unwrap();
-    assert_eq!(source.continuation(opaque, &route).unwrap(), parsed);
+    assert_eq!(source.continuation(opaque, drive).unwrap(), parsed);
     for link in [
         "http://graph.microsoft.com/v1.0/drives/drive/delta?token=old",
         "https://example.com/v1.0/drives/drive/delta?token=old",
+        "https://graph.microsoft.com:444/v1.0/drives/drive/delta?token=old",
         "https://graph.microsoft.com/beta/drives/drive/delta?token=old",
+        "https://graph.microsoft.com/v1.0/drives/other/delta?token=old",
         "https://graph.microsoft.com/v1.0/drives('other')/delta()?token=old",
+        "https://graph.microsoft.com/v1.0/drives/other/../drive/delta?token=old",
+        "https://graph.microsoft.com/v1.0/drives/drive/root/%2e%2E/delta?token=old",
+        "https://graph.microsoft.com/v1.0/drives/drive/root/./delta?token=old",
+        "https://fictional-user@graph.microsoft.com/v1.0/drives/drive/delta?token=old",
+        "https://:fictional-password@graph.microsoft.com/v1.0/drives/drive/delta?token=old",
+        "https://@graph.microsoft.com/v1.0/drives/drive/delta?token=old",
         "https://graph.microsoft.com/v1.0/drives/drive/delta?$DeltaToken=Latest",
         "https://graph.microsoft.com/v1.0/drives/drive/delta(token='latest')",
         "https://graph.microsoft.com/v1.0/drives/drive/delta?(Token='latest')&$top=100",
     ] {
-        assert_eq!(source.continuation(link, &route), Err(DocError::OutOfScope));
+        assert_eq!(source.continuation(link, drive), Err(DocError::OutOfScope));
     }
+}
+
+#[tokio::test]
+async fn library_and_permission_pages_refuse_links_outside_their_collection() {
+    let mut s = Script::start().await;
+    let libraries = format!("/v1.0/sites/{SITE}/drives");
+    s.token("site");
+    for path in [
+        format!(
+            "/v1.0/sites/{}/drives?token=next",
+            SITE.replace("contoso", "other")
+        ),
+        format!("/v1.0/sites/{SITE}/lists?token=next"),
+        format!("/v1.0/sites/{SITE}/lists/%2e%2e/drives?token=next"),
+    ] {
+        let link = format!("{}{path}", s.fake.base_url.as_str().trim_end_matches('/'));
+        s.json(
+            &libraries,
+            json!({"value":[{"id":"drive"}], "@odata.nextLink":link}),
+        );
+    }
+    let site = managed(
+        &s.fake,
+        Scope::Site {
+            site_id: SITE.into(),
+        },
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            site.list_changes(None, LIMITS).await,
+            Err(DocError::OutOfScope)
+        );
+    }
+
+    s.token("drive");
+    let permissions = "/v1.0/drives/drive/items/a/permissions";
+    for path in [
+        "/v1.0/drives/drive/items/b/permissions?$skipToken=next",
+        "/v1.0/drives('drive')/items/b/permissions?$skipToken=next",
+        "/v1.0/drives/drive/items/a/children?$skipToken=next",
+    ] {
+        s.page(
+            DELTA,
+            vec![feed("a")],
+            &format!("{DELTA}?token=poll"),
+            false,
+        );
+        s.item(tagged("a", "root-id", "report.txt", "\"first\""));
+        s.item(folder("root-id", "root", None));
+        s.page(permissions, vec![grant("person")], path, true);
+    }
+    let drive = s.source();
+    for _ in 0..3 {
+        assert_eq!(
+            drive.list_changes(None, LIMITS).await,
+            Err(DocError::OutOfScope)
+        );
+    }
+    s.verify();
 }
 
 #[tokio::test]
@@ -2085,5 +2170,41 @@ async fn imds_retries_body_timeouts_without_spending_the_entire_operation_deadli
     s.source().list_changes(None, LIMITS).await.unwrap();
     let requests = s.fake.requests();
     assert!(requests[1].received_at - requests[0].received_at >= Duration::from_secs(3));
+    s.verify();
+}
+
+#[tokio::test]
+async fn imds_retry_floor_respects_a_lower_configured_maximum() {
+    let mut s = Script::start().await;
+    let max_backoff = Duration::from_millis(100);
+    s.response(IMDS, None, error(StatusCode::GONE, "updating"));
+    s.token("replacement");
+    s.page(DELTA, vec![], &format!("{DELTA}?token=poll"), false);
+    let source = open_with_retry(
+        &s.fake,
+        Kind::OneDrive,
+        drive_scope(),
+        Auth::ManagedIdentity {
+            client_id: Some(CLIENT),
+        },
+        vec!["127.0.0.1".into()],
+        RetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::ZERO,
+            max_backoff,
+        },
+    );
+    source
+        .list_changes(
+            None,
+            DocLimits {
+                timeout: Duration::from_millis(750),
+                ..LIMITS
+            },
+        )
+        .await
+        .unwrap();
+    let requests = s.fake.requests();
+    assert!(requests[1].received_at - requests[0].received_at >= max_backoff);
     s.verify();
 }

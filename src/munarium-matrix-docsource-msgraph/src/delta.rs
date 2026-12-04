@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use crate::{
     fingerprint, http,
     model::{Collection, DriveItem},
-    valid_component, Folder, GraphSource, Scope,
+    valid_component, Continuation, Folder, GraphSource, Scope,
 };
 
 const CURSOR_VERSION: u8 = 2;
@@ -243,11 +243,11 @@ impl GraphSource {
         let route = self.route(&["sites", site_id, "drives"])?;
         let mut inventory = state.inventory.take().unwrap_or_default();
         let url = match inventory.next.take() {
-            Some(link) => self.continuation(&link, &route)?,
+            Some(link) => self.continuation(&link, Continuation::SiteDrives(site_id))?,
             None => route.clone(),
         };
         inventory.visited.insert(url.to_string());
-        let page = self.read_libraries(&route, url, deadline).await?;
+        let page = self.read_libraries(site_id, url, deadline).await?;
         inventory.ids.extend(page.ids);
         if let Some(next) = page.next {
             if inventory.visited.contains(next.as_str()) {
@@ -260,13 +260,14 @@ impl GraphSource {
         Ok(Some(inventory.ids))
     }
 
-    async fn delta(&self, route: &Url, url: Url, deadline: Instant) -> Result<Delta> {
+    async fn delta(&self, drive: &str, route: &Url, url: Url, deadline: Instant) -> Result<Delta> {
         let response = self.http.get(url, deadline).await?;
         if response.status() == StatusCode::GONE {
             let restart = match response.headers().get(LOCATION) {
-                Some(link) => {
-                    self.continuation(link.to_str().map_err(|_| DocError::Invalid)?, route)?
-                }
+                Some(link) => self.continuation(
+                    link.to_str().map_err(|_| DocError::Invalid)?,
+                    Continuation::DriveDelta(drive),
+                )?,
                 None => route.clone(),
             };
             return Ok(Delta::Expired(restart));
@@ -347,17 +348,17 @@ impl GraphSource {
             .append_pair("$top", GRAPH_PAGE_SIZE)
             .append_pair("$select", "id,file,folder,root,deleted,remoteItem,package");
         let mut url = match &state.link {
-            Some(link) => self.continuation(link, &route)?,
+            Some(link) => self.continuation(link, Continuation::DriveDelta(drive))?,
             None => route.clone(),
         };
-        let page = match self.delta(&route, url.clone(), deadline).await? {
+        let page = match self.delta(drive, &route, url.clone(), deadline).await? {
             Delta::Page(page) => page,
             Delta::Expired(restart) => {
                 state.seen = Some(BTreeSet::new());
                 state.tombstones.clear();
                 state.visited.clear();
                 url = restart;
-                match self.delta(&route, url.clone(), deadline).await? {
+                match self.delta(drive, &route, url.clone(), deadline).await? {
                     Delta::Page(page) => page,
                     Delta::Expired(_) => return Err(DocError::Unavailable),
                 }
@@ -368,7 +369,7 @@ impl GraphSource {
             (None, Some(link)) => (link, true),
             _ => return Err(DocError::Invalid),
         };
-        let next_url = self.continuation(&next, &route)?;
+        let next_url = self.continuation(&next, Continuation::DriveDelta(drive))?;
         state.visited.insert(url.into());
         if !terminal && state.visited.contains(next_url.as_str()) {
             return Err(DocError::Invalid);

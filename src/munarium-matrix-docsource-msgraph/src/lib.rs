@@ -171,12 +171,13 @@ impl GraphSource {
         self.route(&parts)
     }
 
-    fn continuation(&self, value: &str, route: &Url) -> Result<Url> {
+    fn continuation(&self, value: &str, resource: Continuation<'_>) -> Result<Url> {
         let url = Url::parse(value).map_err(|_| DocError::Invalid)?;
         // The production Graph origin is fixed to HTTPS. Bind the origin and
         // resource, then send the vendor's path and query without rebuilding either.
         self.http.check_graph(&url)?;
-        if !same_graph_resource(url.path(), route.path())
+        if unsafe_continuation_path(value)
+            || !resource.matches_path(url.path())
             || url.query_pairs().any(|(key, val)| {
                 // Cursors must never carry a bearer credential.
                 key.eq_ignore_ascii_case("access_token") || is_latest(&key, &val)
@@ -215,7 +216,7 @@ impl GraphSource {
             if !seen_links.insert(url.clone()) {
                 return Err(DocError::Invalid);
             }
-            let page = self.read_libraries(&route, url, deadline).await?;
+            let page = self.read_libraries(site_id, url, deadline).await?;
             ids.extend(page.ids);
             match page.next {
                 Some(link) => url = link,
@@ -224,12 +225,7 @@ impl GraphSource {
         }
     }
 
-    async fn read_libraries(
-        &self,
-        route: &Url,
-        url: Url,
-        deadline: Instant,
-    ) -> Result<LibraryPage> {
+    async fn read_libraries(&self, site: &str, url: Url, deadline: Instant) -> Result<LibraryPage> {
         let page: Collection<Drive> = http::json(self.http.get(url, deadline).await?).await?;
         if page.delta.is_some() || page.value.iter().any(|drive| !valid_component(&drive.id)) {
             return Err(DocError::Invalid);
@@ -237,7 +233,7 @@ impl GraphSource {
         let next = page
             .next
             .as_deref()
-            .map(|link| self.continuation(link, route))
+            .map(|link| self.continuation(link, Continuation::SiteDrives(site)))
             .transpose()?;
         Ok(LibraryPage {
             ids: page.value.into_iter().map(|drive| drive.id).collect(),
@@ -332,8 +328,7 @@ impl GraphSource {
         item: &str,
         deadline: Instant,
     ) -> Result<Vec<ReadPrincipal>> {
-        let route = self.item_route(drive, item, Some("permissions"))?;
-        let mut url = route.clone();
+        let mut url = self.item_route(drive, item, Some("permissions"))?;
         let mut seen_links = BTreeSet::new();
         let mut principals = BTreeMap::new();
         let now = Utc::now();
@@ -347,7 +342,9 @@ impl GraphSource {
                 permission.add_principals(drive, item, now, &mut principals)?;
             }
             match page.next {
-                Some(link) => url = self.continuation(&link, &route)?,
+                Some(link) => {
+                    url = self.continuation(&link, Continuation::Permissions { drive, item })?
+                }
                 None => return Ok(principals.into_values().collect()),
             }
         }
@@ -533,47 +530,80 @@ fn valid_site_id(id: &str) -> bool {
         && Uuid::parse_str(site).is_ok()
 }
 
-fn same_graph_resource(candidate: &str, route: &str) -> bool {
-    let Some(candidate) = candidate.strip_prefix("/v1.0/") else {
-        return false;
-    };
-    let Some(route) = route.strip_prefix("/v1.0/") else {
-        return false;
-    };
-    let mut expected = route.split('/');
-    let mut actual = candidate.split('/');
-    let (Some(collection), Some(id), Some(actual_collection)) =
-        (expected.next(), expected.next(), actual.next())
-    else {
-        return false;
-    };
-    let Ok(actual_collection) = percent_decode_str(actual_collection).decode_utf8() else {
-        return false;
-    };
-    if collection == "drives" {
-        if let Some(key) = actual_collection
-            .strip_prefix("drives('")
-            .and_then(|key| key.strip_suffix("')"))
-        {
-            return key == id && actual.next().is_some();
+#[derive(Clone, Copy)]
+enum Continuation<'a> {
+    DriveDelta(&'a str),
+    SiteDrives(&'a str),
+    Permissions { drive: &'a str, item: &'a str },
+}
+
+impl Continuation<'_> {
+    fn matches_path(self, path: &str) -> bool {
+        let Some(path) = path.strip_prefix("/v1.0/") else {
+            return false;
+        };
+        let mut segments = path
+            .strip_suffix('/')
+            .unwrap_or(path)
+            .split('/')
+            .map(|segment| percent_decode_str(segment).decode_utf8().ok());
+        let Some(collection) = segments.next().flatten() else {
+            return false;
+        };
+        let drive = match self {
+            Self::SiteDrives(site) => {
+                return collection == "sites"
+                    && segments
+                        .next()
+                        .flatten()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(site))
+                    && segments.next().flatten().as_deref() == Some("drives")
+                    && segments.next().is_none();
+            }
+            Self::DriveDelta(drive) | Self::Permissions { drive, .. } => drive,
+        };
+        let same_drive = if collection == "drives" {
+            segments.next().flatten().as_deref() == Some(drive)
+        } else {
+            collection
+                .strip_prefix("drives('")
+                .and_then(|key| key.strip_suffix("')"))
+                == Some(drive)
+        };
+        if !same_drive {
+            return false;
+        }
+        match self {
+            Self::DriveDelta(_) => segments.next().is_some(),
+            Self::Permissions { item, .. } => {
+                segments.next().flatten().as_deref() == Some("items")
+                    && segments.next().flatten().as_deref() == Some(item)
+                    && segments.next().flatten().as_deref() == Some("permissions")
+                    && segments.next().is_none()
+            }
+            Self::SiteDrives(_) => false,
         }
     }
-    if actual_collection != collection {
-        return false;
-    }
-    let Some(actual_id) = actual.next() else {
-        return false;
+}
+
+// URL parsing removes dot segments and can erase empty userinfo. Reject both
+// on the supplied link so normalization cannot obscure a resource change.
+fn unsafe_continuation_path(value: &str) -> bool {
+    let Some((_, address)) = value.split_once("://") else {
+        return true;
     };
-    percent_decode_str(actual_id)
-        .decode_utf8()
-        .is_ok_and(|actual_id| {
-            if collection == "sites" {
-                actual_id.eq_ignore_ascii_case(id)
-            } else {
-                actual_id == id
-            }
+    let raw = address.split(['?', '#']).next().unwrap_or_default();
+    let mut segments = raw.split('/');
+    let authority = segments.next().unwrap_or_default();
+    authority.is_empty()
+        || authority.contains('@')
+        || raw.contains('\\')
+        || raw.chars().any(char::is_control)
+        || segments.any(|segment| {
+            percent_decode_str(segment)
+                .decode_utf8()
+                .is_ok_and(|segment| matches!(segment.as_ref(), "." | ".."))
         })
-        && actual.next().is_some()
 }
 
 fn is_latest(key: &str, value: &str) -> bool {

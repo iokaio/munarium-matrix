@@ -45,8 +45,11 @@ document-source worker when that worker and its registry are available.
    from `IDENTITY_ENDPOINT`. For VM managed identity include `169.254.169.254`.
    Client secrets and assertions go only to Entra. Matrix checks Graph paging
    links against the Graph origin and configured resource before following the
-   vendor's path and query intact. Matrix follows the Graph content redirect
-   without a bearer token and refuses other redirects.
+   vendor's path and query intact. Site listings stay at the site's drives
+   collection, permission pages stay with the same item, and delta links stay
+   within the drive. Matrix refuses paging links with userinfo or dot segments.
+   It follows the Graph content redirect without a bearer token and refuses
+   other redirects.
 
 ## Security notes
 
@@ -107,9 +110,10 @@ recipient links remain link principals, distinguished by scope and permission
 ID. Named-recipient link identities include a fingerprint of the sorted
 recipients, so revoking a recipient changes the reported ACL while retaining
 the link requirement. A missing scope or type produces an `unclassified` link
-principal that cannot authorize a read. A permission without a readable role
-produces no grant. A missing or null `preventsDownload` supplies no explicit
-restriction. Link principals require proof of their access conditions. Existing-access
+principal. The foundation worker treats items with Link principals as unmapped
+for materialization, including items with an unclassified link. A permission
+without a readable role produces no grant. A missing or null `preventsDownload`
+supplies no explicit restriction. Link principals require proof of their access conditions. Existing-access
 links grant nothing new, and Matrix excludes links marked download-blocked.
 Matrix discards share URLs and tokens. It does not expand groups.
 
@@ -136,9 +140,12 @@ redirect, and a post-download metadata check.
 Graph and content requests honor `Retry-After` on 429, 503 and 509. Matrix returns a
 typed throttling refusal with the requested delay when the retry budget cannot
 accommodate it. Graph 401 triggers one credential refresh. VM IMDS retries 404,
-410, 429, 5xx and request timeouts inside the call deadline, using exponential
-backoff starting at one second. Exhausted IMDS 404 and 410 retries return
-`unavailable`. Requests use the `NONISV|Munarium|Matrix/<version>` user agent.
+410, 429, 5xx and request timeouts with exponential backoff. It starts at one
+second when the configured maximum allows it and caps the backoff at that
+maximum. Microsoft documents an IMDS update window of up to 70 seconds after
+a 410. Matrix stays within the call deadline and retry count, which can end the
+attempts sooner. Exhausted IMDS 404 and 410 retries return `unavailable`.
+Requests use the `NONISV|Munarium|Matrix/<version>` user agent.
 The qualification
 tier is a local Graph-shaped HTTP fake covering the foundation conformance
 suite and Graph-specific protocol cases. Microsoft's developer sandbox is an
