@@ -6,7 +6,8 @@ use munarium_matrix_docsource::{
     ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentRef, LogicalPath, PrincipalKind,
     ReadPrincipal, Result,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
@@ -21,36 +22,31 @@ pub(crate) const MAX_CURSOR_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 pub(crate) struct MarkerPage<T> {
-    pub(crate) entries: Vec<T>,
-    pub(crate) next_marker: Option<String>,
+    entries: Option<Vec<T>>,
+    next_marker: Option<String>,
     total_count: Option<usize>,
 }
 
 impl<T> MarkerPage<T> {
-    pub(crate) fn verify_pagination(&self) -> Result<()> {
+    pub(crate) fn into_parts(self) -> Result<(Vec<T>, Option<String>)> {
+        // A missing collection cannot support a complete inventory or ACL.
+        let entries = self.entries.ok_or(DocError::Invalid)?;
         // Offset responses carry total_count. Refuse one that could silently
         // truncate a folder or a set of read grants.
-        if self
-            .total_count
-            .is_some_and(|count| count > self.entries.len())
+        if self.total_count.is_some_and(|count| count > entries.len())
             && self.next_marker.as_deref().is_none_or(str::is_empty)
         {
             return Err(DocError::Invalid);
         }
-        Ok(())
+        Ok((entries, self.next_marker))
     }
 }
 
 #[derive(Deserialize)]
 struct Events {
-    entries: Vec<Event>,
-    chunk_size: usize,
-    next_stream_position: String,
-}
-
-#[derive(Deserialize)]
-struct Event {
-    event_id: String,
+    entries: Option<Vec<IgnoredAny>>,
+    chunk_size: Option<usize>,
+    next_stream_position: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -58,8 +54,8 @@ struct Folder {
     id: String,
     #[serde(rename = "type")]
     kind: String,
-    item_status: String,
-    path_collection: PathCollection,
+    item_status: Option<String>,
+    path_collection: Option<PathCollection>,
     shared_link: Option<SharedLink>,
 }
 
@@ -68,9 +64,9 @@ struct Entry {
     id: String,
     #[serde(rename = "type")]
     kind: String,
-    name: String,
-    path_collection: PathCollection,
-    item_status: String,
+    name: Option<String>,
+    path_collection: Option<PathCollection>,
+    item_status: Option<String>,
     size: Option<u64>,
     modified_at: Option<DateTime<Utc>>,
     sha1: Option<String>,
@@ -88,29 +84,30 @@ struct FileVersion {
 
 #[derive(Deserialize)]
 struct PathCollection {
-    total_count: usize,
-    entries: Vec<PathFolder>,
+    total_count: Option<usize>,
+    entries: Option<Vec<PathFolder>>,
 }
 
 #[derive(Deserialize)]
 struct PathFolder {
     id: String,
-    name: String,
+    name: Option<String>,
     #[serde(rename = "type")]
     kind: String,
 }
 
 impl PathCollection {
     fn folders(&self) -> Result<&[PathFolder]> {
+        let entries = self.entries.as_deref().ok_or(DocError::Invalid)?;
         let mut seen = BTreeSet::new();
-        if self.total_count != self.entries.len()
-            || self.entries.iter().any(|entry| {
+        if self.total_count.is_some_and(|count| count != entries.len())
+            || entries.iter().any(|entry| {
                 entry.kind != "folder" || !valid_id(&entry.id) || !seen.insert(&entry.id)
             })
         {
             return Err(DocError::Invalid);
         }
-        Ok(&self.entries)
+        Ok(entries)
     }
 }
 
@@ -119,8 +116,8 @@ struct FileScope {
     id: String,
     #[serde(rename = "type")]
     kind: String,
-    path_collection: PathCollection,
-    item_status: String,
+    path_collection: Option<PathCollection>,
+    item_status: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -184,6 +181,8 @@ struct Traversal {
 struct ScanItems {
     current: BTreeMap<String, Option<Fingerprint>>,
     pending: VecDeque<DocChange>,
+    #[serde(default)]
+    incomplete: bool,
 }
 
 enum Observation {
@@ -204,16 +203,23 @@ impl ScanItems {
         let (id, item) = match observation {
             Observation::File { id, item } => (id, item),
             Observation::Skipped(skip) => {
+                self.incomplete |= skip.reason != DocError::UnsupportedMedia;
                 skipped.push(skip);
                 return Ok(());
             }
         };
         if self.current.contains_key(&id) {
-            return Err(DocError::Invalid);
+            self.incomplete = true;
+            skipped.push(DocSkip {
+                id: Some(id),
+                reason: DocError::Invalid,
+            });
+            return Ok(());
         }
         let summary = match item {
             Ok(item) => Some(record_changes(&mut self.pending, item, prior.remove(&id))?),
             Err(reason) => {
+                self.incomplete |= reason != DocError::UnsupportedMedia;
                 skipped.push(DocSkip {
                     id: Some(id.clone()),
                     reason,
@@ -277,9 +283,13 @@ impl BoxSource {
             .await?;
         if file.id != id
             || file.kind != "file"
-            || file.item_status != "active"
+            || file
+                .item_status
+                .as_deref()
+                .is_some_and(|status| status != "active")
             || !file
                 .path_collection
+                .ok_or(DocError::OutOfScope)?
                 .folders()?
                 .iter()
                 .any(|item| self.config.folder_ids.contains(&item.id))
@@ -337,20 +347,23 @@ impl BoxSource {
                     .drain(..available.min(scan.items.pending.len())),
             );
             if scan.traversal.todo.is_empty() && scan.items.pending.is_empty() {
-                while changes.len() < available {
-                    let Some((id, _)) = state.prior.pop_first() else {
-                        break;
-                    };
-                    changes.push(DocChange::Delete {
-                        id,
-                        scope: self.scope.clone(),
-                    });
+                if !scan.items.incomplete {
+                    while changes.len() < available {
+                        let Some((id, _)) = state.prior.pop_first() else {
+                            break;
+                        };
+                        changes.push(DocChange::Delete {
+                            id,
+                            scope: self.scope.clone(),
+                        });
+                    }
                 }
-                if state.prior.is_empty() {
-                    state.prior = std::mem::take(&mut scan.items.current)
-                        .into_iter()
-                        .filter_map(|(id, item)| item.map(|item| (id, item)))
-                        .collect();
+                if scan.items.incomplete || state.prior.is_empty() {
+                    state.prior.extend(
+                        std::mem::take(&mut scan.items.current)
+                            .into_iter()
+                            .filter_map(|(id, item)| item.map(|item| (id, item))),
+                    );
                     state.scan = None;
                     state.reconciled_at = Some(Utc::now());
                 }
@@ -367,44 +380,36 @@ impl BoxSource {
     }
 
     async fn reconcile(&self, state: &mut State, deadline: Instant) -> Result<bool> {
+        let initial = state.position.is_none();
         let position = state.position.as_deref().unwrap_or("now");
         let (events, reset) = match self.events(position, deadline).await {
             // A rejected retained cursor can be recovered only with a fresh
             // baseline. Keep the old inventory until the new scan completes.
-            Err(DocError::Invalid) if position != "now" => {
-                (self.events("now", deadline).await?, true)
-            }
-            result => (result?, position == "now"),
+            Err(DocError::Invalid) if !initial => (self.events("now", deadline).await?, true),
+            result => (result?, initial),
         };
         let due = state.reconciled_at.is_none_or(|last| {
             (Utc::now() - last).to_std().unwrap_or_default() >= self.reconcile_interval
         });
-        let activity = !events.entries.is_empty();
-        state.position = Some(events.next_stream_position);
+        let activity = events.entries.is_some_and(|entries| !entries.is_empty())
+            || events.chunk_size.is_some_and(|size| size > 0);
+        if let Some(position) = events.next_stream_position {
+            state.position = Some(position);
+        }
         Ok(reset || activity || due)
     }
 
     async fn events(&self, position: &str, deadline: Instant) -> Result<Events> {
-        let events: Events = self
-            .json(
-                "events",
-                &[
-                    ("stream_type", "changes"),
-                    ("stream_position", position),
-                    ("limit", "100"),
-                ],
-                deadline,
-            )
-            .await?;
-        if events.chunk_size != events.entries.len()
-            || events.next_stream_position.is_empty()
-            || events.next_stream_position == "now"
-            || events.entries.iter().any(|event| event.event_id.is_empty())
-            || (!events.entries.is_empty() && events.next_stream_position == position)
-        {
-            return Err(DocError::Invalid);
-        }
-        Ok(events)
+        self.json(
+            "events",
+            &[
+                ("stream_type", "changes"),
+                ("stream_position", position),
+                ("limit", "100"),
+            ],
+            deadline,
+        )
+        .await
     }
 
     async fn scan_page(
@@ -426,33 +431,57 @@ impl BoxSource {
         if let Some(marker) = &frame.marker {
             query.push(("marker", marker));
         }
-        let page: MarkerPage<Entry> = self
+        let page: MarkerPage<Value> = self
             .json(&format!("folders/{id}/items"), &query, deadline)
             .await?;
-        page.verify_pagination()?;
-        if page.entries.len() > limit {
+        let (entries, next_marker) = page.into_parts()?;
+        if entries.len() > limit {
             return Err(DocError::Invalid);
         }
         let mut observations = Vec::new();
-        for entry in page.entries {
-            if !valid_id(&entry.id)
-                || entry.item_status != "active"
-                || !entry
-                    .path_collection
-                    .folders()?
-                    .iter()
-                    .map(|p| &p.id)
-                    .rev()
-                    .zip(frame.chain.iter().rev())
-                    .all(|(left, right)| left == right)
-                || entry.path_collection.entries.len() < frame.chain.len()
+        for raw in entries {
+            let id = raw
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_id(id))
+                .map(str::to_owned);
+            let Ok(entry) = serde_json::from_value::<Entry>(raw) else {
+                observations.push(Observation::Skipped(DocSkip {
+                    id,
+                    reason: DocError::Invalid,
+                }));
+                continue;
+            };
+            let scope_ok = entry.path_collection.as_ref().is_none_or(|path| {
+                path.folders().is_ok_and(|folders| {
+                    folders.len() >= frame.chain.len()
+                        && folders[folders.len() - frame.chain.len()..]
+                            .iter()
+                            .map(|parent| &parent.id)
+                            .eq(&frame.chain)
+                })
+            });
+            if id.is_none()
+                || !scope_ok
+                || entry
+                    .item_status
+                    .as_deref()
+                    .is_some_and(|status| status != "active")
             {
-                return Err(DocError::Invalid);
+                observations.push(Observation::Skipped(DocSkip {
+                    id,
+                    reason: DocError::Invalid,
+                }));
+                continue;
             }
             match entry.kind.as_str() {
                 "folder" => {
                     if !traversal.folders.insert(entry.id.clone()) {
-                        return Err(DocError::Invalid);
+                        observations.push(Observation::Skipped(DocSkip {
+                            id,
+                            reason: DocError::Invalid,
+                        }));
+                        continue;
                     }
                     let mut chain = frame.chain.clone();
                     chain.push(entry.id);
@@ -470,10 +499,13 @@ impl BoxSource {
                             .await?,
                     });
                 }
-                _ => return Err(DocError::Invalid),
+                _ => observations.push(Observation::Skipped(DocSkip {
+                    id,
+                    reason: DocError::Invalid,
+                })),
             }
         }
-        frame.marker = advance_marker(&mut frame.seen_markers, page.next_marker)?;
+        frame.marker = advance_marker(&mut frame.seen_markers, next_marker)?;
         if frame.marker.is_some() {
             traversal.todo.push_front(frame);
         }
@@ -498,7 +530,11 @@ impl BoxSource {
                     deadline,
                 )
                 .await?;
-            let ancestors = folder.path_collection.folders()?;
+            let ancestors = match &folder.path_collection {
+                Some(path) => path.folders()?,
+                None if id == "0" => &[],
+                None => return Err(DocError::OutOfScope),
+            };
             let ids = &chain[..index];
             let prefix = ancestors
                 .len()
@@ -506,7 +542,10 @@ impl BoxSource {
                 .ok_or(DocError::OutOfScope)?;
             if folder.id != *id
                 || folder.kind != "folder"
-                || folder.item_status != "active"
+                || folder
+                    .item_status
+                    .as_deref()
+                    .is_some_and(|status| status != "active")
                 || !ancestors[prefix..].iter().map(|entry| &entry.id).eq(ids)
                 || ancestors[..prefix]
                     .iter()
@@ -529,15 +568,22 @@ impl BoxSource {
         inherited: &[ReadPrincipal],
         deadline: Instant,
     ) -> Result<Result<DocumentRef>> {
-        let parents = &entry.path_collection.entries;
-        let names = parents[parents.len() - chain.len() + 1..]
+        let parents = match &entry.path_collection {
+            Some(path) => {
+                let parents = path.folders()?;
+                &parents[parents.len() - chain.len() + 1..]
+            }
+            None if chain.len() == 1 => &[],
+            None => return Ok(Err(DocError::Invalid)),
+        };
+        let Some(name) = entry.name.as_deref() else {
+            return Ok(Err(DocError::Invalid));
+        };
+        let names = parents
             .iter()
-            .map(|entry| entry.name.as_str());
+            .map(|parent| parent.name.as_deref().unwrap_or_default());
         let prefix = (self.config.folder_ids.len() > 1).then_some(chain[0].as_str());
-        let parts = prefix
-            .into_iter()
-            .chain(names)
-            .chain(std::iter::once(entry.name.as_str()));
+        let parts = prefix.into_iter().chain(names).chain(std::iter::once(name));
         let mut path = String::new();
         for part in parts {
             if part.contains('/') || part.is_empty() {
@@ -556,23 +602,27 @@ impl BoxSource {
             Ok(media) => media,
             Err(error) => return Ok(Err(error)),
         };
-        let version = entry.file_version.as_ref().ok_or(DocError::Invalid)?;
+        let Some(version) = entry.file_version.as_ref() else {
+            return Ok(Err(DocError::Invalid));
+        };
         let hash = version
             .sha1
             .as_deref()
             .or(entry.sha1.as_deref())
-            .filter(|sha| valid_sha1(sha))
-            .ok_or(DocError::Invalid)?;
+            .filter(|sha| valid_sha1(sha));
+        let (Some(hash), Some(modified_at)) = (hash, entry.modified_at) else {
+            return Ok(Err(DocError::Invalid));
+        };
         if !valid_id(&version.id)
             || entry
                 .sha1
                 .as_deref()
                 .is_some_and(|sha| !sha.eq_ignore_ascii_case(hash))
         {
-            return Err(DocError::Invalid);
+            return Ok(Err(DocError::Invalid));
         }
         let mut grants = self.collaborators("file", &entry.id, deadline).await?;
-        grants.push(entry.owned_by.ok_or(DocError::Invalid)?.principal()?);
+        grants.extend(entry.owned_by.and_then(Grantee::principal));
         grants.extend(
             inherited
                 .iter()
@@ -589,9 +639,9 @@ impl BoxSource {
             scope: self.scope.clone(),
             path,
             version: format!("{}:{}", version.id, hash.to_ascii_lowercase()),
-            size: Some(entry.size.ok_or(DocError::Invalid)?),
+            size: entry.size,
             media_type: media.to_owned(),
-            modified_at: entry.modified_at.ok_or(DocError::Invalid)?,
+            modified_at,
             read_principals: grants,
             export_media_type: None,
         }))

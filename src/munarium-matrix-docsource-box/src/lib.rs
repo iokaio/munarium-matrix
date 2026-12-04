@@ -16,7 +16,7 @@ use munarium_matrix_docsource::{
     DocPosture, DocumentRef, DocumentSource, FetchedDocument, Result,
 };
 use reqwest::{
-    header::{CONTENT_TYPE, LOCATION, RETRY_AFTER},
+    header::{LOCATION, RETRY_AFTER},
     Method, StatusCode, Url,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -65,6 +65,7 @@ pub struct BoxSource {
     api: Url,
     egress: EgressPolicy,
     http: HttpClient,
+    retry: RetryPolicy,
     scope: String,
     reconcile_interval: Duration,
 }
@@ -133,6 +134,7 @@ impl BoxSource {
             api: api.clone(),
             egress,
             http: http.with_token_provider(api, Arc::new(provider))?,
+            retry,
             scope,
             reconcile_interval,
         })
@@ -182,6 +184,58 @@ impl BoxSource {
         Ok(url)
     }
 
+    async fn download_response(
+        &self,
+        id: &str,
+        version: &str,
+        deadline: Instant,
+    ) -> Result<HttpResponse> {
+        let path = format!("files/{id}/content");
+        let mut retries = 0;
+        loop {
+            self.verify_file_scope(id, deadline).await?;
+            let response = self
+                .get(&path, &[("version", version)], deadline)
+                .await
+                .map_err(|error| {
+                    // The shared client maps a missing pinned version's 404 to
+                    // Invalid. The separately checked file ID is still in scope.
+                    if error == DocError::Invalid {
+                        DocError::VersionChanged
+                    } else {
+                        error
+                    }
+                })?;
+            let response = if response.status() == StatusCode::FOUND {
+                let url = self.redirect(&response)?;
+                let request = self.http.request(Method::GET, url);
+                self.http
+                    .send_without_token(request, remaining(deadline)?)
+                    .await?
+            } else {
+                response
+            };
+            if response.status() != StatusCode::ACCEPTED {
+                return Ok(response);
+            }
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .ok_or(DocError::Unavailable)?;
+            if retries >= self.retry.max_retries
+                || retry_after > self.retry.max_backoff
+                || retry_after >= remaining(deadline)?
+            {
+                return Err(DocError::Throttled { retry_after });
+            }
+            tokio::time::sleep(retry_after).await;
+            retries += 1;
+        }
+    }
+
     async fn download(
         &self,
         item: &DocumentRef,
@@ -202,51 +256,9 @@ impl BoxSource {
         if item.size.is_some_and(|size| size > max_bytes) {
             return Err(DocError::TooLarge);
         }
-        self.verify_file_scope(&item.id, deadline).await?;
-        let path = format!("files/{}/content", item.id);
-        let response = self
-            .get(&path, &[("version", version)], deadline)
-            .await
-            .map_err(|error| match error {
-                // The shared client maps a missing pinned version's 404 to
-                // Invalid. The separately checked file ID is still in scope.
-                DocError::Invalid => DocError::VersionChanged,
-                other => other,
-            })?;
-        let response = if response.status() == StatusCode::FOUND {
-            let url = self.redirect(&response)?;
-            let request = self.http.request(Method::GET, url);
-            self.http
-                .send_without_token(request, remaining(deadline)?)
-                .await?
-        } else {
-            response
-        };
-        if response.status() == StatusCode::ACCEPTED {
-            let retry_after = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|seconds| seconds.parse().ok())
-                .map(Duration::from_secs)
-                .ok_or(DocError::Unavailable)?;
-            return Err(DocError::Throttled { retry_after });
-        }
+        let response = self.download_response(&item.id, version, deadline).await?;
         if response.status() != StatusCode::OK {
             return Err(DocError::Invalid);
-        }
-        let served_media = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .map(str::trim)
-            .ok_or(DocError::UnsupportedMedia)?;
-        if ![BOX_BINARY, expected_media]
-            .iter()
-            .any(|media| served_media.eq_ignore_ascii_case(media))
-        {
-            return Err(DocError::UnsupportedMedia);
         }
         let bytes = response.bytes(max_bytes).await?;
         if !hex::encode(Sha1::digest(&bytes)).eq_ignore_ascii_case(sha)

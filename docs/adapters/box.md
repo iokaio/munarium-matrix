@@ -48,15 +48,18 @@ enumeration. It resumes marker-based folder listing through the cursor and
 uses subsequent user events to trigger a fresh enumeration. Events may be
 duplicated, reordered or limited to the authenticated user's view. Matrix
 reads current metadata and ACLs to reconcile an event instead of applying its
-payload as a new ACL or file version. A rejected position triggers a fresh
-position and enumeration.
+payload as a new ACL or file version. Box markers and stream positions are
+passed back intact. A rejected position triggers a fresh position and
+enumeration.
 
 The connector also reconciles at the first poll at least 15 minutes after a
 completed scan, even when the event stream is idle. It detects that a file
 left coverage by set difference after reading all pages in the configured
 roots. Trash, moves out of scope and files that become unsupported leave the
-covered set. A denied or failed page
-cannot complete the scan or establish a deletion. A root that becomes
+covered set. An unusable record is reported as a skip. The connector can
+still return valid siblings from that page, and an incomplete pass cannot
+establish deletions. A denied or failed request leaves the page
+uncommitted. A root that becomes
 unreadable requires operator attention. Box exposes no atomic tree snapshot.
 Concurrent changes can affect observations across API pages and are revisited
 on a later scan. Deletion and ACL lag depend on the worker poll interval,
@@ -109,11 +112,13 @@ for earlier copies depend on the receiving integration.
 
 ## Throttling and qualification
 
-On HTTP 429 the connector honors `Retry-After` within the operation's time
-budget and returns the retry delay when it cannot wait. An unready download
-with `Retry-After` also returns a retry delay. Each request checks egress and
-each download enforces the caller's byte limit even when the response has no
-`Content-Length`.
+On HTTP 429 the connector honors `Retry-After` within the retry and time
+budgets, including during token exchange. An HTTP 202 for an unready
+download with `Retry-After` rechecks scope and retries the original
+version-pinned request.
+The connector returns the retry delay when it cannot wait. Each download
+enforces the caller's byte limit and verifies the Box version and checksum
+even when the response omits `Content-Length` or `Content-Type`.
 
 The Axum fixture exercises the foundation conformance scenarios with Box
 request and response shapes. Live Box qualification remains pending. Box
@@ -126,7 +131,7 @@ Box references checked **2026-12-03**.
 
 | Call or behavior | Box documentation |
 | --- | --- |
-| `POST /oauth2/token` with CCG subject and secret | [CCG setup and grant examples](https://developer.box.com/guides/authentication/client-credentials/client-credentials-setup), [request access token](https://developer.box.com/reference/post-oauth2-token) |
+| `POST /oauth2/token` with CCG subject and secret | [CCG setup and grant examples](https://developer.box.com/guides/authentication/client-credentials/client-credentials-setup), [request access token](https://developer.box.com/reference/post-oauth2-token), [token lifetime](https://developer.box.com/guides/security) |
 | `GET /2.0/users/me` with `fields=id,enterprise` | [Get current user](https://developer.box.com/reference/get-users-me) |
 | `GET /2.0/events` with `stream_type=changes` and `stream_position` | [List events](https://developer.box.com/reference/get-events), [get user events](https://developer.box.com/guides/events/user-events/for-user) |
 | `GET /2.0/folders/{id}`, `GET /2.0/folders/{id}/items` | [Get folder information](https://developer.box.com/reference/get-folders-id), [list folder items](https://developer.box.com/reference/get-folders-id-items), [marker pagination](https://developer.box.com/guides/api-calls/pagination/marker-based) |

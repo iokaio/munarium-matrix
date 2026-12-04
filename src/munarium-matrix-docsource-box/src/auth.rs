@@ -25,35 +25,35 @@ pub(crate) struct Credentials {
 
 #[derive(Deserialize)]
 struct Token {
-    access_token: String,
-    expires_in: i64,
-    token_type: String,
+    access_token: Option<String>,
+    expires_in: Option<i64>,
+    token_type: Option<String>,
     // Box can return resource scopes for a restricted token. Refuse unexpected
     // scopes if present. An empty list does not attest to the app's scopes.
-    #[serde(default)]
-    restricted_to: Vec<ResourceScope>,
+    restricted_to: Option<Vec<ResourceScope>>,
 }
 
 #[derive(Deserialize)]
 struct ResourceScope {
-    scope: String,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct Identity {
-    id: String,
+    id: Option<String>,
     enterprise: Option<Enterprise>,
 }
 
 #[derive(Deserialize)]
 struct Enterprise {
-    id: String,
+    id: Option<String>,
 }
 
 impl Identity {
     pub(crate) fn verify(&self, config: &BoxConfig) -> Result<()> {
-        if self.id != config.user_id
-            || self.enterprise.as_ref().map(|e| e.id.as_str()) != Some(&config.enterprise_id)
+        if self.id.as_deref() != Some(config.user_id.as_str())
+            || self.enterprise.as_ref().and_then(|e| e.id.as_deref())
+                != Some(config.enterprise_id.as_str())
         {
             return Err(DocError::OutOfScope);
         }
@@ -82,13 +82,18 @@ impl TokenProvider for Credentials {
             BoxSubject::ManagedUser => ("user", self.config.user_id.as_str()),
         };
         let timeout = Duration::from_secs(30);
-        let request = self.http.request(Method::POST, endpoint).form(&[
-            ("grant_type", "client_credentials"),
-            ("client_id", &self.config.client_id),
-            ("client_secret", &secret),
-            ("box_subject_type", subject_type),
-            ("box_subject_id", subject_id),
-        ]);
+        // Reissuing a CCG request changes no source content or permissions.
+        let request = self
+            .http
+            .request(Method::POST, endpoint)
+            .read_only()
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", &self.config.client_id),
+                ("client_secret", &secret),
+                ("box_subject_type", subject_type),
+                ("box_subject_id", subject_id),
+            ]);
         let response = self
             .http
             .send_without_token(request, timeout)
@@ -105,26 +110,32 @@ impl TokenProvider for Credentials {
             return Err(DocError::Denied);
         }
         let token: Token = response.json(64 * 1024).await?;
-        if !token.token_type.eq_ignore_ascii_case("bearer")
-            || token.restricted_to.iter().any(|grant| {
+        if token
+            .token_type
+            .as_deref()
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("bearer"))
+            || token.restricted_to.iter().flatten().any(|grant| {
                 !matches!(
-                    grant.scope.as_str(),
-                    "root_readonly" | "item_download" | "item_preview"
+                    grant.scope.as_deref(),
+                    Some("root_readonly" | "item_download" | "item_preview")
                 )
             })
         {
             return Err(DocError::Denied);
         }
-        let lifetime = TimeDelta::try_seconds(token.expires_in).ok_or(DocError::Invalid)?;
+        let bearer = token.access_token.ok_or(DocError::Denied)?;
+        // Box's authentication guide gives access tokens a 60-minute lifetime.
+        let lifetime =
+            TimeDelta::try_seconds(token.expires_in.unwrap_or(3600)).ok_or(DocError::Invalid)?;
         let expires_at = Utc::now()
             .checked_add_signed(lifetime)
             .ok_or(DocError::Invalid)?;
-        let access = AccessToken::new(&token.access_token, expires_at)?;
+        let access = AccessToken::new(&bearer, expires_at)?;
 
         // Perform this check for every newly issued bearer, including after a
         // 401. The shared client will never cache a token for a different user.
-        let header = HeaderValue::from_str(&format!("Bearer {}", token.access_token))
-            .map_err(|_| DocError::Invalid)?;
+        let header =
+            HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| DocError::Invalid)?;
         let who = self
             .http
             .request(

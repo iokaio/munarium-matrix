@@ -13,6 +13,7 @@ use munarium_matrix_docsource::{
     testkit::{assert_conformance, ConnectorFixture, FakeHttp, Scenario, ScriptedResponse},
     DocChange, PrincipalKind, ReadPrincipal,
 };
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
 
 use super::*;
@@ -96,6 +97,10 @@ impl Script {
     fn token_response(&mut self, response: ScriptedResponse) {
         self.tokens += 1;
         self.bearer = self.tokens;
+        self.token_attempt(response);
+    }
+
+    fn token_attempt(&mut self, response: ScriptedResponse) {
         self.expected.push(Exchange {
             method: Method::POST,
             path: "/oauth2/token".into(),
@@ -291,11 +296,13 @@ impl Script {
             assert_eq!(url.path(), expected.path);
             assert!(url.query_pairs().count() == expected.query.len());
             assert!(
-                url.query_pairs().into_owned().collect::<BTreeMap<_, _>>()
+                url.query_pairs()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.into_owned()))
+                    .collect::<BTreeMap<_, _>>()
                     == expected
                         .query
                         .iter()
-                        .map(|(key, value)| (key.to_string(), value.clone()))
+                        .map(|(key, value)| (key.to_ascii_lowercase(), value.clone()))
                         .collect()
             );
             let auth = call
@@ -994,14 +1001,14 @@ async fn honours_retry_after_and_reports_an_unready_download() {
     script.root_file("201", "601", CONTENT, Vec::new());
     script.file_scope("201", ROOT_PATH);
     let mut waiting = ScriptedResponse::new(StatusCode::ACCEPTED, Body::empty());
-    waiting.headers.insert(RETRY_AFTER, "4".parse().unwrap());
+    waiting.headers.insert(RETRY_AFTER, "12".parse().unwrap());
     script.content_request("601", waiting);
     let source = script.open_with(script.config(), Duration::ZERO, 1);
     let page = source.list_changes(None, LIMITS).await.unwrap();
     assert_eq!(
         source.fetch(listed(&page), LIMITS).await,
         Err(DocError::Throttled {
-            retry_after: Duration::from_secs(4)
+            retry_after: Duration::from_secs(12)
         })
     );
     let requests = script.fake.requests();
@@ -1326,9 +1333,15 @@ async fn refuses_malformed_references_and_non_document_content() {
     let mut item = listed(&page).clone();
     item.version = "601".into();
     assert_eq!(source.fetch(&item, LIMITS).await, Err(DocError::Invalid));
+    item = listed(&page).clone();
+    item.media_type = "text/html".into();
+    assert_eq!(
+        source.fetch(&item, LIMITS).await,
+        Err(DocError::UnsupportedMedia)
+    );
     assert_eq!(
         source.fetch(listed(&page), LIMITS).await,
-        Err(DocError::UnsupportedMedia)
+        Err(DocError::VersionChanged)
     );
     script.verify();
 }
@@ -1375,12 +1388,172 @@ async fn uses_the_version_checksum_and_keeps_web_links_out_of_the_file_namespace
     );
     assert_eq!(first.skipped[0].id.as_deref(), Some("web_link:201"));
     assert_eq!(first.skipped[0].reason, DocError::UnsupportedMedia);
-    assert_eq!(
-        source
-            .list_changes(first.next_cursor.as_ref(), LIMITS)
-            .await,
-        Err(DocError::Invalid)
+    let second = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(second.changes.is_empty());
+    assert_eq!(second.skipped[0].id.as_deref(), Some("201"));
+    assert_eq!(second.skipped[0].reason, DocError::Invalid);
+    script.verify();
+}
+
+#[tokio::test]
+async fn retries_box_auth_and_unready_downloads_without_requiring_binary_headers() {
+    let mut script = Script::new().await;
+    script.token_response(throttle("0"));
+    script.token_attempt(ScriptedResponse::json(
+        json!({"access_token":format!("{MARKER}-token-1")}),
+    ));
+    script.get(
+        "/2.0/users/me",
+        &[("fields", "id,enterprise")],
+        json!({"id":"92", "enterprise":{"id":"91"}}),
     );
+    script.events("now", "10", &[]);
+    script.root_file("201", "601", CONTENT, Vec::new());
+    script.file_scope("201", ROOT_PATH);
+    let mut waiting = ScriptedResponse::new(StatusCode::ACCEPTED, Body::empty());
+    waiting.headers.insert(RETRY_AFTER, "0.05".parse().unwrap());
+    script.content_request("601", waiting);
+    script.file_scope("201", ROOT_PATH);
+    let signed_path = "unstructured/%7Bpath%7D?SiG=Ab%2f%2B%25%3D";
+    let locator = script.fake.base_url.join(signed_path).unwrap();
+    script.content_request("601", redirect(locator.as_str()));
+    script.request(
+        "/unstructured/%7Bpath%7D",
+        &[("sig", "Ab/+%=")],
+        ScriptedResponse::new(StatusCode::OK, CONTENT),
+        false,
+    );
+    script.file_scope("201", ROOT_PATH);
+    let source = script.open_with(script.config(), Duration::ZERO, 1);
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    let fetched = source.fetch(listed(&page), LIMITS).await.unwrap();
+    assert_eq!(fetched.bytes, CONTENT.as_bytes());
+    let requests = script.fake.requests();
+    let pinned: Vec<_> = requests
+        .iter()
+        .filter(|call| call.path_and_query.contains("/content?"))
+        .collect();
+    assert_eq!(pinned.len(), 2);
+    assert!(pinned[1].received_at - pinned[0].received_at >= Duration::from_millis(50));
+    assert!(requests
+        .iter()
+        .any(|call| call.path_and_query == format!("/{signed_path}")));
+    script.verify();
+}
+
+#[tokio::test]
+async fn checks_current_scope_before_retrying_an_unready_download() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    script.root_file("201", "601", CONTENT, Vec::new());
+    script.file_scope("201", ROOT_PATH);
+    let mut waiting = ScriptedResponse::new(StatusCode::ACCEPTED, Body::empty());
+    waiting.headers.insert(RETRY_AFTER, "0".parse().unwrap());
+    script.content_request("601", waiting);
+    script.file_scope("201", &[("0", "All Files"), ("999", "Outside")]);
+    let source = script.open_with(script.config(), Duration::ZERO, 1);
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        source.fetch(listed(&page), LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    script.verify();
+}
+
+#[tokio::test]
+async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incomplete_pass() {
+    let mut script = Script::new().await;
+    let stream = "opaque /?Stream_Position=+%&";
+    let marker = "page://opaque?Marker=a+b%2F&other=value";
+    script.login();
+    script.event_request(
+        "now",
+        ScriptedResponse::json(json!({"next_stream_position":stream})),
+    );
+    script.folder_page(
+        root(None, Some(marker)),
+        vec![file("201", "601", CONTENT, "first.txt", ROOT_PATH)],
+    );
+    script.collabs("file", "201", Vec::new());
+    script.folder_page(
+        root(Some(marker), None),
+        vec![file("202", "602", CONTENT, "second.txt", ROOT_PATH)],
+    );
+    script.collabs("file", "202", Vec::new());
+
+    script.event_request(
+        stream,
+        ScriptedResponse::json(json!({"entries":[{"type":"event"}]})),
+    );
+    let mut optional = file("203", "603", CONTENT, "third.txt", ROOT_PATH);
+    for field in [
+        "size",
+        "item_status",
+        "owned_by",
+        "shared_link",
+        "path_collection",
+    ] {
+        optional.as_object_mut().unwrap().remove(field);
+    }
+    let malformed = json!({"type":"file","id":"201","modified_at":42});
+    script.folder_page(root(None, None), vec![malformed, optional.clone()]);
+    script.collabs(
+        "file",
+        "203",
+        vec![
+            json!({"role":"viewer","status":"accepted","accessible_by":{"type":"user"}}),
+            collab("file", "203", ("user", "401"), "viewer", "accepted"),
+        ],
+    );
+
+    script.events(stream, "20", &[]);
+    script.folder_page(root(None, None), vec![optional]);
+    script.collabs(
+        "file",
+        "203",
+        vec![collab("file", "203", ("user", "401"), "viewer", "accepted")],
+    );
+    let source = script.open();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    assert!(first.more);
+    let second = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(!second.more);
+    let incomplete = source
+        .list_changes(second.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(incomplete.changes.len(), 1);
+    assert_eq!(listed(&incomplete).id, "203");
+    assert_eq!(listed(&incomplete).size, None);
+    assert_eq!(
+        listed(&incomplete).read_principals,
+        vec![ReadPrincipal {
+            kind: PrincipalKind::User,
+            id: "401".into()
+        }]
+    );
+    assert_eq!(incomplete.skipped[0].id.as_deref(), Some("201"));
+    assert!(!incomplete.more);
+    let complete = source
+        .list_changes(incomplete.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let deletes: Vec<_> = complete
+        .changes
+        .iter()
+        .map(|change| match change {
+            DocChange::Delete { id, .. } => id.as_str(),
+            other => panic!("expected deletion, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(deletes, ["201", "202"]);
     script.verify();
 }
 
