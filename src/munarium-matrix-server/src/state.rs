@@ -65,10 +65,8 @@ pub struct AppState {
     pub metrics: Arc<crate::metrics::Metrics>,
     /// Adapters this build carries beyond the ones core links directly.
     ///
-    /// Empty in a stock core build. Munarium Matrix Enterprise, and any
-    /// out-of-tree host implementing the public `SourceAdapter` interface,
-    /// fills it at start-up through [`AppState::with_adapters`]; a kind nobody
-    /// registered is refused by name rather than mis-served.
+    /// The stock server installs its registry at startup. An out-of-tree host
+    /// supplies its own registry through [`AppState::with_adapters`].
     pub adapters: Arc<crate::adapters::AdapterRegistry>,
 }
 
@@ -89,7 +87,7 @@ impl AppState {
             config,
             store,
             server_version,
-            Arc::new(crate::adapters::AdapterRegistry::new()),
+            Arc::new(crate::adapters::AdapterRegistry::stock()),
         )
     }
 
@@ -212,6 +210,32 @@ mod tests {
             metrics: Arc::new(crate::metrics::Metrics::default()),
             adapters: Arc::new(crate::adapters::AdapterRegistry::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn cosmos_assets_open_with_the_stock_registry_and_refuse_without_a_factory() {
+        use munarium_matrix_types::{assets::AdapterKind, parse_asset, Asset};
+
+        let yaml = include_str!("../../../fixtures/assets/valid/cosmos.yaml");
+        let Asset::DataSource(source) = parse_asset(yaml).unwrap() else {
+            panic!("Cosmos fixture must parse as a data source");
+        };
+        assert_eq!(source.spec.adapter, AdapterKind::Cosmos);
+        assert_eq!(source.spec.adapter.as_str(), "cosmos");
+
+        let stock = AppState::new(
+            config(AuthMode::Disabled),
+            MatrixStore::disconnected_for_tests(),
+        );
+        let adapter = crate::runtime::open_adapter(&stock, &source).await.unwrap();
+        assert_eq!(adapter.kind(), "cosmos");
+
+        let unregistered = state(AuthMode::Disabled);
+        let Err(refusal) = crate::runtime::open_adapter(&unregistered, &source).await else {
+            panic!("an unregistered Cosmos kind must be refused");
+        };
+        assert_eq!(refusal.code, "adapter_not_available");
+        assert!(refusal.message.contains("'cosmos'"));
     }
 
     // A runtime is needed even for a LAZY pool: sqlx spawns its pool

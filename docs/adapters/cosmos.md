@@ -2,8 +2,6 @@
 
 The Cosmos adapter materializes declared fields from one NoSQL container. Mode A supports a full read or an incremental watermark. Mode B returns `not_covered` because Matrix has no Cosmos query-contract compiler.
 
-Selecting `cosmos` in a Matrix server build requires the v1.5 asset-kind and runtime registration.
-
 The adapter uses Cosmos DB REST with Matrix's existing HTTP stack. This keeps the JSON numeric text available to the decoder and avoids adding the Rust SDK and its native Cosmos driver. [Rust SDK general availability](https://devblogs.microsoft.com/cosmosdb/announcing-the-general-availability-of-the-azure-cosmos-db-sdk-for-rust/)
 
 ## Source declaration
@@ -19,6 +17,7 @@ Matrix decodes exact decimals from JSON text and refuses numbers outside the dec
 This source configuration reads one logical partition with the system watermark.
 
 ```yaml
+adapter: cosmos
 connection:
   account: contoso
   database: commerce

@@ -10,13 +10,11 @@ pub const DATABASE: &str = "matrix_fixture";
 pub const COLUMNS: [&str; 6] = ["id", "region", "_ts", "units", "amount", "active"];
 
 pub fn source(origin: &str, partition: bool) -> DataSourceDoc {
-    // This harness constructs the document before the host assigns adapter
-    // kinds. The constructor under test consumes the source configuration.
     let mut source = json!({
         "apiVersion":"munarium.ioka.io/v1","kind":"DataSource",
         "metadata":{"name":"fictional-cosmos","version":1},
         "spec":{
-            "adapter":"landing",
+            "adapter":"cosmos",
             "credentialRef":"env:MATRIX_COSMOS_FIXTURE_KEY",
             "egress":{"allowHosts":["127.0.0.1"],"allowPrivateRanges":true},
             "connection":{

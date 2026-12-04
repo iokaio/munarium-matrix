@@ -379,6 +379,27 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
                 ));
             }
         }
+        AdapterKind::Cosmos => {
+            if connection_str(spec, "database").is_none() {
+                f.push(Finding::new(
+                    "datasource.cosmos-no-database",
+                    "spec.connection.database",
+                    "a Cosmos DB source names the database containing its sync entity",
+                ));
+            }
+            let origin = if connection_str(spec, "auth").as_deref() == Some("emulator_key") {
+                "emulatorEndpoint"
+            } else {
+                "account"
+            };
+            if connection_str(spec, origin).is_none() {
+                f.push(Finding::new(
+                    "datasource.cosmos-no-origin",
+                    &format!("spec.connection.{origin}"),
+                    format!("a Cosmos DB source needs '{origin}' to determine its egress host"),
+                ));
+            }
+        }
         _ => {}
     }
 
