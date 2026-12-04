@@ -60,7 +60,7 @@ impl<'a> Field<'a> {
             Value::String(text) if ordered || text.is_ascii() => Ok(OrderValue::Text(text.clone())),
             _ => Err(attribute_error(
                 &self.column.name,
-                "cannot be ordered exactly as a watermark; use binary64-safe integers or ASCII strings for cross-partition reads",
+                "cannot be ordered exactly as a watermark; use binary64-safe integers or ASCII strings where Matrix compares positions locally",
             )),
         }
     }
@@ -104,13 +104,16 @@ impl<'a> Position<'a> {
         watermark: Watermark<'_>,
         columns: &'a [Column],
         checkpoint: &Checkpoint,
-        ordered: bool,
+        single_partition: bool,
     ) -> Result<Self> {
         let column = Field::find(watermark.column, columns)?;
         let tie_break = watermark
             .tie_break
             .map(|name| Field::find(name, columns))
             .transpose()?;
+        // A single-property ORDER BY can omit undefined values. Keep that
+        // query unordered so projection validation sees every candidate.
+        let ordered = single_partition && tie_break.is_some();
         let anchor = match (&checkpoint.watermark, &checkpoint.tie_break, &tie_break) {
             (None, None, _) => None,
             (Some(value), None, None) => Some((column.parse_checkpoint(value, ordered)?, None)),
@@ -168,7 +171,15 @@ impl<'a> Position<'a> {
         }
     }
 
-    pub(crate) fn observe(&mut self, cells: &[Value], high: &mut Option<Pair>) -> Result<()> {
+    pub(crate) fn is_ordered(&self) -> bool {
+        self.ordered
+    }
+
+    pub(crate) fn repeats_anchor(&self, last_kept: Option<&Pair>) -> bool {
+        self.inclusive && self.anchor.as_ref() == last_kept
+    }
+
+    pub(crate) fn observe(&mut self, cells: &[Value]) -> Result<Pair> {
         let watermark = self
             .watermark
             .ordered(&cells[self.watermark.index], self.ordered)?;
@@ -178,17 +189,12 @@ impl<'a> Position<'a> {
             .map(|field| field.ordered(&cells[field.index], self.ordered))
             .transpose()?;
         let pair = (watermark, tie_break);
-        if !self.inclusive && !self.seen.insert(pair.clone()) {
+        // A prefix can only be resumed safely if its last position is unique.
+        if (self.ordered || !self.inclusive) && !self.seen.insert(pair.clone()) {
             return Err(Refusal::not_covered(
-                "Cosmos DB returned a repeated exclusive watermark pair; choose a unique tieBreak",
+                "Cosmos DB returned a repeated watermark pair; choose a unique tieBreak",
             ));
         }
-        // Single-partition pages are in source order. Across partitions the
-        // gateway only streams filters and projections, so retain the high
-        // value locally and publish it only after the continuation is spent.
-        if self.ordered || high.as_ref().is_none_or(|current| &pair > current) {
-            *high = Some(pair);
-        }
-        Ok(())
+        Ok(pair)
     }
 }

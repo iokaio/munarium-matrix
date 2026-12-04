@@ -12,13 +12,16 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use munarium_matrix_adapter::{BoundParameters, ReadMode, SourceAdapter};
 use munarium_matrix_adapter_cosmos::CosmosAdapter;
-use munarium_matrix_core::checkpoint::SyncMode;
+use munarium_matrix_core::checkpoint::{DeleteSemantics, SyncMode};
+use munarium_matrix_types::assets::{AuthorizationStrategy, SnapshotSpec};
 use serde_json::{json, Value};
 use support::{fictional_key, identity, limits, source, start, CONTAINER, DATABASE};
 
 const ROW_HIGH: &str = r#"{"p0":"z","p1":"west","p2":200,"p3":9007199254740993,"p4":0.1234567890123456789012345678,"p5":null}"#;
 const ROW_LOW: &str =
     r#"{"p0":"a","p1":"east","p2":100,"p3":-9007199254740993,"p4":1.2e-2,"p5":true}"#;
+const ROW_FIRST: &str = r#"{"p0":"a","p1":"west","p2":100,"p3":5,"p4":1,"p5":null}"#;
+const ROW_MIDDLE: &str = r#"{"p0":"m","p1":"west","p2":150,"p3":5,"p4":1,"p5":null}"#;
 const PAGE_TOKEN: &str = r#"[{"token":"opaque-page","range":{"min":"","max":"FF"}}]"#;
 const SESSION_TOKEN: &str = "0:-1#42";
 
@@ -53,8 +56,11 @@ impl Reply {
     }
 }
 
-#[derive(Clone, Default)]
-struct FixtureState(Arc<Mutex<(VecDeque<Reply>, Vec<Request>)>>);
+#[derive(Clone)]
+struct FixtureState {
+    transcript: Arc<Mutex<(VecDeque<Reply>, Vec<Request>)>>,
+    metadata: Value,
+}
 
 struct Request {
     body: Value,
@@ -68,11 +74,11 @@ impl Request {
     }
 }
 
-async fn metadata(headers: HeaderMap) -> impl IntoResponse {
+async fn metadata(State(state): State<FixtureState>, headers: HeaderMap) -> impl IntoResponse {
     assert!(headers.contains_key("authorization"));
     assert_eq!(headers["x-ms-version"], "2018-12-31");
     assert!(!headers.contains_key("x-ms-documentdb-isquery"));
-    Json(json!({"id":CONTAINER,"partitionKey":{"paths":["/region"],"kind":"Hash","version":2}}))
+    Json(state.metadata)
 }
 
 async fn query(
@@ -80,7 +86,7 @@ async fn query(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let mut log = state.0.lock().unwrap();
+    let mut log = state.transcript.lock().unwrap();
     assert_eq!(headers["content-type"], "application/query+json");
     assert_eq!(headers["x-ms-documentdb-isquery"], "true");
     assert!(headers.contains_key("x-ms-date"));
@@ -117,7 +123,18 @@ struct Fixture {
 
 impl Fixture {
     async fn open(replies: Vec<Reply>) -> Self {
-        let state = FixtureState(Arc::new(Mutex::new((replies.into(), vec![]))));
+        Self::with_metadata(
+            replies,
+            json!({"id":CONTAINER,"partitionKey":{"paths":["/region"],"kind":"Hash","version":2}}),
+        )
+        .await
+    }
+
+    async fn with_metadata(replies: Vec<Reply>, metadata_response: Value) -> Self {
+        let state = FixtureState {
+            transcript: Arc::new(Mutex::new((replies.into(), vec![]))),
+            metadata: metadata_response,
+        };
         let path = format!("/dbs/{DATABASE}/colls/{CONTAINER}");
         let app = Router::new()
             .route(&path, get(metadata))
@@ -134,7 +151,7 @@ impl Fixture {
     }
 
     fn requests(&self) -> Vec<Request> {
-        let mut log = self.state.0.lock().unwrap();
+        let mut log = self.state.transcript.lock().unwrap();
         assert!(log.0.is_empty(), "all expected responses were served");
         std::mem::take(&mut log.1)
     }
@@ -144,6 +161,343 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[tokio::test]
+async fn rejects_policy_delegation_and_discloses_unsupported_sync_declarations() {
+    let fixture = Fixture::open(vec![]).await;
+    let valid = source(&fixture.origin, true);
+    let mut classified = valid.clone();
+    classified.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+    let refused = CosmosAdapter::from_source(&classified, |_| -> Result<String, ()> {
+        panic!("a refused policy must not resolve credentials")
+    })
+    .unwrap_err();
+    assert_eq!(refused.code, "policy_delegation_unavailable");
+
+    let mut row_policy = valid.clone();
+    row_policy.spec.role.must_be.subject_to_row_security = true;
+    let refused =
+        CosmosAdapter::from_source(&row_policy, |_| Ok::<_, ()>(fictional_key())).unwrap_err();
+    assert_eq!(refused.code, "policy_delegation_unavailable");
+
+    let mut snapshot = valid.clone();
+    snapshot.spec.snapshot = Some(SnapshotSpec {
+        kind: "source_snapshot".into(),
+        replay_level: "source_time_travel".into(),
+    });
+    let refused =
+        CosmosAdapter::from_source(&snapshot, |_| Ok::<_, ()>(fictional_key())).unwrap_err();
+    assert_eq!(refused.code, "not_covered");
+    assert!(refused.message.contains("snapshot marker"));
+
+    let mut duplicate_key = valid.clone();
+    duplicate_key
+        .spec
+        .sync
+        .as_mut()
+        .unwrap()
+        .entity
+        .key
+        .push("id".into());
+    let refused =
+        CosmosAdapter::from_source(&duplicate_key, |_| Ok::<_, ()>(fictional_key())).unwrap_err();
+    assert_eq!(refused.code, "not_covered");
+    assert!(refused
+        .message
+        .contains("must occur once in the entity key"));
+
+    for deletes in [
+        DeleteSemantics::Hard,
+        DeleteSemantics::Soft {
+            column: "removed".into(),
+        },
+    ] {
+        let mut deletion = valid.clone();
+        deletion.spec.sync.as_mut().unwrap().deletes = Some(deletes);
+        let refused =
+            CosmosAdapter::from_source(&deletion, |_| Ok::<_, ()>(fictional_key())).unwrap_err();
+        assert_eq!(refused.code, "not_covered");
+        assert!(refused.message.contains("cannot detect deletions"));
+    }
+
+    let adapter = CosmosAdapter::from_source(&valid, |_| Ok::<_, ()>(fictional_key())).unwrap();
+    let sync = valid.spec.sync.unwrap();
+    let mut delegated = identity();
+    delegated.credential_ref = Some("env:FIXTURE_OTHER_PRINCIPAL".into());
+    let refused = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &start(),
+            ReadMode::of(SyncMode::Snapshot),
+            &delegated,
+            limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "policy_delegation_unavailable");
+    assert!(fixture.requests().is_empty());
+}
+
+#[tokio::test]
+async fn refuses_container_and_partition_scope_mismatches_before_querying_documents() {
+    let cases = [
+        (
+            true,
+            "elsewhere",
+            vec!["/region"],
+            "container or partition definition",
+        ),
+        (
+            true,
+            CONTAINER,
+            vec!["/region", "/tenant"],
+            "every component",
+        ),
+        (false, CONTAINER, vec!["/tenant"], "in sync.entity.key"),
+    ];
+    for (partition, id, paths, reason) in cases {
+        let fixture =
+            Fixture::with_metadata(vec![], json!({"id":id,"partitionKey":{"paths":paths}})).await;
+        let source = source(&fixture.origin, partition);
+        let adapter =
+            CosmosAdapter::from_source(&source, |_| Ok::<_, ()>(fictional_key())).unwrap();
+        let sync = source.spec.sync.unwrap();
+        let refused = adapter
+            .read_batch(
+                CONTAINER,
+                &sync.projection,
+                &start(),
+                ReadMode::of(SyncMode::Snapshot),
+                &identity(),
+                limits(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "not_covered");
+        assert!(refused.message.contains(reason), "{refused}");
+        assert!(fixture.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn custom_watermark_without_tie_break_sees_missing_fields_and_keeps_ties_together() {
+    let fixture = Fixture::open(vec![
+        Reply::page(
+            &[r#"{"p0":"missing","p1":"west","p2":100,"p4":1,"p5":null}"#],
+            None,
+        ),
+        Reply::page(&[ROW_FIRST], Some(PAGE_TOKEN)),
+        Reply::page(&[ROW_MIDDLE], None),
+        Reply::page(
+            &[
+                r#"{"p0":"z","p1":"west","p2":200,"p3":7,"p4":1,"p5":null}"#,
+                ROW_FIRST,
+            ],
+            None,
+        ),
+    ])
+    .await;
+    let mut source = source(&fixture.origin, true);
+    let spec = source
+        .spec
+        .sync
+        .as_mut()
+        .unwrap()
+        .watermark
+        .as_mut()
+        .unwrap();
+    spec.column = "units".into();
+    spec.inclusive = true;
+    spec.tie_break = None;
+    let adapter = CosmosAdapter::from_source(&source, |_| Ok::<_, ()>(fictional_key())).unwrap();
+    let sync = source.spec.sync.unwrap();
+    let read = ReadMode::watermark(sync.watermark.as_ref().unwrap());
+    let mut anchor = start();
+    anchor.watermark = Some("5".into());
+    let refused = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &anchor,
+            read,
+            &identity(),
+            limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "not_covered");
+    assert!(refused.message.contains("attribute 'units' is missing"));
+    let mut tiny = limits();
+    tiny.max_rows = 1;
+    let refused = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &anchor,
+            read,
+            &identity(),
+            tiny,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "result_too_large");
+    let batch = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &anchor,
+            read,
+            &identity(),
+            limits(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.records.len(), 2);
+    let checkpoint = batch.next_checkpoint.unwrap();
+    assert_eq!(checkpoint.watermark.as_deref(), Some("7"));
+    assert!(checkpoint.tie_break.is_none());
+    let requests = fixture.requests();
+    let query = requests[0].body["query"].as_str().unwrap();
+    assert!(query.contains(r#"NOT IS_NUMBER(c["units"])"#));
+    assert!(!query.contains("ORDER BY"));
+}
+
+#[tokio::test]
+async fn ordered_read_returns_max_rows_and_resumes_from_the_last_kept_pair() {
+    let fixture = Fixture::open(vec![
+        Reply::page(&[ROW_FIRST, ROW_MIDDLE], Some(PAGE_TOKEN)),
+        Reply::page(&[ROW_HIGH], None),
+        Reply::page(&[ROW_HIGH], None),
+        Reply::page(&[ROW_MIDDLE], Some(PAGE_TOKEN)),
+        Reply::page(&[ROW_HIGH], None),
+    ])
+    .await;
+    let source = source(&fixture.origin, true);
+    let adapter = CosmosAdapter::from_source(&source, |_| Ok::<_, ()>(fictional_key())).unwrap();
+    let sync = source.spec.sync.unwrap();
+    let read = ReadMode::watermark(sync.watermark.as_ref().unwrap());
+    let mut budget = limits();
+    budget.max_rows = 2;
+    let first = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &start(),
+            read,
+            &identity(),
+            budget,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first
+            .records
+            .iter()
+            .map(|record| record.row_key.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "m"]
+    );
+    assert_eq!(first.excluded, 1);
+    let checkpoint = first.next_checkpoint.unwrap();
+    assert_eq!(checkpoint.watermark.as_deref(), Some("150"));
+    assert_eq!(checkpoint.tie_break.as_deref(), Some("m"));
+    let second = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &checkpoint,
+            read,
+            &identity(),
+            budget,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.records[0].row_key, "z");
+    assert_eq!(second.excluded, 0);
+    let mut inclusive = sync.watermark.unwrap();
+    inclusive.inclusive = true;
+    budget.max_rows = 1;
+    let stalled = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &checkpoint,
+            ReadMode::watermark(&inclusive),
+            &identity(),
+            budget,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stalled.code, "result_too_large");
+    assert!(stalled
+        .message
+        .contains("inclusive boundary and a new position"));
+    let requests = fixture.requests();
+    assert_eq!(requests[0].header("x-ms-max-item-count"), Some("2"));
+    assert_eq!(requests[1].header("x-ms-max-item-count"), Some("1"));
+    assert_eq!(requests[1].header("x-ms-continuation"), Some(PAGE_TOKEN));
+    assert!(requests[2].header("x-ms-continuation").is_none());
+    assert_eq!(
+        requests[2].body["parameters"],
+        json!([{"name":"@tieBreak","value":"m"},{"name":"@watermark","value":150}])
+    );
+}
+
+#[tokio::test]
+async fn refuses_duplicate_record_keys_and_duplicate_watermark_pairs_at_the_cutoff() {
+    let fixture = Fixture::open(vec![
+        Reply::page(&[ROW_FIRST, ROW_FIRST], None),
+        Reply::page(&[ROW_FIRST], Some(PAGE_TOKEN)),
+        Reply::page(
+            &[r#"{"p0":"b","p1":"west","p2":100,"p3":5,"p4":1,"p5":null}"#],
+            None,
+        ),
+    ])
+    .await;
+    let mut source = source(&fixture.origin, true);
+    source
+        .spec
+        .sync
+        .as_mut()
+        .unwrap()
+        .watermark
+        .as_mut()
+        .unwrap()
+        .tie_break = Some("region".into());
+    let adapter = CosmosAdapter::from_source(&source, |_| Ok::<_, ()>(fictional_key())).unwrap();
+    let sync = source.spec.sync.unwrap();
+    let duplicate = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &start(),
+            ReadMode::of(SyncMode::Snapshot),
+            &identity(),
+            limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code, "partial_result");
+    assert!(duplicate.message.contains("repeated record identity"));
+
+    let mut budget = limits();
+    budget.max_rows = 1;
+    let tied = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &start(),
+            ReadMode::watermark(sync.watermark.as_ref().unwrap()),
+            &identity(),
+            budget,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(tied.code, "not_covered");
+    assert!(tied.message.contains("repeated watermark pair"));
+    assert_eq!(fixture.requests().len(), 3);
 }
 
 #[tokio::test]
@@ -296,12 +650,16 @@ async fn names_missing_and_mismatched_attributes_and_refuses_mode_b() {
             &[r#"{"p0":"z","p1":"west","p2":200,"p3":{"amount":1},"p4":0.1,"p5":null}"#],
             None,
         ),
+        Reply::page(
+            &[r#"{"p0":"z","p1":"west","p2":200,"p3":null,"p4":0.1,"p5":null}"#],
+            None,
+        ),
     ])
     .await;
     let source = source(&fixture.origin, true);
     let adapter = CosmosAdapter::from_source(&source, |_| Ok::<_, ()>(fictional_key())).unwrap();
     let sync = source.spec.sync.unwrap();
-    for attribute in ["active", "units"] {
+    for attribute in ["active", "units", "units"] {
         let refusal = adapter
             .read_batch(
                 CONTAINER,

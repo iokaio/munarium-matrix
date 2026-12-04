@@ -177,6 +177,8 @@ async fn official_emulator_snapshot_and_watermark() {
     let adapter = CosmosAdapter::from_source(&west, |_| Ok::<_, ()>(fictional_key())).unwrap();
     let sync = west.spec.sync.unwrap();
     let read = ReadMode::watermark(sync.watermark.as_ref().unwrap());
+    let mut budget = limits();
+    budget.max_rows = 1;
     let batch = adapter
         .read_batch(
             CONTAINER,
@@ -184,16 +186,29 @@ async fn official_emulator_snapshot_and_watermark() {
             &start(),
             read,
             &identity(),
-            limits(),
+            budget,
         )
         .await
         .unwrap();
-    assert_eq!(batch.records.len(), 2);
-    assert!(batch
-        .records
-        .iter()
-        .all(|record| record.row_key == "a" || record.row_key == "b"));
+    assert_eq!(batch.records.len(), 1);
+    assert_eq!(batch.records[0].row_key, "a");
+    assert_eq!(batch.excluded, 1);
     let checkpoint = batch.next_checkpoint.unwrap();
+    let second = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &checkpoint,
+            read,
+            &identity(),
+            budget,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert_eq!(second.records[0].row_key, "b");
+    assert_eq!(second.excluded, 0);
+    let checkpoint = second.next_checkpoint.unwrap();
     let resumed = adapter
         .read_batch(
             CONTAINER,

@@ -209,6 +209,16 @@ impl CosmosAdapter {
         if !spec.egress.allow_private_ranges {
             client = client.dns_resolver(std::sync::Arc::new(transport::PublicDns));
         }
+        if matches!(&auth, Auth::ManagedIdentity { endpoint, .. } if endpoint.host_str() == Some("localhost"))
+        {
+            client = client.resolve_to_addrs(
+                "localhost",
+                &[
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+                ],
+            );
+        }
         let client = client.build().map_err(|_| {
             Refusal::source_unavailable("could not initialize Cosmos DB HTTP transport")
         })?;
@@ -296,10 +306,17 @@ impl CosmosAdapter {
         watermark: Option<Watermark<'_>>,
         limits: Limits,
     ) -> Result<RecordBatch> {
-        let ordered = self.partition_arity.is_some();
         let mut position = watermark
-            .map(|watermark| Position::new(watermark, &self.columns, checkpoint, ordered))
+            .map(|watermark| {
+                Position::new(
+                    watermark,
+                    &self.columns,
+                    checkpoint,
+                    self.partition_arity.is_some(),
+                )
+            })
             .transpose()?;
+        let ordered = position.as_ref().is_some_and(Position::is_ordered);
         let fields = self
             .columns
             .iter()
@@ -328,9 +345,10 @@ impl CosmosAdapter {
         let mut continuation = None;
         let mut session = None;
         let mut high = None;
-        // Publish one complete, budgeted query window. Advancing from an
-        // arbitrary cross-partition page could skip unseen lower positions.
-        loop {
+        // Only a composite-ordered partition query can publish a prefix.
+        // An unordered window must be exhausted before advancing its watermark.
+        let mut excluded = 0;
+        'pages: loop {
             let remaining_rows = limits.max_rows - records.len() as u64;
             let page = self
                 .transport
@@ -347,7 +365,7 @@ impl CosmosAdapter {
             let documents: Documents<'_> = serde_json::from_slice(&page.bytes).map_err(|_| {
                 Refusal::source_unavailable("Cosmos DB returned a malformed query page")
             })?;
-            if documents.rows.len() as u64 > remaining_rows {
+            if !ordered && documents.rows.len() as u64 > remaining_rows {
                 return Err(Refusal::result_too_large(
                     "Cosmos DB query window exceeds maxRows; checkpoint has not advanced",
                 ));
@@ -367,8 +385,25 @@ impl CosmosAdapter {
                         "Cosmos DB returned a repeated record identity across the query window",
                     ));
                 }
-                if let Some(position) = &mut position {
-                    position.observe(&cells, &mut high)?;
+                let pair = position.as_mut().map(|p| p.observe(&cells)).transpose()?;
+                if records.len() as u64 == limits.max_rows {
+                    // Check one extra position, including duplicates at the
+                    // cutoff, without advancing the checkpoint past it.
+                    if position
+                        .as_ref()
+                        .is_some_and(|p| p.repeats_anchor(high.as_ref()))
+                    {
+                        return Err(Refusal::result_too_large(
+                            "Cosmos DB maxRows must fit the inclusive boundary and a new position",
+                        ));
+                    }
+                    excluded = 1;
+                    break 'pages;
+                }
+                if let Some(pair) = pair
+                    .filter(|pair| ordered || high.as_ref().is_none_or(|current| pair > current))
+                {
+                    high = Some(pair);
                 }
                 records.push(SourceRecord {
                     cells,
@@ -397,7 +432,7 @@ impl CosmosAdapter {
             records,
             columns: self.columns.clone(),
             next_checkpoint,
-            excluded: 0,
+            excluded,
             snapshot_marker: None,
         })
     }
@@ -550,9 +585,7 @@ fn source_origin(connection: &Connection, allow_private: bool) -> Result<Url> {
             Ok(url)
         }
         (AuthMode::ManagedIdentity | AuthMode::WorkloadIdentity, Some(account), None)
-            if (3..=44).contains(&account.len())
-                && account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !account.starts_with('-') && !account.ends_with('-') =>
+            if munarium_matrix_types::validate::is_cosmos_account_name(account) =>
         {
             Url::parse(&format!("https://{account}.documents.azure.com/"))
                 .map_err(|_| Refusal::not_covered("invalid Azure Cosmos DB account name"))

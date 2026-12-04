@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use std::ffi::OsString;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -75,8 +76,13 @@ pub(crate) enum AuthMode {
 
 // Neither this type nor the transport prints credential material.
 pub(crate) enum Auth {
-    ManagedIdentity { endpoint: Url },
-    WorkloadIdentity { endpoint: Url },
+    ManagedIdentity {
+        endpoint: Url,
+        platform_header: Option<HeaderValue>,
+    },
+    WorkloadIdentity {
+        endpoint: Url,
+    },
     EmulatorKey(ring::hmac::Key),
 }
 
@@ -107,11 +113,11 @@ impl Auth {
         account_key: Option<&str>,
     ) -> Result<Self> {
         match mode {
-            AuthMode::ManagedIdentity => {
-                let endpoint = Url::parse(IMDS).expect("fixed Microsoft IMDS URL");
-                allow_host(allow_hosts, &endpoint)?;
-                Ok(Self::ManagedIdentity { endpoint })
-            }
+            AuthMode::ManagedIdentity => Self::managed_identity(
+                allow_hosts,
+                std::env::var_os("IDENTITY_ENDPOINT"),
+                std::env::var_os("IDENTITY_HEADER"),
+            ),
             AuthMode::WorkloadIdentity => {
                 let mut endpoint =
                     Url::parse(&format!("https://{LOGIN_HOST}/")).expect("fixed Entra origin");
@@ -149,18 +155,63 @@ impl Auth {
         }
     }
 
+    fn managed_identity(
+        allow_hosts: &[String],
+        platform_endpoint: Option<OsString>,
+        platform_secret: Option<OsString>,
+    ) -> Result<Self> {
+        let (endpoint, platform_header) = match (platform_endpoint, platform_secret) {
+            (None, None) => (Url::parse(IMDS).expect("fixed Microsoft IMDS URL"), None),
+            (Some(endpoint), Some(secret)) => {
+                let endpoint = endpoint
+                    .to_str()
+                    .and_then(|endpoint| Url::parse(endpoint).ok())
+                    .filter(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.host().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                    })
+                    .ok_or_else(|| credential("invalid managed identity endpoint"))?;
+                let mut header = secret
+                    .to_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .and_then(|value| HeaderValue::from_str(value).ok())
+                    .ok_or_else(|| credential("invalid managed identity header"))?;
+                header.set_sensitive(true);
+                (endpoint, Some(header))
+            }
+            _ => {
+                return Err(credential(
+                    "managed identity requires both IDENTITY_ENDPOINT and IDENTITY_HEADER when either is set",
+                ));
+            }
+        };
+        allow_host(allow_hosts, &endpoint)?;
+        Ok(Self::ManagedIdentity {
+            endpoint,
+            platform_header,
+        })
+    }
+
     pub(crate) async fn authorize(&self, client: &Client) -> Result<Authorization> {
         let request = match self {
-            Self::ManagedIdentity { endpoint } => {
+            Self::ManagedIdentity {
+                endpoint,
+                platform_header,
+            } => {
                 let id = std::env::var("AZURE_CLIENT_ID")
                     .ok()
                     .filter(|id| !id.trim().is_empty());
-                managed_request(client, endpoint, id.as_deref())
+                managed_request(client, endpoint, platform_header.as_ref(), id.as_deref())
             }
             Self::WorkloadIdentity { endpoint } => {
                 let client_id = required_env("AZURE_CLIENT_ID")?;
                 let path = required_env("AZURE_FEDERATED_TOKEN_FILE")?;
-                let assertion = std::fs::read_to_string(path)
+                let assertion = tokio::fs::read_to_string(path)
+                    .await
                     .map_err(|_| credential("could not read the Entra federated token file"))?;
                 workload_request(client, endpoint, &client_id, assertion.trim())
             }
@@ -229,11 +280,23 @@ impl Auth {
     }
 }
 
-fn managed_request(client: &Client, endpoint: &Url, client_id: Option<&str>) -> RequestBuilder {
+fn managed_request(
+    client: &Client,
+    endpoint: &Url,
+    platform_header: Option<&HeaderValue>,
+    client_id: Option<&str>,
+) -> RequestBuilder {
     let request = client
         .get(endpoint.clone())
-        .header("Metadata", "true")
-        .query(&[("api-version", "2018-02-01"), ("resource", RESOURCE)]);
+        .query(&[("resource", RESOURCE)]);
+    let request = match platform_header {
+        Some(header) => request
+            .header("X-IDENTITY-HEADER", header.clone())
+            .query(&[("api-version", "2019-08-01")]),
+        None => request
+            .header("Metadata", "true")
+            .query(&[("api-version", "2018-02-01")]),
+    };
     match client_id {
         Some(id) => request.query(&[("client_id", id)]),
         None => request,
@@ -437,7 +500,7 @@ mod tests {
         munarium_matrix_adapter::install_crypto_provider();
         let client = Client::new();
         let endpoint = Url::parse(IMDS).unwrap();
-        let managed = managed_request(&client, &endpoint, Some("fictional-client"))
+        let managed = managed_request(&client, &endpoint, None, Some("fictional-client"))
             .build()
             .unwrap();
         assert_eq!(managed.method(), Method::GET);
@@ -450,6 +513,14 @@ mod tests {
             .url()
             .query_pairs()
             .any(|(key, value)| key == "client_id" && value == "fictional-client"));
+        assert!(managed
+            .url()
+            .query_pairs()
+            .any(|(key, value)| key == "api-version" && value == "2018-02-01"));
+        assert!(matches!(
+            Auth::managed_identity(&["169.254.169.254".into()], None, None).unwrap(),
+            Auth::ManagedIdentity { endpoint, platform_header: None } if endpoint.as_str() == IMDS
+        ));
 
         let endpoint =
             Url::parse("https://login.microsoftonline.com/example.com/oauth2/v2.0/token").unwrap();
@@ -477,6 +548,92 @@ mod tests {
         assert!(!pairs.contains_key("client_secret"));
     }
 
+    #[tokio::test]
+    async fn managed_identity_uses_the_hosted_and_imds_protocols() {
+        use axum::extract::Query as QueryParams;
+        use axum::http::HeaderMap;
+        use axum::{routing::get, Json, Router};
+        use std::collections::HashMap;
+
+        let app = Router::new().route(
+            "/identity/token",
+            get(|headers: HeaderMap, QueryParams(params): QueryParams<HashMap<String, String>>| async move {
+                assert_eq!(params["api-version"], "2019-08-01");
+                assert_eq!(params["resource"], "https://cosmos.azure.com");
+                assert_eq!(headers["x-identity-header"], "fictional-header");
+                assert!(!headers.contains_key("metadata"));
+                Json(serde_json::json!({"access_token": "fictional-access"}))
+            }),
+        ).route(
+            "/metadata/identity/oauth2/token",
+            get(|headers: HeaderMap, QueryParams(params): QueryParams<HashMap<String, String>>| async move {
+                assert_eq!(params["api-version"], "2018-02-01");
+                assert_eq!(params["resource"], "https://cosmos.azure.com");
+                assert_eq!(headers["metadata"], "true");
+                assert!(!headers.contains_key("x-identity-header"));
+                Json(serde_json::json!({"access_token": "fictional-imds-access"}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{origin}/identity/token");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        munarium_matrix_adapter::install_crypto_provider();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let identity = Auth::managed_identity(
+            &["127.0.0.1".into()],
+            Some(url.clone().into()),
+            Some("fictional-header".into()),
+        )
+        .unwrap();
+        if let Auth::ManagedIdentity {
+            endpoint,
+            platform_header,
+        } = &identity
+        {
+            let request = managed_request(
+                &client,
+                endpoint,
+                platform_header.as_ref(),
+                Some("fictional-client"),
+            )
+            .build()
+            .unwrap();
+            assert!(request.headers()["x-identity-header"].is_sensitive());
+            assert!(!format!("{request:?}").contains("fictional-header"));
+            assert!(request
+                .url()
+                .query_pairs()
+                .any(|(key, value)| key == "client_id" && value == "fictional-client"));
+        } else {
+            panic!("expected hosted managed identity");
+        }
+        assert!(
+            matches!(identity.authorize(&client).await.unwrap(), Authorization::Aad(value) if value == "fictional-access")
+        );
+        let imds = Auth::ManagedIdentity {
+            endpoint: Url::parse(&format!("{origin}/metadata/identity/oauth2/token")).unwrap(),
+            platform_header: None,
+        };
+        assert!(
+            matches!(imds.authorize(&client).await.unwrap(), Authorization::Aad(value) if value == "fictional-imds-access")
+        );
+        let denied = Auth::managed_identity(
+            &["169.254.169.254".into()],
+            Some(url.clone().into()),
+            Some("fictional-header".into()),
+        )
+        .err()
+        .expect("the platform host must be allowlisted");
+        assert_eq!(denied.code, "egress_denied");
+        let incomplete =
+            Auth::managed_identity(&["169.254.169.254".into()], Some(url.into()), None)
+                .err()
+                .expect("partial platform configuration must not fall back to IMDS");
+        assert_eq!(incomplete.code, "credential_unresolved");
+        server.abort();
+    }
+
     #[test]
     fn public_dns_rejects_private_and_ipv4_mapped_loopback() {
         for address in [
@@ -495,6 +652,7 @@ mod tests {
     fn aad_authorization_is_url_encoded_and_sensitive() {
         let auth = Auth::ManagedIdentity {
             endpoint: Url::parse(IMDS).unwrap(),
+            platform_header: None,
         };
         let mut sample = String::from("fictitious");
         sample.extend(['+', '/', '=']);
