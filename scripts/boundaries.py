@@ -72,6 +72,7 @@ ENTERPRISE_ADAPTERS = [
 # rule is falsifiable in both directions: an Enterprise adapter appearing here
 # fails, and a core adapter going missing fails too.
 CORE_ADAPTERS = {
+    "munarium-matrix-adapter-dynamodb",
     "munarium-matrix-adapter-landing",
     "munarium-matrix-adapter-postgres",
     "munarium-matrix-adapter-mysql",
@@ -142,7 +143,7 @@ def core_adapter_failures(workspace: list[str]) -> list[str]:
     failures = []
     for extra in sorted(found - CORE_ADAPTERS):
         failures.append(
-            f"{extra} is in the workspace graph but is not one of the four core adapters"
+            f"{extra} is in the workspace graph but is not listed in CORE_ADAPTERS"
         )
     for missing in sorted(CORE_ADAPTERS - found):
         failures.append(
