@@ -228,6 +228,16 @@ impl KnownDocumentLookup for KnownItems {
         Ok(self.items.get(item_id).map(|(_, item)| item.clone()))
     }
 
+    async fn visited_in_active_pass(&mut self, item_id: &str) -> Result<bool> {
+        Ok(self.active.as_ref().is_some_and(|pass| {
+            pass.seen.contains(item_id)
+                && self
+                    .items
+                    .get(item_id)
+                    .is_some_and(|(scope, _)| *scope == pass.scope)
+        }))
+    }
+
     async fn lookup_path(&mut self, path: &LogicalPath) -> Result<Option<(String, KnownDocument)>> {
         let mut matches = self
             .items
@@ -880,6 +890,73 @@ mod tests {
     #[tokio::test]
     async fn key_rename_removes_and_adds_across_pages() {
         check_rename(&feed_rename()).await;
+    }
+
+    #[tokio::test]
+    async fn visit_lookup_tracks_committed_pages_in_the_active_pass() {
+        let limits = DocLimits {
+            max_items: 32,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(1),
+        };
+        let mut source = feed_rename();
+        let upsert = |id| DocChange::Upsert {
+            item: reference(id, "report.txt"),
+        };
+        let mut foreign = reference("foreign", "report.txt");
+        foreign.scope = "other-scope".into();
+        source.pages[0] = rename_page(
+            vec![
+                upsert("seen"),
+                upsert("old"),
+                DocChange::Upsert { item: foreign },
+            ],
+            1,
+            false,
+        );
+        source.pages[1] = rename_page(vec![upsert("new")], 2, true);
+        source.pages[1]
+            .page
+            .skipped
+            .extend(["unknown", "foreign"].map(|id| crate::DocSkip {
+                id: Some(id.into()),
+                reason: DocError::UnsupportedMedia,
+            }));
+        source.pages[1].enumeration = Some(EnumerationPass {
+            id: "refresh".into(),
+            scope: "fixture-scope".into(),
+            first: true,
+            complete: false,
+            seen: vec!["seen".into()],
+        });
+        source.pages[2] = rename_page(vec![], 3, false);
+        source.pages[2].enumeration = Some(EnumerationPass {
+            id: "refresh".into(),
+            scope: "fixture-scope".into(),
+            first: false,
+            complete: true,
+            seen: vec![],
+        });
+
+        let mut known = KnownItems::default();
+        let seed = known.list(&source, None, limits).await.unwrap();
+        assert!(!known.visited_in_active_pass("seen").await.unwrap());
+        let first = known
+            .list(&source, seed.page.next_cursor.as_ref(), limits)
+            .await
+            .unwrap();
+        for id in ["seen", "new"] {
+            assert!(known.visited_in_active_pass(id).await.unwrap(), "{id}");
+        }
+        for id in ["old", "unknown", "foreign"] {
+            assert!(!known.visited_in_active_pass(id).await.unwrap(), "{id}");
+        }
+        known
+            .list(&source, first.page.next_cursor.as_ref(), limits)
+            .await
+            .unwrap();
+        assert!(known.lookup("new").await.unwrap().is_some());
+        assert!(!known.visited_in_active_pass("new").await.unwrap());
     }
 
     struct PaginationFixture(RenameSource);

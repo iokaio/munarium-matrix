@@ -118,6 +118,16 @@ skips already count as observed, so only put additional IDs in `seen`. Every
 skip in an enumeration needs an item ID. The total of changes, skips and
 additional seen IDs must stay within `DocLimits::max_items`.
 
+Use `KnownDocumentLookup::visited_in_active_pass(&mut self, item_id: &str)`
+to check if a present item already has a committed visit mark in the active
+pass for this tenant, asset version, and scope. It returns false when there
+is no active pass or the item has no mark in that pass. The lookup refers to
+the input checkpoint while the connector builds a page. Resuming the same
+pass preserves its marks, and a replacement starts a fresh epoch once its
+opening page commits. When continuing a pass and an item leaves scope,
+check this lookup and observations already made on the current page.
+Implementations without visit tracking default to `Err(DocError::Unavailable)`.
+
 To retire a prior upload for a verified item that still exists in scope, mark
 an `Invalid`, `UnsupportedMedia` or `TooLarge` skip with
 `DocumentSyncPage::retiring_skip(skip_index, verified_scope)`. The index is
