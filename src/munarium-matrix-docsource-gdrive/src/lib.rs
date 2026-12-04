@@ -117,7 +117,7 @@ impl GoogleDrive {
         Self::with_endpoints(config, Endpoints::google())
     }
 
-    /// Set the interval between full My Drive reconciliations. Defaults to
+    /// Set the interval between full reconciliations for this scope. Defaults to
     /// 24 hours. The interval must be positive and fit in a chrono TimeDelta.
     pub fn with_reconciliation_interval(mut self, interval: Duration) -> Result<Self> {
         self.reconciliation_interval =

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
@@ -23,6 +23,7 @@ use crate::{
 
 const CURSOR_FORMAT: u8 = 5;
 const MAX_SCAN_DEPTH: u8 = 32;
+const MAX_SCAN_RESTARTS: usize = 2;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -36,11 +37,14 @@ struct Position {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 enum Phase {
     Scan {
         pass_id: String,
         stack: Vec<Folder>,
         page_size: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        restarted_pages: Vec<String>,
     },
     Feed,
 }
@@ -72,10 +76,20 @@ impl Position {
         // but replace any unfinished pass before accepting more visits.
         let restart = wire["format"] == 4 && wire["phase"].get("Scan").is_some();
         if restart {
+            let phase = wire["phase"].as_object().ok_or(DocError::Invalid)?;
+            let scan = phase["Scan"].as_object().ok_or(DocError::Invalid)?;
+            if phase.len() != 1
+                || scan.len() != 3
+                || !scan.get("pass_id").is_some_and(Value::is_string)
+                || !scan.get("page_size").is_some_and(Value::is_u64)
+                || !scan.get("stack").is_some_and(Value::is_array)
+            {
+                return Err(DocError::Invalid);
+            }
             wire["phase"] = Value::String("Feed".into());
         }
         let mut position: Self = serde_json::from_value(wire).map_err(|_| DocError::Invalid)?;
-        if !matches!(position.format, 4 | CURSOR_FORMAT) {
+        if !matches!(position.format, 4 | CURSOR_FORMAT) || position.feed.is_empty() {
             return Err(DocError::Invalid);
         }
         if position.scope != scope {
@@ -83,12 +97,17 @@ impl Position {
         }
         position.format = CURSOR_FORMAT;
         if restart {
-            position.begin_scan(root, count)?;
+            position.begin_scan(root, count, Vec::new())?;
         }
         Ok(position)
     }
 
-    fn begin_scan(&mut self, root: &str, page_size: usize) -> Result<()> {
+    fn begin_scan(
+        &mut self,
+        root: &str,
+        page_size: usize,
+        restarted_pages: Vec<String>,
+    ) -> Result<()> {
         let mut pass_id = [0u8; 16];
         SystemRandom::new()
             .fill(&mut pass_id)
@@ -97,6 +116,7 @@ impl Position {
             pass_id: hex::encode(pass_id),
             stack: vec![Folder::new(root.to_owned(), 1)],
             page_size,
+            restarted_pages,
         };
         Ok(())
     }
@@ -112,6 +132,61 @@ impl Folder {
             page_digest: None,
         }
     }
+
+    fn restart_key(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.id.as_bytes());
+        if let Some(page) = &self.page {
+            // Drive IDs are ASCII graphic, while vendor page tokens are opaque.
+            hash.update([0]);
+            hash.update(page.as_bytes());
+        }
+        hex::encode(hash.finalize())
+    }
+}
+
+fn validate_scan(
+    root: &str,
+    pass_id: &str,
+    stack: &[Folder],
+    page_size: usize,
+    restarted_pages: &[String],
+) -> Result<()> {
+    let mut folders = HashSet::new();
+    let mut restarts = HashSet::new();
+    if stack.is_empty()
+        || stack.len() > usize::from(MAX_SCAN_DEPTH)
+        || !(1..=256).contains(&pass_id.len())
+        || !(1..=100).contains(&page_size)
+        || restarted_pages.len() > MAX_SCAN_RESTARTS
+        || restarted_pages
+            .iter()
+            .any(|page| !valid_digest(page) || !restarts.insert(page))
+        || stack.windows(2).any(|pair| pair[0].depth >= pair[1].depth)
+        || stack.iter().any(|frame| {
+            !(1..=MAX_SCAN_DEPTH).contains(&frame.depth)
+                || (frame.depth == 1) != (frame.id == root)
+                || check_id(&frame.id).is_err()
+                || !folders.insert(&frame.id)
+                || frame.page.as_deref() == Some("")
+                || frame.offset >= page_size
+                || (frame.offset == 0) != frame.page_digest.is_none()
+                || frame
+                    .page_digest
+                    .as_deref()
+                    .is_some_and(|digest| !valid_digest(digest))
+        })
+    {
+        return Err(DocError::Invalid);
+    }
+    Ok(())
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 impl GoogleDrive {
@@ -147,9 +222,9 @@ impl GoogleDrive {
             return Err(DocError::Invalid);
         }
         let count = max_items.min(100);
-        let reconcile = self.config.root.drive_id().is_none();
+        let root = self.config.root.id();
         let mut position = match previous {
-            Some(cursor) => Position::resume(cursor, &self.scope, self.config.root.id(), count)?,
+            Some(cursor) => Position::resume(cursor, &self.scope, root, count)?,
             None => {
                 let mut position = Position {
                     format: CURSOR_FORMAT,
@@ -158,13 +233,13 @@ impl GoogleDrive {
                     phase: Phase::Feed,
                     last_scan_started_at: None,
                 };
-                position.begin_scan(self.config.root.id(), count)?;
+                position.begin_scan(root, count, Vec::new())?;
                 position
             }
         };
-        // At most one restart per call. Neither the old pass's visits nor
-        // observations from its replay can complete the replacement pass.
-        for _ in 0..2 {
+        // Neither the old pass's visits nor observations from its replay can
+        // complete a replacement pass. Its bounded restart history carries on.
+        for _ in 0..=MAX_SCAN_RESTARTS {
             let mut result = DocumentListing::from(ChangePage {
                 changes: Vec::new(),
                 skipped: Vec::new(),
@@ -177,26 +252,12 @@ impl GoogleDrive {
                     pass_id,
                     mut stack,
                     page_size,
+                    mut restarted_pages,
                 } => {
-                    if stack.is_empty()
-                        || stack.len() > usize::from(MAX_SCAN_DEPTH)
-                        || !(1..=100).contains(&page_size)
-                        || stack.windows(2).any(|pair| pair[0].depth >= pair[1].depth)
-                        || stack.iter().any(|frame| {
-                            !(1..=MAX_SCAN_DEPTH).contains(&frame.depth)
-                                || frame.offset > page_size
-                                || (frame.offset == 0) != frame.page_digest.is_none()
-                        })
-                    {
-                        return Err(DocError::Invalid);
-                    }
-                    if !(1..=256).contains(&pass_id.len()) {
-                        return Err(DocError::Invalid);
-                    }
-                    let first = matches!(stack.as_slice(), [root]
-                        if root.id == self.config.root.id()
-                            && root.depth == 1 && root.page.is_none() && root.offset == 0);
-                    if reconcile && (first || position.last_scan_started_at.is_none()) {
+                    validate_scan(root, &pass_id, &stack, page_size, &restarted_pages)?;
+                    let first = matches!(stack.as_slice(), [frame]
+                        if frame.id == root && frame.page.is_none() && frame.offset == 0);
+                    if first || position.last_scan_started_at.is_none() {
                         position.last_scan_started_at = Some(now);
                     }
                     if known.is_some() {
@@ -216,7 +277,7 @@ impl GoogleDrive {
                         deadline,
                     };
                     let mut pages = FolderPages::new();
-                    let mut restart = false;
+                    let mut restart = None;
                     for _ in 0..16 {
                         restart = self
                             .scan(
@@ -227,26 +288,19 @@ impl GoogleDrive {
                                 &mut known,
                             )
                             .await?;
-                        if restart || observations(&result) > 0 || stack.is_empty() {
+                        if restart.is_some() || observations(&result) > 0 || stack.is_empty() {
                             break;
                         }
                     }
-                    if restart {
-                        position.begin_scan(self.config.root.id(), count)?;
+                    if let Some(page) = restart {
+                        if restarted_pages.len() >= MAX_SCAN_RESTARTS
+                            || restarted_pages.contains(&page)
+                        {
+                            return Err(DocError::Unavailable);
+                        }
+                        restarted_pages.push(page);
+                        position.begin_scan(root, count, restarted_pages)?;
                         continue;
-                    }
-                    if result.enumeration.is_some()
-                        && result
-                            .page
-                            .skipped
-                            .iter()
-                            .any(|skip| skip.reason == DocError::Denied)
-                    {
-                        // Keep the last checkpoint so even a caller that inspects
-                        // a refused page cannot advance past the missing coverage.
-                        result.page.next_cursor = previous.cloned();
-                        result.validate(previous, max_items)?;
-                        return Ok(result);
                     }
                     result.page.more = !stack.is_empty();
                     if result.page.more {
@@ -254,24 +308,39 @@ impl GoogleDrive {
                             pass_id,
                             stack,
                             page_size,
+                            restarted_pages,
                         };
-                    } else if let Some(pass) = &mut result.enumeration {
-                        pass.complete = true;
                     }
                 }
                 Phase::Feed => {
                     self.feed(&mut position, &mut result, count, deadline, &mut known)
                         .await?;
-                    if reconcile && matches!(position.phase, Phase::Feed) {
+                    if matches!(position.phase, Phase::Feed) {
                         // Give the feed a turn before starting a pass, even
                         // if the preceding pass took longer than the interval.
                         let last_scan = *position.last_scan_started_at.get_or_insert(now);
                         if now < last_scan || now - last_scan >= self.reconciliation_interval {
-                            position.begin_scan(self.config.root.id(), count)?;
+                            position.begin_scan(root, count, Vec::new())?;
                             result.page.more = true;
                         }
                     }
                 }
+            }
+            if result
+                .page
+                .skipped
+                .iter()
+                .any(|skip| skip.reason == DocError::Denied)
+            {
+                // Keep the prior checkpoint on both entry points. This page
+                // cannot complete an enumeration or advance the change feed.
+                result.page.more = false;
+                result.page.next_cursor = previous.cloned();
+                result.validate(previous, max_items)?;
+                return Ok(result);
+            }
+            if let Some(pass) = &mut result.enumeration {
+                pass.complete = !result.page.more;
             }
             return finish(position, result, previous, max_items);
         }
@@ -291,7 +360,7 @@ impl GoogleDrive {
         limits: &ScanLimits,
         pages: &mut FolderPages,
         known: &mut Option<&mut dyn KnownDocumentLookup>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let ScanLimits {
             page_size,
             count,
@@ -299,7 +368,6 @@ impl GoogleDrive {
         } = *limits;
         let mut folder = stack.pop().ok_or(DocError::Invalid)?;
         let root = folder.id == self.config.root.id();
-        check_id(&folder.id)?;
         let verified = if root {
             let file = self
                 .root_file(deadline)
@@ -310,7 +378,7 @@ impl GoogleDrive {
                     id: Some(folder.id),
                     reason: DocError::Denied,
                 });
-                return Ok(false);
+                return Ok(None);
             }
             Ok(true)
         } else {
@@ -372,7 +440,7 @@ impl GoogleDrive {
                         Ok(response) => response,
                         Err(
                             Failure::Missing | Failure::Gone | Failure::Source(DocError::Invalid),
-                        ) if folder.page.is_some() => return Ok(true),
+                        ) if folder.page.is_some() => return Ok(Some(folder.restart_key())),
                         Err(error) => return Err(error.into()),
                     };
                     entry.insert(json(response, META_LIMIT).await?)
@@ -392,7 +460,7 @@ impl GoogleDrive {
                 .is_some_and(|prior| prior != &digest)
                 || folder.offset > length
             {
-                return Ok(true);
+                return Ok(Some(folder.restart_key()));
             }
             let mut child = None;
             for (index, row) in page.files.iter().enumerate().skip(folder.offset) {
@@ -509,7 +577,7 @@ impl GoogleDrive {
                 stack.push(child);
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     async fn feed(
@@ -544,7 +612,7 @@ impl GoogleDrive {
             Ok(response) => response,
             Err(Failure::Missing | Failure::Gone) => {
                 position.feed = self.start_token(deadline).await?;
-                position.begin_scan(self.config.root.id(), count)?;
+                position.begin_scan(self.config.root.id(), count, Vec::new())?;
                 result.page.more = true;
                 return Ok(());
             }
@@ -634,7 +702,7 @@ impl GoogleDrive {
         }
         position.feed = next;
         if rescan {
-            position.begin_scan(self.config.root.id(), count)?;
+            position.begin_scan(self.config.root.id(), count, Vec::new())?;
         }
         result.page.more = more || rescan;
         Ok(())

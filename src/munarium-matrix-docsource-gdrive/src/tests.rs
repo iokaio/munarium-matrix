@@ -990,6 +990,99 @@ async fn my_drive_reconciles_at_the_configured_interval_after_a_folder_move() {
 }
 
 #[tokio::test]
+async fn shared_drive_reconciles_an_id_only_folder_removal() {
+    let mut s = Script {
+        shared: true,
+        ..Script::default()
+    };
+    let id = "removed-folder";
+    let mut container = folder(id, "Removed", &[SHARED]);
+    container["driveId"] = json!(SHARED);
+    let mut item = report(id, "1", FIRST);
+    item["driveId"] = json!(SHARED);
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(SHARED, None, None, vec![container.clone()]);
+    s.metadata(id, container.clone());
+    s.root();
+    s.snapshot(id, None, None, vec![item]);
+    s.metadata(id, container);
+    s.root();
+    s.permissions(DOC, vec![]);
+    s.change(
+        "change-1",
+        "after-removal",
+        false,
+        vec![json!({
+            "changeType":"file","fileId":id,"removed":true,
+        })],
+    );
+    s.change("after-removal", "after-reconciliation", false, vec![]);
+    s.root();
+    s.snapshot(SHARED, None, None, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, true, true);
+    let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let due = start + TimeDelta::hours(24);
+    let deadline = Instant::now() + LIMITS.timeout;
+    let mut inventory = AppliedItems::default();
+    let first = drive
+        .advance(
+            None,
+            LIMITS.max_items,
+            deadline,
+            start,
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    assert!(first.enumeration.unwrap().complete);
+    assert_eq!(first_item(&first.page).id, DOC);
+    inventory.apply(&first.page);
+    let removed = drive
+        .advance(
+            first.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            deadline,
+            due - TimeDelta::seconds(1),
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    assert!(!removed.page.more && removed.enumeration.is_none() && removed.page.changes.is_empty());
+    let scheduled = drive
+        .advance(
+            removed.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            deadline,
+            due,
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    assert!(scheduled.page.more && scheduled.enumeration.is_none());
+    let reconciled = drive
+        .advance(
+            scheduled.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            deadline,
+            due,
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    let pass = reconciled.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !reconciled.page.more);
+    assert!(
+        pass.seen.is_empty()
+            && reconciled.page.changes.is_empty()
+            && reconciled.page.skipped.is_empty()
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
 async fn reconciliation_interval_must_be_positive_and_representable() {
     let fake = FakeHttp::start(vec![]).await;
     for interval in [Duration::ZERO, Duration::MAX] {
@@ -1299,6 +1392,101 @@ async fn rejected_folder_page_token_starts_a_fresh_pass() {
 }
 
 #[tokio::test]
+async fn a_changed_parent_page_cannot_restart_the_same_scan_twice() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut left = file(DOC, "alpha.txt", ROOT, "1", FIRST);
+    let mut right = file("other-child", "zulu.txt", ROOT, "1", SECOND);
+    let folder_id = "child-folder";
+    let child = folder(folder_id, "middle", &[ROOT]);
+    let original = vec![left.clone(), child.clone(), right.clone()];
+    left["name"] = json!("zulu.txt");
+    right["name"] = json!("alpha.txt");
+    let changed = vec![right, child.clone(), left];
+    s.root();
+    s.snapshot(ROOT, None, None, original.clone());
+    s.root();
+    s.permissions(DOC, vec![]);
+    s.metadata(folder_id, child.clone());
+    s.root();
+    s.snapshot(folder_id, None, None, vec![]);
+    for _ in 0..2 {
+        s.root();
+        s.snapshot(ROOT, None, None, changed.clone());
+    }
+    s.root();
+    s.permissions("other-child", vec![]);
+    s.token(MARKER);
+    s.metadata(folder_id, child);
+    s.root();
+    s.snapshot(folder_id, None, None, vec![]);
+    s.root();
+    s.snapshot(ROOT, None, None, original);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let mut inventory = AppliedItems::default();
+    let first = drive.list_page(None, LIMITS, &mut inventory).await.unwrap();
+    inventory.apply(&first.page);
+    let replacement = drive
+        .list_page(first.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    assert!(replacement.enumeration.unwrap().first && replacement.page.more);
+    let reopened = source(&fake, false, true);
+    assert_eq!(
+        reopened
+            .list_page(
+                replacement.page.next_cursor.as_ref(),
+                LIMITS,
+                &mut inventory
+            )
+            .await,
+        Err(DocError::Unavailable)
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn distinct_rejected_pages_share_a_restart_budget_across_calls() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    for token in [FILE_NEXT, FILE_LAST, "third-token"] {
+        s.root();
+        s.snapshot(ROOT, None, Some(token), vec![report(ROOT, "1", FIRST)]);
+        s.root();
+        s.permissions(DOC, vec![]);
+        s.root();
+        s.snapshot(ROOT, Some(token), None, vec![]);
+        *s.responses.last_mut().unwrap() = error(StatusCode::GONE, "invalidPageToken");
+    }
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let mut inventory = AppliedItems::default();
+    let mut cursor = None;
+    let mut ids = BTreeSet::new();
+    for _ in 0..3 {
+        let listing = drive
+            .list_page(cursor.as_ref(), LIMITS, &mut inventory)
+            .await
+            .unwrap();
+        let pass = listing.enumeration.unwrap();
+        assert!(pass.first && !pass.complete && listing.page.more);
+        assert!(ids.insert(pass.id));
+        inventory.apply(&listing.page);
+        cursor = listing.page.next_cursor;
+    }
+    assert_eq!(
+        drive
+            .list_page(cursor.as_ref(), LIMITS, &mut inventory)
+            .await,
+        Err(DocError::Unavailable)
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
 async fn old_scan_cursors_restart_while_preserving_the_feed_token() {
     let mut s = Script::default();
     s.token(MARKER);
@@ -1391,6 +1579,83 @@ async fn rejects_inconsistent_scan_positions_before_contacts() {
 }
 
 #[tokio::test]
+async fn refuses_malformed_checkpoint_envelopes_and_frames_before_contacts() {
+    let fake = FakeHttp::start(vec![]).await;
+    let drive = source(&fake, false, true);
+    let valid = json!({
+        "format":5, "scope":drive.scope, "feed":"start",
+        "phase":{"Scan":{"pass_id":"invalid-position","page_size":32,"stack":[
+            {"id":ROOT,"depth":1,"page":null,"offset":0,"page_digest":null}
+        ]}}
+    });
+    let mut invalid = Vec::new();
+    for (name, value) in [
+        ("page", json!("")),
+        ("id", json!("other-folder")),
+        ("depth", json!(2)),
+    ] {
+        let mut fixture = valid.clone();
+        fixture["phase"]["Scan"]["stack"][0][name] = value;
+        invalid.push(fixture);
+    }
+    for (offset, digest) in [
+        (32, "a".repeat(64)),
+        (1, "bad-digest".into()),
+        (1, "A".repeat(64)),
+    ] {
+        let mut fixture = valid.clone();
+        fixture["phase"]["Scan"]["stack"][0]["offset"] = json!(offset);
+        fixture["phase"]["Scan"]["stack"][0]["page_digest"] = json!(digest);
+        invalid.push(fixture);
+    }
+    for id in [ROOT, "bad id"] {
+        let mut fixture = valid.clone();
+        fixture["phase"]["Scan"]["stack"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":id,"depth":2,"page":null,"offset":0,"page_digest":null}));
+        invalid.push(fixture);
+    }
+    let mut repeated = valid.clone();
+    repeated["phase"]["Scan"]["stack"]
+        .as_array_mut()
+        .unwrap()
+        .extend([2, 3].map(|depth| {
+            json!({"id":"repeated-folder","depth":depth,
+            "page":null,"offset":0,"page_digest":null})
+        }));
+    invalid.push(repeated);
+    for restarts in [
+        vec!["invalid".into()],
+        vec!["a".repeat(64), "a".repeat(64)],
+        vec!["a".repeat(64), "b".repeat(64), "c".repeat(64)],
+    ] {
+        let mut fixture = valid.clone();
+        fixture["phase"]["Scan"]["restarted_pages"] = json!(restarts);
+        invalid.push(fixture);
+    }
+    let mut unknown = valid.clone();
+    unknown["phase"]["Scan"]["items"] = json!({});
+    invalid.push(unknown);
+    invalid.push(json!({"format":5,"scope":drive.scope,"feed":"","phase":"Feed"}));
+    invalid.push(
+        json!({"format":4,"scope":drive.scope,"feed":"start","phase":{"Scan":{},"Feed":null}}),
+    );
+    invalid.push(json!({"format":4,"scope":drive.scope,"feed":"start","phase":{"Scan":true}}));
+    for fixture in invalid {
+        let cursor = Cursor::try_new(fixture.to_string()).unwrap();
+        assert_eq!(
+            drive
+                .list_page(Some(&cursor), LIMITS, &mut AppliedItems::default())
+                .await,
+            Err(DocError::Invalid),
+            "fixture {fixture}"
+        );
+    }
+    assert_requests(&fake, &[]);
+}
+
+#[tokio::test]
 async fn anonymous_records_cannot_complete_an_authoritative_pass() {
     let mut s = Script::default();
     s.token(MARKER);
@@ -1463,6 +1728,7 @@ async fn shared_drive_feed_rescans_its_drive_and_reports_lost_membership() {
         .await
         .unwrap();
     assert!(!removed.more && removed.changes.is_empty());
+    assert_eq!(removed.next_cursor, scan.next_cursor);
     assert_eq!(
         removed.skipped,
         vec![munarium_matrix_docsource::DocSkip {
@@ -1590,6 +1856,90 @@ async fn denied_middle_page_keeps_the_checkpoint_until_coverage_is_restored() {
     assert_eq!(pass.id, pass_id);
     assert!(pass.complete && !pass.first && !retry.page.more);
     assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn denied_baseline_does_not_advance_list_changes() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut root = folder(ROOT, "Limited", &[]);
+    root["capabilities"] = json!({"canListChildren":false});
+    s.metadata(ROOT, root);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let page = drive.list_changes(None, LIMITS).await.unwrap();
+    assert!(!page.more && page.next_cursor.is_none() && page.changes.is_empty());
+    assert_eq!(
+        page.skipped,
+        [munarium_matrix_docsource::DocSkip {
+            id: Some(ROOT.into()),
+            reason: DocError::Denied,
+        }]
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn denied_feed_permissions_hold_the_checkpoint_on_both_listing_apis() {
+    for use_worker_lookup in [false, true] {
+        let mut s = Script::default();
+        s.token(MARKER);
+        s.start_position();
+        s.direct_document(report(ROOT, "1", FIRST), vec![]);
+        s.change(
+            "change-1",
+            "next",
+            true,
+            vec![entry(report(ROOT, "2", SECOND))],
+        );
+        s.root();
+        s.permissions(DOC, vec![]);
+        *s.responses.last_mut().unwrap() =
+            error(StatusCode::FORBIDDEN, "insufficientFilePermissions");
+        s.change(
+            "change-1",
+            "next",
+            false,
+            vec![entry(report(ROOT, "2", SECOND))],
+        );
+        s.root();
+        s.permissions(DOC, vec![]);
+        let fake = FakeHttp::start(s.responses).await;
+        let drive = source(&fake, false, true);
+        let first = drive.list_changes(None, LIMITS).await.unwrap();
+        let blocked = if use_worker_lookup {
+            let mut inventory = AppliedItems::default();
+            inventory.apply(&first);
+            let result = drive
+                .list_page(first.next_cursor.as_ref(), LIMITS, &mut inventory)
+                .await
+                .unwrap();
+            assert!(result.enumeration.is_none());
+            result.page
+        } else {
+            drive
+                .list_changes(first.next_cursor.as_ref(), LIMITS)
+                .await
+                .unwrap()
+        };
+        assert_eq!(blocked.next_cursor, first.next_cursor);
+        assert!(!blocked.more && blocked.changes.is_empty());
+        assert_eq!(
+            blocked.skipped,
+            [munarium_matrix_docsource::DocSkip {
+                id: Some(DOC.into()),
+                reason: DocError::Denied,
+            }]
+        );
+        let allowed = drive
+            .list_changes(blocked.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert!(!allowed.more && allowed.next_cursor != blocked.next_cursor);
+        assert_eq!(first_item(&allowed).id, DOC);
+        assert_requests(&fake, &s.requests);
+    }
 }
 
 #[tokio::test]
@@ -1785,6 +2135,33 @@ async fn multi_parent_document_is_a_named_skip_in_a_complete_baseline() {
             id: Some("multi-parent-file".into()),
             reason: DocError::Invalid,
         }]
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn multi_parent_folder_prevents_an_authoritative_baseline() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(
+        ROOT,
+        None,
+        None,
+        vec![folder(
+            "ambiguous-folder",
+            "Folder",
+            &[ROOT, "other-parent"],
+        )],
+    );
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    assert_eq!(
+        drive
+            .list_page(None, LIMITS, &mut AppliedItems::default())
+            .await,
+        Err(DocError::OutOfScope)
     );
     assert_requests(&fake, &s.requests);
 }

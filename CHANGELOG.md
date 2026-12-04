@@ -19,7 +19,7 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   shared drives. It reads per-file grants, reports removals from the Drive
   change feed, verifies binary downloads and exports Google Docs, Sheets and
   Slides to Office formats with version checks. Matrix reconciles omissions
-  after a completed Drive baseline or recovery pass. My Drive also runs a
+  after a completed Drive baseline or recovery pass. Both scope types run
   configurable periodic reconciliation every 24 hours by default.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,

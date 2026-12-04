@@ -54,8 +54,13 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   path, version and grant digest through its known-document lookup. A pass
   resumes with the same ID after interruption. The connector requests folder
   listings by name and checks the ordered page before resuming an offset.
-  It starts a new pass if the page changes or Drive rejects a folder page
-  token. If Drive rejects a change token with HTTP 404 or 410, the connector
+  A changed listing page or rejected folder page token can restart a pass
+  at most twice. The cursor records which folder pages caused those
+  restarts. If the same page causes another failure, or the pass exhausts
+  the restart budget, the connector returns `unavailable` and retains the
+  preceding checkpoint. Matrix can retry that checkpoint when the listing
+  stabilizes. A persistent refusal can require operator reconciliation.
+  If Drive rejects a change token with HTTP 404 or 410, the connector
   gets a new start token before starting a new pass. Polling resumes from
   the saved feed position on the next sync after a pass completes.
   Format-4 checkpoints preserve their feed token. An unfinished format-4
@@ -73,9 +78,10 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   backlog determine when changes arrive. If the reader loses feed access,
   restoring access or operator reconciliation is needed to confirm removals.
   See [full enumeration and cursor state](document-sources.md#full-enumeration-and-cursor-state).
-- **Periodic My Drive reconciliation.** A folder moved outside the configured
-  My Drive tree is detected at the next full reconciliation if its descendants
-  are absent from the completed pass. The default interval is 24 hours.
+- **Periodic reconciliation.** The next full pass catches descendants of a
+  folder moved outside the configured My Drive tree or removed from a shared
+  drive when the feed supplies only its ID. The default interval for both
+  scope types is 24 hours.
   Override it with `GoogleDrive::with_reconciliation_interval` using a positive
   `Duration`. Matrix measures the interval from the start of the last full
   pass and starts a due pass after reading a feed page. Existing feed
@@ -101,8 +107,8 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   same polling and backlog as deletions. There is no measured bound for
   denial or ACL lag. A pending owner contributes only a confirmed read-capable
   non-owner grant. A denied permission request records a `denied` coverage
-  gap and supplies no document to authorize. The worker refuses that page
-  and retains the preceding checkpoint.
+  gap and supplies no document to authorize. Denied coverage retains the
+  preceding checkpoint on both listing APIs, during scans and feed reads.
   Transient permission failures fail the page for replay.
 - **Sparse records.** A sparse feed record or an unusable document with
   a verified ID can be skipped. During a pass, an in-corpus document with
@@ -148,9 +154,8 @@ official Drive API emulator and these tests use no live Drive accounts.
 
 Qualify folder moves within My Drive and across shared drives, especially
 whether a move produces entries for descendants and whether a removal
-includes the current file resource. On a My Drive folder feed, the current
-parents alone cannot identify a folder that used to be in scope. The
-periodic pass checks the configured tree for descendants omitted by the feed.
+includes the current file resource. The periodic pass checks the configured
+tree for descendants omitted by either feed.
 
 Qualify listing and recovery while folders are renamed, added, or removed
 across Drive page boundaries. Drive's pagination describes a live listing.
