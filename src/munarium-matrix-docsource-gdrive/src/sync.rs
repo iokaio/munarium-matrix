@@ -10,7 +10,9 @@ use tokio::time::Instant;
 
 use crate::{
     http::{json, Failure, META_LIMIT},
-    model::{check_id, FeedPage, File, FilePage, StartPage, FILE_FIELDS, FOLDER},
+    model::{
+        check_id, decode_row, Change, FeedPage, File, FilePage, StartPage, FILE_FIELDS, FOLDER,
+    },
     segment, GoogleDrive, ScopePath,
 };
 
@@ -109,10 +111,9 @@ impl GoogleDrive {
                     .await?;
                 let token = json::<StartPage>(response, META_LIMIT)
                     .await?
-                    .start_page_token;
-                if token.is_empty() {
-                    return Err(DocError::Invalid);
-                }
+                    .start_page_token
+                    .filter(|token| !token.is_empty())
+                    .ok_or(DocError::Invalid)?;
                 let mut position = Position {
                     format: CURSOR_FORMAT,
                     scope: self.scope.clone(),
@@ -223,19 +224,38 @@ impl GoogleDrive {
             if page.files.len() > count {
                 return Err(DocError::Invalid);
             }
-            for file in page.files {
-                if file.parents != [folder.id.as_str()]
+            for row in page.files {
+                let file = match decode_row::<File>(row, "id") {
+                    Ok(file) => file,
+                    Err(skip) => {
+                        result.skipped.push(skip);
+                        continue;
+                    }
+                };
+                if check_id(&file.id).is_err() {
+                    result.skipped.push(DocSkip {
+                        id: None,
+                        reason: DocError::Invalid,
+                    });
+                    continue;
+                }
+                if file.parents.as_deref() != Some(std::slice::from_ref(&folder.id))
                     || !self.config.root.contains(&file)
                     || file.trashed
                 {
-                    return Err(DocError::Invalid);
+                    result.skipped.push(DocSkip {
+                        id: None,
+                        reason: DocError::OutOfScope,
+                    });
+                    continue;
                 }
-                check_id(&file.id)?;
                 if file.mime_type == FOLDER {
                     if file.id == folder.id || file.id == self.config.root.id() {
-                        return Err(DocError::Invalid);
-                    }
-                    if segment(&file.name).is_ok() {
+                        result.skipped.push(DocSkip {
+                            id: Some(file.id),
+                            reason: DocError::Invalid,
+                        });
+                    } else if segment(&file.name).is_ok() {
                         folders.push_back(Folder {
                             id: file.id,
                             page: None,
@@ -251,8 +271,8 @@ impl GoogleDrive {
                         .await?;
                 }
             }
-            if let Some(next) = page.next_page_token {
-                if next.is_empty() || Some(&next) == folder.page.as_ref() {
+            if let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) {
+                if Some(&next) == folder.page.as_ref() {
                     return Err(DocError::Invalid);
                 }
                 folder.page = Some(next);
@@ -304,16 +324,23 @@ impl GoogleDrive {
         if page.changes.len() > count {
             return Err(DocError::Invalid);
         }
-        let (next, more) = match (page.next_page_token, page.new_start_page_token) {
+        let (next, more) = match (
+            page.next_page_token.filter(|token| !token.is_empty()),
+            page.new_start_page_token.filter(|token| !token.is_empty()),
+        ) {
             (Some(next), None) if next != position.feed => (next, true),
             (None, Some(next)) => (next, false),
             _ => return Err(DocError::Invalid),
         };
-        if next.is_empty() {
-            return Err(DocError::Invalid);
-        }
         let mut rescan = false;
-        for change in page.changes {
+        for row in page.changes {
+            let change = match decode_row::<Change>(row, "fileId") {
+                Ok(change) => change,
+                Err(skip) => {
+                    result.skipped.push(skip);
+                    continue;
+                }
+            };
             match change.change_type.as_str() {
                 "drive"
                     if change.drive_id.as_deref() == self.config.root.drive_id()
@@ -323,8 +350,13 @@ impl GoogleDrive {
                 }
                 "drive" => {}
                 "file" => {
-                    let id = change.file_id.ok_or(DocError::Invalid)?;
-                    check_id(&id)?;
+                    let Some(id) = change.file_id.filter(|id| check_id(id).is_ok()) else {
+                        result.skipped.push(DocSkip {
+                            id: None,
+                            reason: DocError::Invalid,
+                        });
+                        continue;
+                    };
                     if change.removed {
                         if self.known_item(&id).await?.is_some() {
                             result.changes.push(self.delete(&id));
@@ -334,10 +366,13 @@ impl GoogleDrive {
                         }
                         continue;
                     }
-                    let file = change.file.ok_or(DocError::Invalid)?;
-                    if file.id != id {
-                        return Err(DocError::Invalid);
-                    }
+                    let Some(file) = change.file.filter(|file| file.id == id) else {
+                        result.skipped.push(DocSkip {
+                            id: Some(id),
+                            reason: DocError::Invalid,
+                        });
+                        continue;
+                    };
                     if file.mime_type == FOLDER {
                         // Moves and permission changes can affect descendants even
                         // when Drive emits an entry only for the folder.
@@ -352,7 +387,10 @@ impl GoogleDrive {
                             .await?;
                     }
                 }
-                _ => return Err(DocError::Invalid),
+                _ => result.skipped.push(DocSkip {
+                    id: change.file_id.filter(|id| check_id(id).is_ok()),
+                    reason: DocError::Invalid,
+                }),
             }
         }
         position.feed = next;
@@ -392,14 +430,10 @@ impl GoogleDrive {
                 reason
                 @ (DocError::Invalid | DocError::UnsupportedMedia | DocError::VersionChanged),
             ) => {
-                if observation == Observation::Feed && self.known_item(&file.id).await?.is_some() {
-                    page.changes.push(self.delete(&file.id));
-                } else {
-                    page.skipped.push(DocSkip {
-                        id: Some(file.id.clone()),
-                        reason,
-                    });
-                }
+                page.skipped.push(DocSkip {
+                    id: Some(file.id.clone()),
+                    reason,
+                });
             }
             Err(error) => return Err(error),
         }

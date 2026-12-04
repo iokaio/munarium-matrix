@@ -24,10 +24,10 @@ use reqwest::{
 use tokio::{sync::Mutex, time::Instant};
 
 use auth::{Endpoints, Token};
-use http::{at, bytes, check_media, json, Failure, Http, META_LIMIT};
+use http::{at, bytes, json, Failure, Http, META_LIMIT};
 use model::{
-    check_id, export_type, About, File, PermissionPage, EXPORT_LIMIT, FILE_FIELDS, FOLDER,
-    PERMISSION_FIELDS,
+    check_id, export_type, About, File, Permission, PermissionPage, EXPORT_LIMIT, FILE_FIELDS,
+    FOLDER, PERMISSION_FIELDS,
 };
 
 pub use auth::{DriveAccess, DriveAuth};
@@ -168,10 +168,13 @@ impl GoogleDrive {
             .get(at(&self.endpoints.drive, &["about"]))
             .query(&[("fields", "user(permissionId)")])
             .header(AUTHORIZATION, token.bearer.clone());
-        let user = json::<About>(self.http.send(request, deadline, false).await?, META_LIMIT)
-            .await?
-            .user;
-        if user.permission_id != self.config.expected_permission_id {
+        let permission_id =
+            json::<About>(self.http.send(request, deadline, false).await?, META_LIMIT)
+                .await?
+                .user
+                .and_then(|user| user.permission_id)
+                .ok_or(DocError::Denied)?;
+        if permission_id != self.config.expected_permission_id {
             return Err(DocError::OutOfScope);
         }
         let bearer = token.bearer.clone();
@@ -226,7 +229,7 @@ impl GoogleDrive {
             )
             .await?;
         let file: File = json(response, META_LIMIT).await?;
-        if file.id != id {
+        if file.id != id || file.mime_type.is_empty() {
             return Err(DocError::Invalid.into());
         }
         Ok(file)
@@ -245,15 +248,23 @@ impl GoogleDrive {
     /// Verify every live parent against the configured scope. Never follow a
     /// shortcut or issue a content request on the strength of a caller's ref.
     async fn path(&self, file: &File, deadline: Instant) -> Result<ScopePath> {
-        if file.trashed || !self.config.root.contains(file) || file.id == self.config.root.id() {
+        if file.trashed || file.id == self.config.root.id() {
+            return Ok(ScopePath::Absent);
+        }
+        if self.config.root.drive_id().is_some() && file.drive_id.is_none() {
+            return Ok(ScopePath::Unrepresentable);
+        }
+        if !self.config.root.contains(file) {
             return Ok(ScopePath::Absent);
         }
         let mut names = vec![file.name.clone()];
         let mut parents = file.parents.clone();
         let mut seen = BTreeSet::from([file.id.clone()]);
         for _ in 0..100 {
-            let [parent] = parents.as_slice() else {
-                return Ok(ScopePath::Absent);
+            let parent = match parents.as_deref() {
+                Some([parent]) => parent,
+                Some([]) => return Ok(ScopePath::Absent),
+                _ => return Ok(ScopePath::Unrepresentable),
             };
             if parent == self.config.root.id() {
                 if !self.root_visible(deadline).await? {
@@ -269,11 +280,12 @@ impl GoogleDrive {
                 });
             }
             if !seen.insert(parent.clone()) {
-                return Err(DocError::Invalid);
+                return Ok(ScopePath::Unrepresentable);
             }
             let parent = match self.file(parent, deadline).await {
                 Ok(parent) => parent,
                 Err(Failure::Missing) => return Ok(ScopePath::Absent),
+                Err(Failure::Source(DocError::Invalid)) => return Ok(ScopePath::Unrepresentable),
                 Err(error) => return Err(error.into()),
             };
             if parent.trashed || parent.mime_type != FOLDER || !self.config.root.contains(&parent) {
@@ -282,7 +294,7 @@ impl GoogleDrive {
             names.push(parent.name);
             parents = parent.parents;
         }
-        Err(DocError::Invalid)
+        Ok(ScopePath::Unrepresentable)
     }
 
     async fn principals(&self, id: &str, deadline: Instant) -> Result<Vec<ReadPrincipal>> {
@@ -303,13 +315,15 @@ impl GoogleDrive {
                 .get(&["files", id, "permissions"], &query, deadline)
                 .await?;
             let page: PermissionPage = json(response, META_LIMIT).await?;
-            for permission in page.permissions {
-                principals.extend(permission.principal(now)?);
+            for row in page.permissions {
+                if let Ok(permission) = serde_json::from_value::<Permission>(row) {
+                    principals.extend(permission.principal(now).ok().flatten());
+                }
             }
-            let Some(next) = page.next_page_token else {
+            let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) else {
                 break;
             };
-            if next.is_empty() || !seen.insert(next.clone()) || seen.len() > 100 {
+            if !seen.insert(next.clone()) || seen.len() > 100 {
                 return Err(DocError::Invalid);
             }
             cursor = Some(next);
@@ -361,7 +375,7 @@ impl GoogleDrive {
         if self.path(&file, deadline).await?.require()? != item.path {
             return Err(DocError::VersionChanged);
         }
-        if !file.can_download() {
+        if file.download_denied() {
             return Err(DocError::Denied);
         }
         let export = export_type(&file.mime_type)?;
@@ -376,7 +390,6 @@ impl GoogleDrive {
                     deadline,
                 )
                 .await?;
-            check_media(&response, target)?;
             bytes(response, limits.max_bytes.min(EXPORT_LIMIT)).await?;
             // files.export has no revision input or documented version marker.
             // Its bytes cannot satisfy FetchedDocument's proof requirement.
@@ -392,7 +405,6 @@ impl GoogleDrive {
                 deadline,
             )
             .await?;
-        check_media(&response, &file.mime_type)?;
         let bytes = bytes(response, limits.max_bytes).await?;
         file.check_digest(&bytes)?;
         let after = self.file(&item.id, deadline).await?;

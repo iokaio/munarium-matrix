@@ -108,20 +108,29 @@ pub(crate) struct Token {
 
 #[derive(Deserialize)]
 struct OAuthToken {
+    #[serde(default)]
     access_token: String,
-    expires_in: u32,
-    token_type: String,
+    expires_in: Option<u32>,
+    token_type: Option<String>,
 }
 
 impl OAuthToken {
     fn into_token(mut self) -> Result<Token> {
         let value = Zeroizing::new(std::mem::take(&mut self.access_token));
-        if !self.token_type.eq_ignore_ascii_case("bearer") || self.expires_in == 0 {
+        if self
+            .token_type
+            .as_deref()
+            .is_none_or(|kind| !kind.eq_ignore_ascii_case("bearer"))
+        {
             return Err(DocError::Denied);
         }
+        let lifetime = self
+            .expires_in
+            .filter(|expiry| *expiry > 0)
+            .ok_or(DocError::Denied)?;
         Ok(Token {
             bearer: bearer(&value)?,
-            expires: Utc::now() + Duration::seconds(i64::from(self.expires_in)),
+            expires: Utc::now() + Duration::seconds(i64::from(lifetime)),
         })
     }
 }
@@ -129,15 +138,16 @@ impl OAuthToken {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IamToken {
+    #[serde(default)]
     access_token: String,
-    expire_time: DateTime<Utc>,
+    expire_time: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize)]
 struct StsToken {
     #[serde(flatten)]
     token: OAuthToken,
-    issued_token_type: String,
+    issued_token_type: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -236,7 +246,7 @@ impl DriveAuth {
                     .await
                     .map_err(token_error)?;
                 let token = json::<StsToken>(response, SECRET_LIMIT as u64).await?;
-                if token.issued_token_type != STS_ACCESS_TOKEN {
+                if token.issued_token_type.as_deref() != Some(STS_ACCESS_TOKEN) {
                     return Err(DocError::Denied);
                 }
                 impersonate(
@@ -302,7 +312,7 @@ async fn impersonate(
     let value = Zeroizing::new(token.access_token);
     Ok(Token {
         bearer: bearer(&value)?,
-        expires: token.expire_time,
+        expires: token.expire_time.ok_or(DocError::Denied)?,
     })
 }
 
@@ -323,13 +333,6 @@ async fn metadata_token(
         .send(request, deadline, true)
         .await
         .map_err(token_error)?;
-    if response
-        .headers()
-        .get("Metadata-Flavor")
-        .is_none_or(|value| value != "Google")
-    {
-        return Err(DocError::Denied);
-    }
     json::<OAuthToken>(response, SECRET_LIMIT as u64)
         .await?
         .into_token()

@@ -41,7 +41,8 @@ impersonate a reader go only to the IAM Credentials API.
 - **Scope and checkpoints.** The connector obtains a start page token before
   listing the folder tree. It then polls the user or shared-drive change log
   from the checkpoint. The cursor stores the source binding, Drive page tokens
-  and folder paging positions. Its serialized size is capped at 64 KiB. Save
+  and folder paging positions. Drive page tokens are passed back intact as
+  parameter values. The serialized cursor is capped at 64 KiB. Save
   the cursor only after applying the whole page. Keep prior paths and grants
   in the applied inventory and supply that inventory through
   `with_known_items` for change comparison. An interrupted page can be replayed
@@ -68,7 +69,11 @@ impersonate a reader go only to the IAM Credentials API.
   complete new reference so the worker can apply both changes. ACL
   observations depend on the reader's visibility, Drive's propagation, and the
   same polling and backlog as deletions. There is no measured bound for
-  denial or ACL lag.
+  denial or ACL lag. Permission rows that cannot establish a grant are
+  omitted individually. A failed permission request still fails the page.
+- **Sparse records.** A file or change record with unusable metadata is
+  reported as skipped. Other records on the page remain eligible, and a
+  sparse record alone supplies no evidence of a deletion.
 - **Folders and shortcuts.** Folders establish the relative path. Shortcut
   targets are never traversed. Other unsupported native media and invalid
   path components are reported as coverage gaps. Drive allows siblings with
@@ -82,11 +87,12 @@ impersonate a reader go only to the IAM Credentials API.
   `version_changed` because `files.export` supplies no documented revision
   selector or response version marker. Native export coverage remains
   unavailable for retrieval.
-- **Throttling.** The connector retries HTTP 429 and Drive's HTTP 403
-  `rateLimitExceeded` and `userRateLimitExceeded` with bounded exponential
-  backoff. It respects longer `Retry-After` values within the operation's
-  budget and reports a typed throttle when it cannot wait. A Drive HTTP 401
-  permits one token refresh and identity check.
+- **Retries.** The connector retries HTTP 429, Drive's HTTP 403
+  `rateLimitExceeded` and `userRateLimitExceeded`, and HTTP 500, 502, 503
+  and 504. It uses bounded exponential backoff with jitter, respects longer
+  `Retry-After` values within the operation's budget, and reports a typed
+  throttle when it cannot wait. A Drive HTTP 401 permits one token refresh
+  and identity check.
 
 The connector is tested against a local Axum fake. Google has no documented
 official Drive API emulator and these tests use no live Drive accounts.
@@ -106,7 +112,7 @@ Google's official sources were checked on 3 December 2026.
 | Service account JWT exchange and Drive scopes | [OAuth service accounts](https://developers.google.com/identity/protocols/oauth2/service-account), [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) |
 | Compute Engine, GKE and Cloud Run token paths | [VM metadata](https://docs.cloud.google.com/compute/docs/metadata/querying-metadata), [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), [Cloud Run service identity](https://docs.cloud.google.com/run/docs/securing/service-identity) |
 | OIDC token exchange and the IAM scope exchange | [Workload Identity Federation](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-other-providers), [Security Token Service token](https://docs.cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token), [generateAccessToken](https://docs.cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken) |
-| Drive error bodies and rate-limit reasons | [Resolve errors](https://developers.google.com/workspace/drive/api/guides/handle-errors) |
+| Drive error bodies, transient statuses and backoff | [Resolve errors](https://developers.google.com/workspace/drive/api/guides/handle-errors), [Drive API quotas](https://developers.google.com/workspace/drive/api/guides/quotas) |
 
 Google documents the export size limit and the connector also recognizes the
 legacy `exportSizeLimitExceeded` reason in a Drive error envelope. The

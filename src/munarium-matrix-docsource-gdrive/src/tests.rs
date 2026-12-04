@@ -25,6 +25,10 @@ const DOC: &str = "file-report";
 const TEXT: &str = "text/plain";
 const FIRST: &str = "first report";
 const SECOND: &str = "revised report";
+const FILE_NEXT: &str = "https://example.com/opaque?Continue=A%2FB+C%25";
+const FILE_LAST: &str = "/vendor/path?PAGE_token=Ab/=+%25";
+const ACL_NEXT: &str = "acl%2F+=&mixedCase=1";
+const FEED_NEXT: &str = "https://example.com/another/path?PaGeToKeN=a%20b+";
 const READER_ACCOUNT: &str = "reader@example.iam.gserviceaccount.com";
 const FEDERATED_AUDIENCE: &str =
     "//iam.googleapis.com/projects/1234567890123/locations/global/workloadIdentityPools/example-pool/providers/example-provider";
@@ -298,13 +302,7 @@ fn source(fake: &FakeHttp, shared: bool, allow: bool) -> GoogleDrive {
 }
 
 fn metadata_token(token: &str) -> ScriptedResponse {
-    let mut reply = ScriptedResponse::json(
-        json!({"access_token":token,"expires_in":3600,"token_type":"Bearer"}),
-    );
-    reply
-        .headers
-        .insert("Metadata-Flavor", HeaderValue::from_static("Google"));
-    reply
+    ScriptedResponse::json(json!({"access_token":token,"expires_in":3600,"token_type":"Bearer"}))
 }
 
 fn content(media: &str, bytes: &'static str) -> ScriptedResponse {
@@ -362,11 +360,17 @@ fn assert_requests(fake: &FakeHttp, expected: &[Expected]) -> Vec<RecordedReques
         assert_eq!(url.path(), expected.path);
         let query: BTreeMap<_, _> = url
             .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
             .collect();
         for (key, value) in &expected.query {
-            assert_eq!(query.get(*key), Some(value), "{key} in {}", url.path());
+            assert_eq!(
+                query.get(&key.to_ascii_lowercase()),
+                Some(value),
+                "{key} in {}",
+                url.path()
+            );
         }
+        assert_eq!(url.query_pairs().count(), query.len());
         assert_eq!(query.len(), expected.query.len());
         if let Some(token) = expected.bearer {
             assert!(record
@@ -461,7 +465,7 @@ impl Fixture {
         s.token(MARKER);
         match scenario {
             Scenario::Throttled => {
-                for _ in 0..4 {
+                for _ in 0..3 {
                     let mut reply = error(StatusCode::TOO_MANY_REQUESTS, "rateLimitExceeded");
                     reply
                         .headers
@@ -487,9 +491,9 @@ impl Fixture {
         match scenario {
             Scenario::Pagination => {
                 for (i, (incoming, outgoing)) in [
-                    (None, Some("list-2")),
-                    (Some("list-2"), Some("list-3")),
-                    (Some("list-3"), None),
+                    (None, Some(FILE_NEXT)),
+                    (Some(FILE_NEXT), Some(FILE_LAST)),
+                    (Some(FILE_LAST), None),
                 ]
                 .into_iter()
                 .enumerate()
@@ -526,17 +530,19 @@ impl Fixture {
                     if replay {
                         s.permissions("file-next", vec![reader.clone()]);
                     } else {
-                        for _ in 0..4 {
-                            s.push(
-                                "/drive/v3/files/file-next/permissions",
-                                &[
-                                    ("fields", PERMISSION_FIELDS),
-                                    ("supportsAllDrives", "true"),
-                                    ("pageSize", "100"),
-                                ],
-                                error(StatusCode::SERVICE_UNAVAILABLE, "backendError"),
-                            );
-                        }
+                        let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "backendError");
+                        response
+                            .headers
+                            .insert(RETRY_AFTER, HeaderValue::from_static("11"));
+                        s.push(
+                            "/drive/v3/files/file-next/permissions",
+                            &[
+                                ("fields", PERMISSION_FIELDS),
+                                ("supportsAllDrives", "true"),
+                                ("pageSize", "100"),
+                            ],
+                            response,
+                        );
                     }
                 }
             }
@@ -696,12 +702,12 @@ async fn shared_drive_uses_drive_corpus_and_preserves_effective_permission_kinds
     s.root();
     s.snapshot(SHARED, None, None, vec![file.clone()]);
     s.root();
-    s.permission_page(DOC, None, Some("acl-2"), vec![
+    s.permission_page(DOC, None, Some(ACL_NEXT), vec![
         inherited, grant("group-one", "group"),
         json!({"id":"public","type":"anyone","role":"reader","allowFileDiscovery":true}),
         json!({"id":"published","type":"anyone","role":"reader","allowFileDiscovery":true,"view":"published"}),
     ]);
-    s.permission_page(DOC, Some("acl-2"), None, vec![
+    s.permission_page(DOC, Some(ACL_NEXT), None, vec![
         json!({"id":"org-link","type":"domain","domain":"example.com","role":"reader","allowFileDiscovery":false}),
         json!({"id":"domain-grant","type":"domain","domain":"example.com","role":"reader","allowFileDiscovery":true}),
         json!({"id":"public-link","type":"anyone","role":"reader","allowFileDiscovery":false}),
@@ -709,10 +715,10 @@ async fn shared_drive_uses_drive_corpus_and_preserves_effective_permission_kinds
         json!({"id":"old-grant","type":"user","role":"reader","expirationTime":"2000-01-01T00:00:00Z"}),
     ]);
     s.fetch(file.clone(), FIRST);
-    s.change("change-1", "change-next", true, vec![]);
+    s.change("change-1", FEED_NEXT, true, vec![]);
     file["trashed"] = json!(true);
     s.token(MARKER);
-    s.change("change-next", "change-final", false, vec![entry(file)]);
+    s.change(FEED_NEXT, "change-final", false, vec![entry(file)]);
     let fake = FakeHttp::start(s.responses).await;
     let inventory = Arc::new(AppliedItems::default());
     let drive = source(&fake, true, true).with_known_items(inventory.clone());
@@ -1048,7 +1054,13 @@ async fn native_exports_record_the_office_format_and_enforce_the_vendor_limit() 
 async fn retries_google_rate_limit_reasons_with_exponential_backoff() {
     let mut s = Script::default();
     s.token(MARKER);
-    s.start_token(error(StatusCode::FORBIDDEN, "rateLimitExceeded"));
+    s.start_token(ScriptedResponse::new(
+        StatusCode::FORBIDDEN,
+        json!({
+            "error":{"code":403,"errors":[{},{"reason":"rateLimitExceeded"}]}
+        })
+        .to_string(),
+    ));
     s.start_token(error(StatusCode::FORBIDDEN, "userRateLimitExceeded"));
     s.start_position();
     s.direct_document(report(ROOT, "1", FIRST), vec![]);
@@ -1061,14 +1073,65 @@ async fn retries_google_rate_limit_reasons_with_exponential_backoff() {
         records[3]
             .received_at
             .duration_since(records[2].received_at)
-            >= Duration::from_millis(250)
+            >= Duration::from_secs(1)
     );
     assert!(
         records[4]
             .received_at
             .duration_since(records[3].received_at)
-            >= Duration::from_millis(500)
+            >= Duration::from_secs(2)
     );
+}
+
+#[tokio::test]
+async fn retries_the_documented_server_statuses_and_respects_retry_after() {
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        let mut s = Script::default();
+        s.token(MARKER);
+        let mut response = error(status, "backendError");
+        let delay = if status == StatusCode::SERVICE_UNAVAILABLE {
+            response
+                .headers
+                .insert(RETRY_AFTER, HeaderValue::from_static("2"));
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(1)
+        };
+        s.start_token(response);
+        s.start_position();
+        s.direct_document(report(ROOT, "1", FIRST), vec![]);
+        let fake = FakeHttp::start(s.responses).await;
+        let drive = source(&fake, false, true);
+        assert_eq!(
+            first_item(&drive.list_changes(None, LIMITS).await.unwrap()).id,
+            DOC
+        );
+        let requests = assert_requests(&fake, &s.requests);
+        assert!(
+            requests[3]
+                .received_at
+                .duration_since(requests[2].received_at)
+                >= delay
+        );
+    }
+    let mut s = Script::default();
+    s.token(MARKER);
+    let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rateLimitExceeded");
+    let then = std::time::SystemTime::now() + Duration::from_secs(60);
+    response
+        .headers
+        .insert(RETRY_AFTER, httpdate::fmt_http_date(then).parse().unwrap());
+    s.start_token(response);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    assert!(matches!(drive.list_changes(None, LIMITS).await,
+        Err(DocError::Throttled { retry_after }) if retry_after > LIMITS.timeout));
+    assert_requests(&fake, &s.requests);
 }
 
 #[tokio::test]
@@ -1283,8 +1346,8 @@ async fn every_token_endpoint_requires_its_host_to_be_allowed() {
 
 #[tokio::test]
 async fn refuses_unproved_token_responses_and_missing_secrets() {
-    let missing_header = ScriptedResponse::json(json!({
-        "access_token":MARKER,"expires_in":3600,"token_type":"Bearer"
+    let missing_kind = ScriptedResponse::json(json!({
+        "access_token":MARKER,"expires_in":3600
     }));
     let mut zero_lifetime = ScriptedResponse::json(json!({
         "access_token":MARKER,"expires_in":0,"token_type":"Bearer"
@@ -1293,7 +1356,7 @@ async fn refuses_unproved_token_responses_and_missing_secrets() {
         .headers
         .insert("Metadata-Flavor", HeaderValue::from_static("Google"));
     for response in [
-        missing_header,
+        missing_kind,
         zero_lifetime,
         error(StatusCode::BAD_REQUEST, "invalid_request"),
     ] {
@@ -1421,28 +1484,112 @@ async fn refuses_an_outgoing_cursor_over_the_byte_limit() {
 }
 
 #[tokio::test]
-async fn incomplete_snapshot_and_wrong_parent_are_refused_before_listing_acls() {
-    for (body, expected) in [
-        (
-            json!({"incompleteSearch":true,"files":[]}),
-            DocError::Unavailable,
-        ),
-        (
-            json!({"incompleteSearch":false,"files":[report("different-parent","1",FIRST)]}),
-            DocError::Invalid,
-        ),
-    ] {
-        let mut s = Script::default();
-        s.token(MARKER);
-        s.start_position();
-        s.root();
-        s.snapshot(ROOT, None, None, vec![]);
-        *s.responses.last_mut().unwrap() = ScriptedResponse::json(body);
-        let fake = FakeHttp::start(s.responses).await;
-        let drive = source(&fake, false, true);
-        assert_eq!(drive.list_changes(None, LIMITS).await, Err(expected));
-        assert_requests(&fake, &s.requests);
-    }
+async fn incomplete_snapshot_refuses_the_page() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(ROOT, None, None, vec![]);
+    *s.responses.last_mut().unwrap() = ScriptedResponse::json(json!({"incompleteSearch":true}));
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    assert_eq!(
+        drive.list_changes(None, LIMITS).await,
+        Err(DocError::Unavailable)
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn sparse_or_malformed_records_keep_other_files_changes_and_permissions() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut first = report(ROOT, "1", FIRST);
+    first.as_object_mut().unwrap().remove("trashed");
+    s.root();
+    s.snapshot(
+        ROOT,
+        None,
+        None,
+        vec![
+            json!({"id":"bad-date","modifiedTime":"invalid time","parents":[ROOT]}),
+            json!({"name":"missing file ID"}),
+            file(
+                "other-file",
+                "off-scope.txt",
+                "different-parent",
+                "1",
+                FIRST,
+            ),
+            first.clone(),
+        ],
+    );
+    s.root();
+    s.permissions(DOC, vec![
+        json!({"type":"user","role":"reader"}),
+        json!({"id":"unknown-role","type":"user"}),
+        json!({"id":"bad-expiry","type":"user","role":"reader","expirationTime":"invalid time"}),
+        grant("valid-user", "user"),
+    ]);
+    first.as_object_mut().unwrap().remove("parents");
+    let valid = file("next-file", "next.txt", ROOT, "2", SECOND);
+    s.change("change-1", "change-2", false, vec![
+        entry(first),
+        json!({"changeType":"file","fileId":"missing-resource"}),
+        json!({"changeType":"file","fileId":"malformed-resource","file":{"id":"malformed-resource","parents":4}}),
+        entry(valid),
+    ]);
+    s.root();
+    s.permissions("next-file", vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let inventory = Arc::new(AppliedItems::default());
+    let drive = source(&fake, false, true).with_known_items(inventory.clone());
+    let baseline = drive.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(baseline.skipped.len(), 3);
+    assert!(baseline
+        .skipped
+        .iter()
+        .any(|skip| skip.reason == DocError::OutOfScope && skip.id.is_none()));
+    let item = first_item(&baseline);
+    assert_eq!(item.read_principals.len(), 1);
+    assert_eq!(item.read_principals[0].id, "valid-user");
+    inventory.apply(&baseline).await;
+    let page = drive
+        .list_changes(baseline.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(page.skipped.len(), 3);
+    assert!(page
+        .skipped
+        .iter()
+        .any(|skip| skip.id.as_deref() == Some(DOC)));
+    assert_eq!(page.changes.len(), 1);
+    assert_eq!(first_item(&page).id, "next-file");
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn verifies_a_blob_without_content_type_or_optional_download_capability() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut file = report(ROOT, "1", FIRST);
+    file["capabilities"] = json!({});
+    s.direct_document(file.clone(), vec![]);
+    s.metadata(DOC, file.clone());
+    s.root();
+    s.media(FIRST);
+    *s.responses.last_mut().unwrap() = ScriptedResponse::new(StatusCode::OK, FIRST);
+    s.metadata(DOC, file);
+    s.root();
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let initial = drive.list_changes(None, LIMITS).await.unwrap();
+    let fetched = drive.fetch(first_item(&initial), LIMITS).await.unwrap();
+    assert_eq!(fetched.bytes, FIRST.as_bytes());
+    assert_eq!(fetched.media_type, TEXT);
+    assert_requests(&fake, &s.requests);
 }
 
 #[tokio::test]
@@ -1459,15 +1606,14 @@ async fn fetch_refuses_download_restrictions_media_mismatch_and_post_read_revisi
         s.direct_document(listed.clone(), vec![]);
         let mut before = listed;
         before["capabilities"]["canDownload"] = json!(!denied);
+        if bad_media {
+            before["mimeType"] = json!("text/html");
+        }
         s.metadata(DOC, before);
         s.root();
-        if !denied {
+        if !denied && !bad_media {
             s.media(FIRST);
-            if bad_media {
-                *s.responses.last_mut().unwrap() = content("text/html", FIRST);
-            } else {
-                s.metadata(DOC, report(ROOT, "2", SECOND));
-            }
+            s.metadata(DOC, report(ROOT, "2", SECOND));
         }
         let fake = FakeHttp::start(s.responses).await;
         let drive = source(&fake, false, true);

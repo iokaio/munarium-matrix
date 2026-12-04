@@ -7,10 +7,12 @@ use std::{
 
 use munarium_matrix_docsource::{http::EgressPolicy, DocError, Result};
 use reqwest::{
-    header::{HeaderValue, CONTENT_TYPE, RETRY_AFTER},
+    header::{HeaderValue, RETRY_AFTER},
     Client, RequestBuilder, Response, StatusCode, Url,
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::time::Instant;
 
 pub(crate) const META_LIMIT: u64 = 4 * 1024 * 1024;
@@ -18,7 +20,6 @@ pub(crate) const TOKEN_PATH: &str = "/computeMetadata/v1/instance/service-accoun
 pub(crate) const METADATA_IP: &str = "169.254.169.254";
 pub(crate) const METADATA_HOST: &str = "metadata.google.internal";
 const MAX_RETRIES: u8 = 3;
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 pub(crate) fn at(base: &Url, segments: &[&str]) -> Url {
     let mut url = base.clone();
@@ -108,27 +109,24 @@ impl Http {
     ) -> std::result::Result<Response, Failure> {
         let mut request = request.build().map_err(|_| DocError::Invalid)?;
         self.check(request.url(), metadata)?;
-        let retryable = request.method() == reqwest::Method::GET;
+        // Callers issue read requests and credential exchanges. Both can be
+        // retried on transport failures and the documented transient statuses.
         for attempt in 0..=MAX_RETRIES {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(DocError::Unavailable.into());
             }
             *request.timeout_mut() = Some(remaining);
-            let backoff = Duration::from_millis(250 * (1 << attempt));
             let (error, delay) = match self
                 .client
                 .execute(request.try_clone().ok_or(DocError::Invalid)?)
                 .await
             {
                 Ok(response) if response.status() == StatusCode::OK => return Ok(response),
-                Ok(response) => classify(response, backoff).await?,
-                Err(_) => return Err(DocError::Unavailable.into()),
+                Ok(response) => classify(response, backoff(attempt)).await?,
+                Err(_) => (DocError::Unavailable, backoff(attempt)),
             };
-            if !retryable
-                || attempt == MAX_RETRIES
-                || delay > MAX_RETRY_DELAY
-                || delay >= deadline.saturating_duration_since(Instant::now())
+            if attempt == MAX_RETRIES || delay >= deadline.saturating_duration_since(Instant::now())
             {
                 return Err(error.into());
             }
@@ -136,6 +134,14 @@ impl Http {
         }
         unreachable!("bounded retry loop always returns")
     }
+}
+
+fn backoff(attempt: u8) -> Duration {
+    let mut random = [0; 2];
+    let jitter = SystemRandom::new()
+        .fill(&mut random)
+        .map_or(0, |()| u16::from_ne_bytes(random) % 1001);
+    Duration::from_secs(1 << attempt) + Duration::from_millis(u64::from(jitter))
 }
 
 async fn classify(
@@ -156,8 +162,9 @@ async fn classify(
         let body = json::<ErrorEnvelope>(response, 64 * 1024).await.ok();
         let reasons: BTreeSet<_> = body
             .iter()
-            .flat_map(|body| &body.error.errors)
-            .map(|error| error.reason.as_str())
+            .filter_map(|body| body.error.as_ref())
+            .flat_map(|error| &error.errors)
+            .filter_map(|error| error.get("reason").and_then(Value::as_str))
             .collect();
         if reasons.contains("exportSizeLimitExceeded") {
             return Err(DocError::TooLarge.into());
@@ -165,7 +172,12 @@ async fn classify(
         if status == StatusCode::FORBIDDEN
             && (reasons.contains("rateLimitExceeded") || reasons.contains("userRateLimitExceeded"))
         {
-            return Ok((DocError::Throttled { retry_after: delay }, delay));
+            return Ok((
+                DocError::Throttled {
+                    retry_after: retry_after.unwrap_or(delay),
+                },
+                delay,
+            ));
         }
     }
     Err(match status {
@@ -176,9 +188,18 @@ async fn classify(
         StatusCode::PAYLOAD_TOO_LARGE => DocError::TooLarge.into(),
         StatusCode::UNSUPPORTED_MEDIA_TYPE => DocError::UnsupportedMedia.into(),
         StatusCode::TOO_MANY_REQUESTS => {
-            return Ok((DocError::Throttled { retry_after: delay }, delay))
+            return Ok((
+                DocError::Throttled {
+                    retry_after: retry_after.unwrap_or(delay),
+                },
+                delay,
+            ))
         }
-        status if status.is_server_error() => return Ok((DocError::Unavailable, delay)),
+        StatusCode::INTERNAL_SERVER_ERROR
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::GATEWAY_TIMEOUT => return Ok((DocError::Unavailable, delay)),
+        status if status.is_server_error() => DocError::Unavailable.into(),
         status if status.is_redirection() => DocError::OutOfScope.into(),
         _ => DocError::Invalid.into(),
     })
@@ -186,18 +207,13 @@ async fn classify(
 
 #[derive(Deserialize)]
 struct ErrorEnvelope {
-    error: ErrorDetails,
+    error: Option<ErrorDetails>,
 }
 
 #[derive(Deserialize)]
 struct ErrorDetails {
     #[serde(default)]
-    errors: Vec<ErrorReason>,
-}
-
-#[derive(Deserialize)]
-struct ErrorReason {
-    reason: String,
+    errors: Vec<Value>,
 }
 
 pub(crate) async fn bytes(mut response: Response, limit: u64) -> Result<Vec<u8>> {
@@ -222,23 +238,6 @@ pub(crate) async fn json<T: serde::de::DeserializeOwned>(
     limit: u64,
 ) -> Result<T> {
     serde_json::from_slice(&bytes(response, limit).await?).map_err(|_| DocError::Invalid)
-}
-
-pub(crate) fn check_media(response: &Response, expected: &str) -> Result<()> {
-    let media = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim);
-    if media.is_some_and(|media| {
-        media.eq_ignore_ascii_case(expected)
-            || media.eq_ignore_ascii_case("application/octet-stream")
-    }) {
-        Ok(())
-    } else {
-        Err(DocError::UnsupportedMedia)
-    }
 }
 
 pub(crate) fn bearer(token: &str) -> Result<HeaderValue> {

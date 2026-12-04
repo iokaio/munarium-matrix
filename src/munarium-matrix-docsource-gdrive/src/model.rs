@@ -2,8 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use md5::Md5;
-use munarium_matrix_docsource::{DocError, PrincipalKind, ReadPrincipal, Result};
-use serde::Deserialize;
+use munarium_matrix_docsource::{DocError, DocSkip, PrincipalKind, ReadPrincipal, Result};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub(crate) const FOLDER: &str = "application/vnd.google-apps.folder";
@@ -15,19 +16,19 @@ pub(crate) const EXPORT_LIMIT: u64 = 10_000_000;
 
 #[derive(Deserialize)]
 pub(crate) struct About {
-    pub user: User,
+    pub user: Option<User>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct User {
-    pub permission_id: String,
+    pub permission_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StartPage {
-    pub start_page_token: String,
+    pub start_page_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -37,7 +38,7 @@ pub(crate) struct FilePage {
     #[serde(default)]
     pub incomplete_search: bool,
     #[serde(default)]
-    pub files: Vec<File>,
+    pub files: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -46,12 +47,13 @@ pub(crate) struct FeedPage {
     pub next_page_token: Option<String>,
     pub new_start_page_token: Option<String>,
     #[serde(default)]
-    pub changes: Vec<Change>,
+    pub changes: Vec<Value>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Change {
+    #[serde(default)]
     pub change_type: String,
     pub file_id: Option<String>,
     pub drive_id: Option<String>,
@@ -63,11 +65,13 @@ pub(crate) struct Change {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct File {
-    pub id: String,
-    pub name: String,
-    pub mime_type: String,
     #[serde(default)]
-    pub parents: Vec<String>,
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    pub parents: Option<Vec<String>>,
     pub drive_id: Option<String>,
     #[serde(default)]
     pub trashed: bool,
@@ -83,7 +87,7 @@ pub(crate) struct File {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Capabilities {
-    pub can_download: bool,
+    pub can_download: Option<bool>,
 }
 
 impl File {
@@ -107,10 +111,10 @@ impl File {
             .transpose()
     }
 
-    pub fn can_download(&self) -> bool {
+    pub fn download_denied(&self) -> bool {
         self.capabilities
             .as_ref()
-            .is_some_and(|caps| caps.can_download)
+            .is_some_and(|caps| caps.can_download == Some(false))
     }
 
     pub fn check_digest(&self, bytes: &[u8]) -> Result<()> {
@@ -161,20 +165,37 @@ pub(crate) fn check_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn decode_row<T: DeserializeOwned>(
+    row: Value,
+    id_field: &str,
+) -> std::result::Result<T, DocSkip> {
+    let id = row
+        .get(id_field)
+        .and_then(Value::as_str)
+        .filter(|id| check_id(id).is_ok())
+        .map(str::to_owned);
+    serde_json::from_value(row).map_err(|_| DocSkip {
+        id,
+        reason: DocError::Invalid,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PermissionPage {
     pub next_page_token: Option<String>,
     #[serde(default)]
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<Value>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Permission {
+    #[serde(default)]
     id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: String,
+    #[serde(default)]
     role: String,
     #[serde(default)]
     deleted: bool,
@@ -189,7 +210,9 @@ pub(crate) struct Permission {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PermissionDetail {
+    #[serde(default)]
     role: String,
+    #[serde(default)]
     inherited: bool,
     inherited_from: Option<String>,
 }
