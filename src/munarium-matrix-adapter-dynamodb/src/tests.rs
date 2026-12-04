@@ -39,6 +39,9 @@ fn config() -> DynamoConfig {
             attr("modified.on", N, ColumnType::Int64),
         ],
         consistent_read: true,
+        fips: false,
+        watermark_lookback_seconds: 300,
+        allow_max_observed_watermark: true,
         segments: 1,
         egress: egress(),
         role: RoleRequirements {
@@ -59,7 +62,7 @@ fn identity() -> EffectiveIdentity {
 
 fn description() -> JsonValue {
     json!({"Table": {
-        "TableName": "Inventory", "TableId": "test-table", "CreationDateTime": 1730000000.0,
+        "TableName": "Inventory", "TableStatus": "ACTIVE", "TableId": "test-table", "CreationDateTime": 1730000000.0,
         "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}]
     }})
@@ -68,6 +71,7 @@ fn description() -> JsonValue {
 fn request() -> JsonValue {
     json!({
         "TableName": "Inventory", "ConsistentRead": true, "Limit": 2,
+        "ReturnConsumedCapacity": "TOTAL",
         "ProjectionExpression": "#p0, #p1",
         "ExpressionAttributeNames": {"#p0":"id","#p1":"modified.on"}
     })
@@ -123,6 +127,8 @@ impl Fake {
             headers: HeaderMap,
             body: Bytes,
         ) -> Response {
+            assert_eq!(headers["content-type"], "application/x-amz-json-1.0");
+            assert!(valid_fake_signature(&headers, &body));
             let body: JsonValue = serde_json::from_slice(&body).unwrap();
             let step = {
                 let mut steps = steps.lock().unwrap();
@@ -132,12 +138,9 @@ impl Fake {
                     .unwrap_or_else(|| panic!("unexpected DynamoDB request body {body}"));
                 steps.remove(index).unwrap()
             };
-            assert_eq!(headers["content-type"], "application/x-amz-json-1.0");
-            assert!(headers["authorization"]
-                .to_str()
-                .unwrap()
-                .starts_with("AWS4-HMAC-SHA256 "));
-            assert!(headers["x-amz-date"].to_str().unwrap().ends_with('Z'));
+            if let Some(delay) = step.response.extensions().get::<std::time::Duration>() {
+                tokio::time::sleep(*delay).await;
+            }
             step.response
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -162,6 +165,54 @@ impl Fake {
     fn complete(&self) {
         assert_eq!(self.steps.lock().unwrap().len(), 0, "unused fake steps");
     }
+
+    fn push(&self, step: Step) {
+        self.steps.lock().unwrap().push_back(step);
+    }
+}
+
+// Verify the raw HTTP body and request headers independently of production's
+// ring signer. The two signers share neither key derivation nor canonicalizer.
+fn valid_fake_signature(headers: &HeaderMap, body: &[u8]) -> bool {
+    fn mac(key: &[u8], message: &[u8]) -> [u8; 32] {
+        let mut inner_pad = [0x36; 64];
+        let mut outer_pad = [0x5c; 64];
+        for (i, byte) in key.iter().enumerate() {
+            inner_pad[i] ^= byte;
+            outer_pad[i] ^= byte;
+        }
+        let inner = Sha256::new()
+            .chain_update(inner_pad)
+            .chain_update(message)
+            .finalize();
+        Sha256::new()
+            .chain_update(outer_pad)
+            .chain_update(inner)
+            .finalize()
+            .into()
+    }
+    let header = |name: &str| headers.get(name).unwrap().to_str().unwrap();
+    let date = header("x-amz-date");
+    let ordered = "content-type;host;x-amz-date;x-amz-target";
+    let fields = ordered
+        .split(';')
+        .map(|name| format!("{name}:{}\n", header(name)))
+        .collect::<String>();
+    let canonical = format!(
+        "POST\n/\n\n{fields}\n{ordered}\n{}",
+        hex::encode(Sha256::digest(body))
+    );
+    let scope = format!("{}/us-east-1/dynamodb/aws4_request", &date[..8]);
+    let text = format!(
+        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical))
+    );
+    let day = mac(b"AWS4local-emulator-only", &date.as_bytes()[..8]);
+    let region = mac(&day, b"us-east-1");
+    let service = mac(&region, b"dynamodb");
+    let signing = mac(&service, b"aws4_request");
+    let expected = hex::encode(mac(&signing, text.as_bytes()));
+    header("authorization") == format!("AWS4-HMAC-SHA256 Credential=FictionalLocalKey/{scope}, SignedHeaders={ordered}, Signature={expected}")
 }
 
 impl Drop for Fake {
@@ -172,6 +223,86 @@ impl Drop for Fake {
 
 fn start() -> Checkpoint {
     Checkpoint::start("fictional", "Inventory", "1")
+}
+
+#[tokio::test]
+async fn table_arn_is_scoped_and_describe_checks_readable_status() {
+    let arn = "arn:aws:dynamodb:us-east-1:000000000000:table/Inventory";
+    let mut described = description();
+    described["Table"]["TableArn"] = json!(arn);
+    described["Table"]["TableStatus"] = json!("CREATING");
+    let target = "DynamoDB_20120810.DescribeTable";
+    let describe_arn = json!({"TableName":arn});
+    let mut mismatch = described.clone();
+    mismatch["Table"]["TableStatus"] = json!("ACTIVE");
+    mismatch["Table"]["TableArn"] =
+        json!("arn:aws:dynamodb:us-east-1:000000000001:table/Inventory");
+    let unreadable_status = response(target, describe_arn.clone(), described.clone());
+    described["Table"]["TableStatus"] = json!("UPDATING");
+    let fake = Fake::new(vec![
+        unreadable_status,
+        response(target, describe_arn.clone(), mismatch),
+        response(target, describe_arn.clone(), described),
+    ])
+    .await;
+    let adapter = fake.adapter(DynamoConfig {
+        table: arn.into(),
+        ..config()
+    });
+    let error = adapter.introspect().await.unwrap_err();
+    assert_eq!(error.code, "not_covered");
+    assert!(error.message.contains(arn));
+    assert_eq!(
+        adapter.introspect().await.unwrap_err().code,
+        "result_not_identifiable"
+    );
+    assert!(adapter.introspect().await.is_ok());
+    let mut scan = request();
+    scan["TableName"] = json!(arn);
+    fake.push(scan_step(scan, page(&[("a", 1)], 1, None)));
+    assert_eq!(
+        read_limited(
+            &adapter,
+            &Checkpoint::start("fictional", arn, "1"),
+            limits()
+        )
+        .await
+        .unwrap()
+        .records
+        .len(),
+        1
+    );
+    for invalid in [
+        "arn:aws-cn:dynamodb:us-east-1:000000000000:table/Inventory",
+        "arn:aws:dynamodb:us-east-2:000000000000:table/Inventory",
+        "arn:aws:dynamodb:us-east-1:000000000000:table/Inventory/index/change",
+    ] {
+        assert!(DynamoAdapter::with_transport(
+            DynamoConfig {
+                table: invalid.into(),
+                ..config()
+            },
+            Transport::local(&fake.endpoint, &egress()).unwrap()
+        )
+        .is_err());
+    }
+    fake.complete();
+}
+
+#[tokio::test]
+async fn aliases_are_counted_toward_the_four_kib_projection_limit() {
+    let fake = Fake::new(vec![]).await;
+    let mut config = config();
+    config.projection.extend(
+        (0..700).map(|i| attr(&format!("extra-{i}"), AttributeKind::S, ColumnType::String)),
+    );
+    let error =
+        DynamoAdapter::with_transport(config, Transport::local(&fake.endpoint, &egress()).unwrap())
+            .err()
+            .unwrap();
+    assert_eq!(error.code, "not_covered");
+    assert!(error.message.contains("ProjectionExpression"));
+    fake.complete();
 }
 
 #[tokio::test]
@@ -665,6 +796,119 @@ async fn watermark_keeps_the_lower_bound_across_unsorted_and_empty_pages() {
 }
 
 #[tokio::test]
+async fn timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key() {
+    use crate::value::timestamp_text;
+    use chrono::{TimeDelta, Utc};
+    use munarium_matrix_core::render::{render_record, RenderSpec};
+    let times = |a: &[(&str, &str)], key: Option<&str>| {
+        let mut response = page(&[], a.len() as u64, key);
+        response["Count"] = json!(a.len());
+        response["Items"] = json!(a
+            .iter()
+            .map(|(id, time)| json!({"id":{"S":id},"modified.on":{"S":time}}))
+            .collect::<Vec<_>>());
+        response
+    };
+    let before_a = timestamp_text(Utc::now() - TimeDelta::seconds(600));
+    let fake = Fake::new(vec![
+        describe_step(),
+        scan_step(request(), times(&[("a", &before_a)], Some("a"))),
+    ])
+    .await;
+    let mut config = config();
+    config.projection[1] = attr("modified.on", AttributeKind::S, ColumnType::TimestampTz);
+    config.allow_max_observed_watermark = false;
+    config.watermark_lookback_seconds = 60;
+    let adapter = fake.adapter(config);
+    let spec = WatermarkSpec {
+        column: "modified.on".into(),
+        inclusive: true,
+        tie_break: None,
+    };
+    let mode = ReadMode::watermark(&spec);
+
+    let first = read(&adapter, &start(), mode).await.unwrap();
+    let a_updated = Utc::now();
+    let t1 = timestamp_text(a_updated);
+    let t2 = timestamp_text(a_updated + TimeDelta::seconds(1));
+    let mut second = request();
+    second["ExclusiveStartKey"] = json!({"id":{"S":"a"}});
+    fake.push(scan_step(second, times(&[("b", &t2)], None)));
+    let second = read(&adapter, first.next_checkpoint.as_ref().unwrap(), mode)
+        .await
+        .unwrap();
+    let checkpoint = second.next_checkpoint.as_ref().unwrap();
+    let lower = checkpoint.watermark.as_deref().unwrap();
+    assert!(
+        lower < t1.as_str(),
+        "promoting B's later watermark would permanently skip A"
+    );
+    assert!(lower > before_a.as_str());
+    let stored: JsonValue = serde_json::from_str(
+        first
+            .next_checkpoint
+            .unwrap()
+            .event_position
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored["pass_boundary"]["wm"], lower);
+    let mut overlap = request();
+    overlap["FilterExpression"] = json!("(#p1 >= :wm) OR NOT attribute_type(#p1, :wm_type)");
+    overlap["ExpressionAttributeValues"] = json!({":wm":{"S":lower}, ":wm_type":{"S":"S"}});
+    fake.push(scan_step(overlap, times(&[("a", &t1), ("b", &t2)], None)));
+    let recovered = read(&adapter, checkpoint, mode).await.unwrap();
+    assert_eq!(recovered.records[0].row_key, first.records[0].row_key);
+    assert_eq!(
+        recovered.records[0].cells[1].canonical_text().as_deref(),
+        Some(t1.as_str())
+    );
+
+    let render = RenderSpec {
+        entity: "Inventory",
+        prefix: "fictional",
+        columns: &first.columns,
+        key_columns: &["id".into()],
+        authorization_class: "source_native",
+        snapshot_marker: None,
+    };
+    let mut documents = std::collections::BTreeMap::new();
+    for row in first.records.iter().chain(&second.records) {
+        let document = render_record(&render, &row.cells);
+        documents.insert(document.path.clone(), document);
+    }
+    for row in &recovered.records {
+        let document = render_record(&render, &row.cells);
+        assert!(documents.insert(document.path.clone(), document).is_some());
+    }
+    assert_eq!(documents.len(), 2);
+    assert!(documents["fictional/Inventory/a.md"].body.contains(&t1));
+    assert!(documents["fictional/Inventory/b.md"].body.contains(&t2));
+    fake.complete();
+}
+
+#[tokio::test]
+async fn a_non_timestamp_watermark_requires_explicit_maximum_promotion_opt_in() {
+    let fake = Fake::new(vec![]).await;
+    let adapter = fake.adapter(DynamoConfig {
+        allow_max_observed_watermark: false,
+        ..config()
+    });
+    let declaration = WatermarkSpec {
+        column: "modified.on".into(),
+        inclusive: true,
+        tie_break: None,
+    };
+    let error = read(&adapter, &start(), ReadMode::watermark(&declaration))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "not_covered");
+    assert!(error.message.contains("allowMaxObservedWatermark"));
+    fake.complete();
+}
+
+#[tokio::test]
 async fn throttling_retries_both_wire_codes_and_stops_at_the_cap() {
     let throttle = |kind| Step {
         target: "DynamoDB_20120810.Scan",
@@ -681,7 +925,7 @@ async fn throttling_retries_both_wire_codes_and_stops_at_the_cap() {
         throttle("ThrottlingException"),
         scan_step(request(), page(&[("item-1", 1)], 1, None)),
     ];
-    steps.extend((0..5).map(|_| throttle("ThrottlingException")));
+    steps.extend((0..4).map(|_| throttle("ThrottlingException")));
     let fake = Fake::new(steps).await;
     let adapter = fake.adapter(config());
     let mode = ReadMode::of(SyncMode::Snapshot);
@@ -765,6 +1009,247 @@ fn fail_scan(status: StatusCode, body: &'static str) -> Step {
         request: request(),
         response: (status, body).into_response(),
     }
+}
+
+#[tokio::test]
+async fn table_errors_and_refreshable_credential_errors_are_distinct() {
+    let mut access = fail_scan(StatusCode::FORBIDDEN, "fictional body");
+    access.response.headers_mut().insert(
+        "x-amzn-errortype",
+        "AccessDeniedException:detail".parse().unwrap(),
+    );
+    let fake = Fake::new(vec![
+        describe_step(),
+        fail_scan(
+            StatusCode::BAD_REQUEST,
+            r#"{"Code":"ResourceNotFoundException"}"#,
+        ),
+        fail_scan(
+            StatusCode::BAD_REQUEST,
+            r#"{"__type":"ExpiredTokenException"}"#,
+        ),
+        fail_scan(
+            StatusCode::BAD_REQUEST,
+            r#"{"__type":"ExpiredTokenException"}"#,
+        ),
+        fail_scan(
+            StatusCode::BAD_REQUEST,
+            r#"{"__type":"UnrecognizedClientException"}"#,
+        ),
+        scan_step(request(), page(&[("item-1", 1)], 1, None)),
+        fail_scan(
+            StatusCode::FORBIDDEN,
+            r#"{"__type":"InvalidSignatureException"}"#,
+        ),
+        access,
+        scan_step(request(), page(&[("item-2", 2)], 1, None)),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let mode = ReadMode::of(SyncMode::Snapshot);
+    let missing = read(&adapter, &start(), mode).await.unwrap_err();
+    assert_eq!(missing.code, "not_covered");
+    assert!(missing.message.contains("Inventory"));
+    assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap_err().code,
+        "credential_unresolved"
+    );
+    assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap().records[0].row_key,
+        r#"["item-1"]"#
+    );
+    assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap_err().code,
+        "credential_unresolved"
+    );
+    let denied = read(&adapter, &start(), mode).await.unwrap_err();
+    assert_eq!(denied.code, "policy_denied");
+    assert!(denied.message.contains("Inventory") && !denied.message.contains("fictional"));
+    assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap().records[0].row_key,
+        r#"["item-2"]"#
+    );
+    fake.complete();
+}
+
+async fn read_limited(
+    adapter: &DynamoAdapter,
+    checkpoint: &Checkpoint,
+    limits: Limits,
+) -> Result<RecordBatch> {
+    adapter
+        .read_batch(
+            &adapter.config.table,
+            &["id".into(), "modified.on".into()],
+            checkpoint,
+            ReadMode::of(SyncMode::Snapshot),
+            &identity(),
+            limits,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn zero_byte_and_time_budgets_refuse_and_deadline_interrupts_a_slow_scan() {
+    let mut slow = scan_step(request(), page(&[("a", 1)], 1, None));
+    slow.response
+        .extensions_mut()
+        .insert(std::time::Duration::from_secs(2));
+    let fake = Fake::new(vec![describe_step(), slow]).await;
+    let adapter = fake.adapter(config());
+    for budget in [
+        Limits {
+            max_bytes: 0,
+            ..limits()
+        },
+        Limits {
+            timeout_ms: 0,
+            ..limits()
+        },
+    ] {
+        assert_eq!(
+            read_limited(&adapter, &start(), budget)
+                .await
+                .unwrap_err()
+                .code,
+            "not_covered"
+        );
+    }
+    adapter.introspect().await.unwrap();
+    let error = read_limited(
+        &adapter,
+        &start(),
+        Limits {
+            timeout_ms: 250,
+            ..limits()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "deadline_exceeded");
+    fake.complete();
+}
+
+fn string_config() -> DynamoConfig {
+    let mut config = config();
+    config.projection[1] = attr("modified.on", AttributeKind::S, ColumnType::String);
+    config
+}
+
+fn payload_page(rows: &[(&str, usize)], next: Option<&str>) -> JsonValue {
+    let mut response = page(&[], rows.len() as u64, next);
+    response["Count"] = json!(rows.len());
+    response["Items"] = json!(rows
+        .iter()
+        .map(|(id, bytes)| json!({"id":{"S":id},"modified.on":{"S":"x".repeat(*bytes)}}))
+        .collect::<Vec<_>>());
+    response
+}
+
+#[tokio::test]
+async fn byte_budget_shrinks_the_same_page_and_names_a_single_item_that_cannot_fit() {
+    let mut small = request();
+    small["Limit"] = json!(1);
+    let mut resumed = request();
+    resumed["ExclusiveStartKey"] = json!({"id":{"S":"a"}});
+    let mut final_single = resumed.clone();
+    final_single["Limit"] = json!(1);
+    let fake = Fake::new(vec![
+        describe_step(),
+        scan_step(request(), payload_page(&[("a", 120), ("b", 160)], None)),
+        scan_step(small, payload_page(&[("a", 120)], Some("a"))),
+        scan_step(resumed, payload_page(&[("b", 160)], None)),
+        scan_step(final_single, payload_page(&[("b", 160)], None)),
+    ])
+    .await;
+    let adapter = fake.adapter(string_config());
+    let budget = Limits {
+        max_bytes: 240,
+        ..limits()
+    };
+    let first = read_limited(&adapter, &start(), budget).await.unwrap();
+    assert_eq!(first.records.len(), 1);
+    let error = read_limited(
+        &adapter,
+        &first.next_checkpoint.unwrap(),
+        Limits {
+            max_bytes: 120,
+            ..budget
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "result_too_large");
+    assert!(error.message.contains("Inventory") && error.message.contains("single-item"));
+    fake.complete();
+}
+
+#[tokio::test]
+async fn aggregate_byte_budget_defers_the_second_segment_until_the_next_batch() {
+    let mut left = request();
+    left["Limit"] = json!(1);
+    left["Segment"] = json!(0);
+    left["TotalSegments"] = json!(2);
+    let mut right = left.clone();
+    right["Segment"] = json!(1);
+    let mut deferred = right.clone();
+    deferred["Limit"] = json!(2);
+    let fake = Fake::new(vec![
+        describe_step(),
+        scan_step(left, payload_page(&[("a", 120)], None)),
+        scan_step(right, payload_page(&[("b", 120)], None)),
+        scan_step(deferred, payload_page(&[("b", 120)], None)),
+    ])
+    .await;
+    let adapter = fake.adapter(DynamoConfig {
+        segments: 2,
+        ..string_config()
+    });
+    let budget = Limits {
+        max_bytes: 240,
+        ..limits()
+    };
+    let first = read_limited(&adapter, &start(), budget).await.unwrap();
+    assert_eq!(first.records[0].row_key, r#"["a"]"#);
+    assert_eq!(first.records.len(), 1);
+    let next = read_limited(&adapter, &first.next_checkpoint.unwrap(), budget)
+        .await
+        .unwrap();
+    assert_eq!(next.records[0].row_key, r#"["b"]"#);
+    assert!(next.next_checkpoint.unwrap().event_position.is_none());
+    fake.complete();
+}
+
+#[tokio::test]
+async fn service_data_limit_can_end_a_page_before_the_requested_limit() {
+    let mut initial = request();
+    initial["Limit"] = json!(3);
+    let mut continuation = initial.clone();
+    continuation["ExclusiveStartKey"] = json!({"id":{"S":"b"}});
+    let raw_item_bytes = 360_000;
+    assert!(2 * raw_item_bytes < 1_048_576 && 3 * raw_item_bytes > 1_048_576);
+    let fake = Fake::new(vec![
+        describe_step(),
+        scan_step(
+            initial,
+            payload_page(&[("a", raw_item_bytes), ("b", raw_item_bytes)], Some("b")),
+        ),
+        scan_step(continuation, payload_page(&[("c", raw_item_bytes)], None)),
+    ])
+    .await;
+    let adapter = fake.adapter(string_config());
+    let budget = Limits {
+        max_rows: 3,
+        max_bytes: 2_000_000,
+        ..limits()
+    };
+    let first = read_limited(&adapter, &start(), budget).await.unwrap();
+    assert_eq!(first.records.len(), 2);
+    let next = read_limited(&adapter, &first.next_checkpoint.unwrap(), budget)
+        .await
+        .unwrap();
+    assert_eq!(next.records[0].row_key, r#"["c"]"#);
+    fake.complete();
 }
 
 #[tokio::test]
@@ -1075,6 +1560,26 @@ fn all_attribute_kinds_preserve_values_and_normalize_sets() {
     assert!(attr
         .decode(&value::Item::from([("x".into(), json!({"NULL":false}))]))
         .is_err());
+}
+
+#[test]
+fn nested_numbers_keep_dynamodb_precision_and_exponent_range() {
+    let attribute = attr("payload", AttributeKind::M, ColumnType::Json);
+    let digits = "12345678901234567890123456789012345678";
+    let item = value::Item::from([(
+        "payload".into(),
+        json!({"M":{
+            "minimum":{"N":"1E-130"}, "maximum":{"N":"9.99E+125"},
+            "nested":{"L":[{"N":digits},{"NS":["1.0E+1", "20"]}]}
+        }}),
+    )]);
+    let Value::Json(result) = attribute.decode(&item).unwrap() else {
+        panic!("expected JSON")
+    };
+    assert_eq!(result["minimum"]["N"], format!("0.{}1", "0".repeat(129)));
+    assert_eq!(result["maximum"]["N"], format!("999{}", "0".repeat(123)));
+    assert_eq!(result["nested"]["L"][0]["N"], digits);
+    assert_eq!(result["nested"]["L"][1]["NS"], json!(["10", "20"]));
 }
 
 #[test]

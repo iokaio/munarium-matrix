@@ -45,6 +45,9 @@ pub struct DynamoConfig {
     pub key: Vec<String>,
     pub projection: Vec<Attribute>,
     pub consistent_read: bool,
+    pub fips: bool,
+    pub watermark_lookback_seconds: u32,
+    pub allow_max_observed_watermark: bool,
     /// 1 for a sequential scan, 2 through 16 for parallel segments.
     pub segments: u8,
     pub egress: EgressSpec,
@@ -58,6 +61,11 @@ struct Connection {
     attributes: Vec<Attribute>,
     #[serde(default)]
     consistent_read: bool,
+    #[serde(default)]
+    fips: bool,
+    watermark_lookback_seconds: Option<u32>,
+    #[serde(default)]
+    allow_max_observed_watermark: bool,
     segments: Option<u8>,
 }
 
@@ -103,6 +111,9 @@ impl DynamoConfig {
             key: sync.entity.key.clone(),
             projection: connection.attributes,
             consistent_read: connection.consistent_read,
+            fips: connection.fips,
+            watermark_lookback_seconds: connection.watermark_lookback_seconds.unwrap_or(300),
+            allow_max_observed_watermark: connection.allow_max_observed_watermark,
             segments: connection.segments.unwrap_or(1),
             egress: spec.egress.clone(),
             role: spec.role.must_be.clone(),
@@ -115,6 +126,7 @@ pub struct DynamoAdapter {
     transport: Arc<Transport>,
     fingerprint: SchemaFingerprint,
     table: OnceCell<Table>,
+    projection_expression: String,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +139,8 @@ struct Description {
 #[serde(rename_all = "PascalCase")]
 struct Table {
     table_name: Option<String>,
+    table_arn: Option<String>,
+    table_status: Option<String>,
     table_id: Option<String>,
     creation_date_time: Option<serde_json::Number>,
     #[serde(default)]
@@ -151,23 +165,28 @@ struct AttributeDefinition {
 
 impl DynamoAdapter {
     pub fn new(config: DynamoConfig) -> Result<Self> {
-        let transport = Transport::aws(&config.region, &config.egress)?;
+        let transport = Transport::aws(&config.region, config.fips, &config.egress)?;
         Self::with_transport(config, transport)
     }
 
     fn with_transport(mut config: DynamoConfig, transport: Transport) -> Result<Self> {
         if config.source_id.is_empty()
-            || !(3..=255).contains(&config.table.len())
-            || !config
-                .table
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || table_name(&config.table, &config.region).is_none()
             || !(1..=16).contains(&config.segments)
             || config.projection.is_empty()
             || !(1..=2).contains(&config.key.len())
         {
             return Err(Refusal::not_covered(
                 "invalid DynamoDB table, projection, key, or segment declaration",
+            ));
+        }
+        let projection_expression = (0..config.projection.len())
+            .map(|index| format!("#p{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if projection_expression.len() > 4096 {
+            return Err(Refusal::not_covered(
+                "DynamoDB ProjectionExpression exceeds 4 KB",
             ));
         }
         let mut names = BTreeSet::new();
@@ -226,6 +245,7 @@ impl DynamoAdapter {
             transport: Arc::new(transport),
             fingerprint,
             table: OnceCell::new(),
+            projection_expression,
         })
     }
 
@@ -278,10 +298,20 @@ impl DynamoAdapter {
                 })?;
                 let mut keys = table.key_schema.iter().collect::<Vec<_>>();
                 keys.sort_by_key(|item| item.key_type.as_str());
-                if table
-                    .table_name
-                    .as_ref()
-                    .is_some_and(|name| name != &self.config.table)
+                if !matches!(table.table_status.as_deref(), Some("ACTIVE" | "UPDATING")) {
+                    return Err(Refusal::not_covered(format!(
+                        "DynamoDB table '{}' must be ACTIVE or UPDATING",
+                        self.config.table
+                    )));
+                }
+                if (self.config.table.starts_with("arn:")
+                    && table
+                        .table_arn
+                        .as_ref()
+                        .is_some_and(|arn| arn != &self.config.table))
+                    || table.table_name.as_ref().is_some_and(|name| {
+                        Some(name.as_str()) != table_name(&self.config.table, &self.config.region)
+                    })
                     || keys.len() != self.config.key.len()
                     || !keys
                         .iter()
@@ -315,6 +345,38 @@ impl DynamoAdapter {
             })
             .await
     }
+}
+
+fn table_name<'a>(table: &'a str, region: &str) -> Option<&'a str> {
+    let name = if table.starts_with("arn:") {
+        let mut fields = table.splitn(6, ':');
+        let partition = if region.starts_with("cn-") {
+            "aws-cn"
+        } else if region.starts_with("us-gov-") {
+            "aws-us-gov"
+        } else {
+            "aws"
+        };
+        if fields.next()? != "arn"
+            || fields.next()? != partition
+            || fields.next()? != "dynamodb"
+            || fields.next()? != region
+        {
+            return None;
+        }
+        let account = fields.next()?;
+        if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        fields.next()?.strip_prefix("table/")?
+    } else {
+        table
+    };
+    ((3..=255).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
+    .then_some(name)
 }
 
 #[async_trait]

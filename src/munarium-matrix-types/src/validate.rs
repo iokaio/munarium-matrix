@@ -197,7 +197,8 @@ pub fn is_dynamodb_region(region: &str) -> bool {
         return false;
     };
     region.len() <= 32
-        && (prefix.len() == 2 || prefix == "eusc")
+        && prefix.len() == 2
+        && !location.split('-').any(|part| part.starts_with("iso"))
         && prefix.bytes().all(|b| b.is_ascii_lowercase())
         && location
             .split('-')
@@ -412,13 +413,27 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
                 .get("attributes")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|attributes| !attributes.is_empty());
-            if !connection_str(spec, "region")
-                .as_deref()
-                .is_some_and(is_dynamodb_region)
-                || !attributes
-                || !scan
-                || spec.snapshot.is_some()
-            {
+            let region = connection_str(spec, "region");
+            if !region.as_deref().is_some_and(is_dynamodb_region) {
+                let named_region = region.as_deref().filter(|region| {
+                    region.len() <= 32
+                        && region.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        })
+                        && ["eusc-", "us-iso", "eu-iso"]
+                            .iter()
+                            .any(|prefix| region.starts_with(prefix))
+                });
+                f.push(Finding::new(
+                    "datasource.dynamodb-scan",
+                    "spec.connection.region",
+                    named_region.map_or_else(
+                        || "DynamoDB needs a valid AWS, GovCloud (US), or China region".to_string(),
+                        |region| format!("DynamoDB region '{region}' is unsupported"),
+                    ),
+                ));
+            }
+            if !attributes || !scan || spec.snapshot.is_some() {
                 f.push(Finding::new(
                     "datasource.dynamodb-scan",
                     "spec",

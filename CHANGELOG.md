@@ -13,6 +13,7 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - Add a [DynamoDB Mode A adapter](docs/adapters/dynamodb.md) for paginated
   table scans with a typed projection. Watermark filtering still scans the full
   table. Deletion detection requires comparing full scans.
+  The asset grammar now accepts `dynamodb` as a source adapter kind.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,

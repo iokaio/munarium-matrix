@@ -117,6 +117,31 @@ fn dynamodb_validation_refuses_deletes_and_source_snapshot_markers() {
 }
 
 #[test]
+fn dynamodb_validation_names_unsupported_partitions() {
+    use munarium_matrix_types::validate::is_dynamodb_region;
+    for region in ["us-west-2", "us-gov-west-1", "cn-north-1"] {
+        assert!(is_dynamodb_region(region), "{region}");
+    }
+    for region in [
+        "eusc-de-east-1",
+        "us-iso-east-1",
+        "us-isob-east-1",
+        "eu-isoe-west-1",
+    ] {
+        let fixture = include_str!("../../../fixtures/assets/valid/dynamodb-datasource.yaml");
+        let raw = fixture.replace("us-east-1", region);
+        let findings = parse_asset(&raw).unwrap().validate();
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.code == "datasource.dynamodb-scan"
+                    && finding.message.contains(region)),
+            "{region}: {findings:?}"
+        );
+    }
+}
+
+#[test]
 fn every_invalid_fixture_produces_the_code_its_filename_names() {
     for path in yaml_files(&fixtures("invalid")) {
         let expected = path.file_stem().unwrap().to_string_lossy().to_string();

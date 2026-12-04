@@ -21,17 +21,21 @@ use std::{
     ffi::OsString,
     net::IpAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime},
 };
 use tokio::sync::Mutex;
 
 const CONTENT: &str = "application/x-amz-json-1.0";
-const RETRIES: u32 = 4;
+const RETRIES: u32 = 3;
+const MAX_RETRY_TOKENS: u32 = 500;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(25);
 
 // Credential-bearing structures intentionally do not implement Debug or Display.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Credentials {
     access: String,
     secret: String,
@@ -113,16 +117,17 @@ pub(crate) struct SessionCredentials {
     secret_access_key: String,
     #[serde(alias = "Token")]
     session_token: String,
-    pub(crate) expiration: DateTime<Utc>,
+    pub(crate) expiration: Option<DateTime<Utc>>,
 }
 
 impl Provider {
     fn from_env(
         region: &str,
-        domain: &str,
+        fips: bool,
         egress: &EgressSpec,
         lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self> {
+        let lookup = |name| lookup(name).filter(|value| !value.is_empty());
         let env = |name| {
             lookup(name)
                 .map(|v| v.into_string().map_err(|_| credential_error()))
@@ -140,7 +145,14 @@ impl Provider {
                 .into();
             let session_name =
                 env("AWS_ROLE_SESSION_NAME")?.unwrap_or_else(|| "munarium-matrix".into());
-            let url = checked_endpoint(&format!("https://sts.{region}.{domain}/"), egress)?;
+            if !(2..=64).contains(&session_name.len())
+                || !session_name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_+=,.@-".contains(&byte))
+            {
+                return Err(credential_error());
+            }
+            let url = aws_endpoint("sts", region, fips, egress)?;
             return Ok(Self::Web(Box::new(WebIdentity {
                 url,
                 role,
@@ -179,7 +191,11 @@ impl Provider {
         {
             return Err(credential_error());
         }
-        Ok(Self::Metadata(Box::new(MetadataProvider::imds(egress)?)))
+        Ok(Self::Metadata(Box::new(MetadataProvider::imds(
+            egress,
+            env("AWS_EC2_METADATA_SERVICE_ENDPOINT")?.as_deref(),
+            env("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE")?.as_deref(),
+        )?)))
     }
 }
 
@@ -191,26 +207,27 @@ pub(crate) fn credential_error() -> Refusal {
 }
 
 impl WebIdentity {
-    async fn credentials(&self, client: &Client) -> Result<Credentials> {
+    async fn credentials(
+        &self,
+        client: &Client,
+        rejected: Option<&Credentials>,
+    ) -> Result<Credentials> {
         let mut cache = self.cache.lock().await;
-        let now = Utc::now();
-        if let Some(c) = cache
-            .as_ref()
-            .filter(|c| c.expiration > now + chrono::TimeDelta::seconds(60))
-        {
-            return c.credentials();
+        if let Some(credentials) = usable_cached(cache.as_ref(), rejected)? {
+            return Ok(credentials);
         }
-        let token = read_token_file(&self.token_file).await?;
-        let fresh = self.exchange(client, &token).await?;
-        if fresh.expiration <= Utc::now() {
-            return Err(credential_error());
+        for _ in 0..2 {
+            let token = read_token_file(&self.token_file).await?;
+            if let Some(fresh) = self.exchange(client, &token).await? {
+                let credentials = fresh.credentials()?;
+                *cache = Some(fresh);
+                return Ok(credentials);
+            }
         }
-        let credentials = fresh.credentials()?;
-        *cache = Some(fresh);
-        Ok(credentials)
+        Err(credential_error())
     }
 
-    async fn exchange(&self, client: &Client, token: &str) -> Result<SessionCredentials> {
+    async fn exchange(&self, client: &Client, token: &str) -> Result<Option<SessionCredentials>> {
         let request = client.post(self.url.clone()).form(&[
             ("Action", "AssumeRoleWithWebIdentity"),
             ("Version", "2011-06-15"),
@@ -218,15 +235,25 @@ impl WebIdentity {
             ("RoleSessionName", &self.session_name),
             ("WebIdentityToken", token),
         ]);
-        let bytes = credential_bytes(request, 128 * 1024, true).await?;
+        let Some(bytes) = credential_response(request, 128 * 1024, true).await? else {
+            return Ok(None);
+        };
         let response: StsResponse =
             quick_xml::de::from_reader(bytes.as_slice()).map_err(|_| credential_error())?;
-        Ok(response.assume_role_with_web_identity_result.credentials)
+        Ok(Some(
+            response.assume_role_with_web_identity_result.credentials,
+        ))
     }
 }
 
 impl SessionCredentials {
     pub(crate) fn credentials(&self) -> Result<Credentials> {
+        if self
+            .expiration
+            .is_some_and(|expiration| expiration <= Utc::now())
+        {
+            return Err(credential_error());
+        }
         Credentials::new(
             self.access_key_id.clone(),
             self.secret_access_key.clone(),
@@ -235,12 +262,63 @@ impl SessionCredentials {
     }
 }
 
+pub(crate) fn usable_cached(
+    cache: Option<&SessionCredentials>,
+    rejected: Option<&Credentials>,
+) -> Result<Option<Credentials>> {
+    let credentials = cache
+        .filter(|session| {
+            session
+                .expiration
+                .is_some_and(|expires| expires > Utc::now() + chrono::TimeDelta::seconds(60))
+        })
+        .map(SessionCredentials::credentials)
+        .transpose()?;
+    Ok(credentials.filter(|credentials| rejected != Some(credentials)))
+}
+
+fn aws_endpoint(service: &str, region: &str, fips: bool, egress: &EgressSpec) -> Result<Url> {
+    if !is_dynamodb_region(region) {
+        return Err(Refusal::not_covered(
+            "DynamoDB region is outside the supported AWS partitions",
+        ));
+    }
+    let domain = if region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else {
+        "amazonaws.com"
+    };
+    let gov = matches!(region, "us-gov-east-1" | "us-gov-west-1");
+    if fips
+        && !gov
+        && !matches!(
+            region,
+            "us-east-1" | "us-east-2" | "us-west-1" | "us-west-2" | "ca-central-1" | "ca-west-1"
+        )
+    {
+        return Err(Refusal::not_covered(format!(
+            "AWS region '{region}' has no supported FIPS endpoint"
+        )));
+    }
+    // The regional GovCloud STS endpoint is already the FIPS variant.
+    let suffix = if fips && !(gov && service == "sts") {
+        "-fips"
+    } else {
+        ""
+    };
+    checked_endpoint(
+        &format!("https://{service}{suffix}.{region}.{domain}/"),
+        egress,
+    )
+}
+
 pub(crate) struct Transport {
     region: String,
     url: Url,
     host: String,
     client: Client,
     provider: Result<Provider>,
+    retry_quota: AtomicU32,
 }
 
 #[derive(Clone, Copy)]
@@ -259,21 +337,11 @@ impl Operation {
 }
 
 impl Transport {
-    pub(crate) fn aws(region: &str, egress: &EgressSpec) -> Result<Self> {
-        if !is_dynamodb_region(region) {
-            return Err(Refusal::not_covered(
-                "DynamoDB needs a standard AWS region name",
-            ));
-        }
-        let domain = if region.starts_with("cn-") {
-            "amazonaws.com.cn"
-        } else {
-            "amazonaws.com"
-        };
-        let url = checked_endpoint(&format!("https://dynamodb.{region}.{domain}/"), egress)?;
+    pub(crate) fn aws(region: &str, fips: bool, egress: &EgressSpec) -> Result<Self> {
+        let url = aws_endpoint("dynamodb", region, fips, egress)?;
         // Keep the transport available for capability refusals. A source call
         // still requires the configured provider to resolve successfully.
-        let provider = Provider::from_env(region, domain, egress, |name| std::env::var_os(name));
+        let provider = Provider::from_env(region, fips, egress, |name| std::env::var_os(name));
         Self::new(region, url, egress, provider)
     }
 
@@ -285,14 +353,13 @@ impl Transport {
     ) -> Result<Self> {
         munarium_matrix_adapter::install_crypto_provider();
         let host = url.authority();
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .use_rustls_tls()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15));
-        if !egress.allow_private_ranges {
-            builder = builder.dns_resolver(Arc::new(PublicDns));
-        }
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(15))
+            .dns_resolver(Arc::new(EgressDns(egress.allow_private_ranges)));
         Ok(Self {
             region: region.into(),
             host: host.into(),
@@ -301,6 +368,7 @@ impl Transport {
                 Refusal::source_unavailable("cannot initialize DynamoDB HTTP transport")
             })?,
             provider,
+            retry_quota: AtomicU32::new(MAX_RETRY_TOKENS),
         })
     }
 
@@ -326,102 +394,219 @@ impl Transport {
     }
 
     pub(crate) async fn credentials(&self) -> Result<Credentials> {
+        self.resolve_credentials(None).await
+    }
+
+    async fn resolve_credentials(&self, rejected: Option<&Credentials>) -> Result<Credentials> {
         match self.provider.as_ref().map_err(Clone::clone)? {
             Provider::Static(c) => Ok(c.clone()),
-            Provider::Web(w) => w.credentials(&self.client).await,
-            Provider::Metadata(metadata) => metadata.credentials(&self.client).await,
+            Provider::Web(w) => w.credentials(&self.client, rejected).await,
+            Provider::Metadata(metadata) => metadata.credentials(&self.client, rejected).await,
         }
     }
 
     pub(crate) async fn call<T: DeserializeOwned>(
         &self,
         operation: Operation,
-        body: &Value,
+        request: &Value,
         credentials: &Credentials,
         max_bytes: usize,
     ) -> Result<(T, usize)> {
-        let body = serde_json::to_vec(body)
+        let table = request
+            .get("TableName")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>");
+        let body = serde_json::to_vec(request)
             .map_err(|_| Refusal::not_covered("invalid DynamoDB request"))?;
-        for retry in 0..=RETRIES {
+        let mut credentials = credentials.clone();
+        let mut refreshed = false;
+        let mut last_retry_cost = 1;
+        for attempt in 0..=RETRIES {
             let headers = signed_headers(
                 &self.host,
                 &self.region,
                 operation.target(),
                 &body,
-                credentials,
+                &credentials,
             )?;
-            let response = self
+            let sent = self
                 .client
                 .post(self.url.clone())
                 .headers(headers)
                 .body(body.clone())
                 .send()
                 .await;
-            let response = match response {
+            let response = match sent {
                 Ok(response) => response,
-                Err(error) if retry < RETRIES && (error.is_timeout() || error.is_connect()) => {
-                    tokio::time::sleep(backoff(RetryKind::Transient, retry)?).await;
-                    continue;
+                Err(error) => {
+                    if retryable_io(&error) {
+                        if let Some(cost) = self
+                            .wait_to_retry(attempt, RetryKind::Transient, &RetryHints::default())
+                            .await?
+                        {
+                            last_retry_cost = cost;
+                            continue;
+                        }
+                    }
+                    return Err(if error.is_timeout() {
+                        Refusal::deadline_exceeded("DynamoDB HTTP request timed out")
+                    } else {
+                        Refusal::source_unavailable("DynamoDB HTTP request failed")
+                    });
                 }
-                Err(error) if error.is_timeout() => {
-                    return Err(Refusal::deadline_exceeded(
-                        "DynamoDB HTTP request timed out",
-                    ));
-                }
-                Err(_) => return Err(Refusal::source_unavailable("DynamoDB HTTP request failed")),
             };
             let status = response.status();
             if status.is_success() {
                 let bytes = match read_bytes(response, max_bytes).await {
-                    Err(error) if retry < RETRIES && error.code == "partial_result" => {
-                        tokio::time::sleep(backoff(RetryKind::Transient, retry)?).await;
-                        continue;
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        if error.code == "partial_result" {
+                            if let Some(cost) = self
+                                .wait_to_retry(
+                                    attempt,
+                                    RetryKind::Transient,
+                                    &RetryHints::default(),
+                                )
+                                .await?
+                            {
+                                last_retry_cost = cost;
+                                continue;
+                            }
+                        }
+                        return Err(error);
                     }
-                    result => result?,
                 };
-                return Ok((
-                    serde_json::from_slice(&bytes).map_err(|_| {
-                        Refusal::partial_result("DynamoDB returned an invalid response")
-                    })?,
-                    bytes.len(),
-                ));
+                let decoded = serde_json::from_slice(&bytes).map_err(|_| {
+                    Refusal::partial_result("DynamoDB returned an invalid response")
+                })?;
+                let _ =
+                    self.retry_quota
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tokens| {
+                            Some((tokens + last_retry_cost).min(MAX_RETRY_TOKENS))
+                        });
+                return Ok((decoded, bytes.len()));
             }
             let hints = RetryHints::from_headers(response.headers(), SystemTime::now());
-            let error: Value = read_bytes(response, 64 * 1024)
-                .await
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or(Value::Null);
-            let code = error
-                .get("__type")
-                .or_else(|| error.get("code"))
-                .and_then(Value::as_str)
-                .and_then(|code| code.rsplit('#').next());
-            if matches!(code, Some("AccessDenied" | "AccessDeniedException")) {
-                return Err(Refusal::policy_denied(
-                    "AWS denied access to the DynamoDB table",
-                ));
+            let code = error_code(response).await;
+            match code.as_deref() {
+                Some("ResourceNotFound" | "ResourceNotFoundException") => {
+                    return Err(Refusal::not_covered(format!(
+                        "DynamoDB table '{table}' was not found"
+                    )));
+                }
+                Some(
+                    "ExpiredToken"
+                    | "ExpiredTokenException"
+                    | "UnrecognizedClient"
+                    | "UnrecognizedClientException",
+                ) => {
+                    if attempt == RETRIES || refreshed {
+                        return Err(credential_error());
+                    }
+                    credentials = self.resolve_credentials(Some(&credentials)).await?;
+                    refreshed = true;
+                    continue;
+                }
+                Some(
+                    "InvalidSignature"
+                    | "InvalidSignatureException"
+                    | "SignatureDoesNotMatch"
+                    | "IncompleteSignature"
+                    | "IncompleteSignatureException"
+                    | "MissingAuthenticationToken"
+                    | "MissingAuthenticationTokenException",
+                ) => return Err(credential_error()),
+                Some("AccessDenied" | "AccessDeniedException") => return Err(table_denied(table)),
+                None if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                    return Err(table_denied(table))
+                }
+                _ => {}
             }
-            let unavailable = || {
-                Refusal::source_unavailable(format!("DynamoDB returned HTTP {}", status.as_u16()))
+            let unavailable =
+                Refusal::source_unavailable(format!("DynamoDB returned HTTP {}", status.as_u16()));
+            let Some(kind) = RetryKind::classify(status, code.as_deref()) else {
+                return Err(unavailable);
             };
-            let Some(kind) = RetryKind::classify(status, code) else {
-                return Err(unavailable());
-            };
-            if retry == RETRIES || hints.http.is_some_and(|delay| delay > MAX_RETRY_DELAY) {
-                let after = hints.delay(Duration::from_secs(1));
-                return Err(unavailable().with_retry_after(
-                    after
-                        .as_secs()
-                        .saturating_add(u64::from(after.subsec_nanos() != 0)),
-                ));
+            match self.wait_to_retry(attempt, kind, &hints).await? {
+                Some(cost) => last_retry_cost = cost,
+                None => {
+                    let after = hints.delay(Duration::from_secs(1));
+                    return Err(unavailable.with_retry_after(
+                        after
+                            .as_secs()
+                            .saturating_add(u64::from(after.subsec_nanos() != 0)),
+                    ));
+                }
             }
-            tokio::time::sleep(hints.delay(backoff(kind, retry)?)).await;
         }
         unreachable!("the last attempt always returns")
     }
+
+    async fn wait_to_retry(
+        &self,
+        attempt: u32,
+        kind: RetryKind,
+        hints: &RetryHints,
+    ) -> Result<Option<u32>> {
+        let cost = match kind {
+            RetryKind::Transient => 14,
+            RetryKind::Throttle => 5,
+        };
+        if attempt == RETRIES
+            || hints.http.is_some_and(|delay| delay > MAX_RETRY_DELAY)
+            || self
+                .retry_quota
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tokens| {
+                    tokens.checked_sub(cost)
+                })
+                .is_err()
+        {
+            return Ok(None);
+        }
+        tokio::time::sleep(hints.delay(backoff(kind, attempt)?)).await;
+        Ok(Some(cost))
+    }
 }
 
+fn table_denied(table: &str) -> Refusal {
+    Refusal::policy_denied(format!("AWS denied access to DynamoDB table '{table}'"))
+}
+
+async fn error_code(response: Response) -> Option<String> {
+    let header = response
+        .headers()
+        .get("x-amzn-errortype")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body: Option<Value> = read_bytes(response, 64 * 1024)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let code = body
+        .as_ref()
+        .and_then(|body| {
+            ["__type", "code", "Code"].iter().find_map(|key| {
+                body.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|code| !code.is_empty())
+            })
+        })
+        .or(header.as_deref())?;
+    let unqualified = code.rsplit('#').next().unwrap_or(code);
+    Some(
+        unqualified
+            .split(':')
+            .next()
+            .unwrap_or(unqualified)
+            .to_owned(),
+    )
+}
+
+fn retryable_io(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+}
+
+#[derive(Clone, Copy)]
 enum RetryKind {
     Transient,
     Throttle,
@@ -434,9 +619,17 @@ impl RetryKind {
                 "ProvisionedThroughputExceededException"
                 | "ThrottlingException"
                 | "Throttling"
+                | "ThrottledException"
+                | "RequestThrottledException"
+                | "RequestThrottled"
                 | "RequestLimitExceeded"
                 | "LimitExceededException"
-                | "TooManyRequestsException",
+                | "TooManyRequestsException"
+                | "TransactionInProgressException"
+                | "PriorRequestNotComplete"
+                | "EC2ThrottledException"
+                | "SlowDown"
+                | "BandwidthLimitExceeded",
             ) => Some(Self::Throttle),
             Some(
                 "ValidationException"
@@ -447,6 +640,10 @@ impl RetryKind {
             Some(
                 "InternalServerError"
                 | "InternalError"
+                | "ServiceUnavailable"
+                | "ServiceUnavailableException"
+                | "ItemCollectionSizeLimitExceededException"
+                | "ReplicatedWriteConflictException"
                 | "RequestTimeout"
                 | "RequestTimeoutException"
                 | "IDPCommunicationError",
@@ -460,11 +657,11 @@ impl RetryKind {
     }
 }
 
-pub(crate) async fn credential_bytes(
+pub(crate) async fn credential_response(
     request: RequestBuilder,
     limit: usize,
     sts: bool,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     for retry in 0..3 {
         let response = request
             .try_clone()
@@ -473,9 +670,13 @@ pub(crate) async fn credential_bytes(
             .await;
         let (kind, hints) = match response {
             Ok(response) if response.status().is_success() => {
-                return read_bytes(response, limit)
-                    .await
-                    .map_err(|_| credential_error());
+                match read_bytes(response, limit).await {
+                    Ok(bytes) => return Ok(Some(bytes)),
+                    Err(error) if error.code == "partial_result" => {
+                        (Some(RetryKind::Transient), RetryHints::default())
+                    }
+                    Err(_) => return Err(credential_error()),
+                }
             }
             Ok(response) => {
                 let status = response.status();
@@ -491,18 +692,27 @@ pub(crate) async fn credential_bytes(
                 } else {
                     None
                 };
+                if sts
+                    && matches!(
+                        code.as_deref(),
+                        Some(
+                            "ExpiredToken"
+                                | "ExpiredTokenException"
+                                | "InvalidIdentityToken"
+                                | "InvalidIdentityTokenException"
+                        )
+                    )
+                {
+                    return Ok(None);
+                }
                 if status == StatusCode::HTTP_VERSION_NOT_SUPPORTED {
                     return Err(credential_error());
                 }
                 (RetryKind::classify(status, code.as_deref()), hints)
             }
-            Err(error) if error.is_timeout() || error.is_connect() => (
-                Some(RetryKind::Transient),
-                RetryHints {
-                    http: None,
-                    aws: None,
-                },
-            ),
+            Err(error) if retryable_io(&error) => {
+                (Some(RetryKind::Transient), RetryHints::default())
+            }
             Err(_) => return Err(credential_error()),
         };
         let Some(kind) =
@@ -531,6 +741,7 @@ fn backoff(kind: RetryKind, attempt: u32) -> Result<Duration> {
     )))
 }
 
+#[derive(Default)]
 struct RetryHints {
     http: Option<Duration>,
     aws: Option<Duration>,
@@ -629,18 +840,25 @@ pub(crate) fn check_endpoint_host<'a>(url: &'a Url, egress: &EgressSpec) -> Resu
     Ok(host)
 }
 
-struct PublicDns;
+struct EgressDns(bool);
 
-impl Resolve for PublicDns {
+impl Resolve for EgressDns {
     fn resolve(&self, name: Name) -> Resolving {
+        let allow_private_ranges = self.0;
         Box::pin(async move {
             let addresses = tokio::net::lookup_host((name.as_str(), 0))
                 .await?
-                .filter(|addr| public(addr.ip()))
+                .filter(|addr| {
+                    if name.as_str() == "localhost" {
+                        allow_private_ranges && addr.ip().is_loopback()
+                    } else {
+                        allow_private_ranges || public(addr.ip())
+                    }
+                })
                 .collect::<Vec<_>>();
             if addresses.is_empty() {
                 return Err(
-                    std::io::Error::other("DynamoDB egress DNS has no public address").into(),
+                    std::io::Error::other("DynamoDB egress DNS has no permitted address").into(),
                 );
             }
             Ok(Box::new(addresses.into_iter()) as Addrs)
@@ -770,7 +988,297 @@ pub(crate) async fn seed_local(url: &str, target: &str, body: Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::Bytes, http::StatusCode, routing::post, Router};
+    use axum::{
+        body::Bytes,
+        http::StatusCode,
+        routing::{get, post},
+        Json, Router,
+    };
+
+    #[test]
+    fn regional_endpoints_match_supported_partitions_and_fips_variants() {
+        let endpoints = [
+            (
+                "us-east-1",
+                false,
+                "dynamodb.us-east-1.amazonaws.com",
+                "sts.us-east-1.amazonaws.com",
+            ),
+            (
+                "cn-north-1",
+                false,
+                "dynamodb.cn-north-1.amazonaws.com.cn",
+                "sts.cn-north-1.amazonaws.com.cn",
+            ),
+            (
+                "us-gov-west-1",
+                false,
+                "dynamodb.us-gov-west-1.amazonaws.com",
+                "sts.us-gov-west-1.amazonaws.com",
+            ),
+            (
+                "us-east-1",
+                true,
+                "dynamodb-fips.us-east-1.amazonaws.com",
+                "sts-fips.us-east-1.amazonaws.com",
+            ),
+            (
+                "ca-west-1",
+                true,
+                "dynamodb-fips.ca-west-1.amazonaws.com",
+                "sts-fips.ca-west-1.amazonaws.com",
+            ),
+            (
+                "us-gov-west-1",
+                true,
+                "dynamodb-fips.us-gov-west-1.amazonaws.com",
+                "sts.us-gov-west-1.amazonaws.com",
+            ),
+        ];
+        for (region, fips, dynamo, sts) in endpoints {
+            let policy = EgressSpec {
+                allow_hosts: vec![dynamo.into(), sts.into()],
+                allow_private_ranges: false,
+            };
+            assert_eq!(
+                aws_endpoint("dynamodb", region, fips, &policy)
+                    .unwrap()
+                    .host_str(),
+                Some(dynamo)
+            );
+            assert_eq!(
+                aws_endpoint("sts", region, fips, &policy)
+                    .unwrap()
+                    .host_str(),
+                Some(sts)
+            );
+        }
+        for region in [
+            "cn-north-1",
+            "ap-south-1",
+            "eusc-de-east-1",
+            "us-iso-east-1",
+            "us-isob-east-1",
+        ] {
+            assert_eq!(
+                aws_endpoint("dynamodb", region, true, &EgressSpec::default())
+                    .unwrap_err()
+                    .code,
+                "not_covered"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn container_full_uri_token_file_and_session_refresh_work_through_transport() {
+        use std::sync::atomic::AtomicUsize;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let path = root.join(format!("cv-dynamo-review-container-{}", std::process::id()));
+        tokio::fs::write(&path, "fictional-file-token\n")
+            .await
+            .unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let gets = requests.clone();
+        let router = Router::new().route("/credentials", get(move |headers: HeaderMap| {
+            let gets = gets.clone();
+            async move {
+                assert_eq!(headers[AUTHORIZATION], "fictional-file-token");
+                let serial = gets.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"AccessKeyId": format!("FictionalRole{serial}"), "SecretAccessKey":"fictional-secret", "Token":format!("fictional-session-{serial}")}))
+            }
+        })).route("/", post(|headers: HeaderMap| async move {
+            match headers["x-amz-security-token"].to_str().unwrap() {
+                "fictional-session-0" => (StatusCode::BAD_REQUEST, [("x-amzn-errortype", "ExpiredTokenException:detail")], "null"),
+                "fictional-session-1" => (StatusCode::OK, [("x-amzn-errortype", "")], "{}"),
+                _ => panic!("unexpected credential"),
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let egress = EgressSpec {
+            allow_hosts: vec!["localhost".into(), "127.0.0.1".into()],
+            allow_private_ranges: true,
+        };
+        let provider = Provider::from_env("us-east-1", false, &egress, |name| match name {
+            "AWS_ROLE_ARN"
+            | "AWS_WEB_IDENTITY_TOKEN_FILE"
+            | "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" => Some("".into()),
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI" => {
+                Some(format!("http://localhost:{port}/credentials").into())
+            }
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE" => Some(path.clone().into_os_string()),
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN" => Some("fictional-ignored-inline".into()),
+            _ => None,
+        })
+        .unwrap();
+        let transport = Transport::new(
+            "us-east-1",
+            Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(),
+            &egress,
+            Ok(provider),
+        )
+        .unwrap();
+        let result = async {
+            let credentials = transport.credentials().await?;
+            let (body, _) = transport
+                .call::<Value>(
+                    Operation::Scan,
+                    &serde_json::json!({"TableName":"Fictional"}),
+                    &credentials,
+                    4096,
+                )
+                .await?;
+            let next = transport.credentials().await?;
+            Ok::<_, Refusal>((body, next))
+        }
+        .await;
+        tokio::fs::remove_file(&path).await.unwrap();
+        task.abort();
+        let (body, next) = result.unwrap();
+        assert_eq!(body, serde_json::json!({}));
+        assert_eq!(next.access, "FictionalRole2");
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn web_identity_credentials_reread_a_rotating_file_after_token_errors() {
+        for error in ["ExpiredToken", "InvalidIdentityToken"] {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join(format!(
+                    "cv-dynamo-review-web-{error}-{}",
+                    std::process::id()
+                ));
+            tokio::fs::write(&path, "fictional-old").await.unwrap();
+            let path_for_handler = path.clone();
+            let router = Router::new().route("/", post(move |body: Bytes| {
+                let path = path_for_handler.clone();
+                async move {
+                    let mut form = Url::parse("http://127.0.0.1/").unwrap();
+                    form.set_query(Some(std::str::from_utf8(&body).unwrap()));
+                    let fields = form.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+                    assert_eq!(fields["RoleSessionName"], "munarium-matrix");
+                    match fields["WebIdentityToken"].as_str() {
+                        "fictional-old" => {
+                            tokio::fs::write(path, "fictional-new").await.unwrap();
+                            (StatusCode::BAD_REQUEST, format!("<ErrorResponse><Error><Code>{error}</Code></Error></ErrorResponse>"))
+                        }
+                        "fictional-new" => (StatusCode::OK, "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>FictionalKey</AccessKeyId><SecretAccessKey>fictional-secret</SecretAccessKey><SessionToken>fictional-session</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>".into()),
+                        _ => panic!("unexpected identity token"),
+                    }
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint =
+                Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let egress = EgressSpec {
+                allow_hosts: vec!["127.0.0.1".into(), "sts.us-east-1.amazonaws.com".into()],
+                allow_private_ranges: true,
+            };
+            let provider = |session: &str| {
+                Provider::from_env("us-east-1", false, &egress, |name| match name {
+                    "AWS_ROLE_ARN" => Some("fictional-role".into()),
+                    "AWS_WEB_IDENTITY_TOKEN_FILE" => Some(path.clone().into_os_string()),
+                    "AWS_ROLE_SESSION_NAME" => Some(session.into()),
+                    _ => None,
+                })
+            };
+            assert!(
+                matches!(provider("invalid role"), Err(r) if r.code == "credential_unresolved")
+            );
+            let Provider::Web(mut web) = provider("").unwrap() else {
+                panic!("expected web identity")
+            };
+            web.url = endpoint.clone();
+            let transport =
+                Transport::new("us-east-1", endpoint, &egress, Ok(Provider::Web(web))).unwrap();
+            let result = transport.credentials().await;
+            tokio::fs::remove_file(path).await.unwrap();
+            task.abort();
+            assert_eq!(result.unwrap().token.as_deref(), Some("fictional-session"));
+            assert!(
+                transport.credentials().await.is_ok(),
+                "temporary credentials are cached"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_quota_charges_by_class_and_blocks_retries_when_depleted() {
+        let policy = EgressSpec {
+            allow_hosts: vec!["127.0.0.1".into()],
+            allow_private_ranges: true,
+        };
+        let transport = Transport::local("http://127.0.0.1/", &policy).unwrap();
+        assert_eq!(transport.retry_quota.load(Ordering::SeqCst), 500);
+        transport.retry_quota.store(14, Ordering::SeqCst);
+        let hints = RetryHints::default();
+        assert_eq!(
+            transport
+                .wait_to_retry(0, RetryKind::Transient, &hints)
+                .await
+                .unwrap(),
+            Some(14)
+        );
+        assert!(transport
+            .wait_to_retry(0, RetryKind::Throttle, &hints)
+            .await
+            .unwrap()
+            .is_none());
+        transport.retry_quota.store(5, Ordering::SeqCst);
+        assert!(transport
+            .wait_to_retry(RETRIES, RetryKind::Throttle, &hints)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            transport
+                .wait_to_retry(0, RetryKind::Throttle, &hints)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(transport.retry_quota.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_connection_is_retried_and_a_success_returns_retry_quota() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut prefix = [0; 8];
+            connection.read_exact(&mut prefix).await.unwrap();
+            drop(connection);
+            axum::serve(
+                listener,
+                Router::new().route("/", post(|| async { Json(serde_json::json!({"ok":true})) })),
+            )
+            .await
+            .unwrap();
+        });
+        let policy = EgressSpec {
+            allow_hosts: vec!["127.0.0.1".into()],
+            allow_private_ranges: true,
+        };
+        let transport = Transport::local(&format!("http://{addr}/"), &policy).unwrap();
+        let credentials = transport.credentials().await.unwrap();
+        let (response, _) = transport
+            .call::<Value>(
+                Operation::Scan,
+                &serde_json::json!({"TableName":"Fictional"}),
+                &credentials,
+                4096,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response["ok"], true);
+        assert_eq!(transport.retry_quota.load(Ordering::SeqCst), 500);
+        task.abort();
+    }
 
     #[test]
     fn retry_honors_http_date_and_bounds_the_aws_millisecond_hint() {
@@ -810,7 +1318,7 @@ mod tests {
             ("AWS_SECRET_ACCESS_KEY", "fictional-secret"),
         ]);
         let select = |inputs: &BTreeMap<&str, &str>, egress| {
-            Provider::from_env("us-east-1", "amazonaws.com", egress, |name| {
+            Provider::from_env("us-east-1", false, egress, |name| {
                 inputs.get(name).map(OsString::from)
             })
         };
@@ -941,6 +1449,7 @@ mod tests {
         let creds = web
             .exchange(&client, "fictional-jwt")
             .await
+            .unwrap()
             .unwrap()
             .credentials()
             .unwrap();

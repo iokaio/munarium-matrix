@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::transport::{
-    check_endpoint_host, credential_bytes, credential_error, Credentials, SessionCredentials,
+    check_endpoint_host, credential_error, credential_response, usable_cached, Credentials,
+    SessionCredentials,
 };
-use chrono::{TimeDelta, Utc};
 use munarium_matrix_adapter::Result;
 use munarium_matrix_core::Refusal;
 use munarium_matrix_types::assets::EgressSpec;
@@ -20,6 +20,7 @@ use tokio::{io::AsyncReadExt, sync::Mutex};
 
 const ECS_HOST: &str = "169.254.170.2";
 const IMDS_HOST: &str = "169.254.169.254";
+const IMDS_IPV6: &str = "[fd00:ec2::254]";
 const IMDS_TOKEN: &str = "x-aws-ec2-metadata-token";
 const IMDS_TOKEN_TTL: &str = "x-aws-ec2-metadata-token-ttl-seconds";
 const IMDS_ROLE_PATH: &str = "/latest/meta-data/iam/security-credentials/";
@@ -67,10 +68,7 @@ impl MetadataProvider {
         let url = Url::parse(raw).map_err(|_| credential_error())?;
         let host = check_endpoint_host(&url, egress)?;
         let local = matches!(host, ECS_HOST | "169.254.170.23" | "[fd00:ec2::23]")
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
+            || loopback(host, egress);
         if url.scheme() != "https" && !(url.scheme() == "http" && local) {
             return Err(Refusal::policy_denied(
                 "container credentials require HTTPS or a local AWS credential endpoint",
@@ -84,9 +82,34 @@ impl MetadataProvider {
         Ok(Self::new(url, Source::Container(authorization)))
     }
 
-    pub(crate) fn imds(egress: &EgressSpec) -> Result<Self> {
-        let url = Url::parse(&format!("http://{IMDS_HOST}/")).map_err(|_| credential_error())?;
-        check_endpoint_host(&url, egress)?;
+    pub(crate) fn imds(
+        egress: &EgressSpec,
+        endpoint: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Self> {
+        let url = match endpoint {
+            Some(endpoint) => Url::parse(endpoint),
+            None => {
+                let host = match mode {
+                    None | Some("IPv4") => IMDS_HOST,
+                    Some("IPv6") => IMDS_IPV6,
+                    Some(_) => return Err(credential_error()),
+                };
+                Url::parse(&format!("http://{host}/"))
+            }
+        }
+        .map_err(|_| credential_error())?;
+        let host = check_endpoint_host(&url, egress)?;
+        if url.path() != "/"
+            || url.query().is_some()
+            || (url.scheme() != "https"
+                && !(url.scheme() == "http"
+                    && (matches!(host, IMDS_HOST | IMDS_IPV6) || loopback(host, egress))))
+        {
+            return Err(Refusal::policy_denied(
+                "IMDS requires an allowed HTTPS, loopback, or AWS metadata endpoint",
+            ));
+        }
         Ok(Self::new(url, Source::Imds))
     }
 
@@ -105,21 +128,19 @@ impl MetadataProvider {
         }
     }
 
-    pub(crate) async fn credentials(&self, client: &Client) -> Result<Credentials> {
+    pub(crate) async fn credentials(
+        &self,
+        client: &Client,
+        rejected: Option<&Credentials>,
+    ) -> Result<Credentials> {
         let mut cache = self.cache.lock().await;
-        if let Some(valid) = cache
-            .as_ref()
-            .filter(|c| c.expiration > Utc::now() + TimeDelta::seconds(60))
-        {
-            return valid.credentials();
+        if let Some(credentials) = usable_cached(cache.as_ref(), rejected)? {
+            return Ok(credentials);
         }
         let fresh = match &self.source {
             Source::Container(auth) => self.container_credentials(client, auth).await?,
             Source::Imds => self.imds_credentials(client).await?,
         };
-        if fresh.expiration <= Utc::now() {
-            return Err(credential_error());
-        }
         let credentials = fresh.credentials()?;
         *cache = Some(fresh);
         Ok(credentials)
@@ -180,6 +201,14 @@ impl MetadataProvider {
     }
 }
 
+fn loopback(host: &str, egress: &EgressSpec) -> bool {
+    (host == "localhost" && egress.allow_private_ranges)
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn decode_metadata(
     request: RequestBuilder,
     require_success_code: bool,
@@ -195,7 +224,9 @@ async fn decode_metadata(
 }
 
 async fn metadata_bytes(request: RequestBuilder, limit: usize) -> Result<Vec<u8>> {
-    credential_bytes(request.timeout(Duration::from_secs(2)), limit, false).await
+    credential_response(request.timeout(Duration::from_secs(2)), limit, false)
+        .await?
+        .ok_or_else(credential_error)
 }
 
 fn sensitive(value: &str) -> Result<HeaderValue> {

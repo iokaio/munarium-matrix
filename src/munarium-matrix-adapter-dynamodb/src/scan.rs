@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
     transport::Operation,
-    value::{decimal, Item},
+    value::{decimal, timestamp_text, Item},
     Attribute, AttributeKind, DynamoAdapter,
 };
 use munarium_matrix_adapter::{Limits, ReadMode, RecordBatch, Result, SourceRecord, Watermark};
 use munarium_matrix_core::{
     checkpoint::{Checkpoint, SyncMode},
-    Refusal, Value,
+    ColumnType, Refusal, Value,
 };
 use munarium_matrix_types::contract::ChangeKind;
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,13 @@ struct Page {
     count: Option<u64>,
     scanned_count: Option<u64>,
     last_evaluated_key: Option<Item>,
+    consumed_capacity: Option<ConsumedCapacity>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ConsumedCapacity {
+    capacity_units: Option<f64>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -44,6 +51,8 @@ struct Position {
     scope: String,
     segments: Vec<Segment>,
     high: Option<Boundary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pass_boundary: Option<Boundary>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -90,9 +99,25 @@ impl DynamoAdapter {
                 "DynamoDB checkpoint projection has changed",
             ));
         }
+        let pass_started = chrono::Utc::now();
         let filter = Watermark::resolve(read.mode, read.watermark)?
             .map(|spec| Filter::new(spec, &self.config.projection))
             .transpose()?;
+        let pass_boundary = match filter.as_ref() {
+            Some(filter) if filter.is_timestamp() => Some(Boundary {
+                wm: timestamp_text(
+                    pass_started
+                        - chrono::TimeDelta::seconds(i64::from(
+                            self.config.watermark_lookback_seconds,
+                        )),
+                ),
+                tie: None,
+            }),
+            Some(_) if !self.config.allow_max_observed_watermark => {
+                return Err(Refusal::not_covered("non-timestamp DynamoDB watermarks require connection.allowMaxObservedWatermark"));
+            }
+            _ => None,
+        };
         let lower = match (&checkpoint.watermark, &checkpoint.tie_break, &filter) {
             (None, None, _) => None,
             (Some(wm), tie, Some(filter)) => {
@@ -110,9 +135,15 @@ impl DynamoAdapter {
             }
         };
         let table = self.describe().await?;
-        let filter_scope = filter
-            .as_ref()
-            .map(|f| (f.spec.column, f.spec.tie_break, f.spec.inclusive));
+        let filter_scope = filter.as_ref().map(|f| {
+            (
+                f.spec.column,
+                f.spec.tie_break,
+                f.spec.inclusive,
+                f.is_timestamp()
+                    .then_some(self.config.watermark_lookback_seconds),
+            )
+        });
         let scope = serde_json::to_vec(&(
             "dynamodb-scan@1",
             &self.config.region,
@@ -129,7 +160,7 @@ impl DynamoAdapter {
         ))
         .map_err(|_| Refusal::checkpoint_gap("could not encode DynamoDB checkpoint scope"))?;
         let scope = hex::encode(Sha256::digest(scope));
-        let mut position = self.position(checkpoint, scope, filter.as_ref())?;
+        let mut position = self.position(checkpoint, scope, filter.as_ref(), pass_boundary)?;
         let active = position
             .segments
             .iter()
@@ -152,7 +183,6 @@ impl DynamoAdapter {
         let mut tasks = JoinSet::new();
         for (index, segment) in active {
             let mut request = base_request.clone();
-            request["Limit"] = json!(page_limit);
             if self.config.segments > 1 {
                 request["Segment"] = json!(index);
                 request["TotalSegments"] = json!(self.config.segments);
@@ -162,35 +192,51 @@ impl DynamoAdapter {
             }
             let call = self.transport.clone();
             let credentials = credentials.clone();
+            let table = self.config.table.clone();
             tasks.spawn(async move {
-                let (page, bytes) = call
-                    .call::<Page>(
-                        Operation::Scan,
-                        &request,
-                        &credentials,
-                        bytes_limit.min(MAX_PAGE_BYTES),
-                    )
-                    .await?;
-                Ok::<_, Refusal>((index, page, bytes))
+                let mut limit = page_limit;
+                loop {
+                    request["Limit"] = json!(limit);
+                    match call.call::<Page>(Operation::Scan, &request, &credentials, bytes_limit.min(MAX_PAGE_BYTES)).await {
+                        Ok((page, bytes)) => return Ok((index, page, bytes, limit)),
+                        Err(error) if error.code == "result_too_large" && limit > 1 => {
+                            limit /= 2;
+                        }
+                        Err(error) if error.code == "result_too_large" => return Err(Refusal::result_too_large(format!(
+                            "DynamoDB table '{table}' returned a single-item Scan page over the byte limit (segment {index})"
+                        ))),
+                        Err(error) => return Err(error),
+                    }
+                }
             });
         }
         let mut pages = BTreeMap::new();
-        let mut total_bytes = 0usize;
         while let Some(page) = tasks.join_next().await {
-            let (index, page, bytes) =
+            let (index, page, bytes, limit) =
                 page.map_err(|_| Refusal::partial_result("DynamoDB segment task failed"))??;
-            total_bytes = total_bytes.saturating_add(bytes);
-            if total_bytes > bytes_limit {
-                return Err(Refusal::result_too_large(
-                    "DynamoDB segment responses exceed the batch byte limit",
-                ));
-            }
-            pages.insert(index, page);
+            pages.insert(index, (page, bytes, limit));
         }
         let mut excluded = 0u64;
         let mut records = Vec::new();
         let mut keys = BTreeSet::new();
-        for (index, page) in pages {
+        let mut remaining_bytes = bytes_limit;
+        for (index, (page, bytes, limit)) in pages {
+            if let Some(units) = page
+                .consumed_capacity
+                .and_then(|capacity| capacity.capacity_units)
+            {
+                tracing::debug!(
+                    segment = index,
+                    capacity_units = units,
+                    "DynamoDB Scan consumed capacity"
+                );
+            }
+            // Accept a deterministic prefix of pages that fits. A deferred
+            // segment keeps its original key and consumes no checkpoint budget.
+            let Ok(remaining) = charge_page(remaining_bytes, bytes) else {
+                break;
+            };
+            remaining_bytes = remaining;
             let segment = &mut position.segments[index];
             let count = page.items.len() as u64;
             let scanned = match page.scanned_count {
@@ -205,7 +251,7 @@ impl DynamoAdapter {
             if page.count.is_some_and(|reported| reported != count)
                 || count > scanned
                 || (!filtered && count != scanned)
-                || scanned > page_limit
+                || scanned > limit
             {
                 return Err(Refusal::partial_result(
                     "DynamoDB returned inconsistent Scan counts",
@@ -239,10 +285,12 @@ impl DynamoAdapter {
                             ));
                         }
                     }
-                    if match &position.high {
-                        Some(high) => filter.compare(&boundary, high)?.is_gt(),
-                        None => true,
-                    } {
+                    if !filter.is_timestamp()
+                        && match &position.high {
+                            Some(high) => filter.compare(&boundary, high)?.is_gt(),
+                            None => true,
+                        }
+                    {
                         position.high = Some(boundary);
                     }
                 }
@@ -253,7 +301,7 @@ impl DynamoAdapter {
         next.schema_fingerprint = Some(self.fingerprint.fingerprint.clone());
         if position.segments.iter().all(|segment| segment.done) {
             next.event_position = None;
-            if let Some(high) = position.high {
+            if let Some(high) = position.pass_boundary.or(position.high) {
                 next.watermark = Some(high.wm);
                 next.tie_break = high.tie;
             }
@@ -281,11 +329,13 @@ impl DynamoAdapter {
         checkpoint: &Checkpoint,
         scope: String,
         filter: Option<&Filter<'_>>,
+        pass_boundary: Option<Boundary>,
     ) -> Result<Position> {
         let Some(raw) = &checkpoint.event_position else {
             return Ok(Position {
                 scope,
                 high: None,
+                pass_boundary,
                 segments: (0..self.config.segments)
                     .map(|_| Segment::default())
                     .collect(),
@@ -312,6 +362,17 @@ impl DynamoAdapter {
                 })?
                 .check_boundary(high)?;
         }
+        match (&position.pass_boundary, filter) {
+            (Some(boundary), Some(filter)) if filter.is_timestamp() => {
+                filter.check_boundary(boundary)?
+            }
+            (None, _) if pass_boundary.is_none() => {}
+            _ => {
+                return Err(Refusal::checkpoint_gap(
+                    "DynamoDB Scan pass has no compatible timestamp boundary",
+                ))
+            }
+        }
         Ok(position)
     }
 
@@ -328,7 +389,8 @@ impl DynamoAdapter {
             .unzip();
         let mut request = json!({
             "TableName": self.config.table, "ConsistentRead": self.config.consistent_read,
-            "ProjectionExpression": aliases.join(", "), "ExpressionAttributeNames": names,
+            "ProjectionExpression": self.projection_expression, "ExpressionAttributeNames": names,
+            "ReturnConsumedCapacity": "TOTAL",
         });
         if let (Some(filter), Some(lower)) = (filter, lower) {
             let alias = |name: &str| {
@@ -398,6 +460,23 @@ impl DynamoAdapter {
     }
 }
 
+fn charge_page(remaining_bytes: usize, page_bytes: usize) -> Result<usize> {
+    remaining_bytes.checked_sub(page_bytes).ok_or_else(|| {
+        Refusal::result_too_large("DynamoDB segment responses exceed the batch byte limit")
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn combined_page_charge_refuses_over_budget() {
+    let remaining = charge_page(200, 120).unwrap();
+    assert_eq!(
+        charge_page(remaining, 120).unwrap_err().code,
+        "result_too_large"
+    );
+    assert_eq!(charge_page(remaining, 80).unwrap(), 0);
+}
+
 impl<'a> Filter<'a> {
     fn new(spec: Watermark<'a>, projection: &'a [Attribute]) -> Result<Self> {
         let lookup = |name: &str| {
@@ -419,11 +498,21 @@ impl<'a> Filter<'a> {
                 "DynamoDB watermark and tie break must use different attributes",
             ));
         }
-        Ok(Self {
+        let filter = Self {
             attribute: lookup(spec.column)?,
             tie: spec.tie_break.map(lookup).transpose()?,
             spec,
-        })
+        };
+        if filter.is_timestamp() && (!spec.inclusive || filter.tie.is_some()) {
+            return Err(Refusal::not_covered(
+                "DynamoDB timestamp watermarks require an inclusive boundary without a tie break",
+            ));
+        }
+        Ok(filter)
+    }
+
+    fn is_timestamp(&self) -> bool {
+        self.attribute.column.ty == ColumnType::TimestampTz
     }
 
     fn wire(&self, attribute: &Attribute, value: &str) -> Json {

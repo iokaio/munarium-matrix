@@ -38,7 +38,7 @@ impl Attribute {
         let column = &self.column;
         let is_array = |expected| column.ty == Array && column.element_type == Some(expected);
         let mapping = match self.kind {
-            S => column.ty == String,
+            S => matches!(column.ty, String | TimestampTz),
             N => matches!(column.ty, Decimal | Int64),
             B => column.ty == Bytes,
             BOOL => column.ty == Bool,
@@ -90,6 +90,9 @@ impl Attribute {
     fn decode_payload(&self, raw: &Json) -> Option<Value> {
         use AttributeKind::*;
         match self.kind {
+            S if self.column.ty == ColumnType::TimestampTz => {
+                Some(Value::TimestampTz(timestamp(raw.as_str()?)?))
+            }
             S => Some(Value::String(raw.as_str()?.into())),
             N => number_at(raw.as_str()?, self.column.ty, self.column.scale),
             B => Some(Value::Bytes(STANDARD.decode(raw.as_str()?).ok()?)),
@@ -170,6 +173,28 @@ fn number_at(raw: &str, ty: ColumnType, scale: Option<u32>) -> Option<Value> {
 /// Normalize the exponent and trailing zeroes before entering Decimal's
 /// narrower coefficient/scale range. Its lossy constructors are unsuitable.
 pub(crate) fn decimal(raw: &str) -> Option<Decimal> {
+    let (negative, coefficient, power) = number_parts(raw)?;
+    let scale = u32::try_from(power.saturating_neg().max(0)).ok()?;
+    let mut integer = coefficient.parse::<i128>().ok()?;
+    if negative {
+        integer = -integer;
+    }
+    if power > 0 {
+        integer = integer.checked_mul(10_i128.checked_pow(power as u32)?)?;
+    }
+    Decimal::try_from_i128_with_scale(integer, scale).ok()
+}
+
+pub(crate) fn timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(raw).ok()?.to_utc();
+    (raw.len() == 27 && timestamp_text(parsed) == raw).then_some(parsed)
+}
+
+pub(crate) fn timestamp_text(value: chrono::DateTime<chrono::Utc>) -> String {
+    value.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+}
+
+fn number_parts(raw: &str) -> Option<(bool, String, i32)> {
     let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
         Some((m, e)) => (m, e.parse::<i32>().ok()?),
         None => (raw, 0),
@@ -191,7 +216,7 @@ pub(crate) fn decimal(raw: &str) -> Option<Decimal> {
     let digits = format!("{whole}{fraction}");
     let significant = digits.trim_start_matches('0');
     if significant.is_empty() {
-        return Some(Decimal::ZERO);
+        return Some((false, "0".into(), 0));
     }
     let coefficient = significant.trim_end_matches('0');
     if coefficient.len() > 38 {
@@ -201,12 +226,26 @@ pub(crate) fn decimal(raw: &str) -> Option<Decimal> {
         .ok()?
         .checked_sub(i32::try_from(fraction.len()).ok()?)?
         .checked_add(exponent)?;
-    let scale = u32::try_from(power.saturating_neg().max(0)).ok()?;
-    let mut integer = format!("{sign}{coefficient}").parse::<i128>().ok()?;
-    if power > 0 {
-        integer = integer.checked_mul(10_i128.checked_pow(power as u32)?)?;
+    Some((sign == "-", coefficient.into(), power))
+}
+
+fn document_number(raw: &str) -> Option<String> {
+    let (negative, mut digits, power) = number_parts(raw)?;
+    let point = i32::try_from(digits.len()).ok()?.checked_add(power)?;
+    if !(-129..=126).contains(&point) {
+        return None;
     }
-    Decimal::try_from_i128_with_scale(integer, scale).ok()
+    if point <= 0 {
+        digits = format!("0.{}{digits}", "0".repeat((-point) as usize));
+    } else if power < 0 {
+        digits.insert(point as usize, '.');
+    } else {
+        digits.extend(std::iter::repeat_n('0', power as usize));
+    }
+    if negative {
+        digits.insert(0, '-');
+    }
+    Some(digits)
 }
 
 // Nested documents retain DynamoDB tags so numbers, binary, lists and sets
@@ -218,9 +257,7 @@ fn document(tag: &str, value: &Json) -> Option<Json> {
     };
     match tag {
         "S" => Some(Json::from(value.as_str()?)),
-        "N" => Some(Json::from(
-            decimal(value.as_str()?)?.normalize().to_string(),
-        )),
+        "N" => Some(Json::from(document_number(value.as_str()?)?)),
         "B" => Some(Json::from(
             STANDARD.encode(STANDARD.decode(value.as_str()?).ok()?),
         )),

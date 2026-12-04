@@ -79,12 +79,27 @@ fn container_and_imds_endpoints_require_allowed_hosts_and_private_ranges() {
         MetadataProvider::container("https://example.com/credentials", &public, None, None).is_ok()
     );
     assert!(
-        matches!(MetadataProvider::imds(&egress(&[IMDS_HOST], false)), Err(r) if r.code == "policy_denied")
+        matches!(MetadataProvider::imds(&egress(&[IMDS_HOST], false), None, None), Err(r) if r.code == "policy_denied")
     );
     assert!(
-        matches!(MetadataProvider::imds(&egress(&[ECS_HOST], true)), Err(r) if r.code == "policy_denied")
+        matches!(MetadataProvider::imds(&egress(&[ECS_HOST], true), None, None), Err(r) if r.code == "policy_denied")
     );
-    assert!(MetadataProvider::imds(&egress(&[IMDS_HOST], true)).is_ok());
+    assert!(MetadataProvider::imds(&egress(&[IMDS_HOST], true), None, None).is_ok());
+    let v6 = MetadataProvider::imds(&egress(&[IMDS_IPV6], true), None, Some("IPv6")).unwrap();
+    assert_eq!(v6.url.host_str(), Some(IMDS_IPV6));
+    assert!(
+        matches!(MetadataProvider::imds(&egress(&[IMDS_HOST], true), None, Some("IPv6")), Err(r) if r.code == "policy_denied")
+    );
+    let alternative = MetadataProvider::imds(
+        &egress(&["localhost"], true),
+        Some("http://localhost:8000/"),
+        Some("IPv6"),
+    )
+    .unwrap();
+    assert_eq!(alternative.url.as_str(), "http://localhost:8000/");
+    assert!(
+        matches!(MetadataProvider::imds(&egress(&["example.com"], true), Some("http://example.com/"), None), Err(r) if r.code == "policy_denied")
+    );
 }
 
 #[tokio::test]
@@ -124,16 +139,16 @@ async fn container_credential_get_honors_inline_and_file_authorization() {
     tokio::fs::write(&path, "fictional-file\n").await.unwrap();
     let inline = provider("inline", None, Some("fictional-inline".into()));
     let file = provider("file", Some(path.clone()), Some("ignored-inline".into()));
-    let inline_result = inline.credentials(&client).await;
-    let file_result = file.credentials(&client).await;
+    let inline_result = inline.credentials(&client, None).await;
+    let file_result = file.credentials(&client, None).await;
     tokio::fs::remove_file(&path).await.unwrap();
     assert!(inline_result.is_ok() && file_result.is_ok());
     assert!(
-        file.credentials(&client).await.is_ok(),
+        file.credentials(&client, None).await.is_ok(),
         "a valid temporary session is cached"
     );
     assert!(
-        matches!(provider("expired", None, None).credentials(&client).await,
+        matches!(provider("expired", None, None).credentials(&client, None).await,
         Err(r) if r.code == "credential_unresolved" && !r.message.contains("fictional-session"))
     );
     assert!(sensitive("fictional-header").unwrap().is_sensitive());
@@ -184,7 +199,7 @@ async fn imdsv2_exchanges_a_token_before_reading_role_credentials() {
         );
     let (url, task) = serve(router).await;
     assert!(MetadataProvider::new(url, Source::Imds)
-        .credentials(&client())
+        .credentials(&client(), None)
         .await
         .is_ok());
     task.abort();
@@ -211,7 +226,7 @@ async fn imds_put_failure_has_no_tokenless_fallback_and_redacts_the_error() {
         );
     let (url, task) = serve(router).await;
     let error = MetadataProvider::new(url, Source::Imds)
-        .credentials(&client())
+        .credentials(&client(), None)
         .await
         .err()
         .unwrap();
