@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
     DocumentRef, EnumerationPass, KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal,
-    Result,
+    Result, MAX_CURSOR_BYTES,
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -187,12 +187,18 @@ impl State {
         if state.scope != scope {
             return Err(DocError::OutOfScope);
         }
+        if let Some(scan) = &state.scan {
+            scan.traversal.validate_depth()?;
+        }
         Ok(state)
     }
 
+    fn encode(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|_| DocError::Invalid)
+    }
+
     fn cursor(&self) -> Result<Cursor> {
-        let encoded = serde_json::to_string(self).map_err(|_| DocError::Invalid)?;
-        Cursor::try_new(encoded)
+        Cursor::try_new(self.encode()?)
     }
 
     fn due(&self, interval: Duration) -> bool {
@@ -215,21 +221,12 @@ impl State {
             self.position = None;
         }
         if let Some(scan) = &mut self.scan {
-            while scan
-                .traversal
-                .recover_marker(roots, |marker| !marker_fits(marker))
-            {
-                scan.incomplete = true;
-            }
+            scan.incomplete |= scan.traversal.recover_overlong_marker(roots);
         }
-        while let Err(error) = self.cursor() {
-            if error != DocError::TooLarge {
-                return Err(error);
-            }
+        let excess = self.encode()?.len().saturating_sub(MAX_CURSOR_BYTES);
+        if excess > 0 {
             let scan = self.scan.as_mut().ok_or(DocError::TooLarge)?;
-            if !scan.traversal.recover_marker(roots, |_| true) {
-                return Err(error);
-            }
+            scan.traversal.discard_suffix_for_size(roots, excess)?;
             scan.incomplete = true;
         }
         Ok(())
@@ -663,12 +660,15 @@ impl BoxSource {
             _ => false,
         };
         if changed || page.is_none() {
+            observations.push(Observation::FolderRestarted);
+            if !traversal.restart_current(&self.config.folder_ids)? {
+                return Ok(observations);
+            }
             if token.take().is_some() {
                 body = self.folder_page(&frame.id, None, limit, deadline).await?;
                 page = body.as_deref().map(FolderPage::parse).transpose()?;
             }
             offset = 0;
-            observations.push(Observation::FolderRestarted);
         }
         let page = page.ok_or(DocError::Invalid)?;
         let entries = &page.entries;
@@ -965,21 +965,20 @@ async fn change_for(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use munarium_matrix_docsource::MAX_CURSOR_BYTES;
 
     #[test]
-    fn state_recovers_when_deep_markers_exceed_the_cursor_budget() {
+    fn combined_overflow_discards_only_the_deepest_frames_without_restarting_ancestors() {
         let roots = vec!["100".into()];
         let mut state = State::from_cursor("box-test", None).unwrap();
         state.position = Some("position".into());
         let mut scan = Scan::start(&roots);
         for id in 101..200 {
-            let token = format!("opaque/{}=", "a".repeat(700));
-            assert!(marker_fits(&token));
+            let token = (id < 177).then(|| format!("opaque/{}=", "a".repeat(700)));
+            assert!(token.as_deref().is_none_or(marker_fits));
             scan.traversal
                 .advance(
                     Marker::Within {
-                        token: Some(token),
+                        token,
                         offset: 1,
                         limit: 1000,
                         signature: "a".repeat(64),
@@ -990,18 +989,53 @@ mod tests {
                 .unwrap();
         }
         state.scan = Some(scan);
+        let original = serde_json::to_value(&state).unwrap();
+        let original_stack = original["scan"]["traversal"]["stack"].as_array().unwrap();
         assert_eq!(state.cursor(), Err(DocError::TooLarge));
         state.fit_markers(&roots).unwrap();
         let cursor = state.cursor().unwrap();
         assert!(cursor.as_str().len() <= MAX_CURSOR_BYTES);
         let resumed = State::from_cursor("box-test", Some(&cursor)).unwrap();
+        let encoded = serde_json::to_value(&resumed).unwrap();
+        let retained = encoded["scan"]["traversal"]["stack"].as_array().unwrap();
+        assert!(
+            retained.as_slice() == &original_stack[..retained.len()],
+            "overflow rewrote a retained paging frame"
+        );
+        assert!(
+            cursor.as_str().len() + original_stack[retained.len()].to_string().len() + 1
+                > MAX_CURSOR_BYTES
+        );
         let scan = resumed.scan.unwrap();
-        assert!(scan.incomplete && scan.traversal.chain().len() < 100);
+        assert!(scan.incomplete && (77..100).contains(&scan.traversal.chain().len()));
         assert!(matches!(
             scan.traversal.current().unwrap().marker,
-            Marker::Page(None)
+            Marker::Within {
+                token: None,
+                offset: 1,
+                ..
+            }
         ));
         assert_eq!(resumed.position.as_deref(), Some("position"));
+    }
+
+    #[test]
+    fn rejects_an_overdeep_checkpoint_before_it_can_discard_an_overlong_marker() {
+        let roots = vec!["100".into()];
+        let mut state = State::from_cursor("box-test", None).unwrap();
+        let mut scan = Scan::start(&roots);
+        for id in 101..=200 {
+            let token = (id == 101).then(|| "a".repeat(8200));
+            scan.traversal
+                .advance(Marker::Page(token), Some(id.to_string()), &roots)
+                .unwrap();
+        }
+        state.scan = Some(scan);
+        let cursor = state.cursor().unwrap();
+        assert!(matches!(
+            State::from_cursor("box-test", Some(&cursor)),
+            Err(DocError::TooLarge)
+        ));
     }
 
     #[test]

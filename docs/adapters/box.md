@@ -55,9 +55,7 @@ the configured scope, an `ITEM_TRASH` event can produce a `Delete` on a feed
 page if Box confirms the file is still trashed. The following scan resolves
 unconfirmed events, trashed folders and any older activity beyond the sampled
 event page. Matrix passes Box markers and stream positions back intact. A Box
-error identifying a rejected stream position triggers a fresh baseline. A
-rejected folder marker restarts that folder's listing and prevents omission
-deletions for the interrupted pass.
+error identifying a rejected stream position triggers a fresh baseline.
 
 The connector also reconciles at the first poll at least 15 minutes after a
 completed scan, even when the event stream is idle. Matrix records omissions
@@ -85,17 +83,18 @@ position, reconciliation time and active pass to the configured source. The
 pass keeps a depth-first stack of up to 100 folder frames and resumes at the
 saved position. The running connector caches up to 8 MiB of raw listing
 responses and parses each cached response when it resumes that page. On
-reopen or a cache miss it rereads the page.
-If the item order has changed, it restarts that folder and withholds omission
-deletions for the interrupted pass. Matrix keeps prior paths, versions and
-grant digests in its worker inventory. Renames within scope retain the Box file
-ID and surface as `Moved`. Matrix caps cursors at 64 KiB and allocates up to
-8 KiB per opaque marker, including JSON escaping. When a marker or the
-combined paging state exceeds its budget, Box listing restarts the affected
-folder once. A second overflow leaves the folder's remaining entries for the
-next pass. Either case blocks deletion by omission for the interrupted pass.
-An advisory event position that exceeds the marker budget is discarded and
-the next scheduled pass starts from the stream tip.
+reopen or a cache miss it rereads the page. Matrix keeps prior paths, versions
+and grant digests in its worker inventory. Renames within scope retain the
+Box file ID and surface as `Moved`.
+
+Each folder can restart once per pass in response to a rejected marker, a
+changed item order on replay, or a marker over 8 KiB after JSON escaping. A second
+restart condition leaves that folder's remaining entries for the next pass.
+If the whole checkpoint exceeds 64 KiB, the connector drops the deepest
+folder frames until it fits and keeps the earlier paging positions. These
+recoveries leave the pass incomplete, so it cannot establish deletions by
+omission. An advisory event position that exceeds its budget is discarded,
+and the next scheduled pass starts from the stream tip.
 [How Matrix commits enumeration passes](document-sources.md#full-enumeration-and-cursor-state)
 
 The connector pins `GET /files/{id}/content` to the listed

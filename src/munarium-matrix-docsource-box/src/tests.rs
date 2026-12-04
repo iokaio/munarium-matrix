@@ -857,6 +857,96 @@ async fn restarts_the_affected_folder_after_box_rejects_its_marker() {
 }
 
 #[tokio::test]
+async fn repeated_marker_rejections_end_the_pass_and_enter_backoff() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    for (index, marker) in ["stale-one", "stale-two"].into_iter().enumerate() {
+        let entry = file("201", "601", CONTENT, "report.txt", ROOT_PATH);
+        if index == 0 {
+            script.folder_page(root(None, Some(marker)), vec![entry]);
+        } else {
+            script.items(root(None, Some(marker)), vec![entry]);
+        }
+        script.collabs("file", "201", Vec::new());
+        script.request(
+            "/2.0/folders/100/items",
+            &[
+                ("usemarker", "true"),
+                ("limit", "32"),
+                ("fields", FILE_FIELDS),
+                ("marker", marker),
+            ],
+            invalid_parameter("marker"),
+            true,
+        );
+    }
+    let source = script.open_with(script.config(), Duration::from_secs(900), 0);
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    assert!(first.page.more && first.enumeration.as_ref().unwrap().first);
+    let restarted = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(restarted.page.more);
+    assert_eq!(restarted.enumeration.as_ref().unwrap().seen, ["201"]);
+    let ended = known
+        .list(&source, restarted.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = ended.enumeration.unwrap();
+    assert_eq!(pass.id, first.enumeration.unwrap().id);
+    assert!(!pass.first && !pass.complete && !ended.page.more);
+    assert!(ended.page.changes.is_empty());
+    let idle = known
+        .list(&source, ended.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let idle_pass = idle.enumeration.unwrap();
+    assert_eq!(idle_pass.id, pass.id);
+    assert!(!idle_pass.complete && !idle.page.more && idle.page.changes.is_empty());
+    assert_eq!(idle.page.next_cursor, ended.page.next_cursor);
+    script.verify();
+}
+
+#[tokio::test]
+async fn a_marker_rejection_also_consumes_the_size_restart_budget() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    let entry = file("201", "601", CONTENT, "report.txt", ROOT_PATH);
+    script.folder_page(root(None, Some("stale")), vec![entry.clone()]);
+    script.collabs("file", "201", Vec::new());
+    script.request(
+        "/2.0/folders/100/items",
+        &[
+            ("usemarker", "true"),
+            ("limit", "32"),
+            ("fields", FILE_FIELDS),
+            ("marker", "stale"),
+        ],
+        invalid_parameter("marker"),
+        true,
+    );
+    let overlong = "a".repeat(8192);
+    script.items(root(None, Some(&overlong)), vec![entry]);
+    script.collabs("file", "201", Vec::new());
+    let source = script.open();
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let ended = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = ended.enumeration.unwrap();
+    assert_eq!(pass.id, first.enumeration.unwrap().id);
+    assert_eq!(pass.seen, ["201"]);
+    assert!(!pass.complete && !ended.page.more && ended.page.changes.is_empty());
+    script.verify();
+}
+
+#[tokio::test]
 async fn reopens_and_resumes_siblings_by_replaying_a_box_page_at_the_original_limit() {
     let mut script = Script::new().await;
     script.login();
@@ -1023,6 +1113,61 @@ async fn restarts_the_folder_when_a_replayed_box_page_has_changed() {
     let interrupted = third.enumeration.unwrap();
     assert_eq!(interrupted.id, first.enumeration.unwrap().id);
     assert!(!interrupted.first && !interrupted.complete);
+    script.verify();
+}
+
+#[tokio::test]
+async fn repeatedly_changed_listing_signatures_end_the_pass_after_reopen() {
+    let mut script = Script::new().await;
+    for (index, (child_id, child_name, file_id)) in [
+        ("101", "first", "201"),
+        ("103", "replacement", "203"),
+        ("104", "revised", "204"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        script.login();
+        if index == 0 {
+            script.events("now", "10", &[]);
+        }
+        script.folder_page(
+            root(None, None),
+            vec![
+                folder(child_id, child_name, ROOT_PATH),
+                folder("102", "sibling", ROOT_PATH),
+            ],
+        );
+        if index < 2 {
+            let chain = &[ROOT_PATH[0], ROOT_PATH[1], (child_id, child_name)];
+            script.folder_page(
+                FolderFixture {
+                    chain,
+                    ..root(None, None)
+                },
+                vec![file(file_id, "601", CONTENT, "report.txt", chain)],
+            );
+            script.collabs("file", file_id, Vec::new());
+        }
+    }
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&script.open(), None, LIMITS).await.unwrap();
+    assert!(first.page.more);
+    assert_eq!(listed(&first.page).id, "201");
+    let restarted = known
+        .list(&script.open(), first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(restarted.page.more);
+    assert_eq!(listed(&restarted.page).id, "203");
+    let ended = known
+        .list(&script.open(), restarted.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = ended.enumeration.unwrap();
+    assert_eq!(pass.id, first.enumeration.unwrap().id);
+    assert!(!pass.first && !pass.complete && !ended.page.more);
+    assert!(ended.page.changes.is_empty());
     script.verify();
 }
 

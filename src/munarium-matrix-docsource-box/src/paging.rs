@@ -23,8 +23,12 @@ pub(crate) struct Traversal {
 pub(crate) struct FolderFrame {
     pub(crate) id: String,
     pub(crate) marker: Marker,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    restarted_for_size: bool,
+    #[serde(
+        default,
+        alias = "restarted_for_size",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    restarted: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,10 +77,15 @@ impl Traversal {
     }
 
     pub(crate) fn current(&self) -> Result<&FolderFrame> {
+        self.validate_depth()?;
+        self.stack.last().ok_or(DocError::Invalid)
+    }
+
+    pub(crate) fn validate_depth(&self) -> Result<()> {
         if self.stack.len() > MAX_FOLDER_DEPTH {
             return Err(DocError::TooLarge);
         }
-        self.stack.last().ok_or(DocError::Invalid)
+        Ok(())
     }
 
     pub(crate) fn chain(&self) -> Vec<String> {
@@ -106,37 +115,62 @@ impl Traversal {
             self.stack.push(FolderFrame {
                 id,
                 marker: Marker::Page(None),
-                restarted_for_size: false,
+                restarted: false,
             });
         }
         self.settle(roots);
         Ok(())
     }
 
-    /// Restart the deepest folder with a matching token. If this folder has
-    /// already restarted for size, abandon its remaining entries this pass.
-    pub(crate) fn recover_marker(
-        &mut self,
-        roots: &[String],
-        matches: impl Fn(&str) -> bool,
-    ) -> bool {
-        let Some(index) = self
-            .stack
-            .iter()
-            .rposition(|frame| frame.marker.token().is_some_and(&matches))
-        else {
+    pub(crate) fn restart_current(&mut self, roots: &[String]) -> Result<bool> {
+        self.current()?;
+        Ok(self.restart_from(self.stack.len() - 1, roots))
+    }
+
+    pub(crate) fn recover_overlong_marker(&mut self, roots: &[String]) -> bool {
+        // Restart or abandon the first offending frame. Its descendants
+        // will be dropped, including any other overlong markers.
+        let Some(index) = self.stack.iter().position(|frame| {
+            frame
+                .marker
+                .token()
+                .is_some_and(|token| !marker_fits(token))
+        }) else {
             return false;
         };
+        self.restart_from(index, roots);
+        true
+    }
+
+    fn restart_from(&mut self, index: usize, roots: &[String]) -> bool {
         self.stack.truncate(index + 1);
         let frame = &mut self.stack[index];
-        if frame.restarted_for_size {
+        if frame.restarted {
             frame.marker = Marker::Complete;
             self.settle(roots);
+            false
         } else {
-            frame.restarted_for_size = true;
+            frame.restarted = true;
             frame.marker = Marker::Page(None);
+            true
         }
-        true
+    }
+
+    /// Drop a suffix without rewinding the paging positions that still fit.
+    /// Measure each removed frame once, including its preceding separator.
+    pub(crate) fn discard_suffix_for_size(
+        &mut self,
+        roots: &[String],
+        mut excess: usize,
+    ) -> Result<()> {
+        while excess > 0 {
+            let frame = self.stack.pop().ok_or(DocError::TooLarge)?;
+            let encoded = serde_json::to_vec(&frame).map_err(|_| DocError::Invalid)?;
+            let separator = usize::from(!self.stack.is_empty());
+            excess = excess.saturating_sub(encoded.len() + separator);
+        }
+        self.settle(roots);
+        Ok(())
     }
 
     fn settle(&mut self, roots: &[String]) {
@@ -153,7 +187,7 @@ impl Traversal {
                 self.stack.push(FolderFrame {
                     id: id.clone(),
                     marker: Marker::Page(None),
-                    restarted_for_size: false,
+                    restarted: false,
                 });
             }
         }
@@ -194,7 +228,7 @@ mod tests {
         resumed.stack.push(FolderFrame {
             id: "200".into(),
             marker: Marker::Page(None),
-            restarted_for_size: false,
+            restarted: false,
         });
         assert!(matches!(resumed.current(), Err(DocError::TooLarge)));
     }
