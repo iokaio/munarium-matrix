@@ -1,44 +1,46 @@
 # Dropbox document source
 
 The Dropbox API v2 source reads files, revision metadata and visible sharing
-grants from one configured folder or namespace. It supports personal Dropbox,
-Business team folders and Business team spaces. The current integration point
-is the Rust constructor, `munarium_matrix_docsource_dropbox::DropboxSource::new`.
-Service asset configuration, scheduled sync and downstream denial propagation
-depend on the document-source worker and registry integration.
+grants from one configured folder or namespace. The built-in `dropbox`
+connector supports personal Dropbox, Business team folders and Business
+team spaces. Configure and sync a [DocumentSource](document-sources.md)
+asset to use it.
 
 ## Setup
 
 1. Create a scoped **Full Dropbox** app. Authorize the app with the OAuth 2
    authorization-code flow and `token_access_type=offline`. Exchange the
    authorization code for a refresh token at setup time. [Dropbox authorization reference](https://docs.dropboxapi.com/dropbox-api/docs/get-started/authorization)
-2. Supply the app key, app secret and refresh token as `SecretRef` values.
-   `SecretRef::parse` accepts `env:VARIABLE` and `file:/path/to/credential`.
-   Provision these in the process environment or protected files. The connector
+2. Set `appKey`, `appSecret` and `refreshToken` under
+   `connection.credentialRefs`. Use `env:VARIABLE` or
+   `file:/path/to/credential` references to values in the Matrix process
+   environment or protected files. The connector
    resolves them on refresh. It refreshes the cached access token up to 30
    seconds before expiry, with the margin capped at half of the token's
    lifetime. A 401 triggers one refresh and retry.
    [Dropbox OAuth guide](https://docs.dropboxapi.com/dropbox-api/docs/oauth)
-3. Set the expected Dropbox account ID and, for a Business account, the team
-   ID. For a team-linked app, set one member ID as `DropboxSelection::User`
-   or `DropboxSelection::Admin`. Use the member with the access needed to
-   read the intended folder. Choose the admin selection only for a scope that
-   needs team-admin visibility. User-linked credentials leave selection unset.
+3. Set `accountId` and, for a Business account, `teamId` under
+   `connection.settings`. For a team-linked app, set `selectUser` or
+   `selectAdmin` to the Dropbox team member ID. Use the member with the
+   access needed to read the intended folder. Choose admin selection only
+   when the scope needs team-admin visibility. User-linked credentials
+   leave both settings unset.
    [Dropbox authentication types](https://docs.dropboxapi.com/dropbox-api/docs/auth-types)
-4. Set `DropboxRoot::Home` for the verified home namespace. This pins the
-   account's `home_namespace_id` using the `namespace_id` header mode.
-   Set `DropboxRoot::Root` for the account's verified root, including a team
-   space, or `DropboxRoot::Namespace` for an explicit accessible namespace,
-   such as a team-folder namespace. Set `folder_path` to a folder within
+4. Set `namespaceId` and choose `rootMode` under `connection.settings`.
+   Choose `home` to pin the account's verified home namespace using the
+   `namespace_id` header mode, `root` to verify the account's root including
+   a team space, or `namespace_id` for an accessible namespace such as a
+   team folder. Set `folderPath` to a folder within
    that root, for example `/Projects`, or leave it empty to enumerate the root.
    [Path-Root modes](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/path-root-header-modes)
-5. Add `api.dropboxapi.com` and `content.dropboxapi.com` to `allowHosts`
-   (`DropboxConfig::allow_hosts`). The constructor checks both HTTPS origins.
+5. Add `api.dropboxapi.com` and `content.dropboxapi.com` to
+   `egress.allowHosts`. The constructor checks both HTTPS origins.
    The clients use fixed endpoints and refuse redirects.
 
-`DropboxSource::scope_id` returns the value for the integrating asset's
-`scope.id`. A successful probe verifies the identity and namespace and
-checks that the folder can be listed.
+Use `DropboxConfig::from_asset` and `DropboxSource::new` to read the bound
+`DropboxSource::scope_id` for the asset's `scope.id`. A successful probe
+verifies the identity and namespace and checks that the folder can be
+listed. Asset path filters are relative to the configured Dropbox folder.
 
 Authorize only the scopes in this table. The connector requests this exact
 subset at refresh and verifies the scopes Dropbox returns.
@@ -75,6 +77,9 @@ subset at refresh and verifies the scopes Dropbox returns.
   [Matrix pass reset](document-sources.md#full-enumeration-and-cursor-state)
   before the next sync. The worker retains the active pass when the
   terminal page has a cursor, and the reset preserves observed item state.
+  Use the same reset if Dropbox invalidates the cursor during an active
+  enumeration or a split-page replay no longer matches its recorded prefix.
+  The worker cannot open a replacement pass while the earlier pass is active.
   A feed tombstone at the configured folder re-lists that folder. If
   Dropbox reports the folder missing, Matrix returns a source unavailable
   refusal and retains its checkpoint. File deletion lag depends on polling
@@ -92,9 +97,10 @@ subset at refresh and verifies the scopes Dropbox returns.
   with distinct audience prefixes. Access depends on possession of the
   bearer URL, so Matrix retains a digest of that URL. View-only links
   count even when Dropbox disables downloads.
-  Expired, password-protected, member-only and unknown-visibility links
-  confer no grant in Matrix. Pending invitations,
-  traverse-only memberships, and malformed sharing entries confer no grant.
+  Expired, password-protected, and member-only links confer no grant in
+  Matrix. Pending invitations and traverse-only memberships confer no
+  grant. An unrecognized sharing record, principal ID, or link audience
+  causes Matrix to withhold all grants for the item.
   Group expansion and implicit rights that Dropbox does not report are outside
   coverage.
   [Dropbox Sharing guide](https://docs.dropboxapi.com/dropbox-api/docs/sharing)
@@ -105,8 +111,10 @@ subset at refresh and verifies the scopes Dropbox returns.
   When Dropbox refuses a file's link listing, reports the file missing, or
   leaves a path-scoped link result incomplete, Matrix receives no grants for
   that item and continues processing the page. A link reset retries the same
-  path once. If inherited file grants cannot be checked because folder
-  membership is unavailable, Matrix receives no grants for that item.
+  path once. Matrix withholds all grants when the folder listing fails to
+  corroborate any inherited file grant. The connector allows up to 64
+  ACL requests per item across folder and file member pages and link
+  lookups. If that budget is exhausted, Matrix withholds the item's grants.
   Dropbox's file feed omits sharing-only changes. Budget a full traversal
   and per-file ACL requests for each completed feed cycle. An idle feed
   starts that pass immediately. A feed with changes schedules it for the

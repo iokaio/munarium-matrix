@@ -197,6 +197,9 @@ impl DropboxSource {
         {
             Ok(entry) => Ok(Some(entry)),
             Err(error) if error.is_conflict("path", Some("not_found")) => Ok(None),
+            Err(error) if error.is_conflict("path", Some("restricted_content")) => {
+                Err(DocError::Denied)
+            }
             Err(error) => Err(error.into()),
         }
     }

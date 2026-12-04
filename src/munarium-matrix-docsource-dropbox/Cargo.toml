@@ -11,6 +11,7 @@ description = "Read-only Dropbox document source for Munarium Matrix"
 async-trait = { workspace = true }
 chrono = { workspace = true }
 munarium-matrix-docsource = { workspace = true }
+munarium-matrix-types = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

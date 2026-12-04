@@ -312,7 +312,11 @@ impl DropboxSource {
         known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
     ) -> Result<Tombstone> {
-        let Some((id, prior)) = known.lookup_path(path).await? else {
+        let exact = match known.lookup_path(path).await {
+            Err(DocError::Invalid) => return Ok(Tombstone::Rebaseline),
+            result => result?,
+        };
+        let Some((id, prior)) = exact else {
             return Ok(if known.has_present_descendants(path).await? {
                 Tombstone::Rebaseline
             } else {

@@ -14,6 +14,7 @@ use axum::{
 };
 use munarium_matrix_core::Refusal;
 use munarium_matrix_docsource::{DocError, DocumentSource};
+use munarium_matrix_docsource_dropbox::DropboxSource;
 use munarium_matrix_server_client::{HttpServerClient, ServerClient};
 use munarium_matrix_store::{
     document_sources::DocumentSourceKey, journal::JournalRecord, queue::ClaimedJob,
@@ -35,6 +36,15 @@ pub trait DocumentConnectorFactory: Send + Sync {
     async fn open(&self, asset: &DocumentSourceDoc) -> Result<Box<dyn DocumentSource>, DocError>;
 }
 
+struct DropboxFactory;
+
+#[async_trait::async_trait]
+impl DocumentConnectorFactory for DropboxFactory {
+    async fn open(&self, asset: &DocumentSourceDoc) -> Result<Box<dyn DocumentSource>, DocError> {
+        Ok(Box::new(DropboxSource::from_asset(asset)?))
+    }
+}
+
 /// Resolve a source credential by key with the same environment and file
 /// conventions as the rest of Matrix and a redacted error.
 pub fn resolve_credential(asset: &DocumentSourceDoc, key: &str) -> Result<String, DocError> {
@@ -54,14 +64,12 @@ pub struct DocumentConnectorRegistry {
 
 impl DocumentConnectorRegistry {
     pub fn builtins() -> Self {
-        let registry = Self::default();
-        // When adding the first factory, make registry mutable. Replace each
-        // slot with one call, e.g. registry.register(DocumentConnector::Sharepoint, Arc::new(factory)).
+        let mut registry = Self::default();
         // DocumentConnector::Sharepoint — SharePoint Online (Microsoft Graph)
         // DocumentConnector::Onedrive — OneDrive (Microsoft Graph)
         // DocumentConnector::Gdrive — Google Drive
         // DocumentConnector::Box — Box
-        // DocumentConnector::Dropbox — Dropbox
+        registry.register(DocumentConnector::Dropbox, Arc::new(DropboxFactory));
         // DocumentConnector::Confluence — Confluence Cloud
         // DocumentConnector::Azblob — Azure Blob Storage
         // DocumentConnector::S3 — Amazon S3
@@ -302,6 +310,13 @@ pub(crate) async fn acknowledge_denial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtins_register_dropbox() {
+        assert!(DocumentConnectorRegistry::builtins()
+            .factory(DocumentConnector::Dropbox)
+            .is_ok());
+    }
 
     #[test]
     fn a_stock_build_refuses_every_unregistered_connector_by_name() {

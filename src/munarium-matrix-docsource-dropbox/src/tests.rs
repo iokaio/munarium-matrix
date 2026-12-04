@@ -53,6 +53,76 @@ fn source(fake: &FakeHttp, config: DropboxConfig) -> Result<DropboxSource> {
     )
 }
 
+#[test]
+fn asset_settings_bind_the_connector_to_its_scope_and_credential_references() {
+    let mut asset: DocumentSourceDoc = serde_json::from_value(json!({
+        "apiVersion": "matrix.ioka.io/v1", "kind": "DocumentSource",
+        "metadata": {"name": "dropbox-fixture", "version": 1},
+        "spec": {
+            "connector": "dropbox",
+            "connection": {
+                "settings": {"accountId": "dbid:operator", "teamId": "dbtid:fixture",
+                    "selectAdmin": "dbmid:operator", "rootMode": "namespace_id",
+                    "namespaceId": "12345", "folderPath": "/Projects"},
+                "credentialRefs": {"appKey": "env:FIXTURE_APP_KEY", "appSecret": "file:/fixture/app-secret",
+                    "refreshToken": "env:FIXTURE_REFRESH_TOKEN"}
+            },
+            "egress": {"allowHosts": ["api.dropboxapi.com", "content.dropboxapi.com"]},
+            "scope": {"id": "pending", "mediaTypes": ["text/plain"]}, "maxBytes": 1024,
+            "serverTargets": {}, "unmapped": "skip"
+        }
+    })).unwrap();
+    let config = DropboxConfig::from_asset(&asset).unwrap();
+    assert!(
+        matches!(config.selection, Some(DropboxSelection::Admin(ref id)) if id == "dbmid:operator")
+    );
+    assert!(matches!(config.root, DropboxRoot::Namespace(ref id) if id == "12345"));
+    let source = DropboxSource::new(config).unwrap();
+    asset.spec.scope.id = source.scope_id().to_owned();
+    let opened = DropboxSource::from_asset(&asset).unwrap();
+    assert_eq!(opened.scope_id(), source.scope_id());
+    assert_eq!(opened.folder_path, "/projects");
+    assert!(!format!("{opened:?}").contains("FIXTURE_APP_KEY"));
+    let mut bad = asset.clone();
+    bad.spec.scope.id = "another-scope".into();
+    assert_eq!(
+        DropboxSource::from_asset(&bad).unwrap_err(),
+        DocError::OutOfScope
+    );
+    let mut bad = asset.clone();
+    bad.spec
+        .egress
+        .allow_hosts
+        .retain(|host| host != "content.dropboxapi.com");
+    assert_eq!(
+        DropboxSource::from_asset(&bad).unwrap_err(),
+        DocError::OutOfScope
+    );
+    let mut bad = asset.clone();
+    bad.spec
+        .connection
+        .settings
+        .insert("selectUser".into(), "dbmid:operator".into());
+    assert_eq!(
+        DropboxSource::from_asset(&bad).unwrap_err(),
+        DocError::Invalid
+    );
+    let mut bad = asset.clone();
+    bad.spec
+        .connection
+        .credential_refs
+        .insert("refreshToken".into(), "bare-value".into());
+    assert_eq!(
+        DropboxSource::from_asset(&bad).unwrap_err(),
+        DocError::Invalid
+    );
+    asset.spec.connection.credential_refs.remove("refreshToken");
+    assert_eq!(
+        DropboxSource::from_asset(&asset).unwrap_err(),
+        DocError::Denied
+    );
+}
+
 fn oauth(token: &str, team: bool) -> ScriptedResponse {
     let scope = if team {
         "files.metadata.read team_data.member sharing.read account_info.read files.content.read"
@@ -1136,6 +1206,43 @@ async fn tombstoned_folder_with_known_descendants_starts_a_new_pass() {
 }
 
 #[tokio::test]
+async fn an_ambiguous_tombstone_starts_a_fresh_pass() {
+    struct Ambiguous;
+
+    #[async_trait]
+    impl KnownDocumentLookup for Ambiguous {
+        async fn lookup(&mut self, _id: &str) -> Result<Option<KnownDocument>> {
+            Ok(None)
+        }
+
+        async fn lookup_path(
+            &mut self,
+            _path: &LogicalPath,
+        ) -> Result<Option<(String, KnownDocument)>> {
+            Err(DocError::Invalid)
+        }
+    }
+
+    let mut replies = auth(TOKEN);
+    replies.push(list(vec![deleted(PATH)], "delta", false));
+    replies.push(list(vec![], "fresh", false));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let cursor = feed_position(&connector);
+    let listing = connector
+        .list_page(Some(&cursor), LIMITS, &mut Ambiguous)
+        .await
+        .unwrap();
+    assert!(listing.page.changes.is_empty());
+    assert!(matches!(listing.enumeration, Some(pass) if pass.first && pass.complete));
+    assert_eq!(
+        fake.requests().last().unwrap().path_and_query,
+        "/2/files/list_folder"
+    );
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
 async fn a_rename_across_provider_pages_emits_only_the_move() {
     let mut replies = auth(TOKEN);
     replies.push(list(vec![deleted(PATH)], "next", true));
@@ -1660,18 +1767,13 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
     replies.push(members(vec![], vec![groups("g:inherited")], None));
     replies.push(members(
         vec![
-            json!({"user": {"email": "unknown@example.com"}, "access_type": {".tag":"viewer"}}),
             user("dbid:reader", false, "viewer"),
             user("dbid:traverse", false, "traverse"),
         ],
         vec![],
         Some("file-members-2"),
     ));
-    replies.push(members(
-        vec![user("dbid:uncorroborated", true, "viewer")],
-        vec![groups("g:inherited")],
-        None,
-    ));
+    replies.push(members(vec![], vec![groups("g:inherited")], None));
     let mut password = shared_link("password", Some("public"), None);
     password["link_permissions"]["require_password"] = json!(true);
     let mut expired = shared_link("expired", Some("public"), None);
@@ -1679,7 +1781,8 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
     let mut no_download = shared_link("no-download", Some("public"), None);
     no_download["link_permissions"]["allow_download"] = json!(false);
     let public = shared_link("public", Some("public"), None);
-    let team = shared_link("team", None, Some("team"));
+    let mut team = shared_link("team", None, Some("team"));
+    team[".tag"] = json!("folder");
     let signed_in = shared_link("signed-in", None, Some("public_logged_in_only"));
     let mut link_ids: Vec<_> = [
         (&public, "public"),
@@ -1698,7 +1801,6 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
     .collect();
     link_ids.sort();
     replies.push(links(vec![
-        json!({".tag":"file", "name":"Unknown", "link_permissions": {}}),
         password,
         expired,
         public,
@@ -1765,6 +1867,142 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn uncorroborated_inheritance_withholds_every_grant_for_that_item() {
+    let mut replies = auth(TOKEN);
+    let mut shared = file(ID, PATH, OLD);
+    shared["sharing_info"] = json!({"parent_shared_folder_id": "99887"});
+    replies.push(list(
+        vec![shared, file("id:healthy", "/healthy.txt", OLD)],
+        "position",
+        false,
+    ));
+    replies.push(members(vec![], vec![groups("g:corroborated")], None));
+    replies.push(members(
+        vec![
+            user("dbid:direct", false, "viewer"),
+            user("dbid:uncorroborated", true, "viewer"),
+        ],
+        vec![groups("g:corroborated")],
+        None,
+    ));
+    replies.extend(acl(&["dbid:healthy"]));
+    let fake = FakeHttp::start(replies).await;
+    let page = source(&fake, config())
+        .unwrap()
+        .list_changes(None, LIMITS)
+        .await
+        .unwrap();
+    assert!(matches!(page.changes.as_slice(),
+        [DocChange::Upsert { item: denied }, DocChange::Upsert { item: healthy }]
+        if denied.id == ID && denied.read_principals.is_empty()
+         && healthy.id == "id:healthy" && healthy.read_principals.len() == 1
+            && healthy.read_principals[0].id == "dbid:healthy"));
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn unrecognised_acl_members_and_links_withhold_other_grants() {
+    let mut unrecognised_link = shared_link("new-kind", None, Some("no_one"));
+    unrecognised_link[".tag"] = json!("unknown_kind");
+    let cases = [
+        (
+            vec![
+                json!({"user": {"email": "unknown@example.com"}, "access_type": {".tag": "viewer"}}),
+            ],
+            vec![],
+            vec![],
+        ),
+        (vec![user("dbid:bad/id", false, "viewer")], vec![], vec![]),
+        (
+            vec![user("dbid:unknown", false, "unknown_role")],
+            vec![],
+            vec![],
+        ),
+        (
+            vec![],
+            vec![json!({"group": {}, "access_type": {".tag": "viewer"}})],
+            vec![],
+        ),
+        (vec![], vec![groups("g:bad/id")], vec![]),
+        (
+            vec![],
+            vec![],
+            vec![json!({".tag": "file", "name": "Unknown", "link_permissions": {}})],
+        ),
+        (
+            vec![],
+            vec![],
+            vec![shared_link("unknown-audience", None, Some("unknown"))],
+        ),
+        (
+            vec![],
+            vec![],
+            vec![shared_link("unknown-visibility", Some("unknown"), None)],
+        ),
+        (
+            vec![],
+            vec![],
+            vec![shared_link("missing-audience", None, None)],
+        ),
+        (vec![], vec![], vec![unrecognised_link]),
+    ];
+    for (users, groups, shared_links) in cases {
+        let mut replies = auth(TOKEN);
+        let invalid_membership = !users.is_empty() || !groups.is_empty();
+        // An earlier page carries the direct grant that must be withheld.
+        replies.push(members(
+            vec![user("dbid:direct", false, "viewer")],
+            vec![],
+            Some("page-2"),
+        ));
+        replies.push(members(users, groups, None));
+        replies.push(links(shared_links));
+        let fake = FakeHttp::start(replies).await;
+        let connector = source(&fake, config()).unwrap();
+        let grants = connector
+            .read_acl(PATH, None, Instant::now() + LIMITS.timeout)
+            .await
+            .unwrap();
+        assert!(
+            grants.is_empty(),
+            "an unverified ACL retained a direct grant"
+        );
+        assert_eq!(fake.remaining(), usize::from(invalid_membership));
+    }
+}
+
+#[tokio::test]
+async fn acl_budget_is_shared_across_folder_and_file_pages() {
+    let mut replies = auth(TOKEN);
+    for page in 1..=32 {
+        let next = format!("folder-{page}");
+        replies.push(members(
+            vec![],
+            vec![],
+            (page < 32).then_some(next.as_str()),
+        ));
+    }
+    for page in 1..=33 {
+        let next = format!("file-{page}");
+        replies.push(members(
+            vec![user("dbid:direct", false, "viewer")],
+            vec![],
+            (page < 33).then_some(next.as_str()),
+        ));
+    }
+    replies.push(links(vec![]));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let grants = connector
+        .read_acl(PATH, Some("99887"), Instant::now() + LIMITS.timeout)
+        .await
+        .unwrap();
+    assert!(grants.is_empty());
+    assert_eq!(fake.requests().len(), 2 + 64);
+    assert_eq!(fake.remaining(), 2);
 }
 
 #[tokio::test]
@@ -2141,6 +2379,25 @@ async fn fetch_refuses_a_missing_or_replaced_path_before_downloading() {
         .requests()
         .iter()
         .all(|r| r.path_and_query != "/2/files/download"));
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn restricted_file_metadata_is_denied_before_content_access() {
+    let mut replies = auth(TOKEN);
+    ok_file(&mut replies, ID, PATH, OLD, "position", false);
+    replies.push(nested_conflict("path", "restricted_content"));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        connector.fetch(item(&page), LIMITS).await,
+        Err(DocError::Denied)
+    );
+    assert_eq!(
+        fake.requests().last().unwrap().path_and_query,
+        "/2/files/get_metadata"
+    );
     assert_eq!(fake.remaining(), 0);
 }
 

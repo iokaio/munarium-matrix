@@ -14,6 +14,8 @@ use crate::{
     qualified_id, DropboxSource,
 };
 
+const MAX_ACL_PAGES: usize = 64;
+
 #[derive(Deserialize)]
 struct Tag {
     #[serde(rename = ".tag")]
@@ -64,9 +66,18 @@ struct Links {
 
 #[derive(Deserialize)]
 struct Link {
+    #[serde(rename = ".tag")]
+    _kind: LinkKind,
     url: String,
     expires: Option<DateTime<Utc>>,
     link_permissions: LinkPermissions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LinkKind {
+    File,
+    Folder,
 }
 
 #[derive(Deserialize)]
@@ -77,36 +88,50 @@ struct LinkPermissions {
 }
 
 impl Link {
-    fn principal(self) -> Option<ReadPrincipal> {
+    fn principal(self) -> Result<Option<ReadPrincipal>> {
         let permissions = self.link_permissions;
-        if self.url.is_empty()
-            || permissions.require_password == Some(true)
+        if self.url.is_empty() {
+            return Err(DocError::Invalid);
+        }
+        let effective = permissions
+            .effective_audience
+            .map(|tag| match tag.tag.as_str() {
+                "public" => Ok(Some("public")),
+                "team" => Ok(Some("team")),
+                "public_logged_in_only" => Ok(Some("signed_in")),
+                "no_one" | "password" | "members" => Ok(None),
+                _ => Err(DocError::Invalid),
+            })
+            .transpose()?;
+        let resolved = permissions
+            .resolved_visibility
+            .map(|tag| match tag.tag.as_str() {
+                "public" => Ok(Some("public")),
+                "team_only" => Ok(Some("team")),
+                "password" | "team_and_password" | "shared_folder_only" | "no_one" | "only_you" => {
+                    Ok(None)
+                }
+                _ => Err(DocError::Invalid),
+            })
+            .transpose()?;
+        if permissions.require_password == Some(true)
             || self.expires.is_some_and(|expires| expires <= Utc::now())
         {
-            return None;
+            return Ok(None);
         }
-        let audience = match (
-            permissions
-                .effective_audience
-                .as_ref()
-                .map(|audience| audience.tag.as_str()),
-            permissions
-                .resolved_visibility
-                .as_ref()
-                .map(|visibility| visibility.tag.as_str()),
-        ) {
-            (Some("public"), _) | (None, Some("public")) => "public",
-            (Some("team"), _) | (None, Some("team_only")) => "team",
-            (Some("public_logged_in_only"), _) => "signed_in",
-            _ => return None,
+        if matches!((effective, resolved), (Some(a), Some(b)) if a != b) {
+            return Err(DocError::Invalid);
+        }
+        let Some(audience) = effective.or(resolved).ok_or(DocError::Invalid)? else {
+            return Ok(None);
         };
         // The API returns a bearer URL, not a separate ID for the share. Hash
         // the URL and retain the audience in the ID without retaining the URL.
         let digest = hex::encode(Sha256::digest(self.url.as_bytes()));
-        Some(ReadPrincipal {
+        Ok(Some(ReadPrincipal {
             kind: PrincipalKind::Link,
             id: format!("dropbox:{audience}:{digest}"),
-        })
+        }))
     }
 }
 
@@ -117,6 +142,19 @@ impl DropboxSource {
         shared_folder: Option<&str>,
         deadline: Instant,
     ) -> Result<Vec<ReadPrincipal>> {
+        match self.verified_acl(path, shared_folder, deadline).await {
+            Err(DocError::Invalid) => Ok(Vec::new()),
+            result => result,
+        }
+    }
+
+    async fn verified_acl(
+        &self,
+        path: &str,
+        shared_folder: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Vec<ReadPrincipal>> {
+        let mut pages_left = MAX_ACL_PAGES;
         let folder = if let Some(shared_folder) = shared_folder {
             let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
             let mut args = json!({"shared_folder_id": shared_folder});
@@ -128,6 +166,7 @@ impl DropboxSource {
                 Route::FolderMembersContinue,
                 args,
                 deadline,
+                &mut pages_left,
             )
             .await?
         } else {
@@ -139,29 +178,30 @@ impl DropboxSource {
                 Route::FileMembersContinue,
                 json!({"file": path, "include_inherited": true}),
                 deadline,
+                &mut pages_left,
             )
             .await?
         else {
             return Ok(Vec::new());
         };
-        if folder.is_none() && file.values().any(|(_, inherited)| *inherited) {
-            // An incomplete ACL would let the worker assign a class based on
-            // direct grants alone. Withhold all grants until it can be checked.
+        if file.iter().any(|(key, (_, inherited))| {
+            *inherited
+                && folder
+                    .as_ref()
+                    .is_none_or(|folder| !folder.contains_key(key))
+        }) {
+            // Withholding only the unverified principal could make the
+            // remaining grants map to a single upload class.
             return Ok(Vec::new());
         }
         // Folder membership can include users without effective file access,
         // so it may corroborate inheritance but cannot widen the file ACL.
         let mut principals: BTreeMap<_, _> = file
             .into_iter()
-            .filter(|(key, (_, inherited))| {
-                !*inherited
-                    || folder
-                        .as_ref()
-                        .is_some_and(|folder| folder.contains_key(key))
-            })
             .map(|(key, (principal, _))| (key, principal))
             .collect();
         let args = json!({"path": path, "direct_only": false});
+        take_acl_page(&mut pages_left)?;
         let mut links = self
             .api
             .rpc::<Links>(Route::Links, args.clone(), deadline)
@@ -170,6 +210,7 @@ impl DropboxSource {
             .as_ref()
             .is_err_and(|error| error.is_conflict("reset", None))
         {
+            take_acl_page(&mut pages_left)?;
             links = self.api.rpc(Route::Links, args, deadline).await;
         }
         let links = match links {
@@ -186,12 +227,10 @@ impl DropboxSource {
             }
             Err(error) => return Err(error.into()),
         };
-        for principal in links
-            .into_iter()
-            .filter_map(VendorRecord::item)
-            .filter_map(Link::principal)
-        {
-            principals.insert((2, principal.id.clone()), principal);
+        for link in links {
+            if let Some(principal) = link.item().ok_or(DocError::Invalid)?.principal()? {
+                principals.insert((2, principal.id.clone()), principal);
+            }
         }
         Ok(principals.into_values().collect())
     }
@@ -202,10 +241,12 @@ impl DropboxSource {
         next: Route,
         mut args: Value,
         deadline: Instant,
+        pages_left: &mut usize,
     ) -> Result<Option<Memberships>> {
         let mut seen = BTreeSet::new();
         let mut members = BTreeMap::new();
         loop {
+            take_acl_page(pages_left)?;
             let page: Members = match self.api.rpc(route, args, deadline).await {
                 Ok(page) => page,
                 Err(error)
@@ -227,9 +268,13 @@ impl DropboxSource {
                 }
                 Err(error) => return Err(error.into()),
             };
-            for membership in page.users.into_iter().filter_map(VendorRecord::item) {
+            for membership in page.users {
+                let membership = membership.item().ok_or(DocError::Invalid)?;
                 let id = membership.member.user.account_id;
-                if qualified_id(&id, "dbid:") && can_read(&membership.access_type) {
+                if !qualified_id(&id, "dbid:") {
+                    return Err(DocError::Invalid);
+                }
+                if can_read(&membership.access_type)? {
                     insert_member(
                         &mut members,
                         0,
@@ -239,9 +284,13 @@ impl DropboxSource {
                     );
                 }
             }
-            for membership in page.groups.into_iter().filter_map(VendorRecord::item) {
+            for membership in page.groups {
+                let membership = membership.item().ok_or(DocError::Invalid)?;
                 let id = membership.member.group.group_id;
-                if qualified_id(&id, "g:") && can_read(&membership.access_type) {
+                if !qualified_id(&id, "g:") {
+                    return Err(DocError::Invalid);
+                }
+                if can_read(&membership.access_type)? {
                     insert_member(
                         &mut members,
                         1,
@@ -271,20 +320,28 @@ fn insert_member(
 ) {
     members
         .entry((order, id.clone()))
-        .and_modify(|(_, old)| *old &= inherited)
+        .and_modify(|(_, old)| *old |= inherited)
         .or_insert((ReadPrincipal { kind, id }, inherited));
 }
 
-fn can_read(level: &Tag) -> bool {
-    matches!(
-        level.tag.as_str(),
-        "owner" | "editor" | "viewer" | "viewer_no_comment"
-    )
+fn can_read(level: &Tag) -> Result<bool> {
+    match level.tag.as_str() {
+        "owner" | "editor" | "viewer" | "viewer_no_comment" => Ok(true),
+        "traverse" | "no_access" => Ok(false),
+        _ => Err(DocError::Invalid),
+    }
 }
 
-fn continuation(cursor: Option<String>, seen: &mut BTreeSet<String>) -> Result<Value> {
+fn take_acl_page(pages_left: &mut usize) -> Result<()> {
+    *pages_left = pages_left.checked_sub(1).ok_or(DocError::Invalid)?;
+    Ok(())
+}
+
+fn continuation(cursor: Option<String>, seen: &mut BTreeSet<[u8; 32]>) -> Result<Value> {
     let cursor = cursor
-        .filter(|cursor| !cursor.is_empty() && seen.insert(cursor.clone()))
+        .filter(|cursor| {
+            !cursor.is_empty() && seen.insert(Sha256::digest(cursor.as_bytes()).into())
+        })
         .ok_or(DocError::Invalid)?;
     Ok(json!({"cursor": cursor}))
 }

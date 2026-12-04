@@ -11,6 +11,7 @@ use munarium_matrix_docsource::{
     DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument, KnownDocument,
     KnownDocumentLookup, LogicalPath, Result,
 };
+use munarium_matrix_types::{document_sources::DocumentConnector, DocumentSourceDoc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -124,6 +125,51 @@ pub struct DropboxConfig {
     pub allow_hosts: Vec<String>,
 }
 
+impl DropboxConfig {
+    pub fn from_asset(asset: &DocumentSourceDoc) -> Result<Self> {
+        let spec = &asset.spec;
+        if spec.connector != DocumentConnector::Dropbox || spec.source_class.is_some() {
+            return Err(DocError::Invalid);
+        }
+        let settings = &spec.connection.settings;
+        let required = |key| settings.get(key).cloned().ok_or(DocError::Invalid);
+        let secret = |key| {
+            let reference = spec
+                .connection
+                .credential_refs
+                .get(key)
+                .ok_or(DocError::Denied)?;
+            SecretRef::parse(reference)
+        };
+        let namespace = required("namespaceId")?;
+        let root = match required("rootMode")?.as_str() {
+            "home" => DropboxRoot::Home(namespace),
+            "root" => DropboxRoot::Root(namespace),
+            "namespace_id" => DropboxRoot::Namespace(namespace),
+            _ => return Err(DocError::Invalid),
+        };
+        let selection = match (settings.get("selectUser"), settings.get("selectAdmin")) {
+            (Some(id), None) => Some(DropboxSelection::User(id.clone())),
+            (None, Some(id)) => Some(DropboxSelection::Admin(id.clone())),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err(DocError::Invalid),
+        };
+        Ok(Self {
+            credentials: DropboxCredentials {
+                app_key: secret("appKey")?,
+                app_secret: secret("appSecret")?,
+                refresh_token: secret("refreshToken")?,
+            },
+            account_id: required("accountId")?,
+            team_id: settings.get("teamId").cloned(),
+            selection,
+            root,
+            folder_path: settings.get("folderPath").cloned().unwrap_or_default(),
+            allow_hosts: spec.egress.allow_hosts.clone(),
+        })
+    }
+}
+
 pub struct DropboxSource {
     api: Api,
     folder_path: String,
@@ -138,6 +184,14 @@ impl fmt::Debug for DropboxSource {
 }
 
 impl DropboxSource {
+    pub fn from_asset(asset: &DocumentSourceDoc) -> Result<Self> {
+        let source = Self::new(DropboxConfig::from_asset(asset)?)?;
+        if source.scope_id() != asset.spec.scope.id {
+            return Err(DocError::OutOfScope);
+        }
+        Ok(source)
+    }
+
     pub fn new(config: DropboxConfig) -> Result<Self> {
         Self::with_endpoints(
             config,
