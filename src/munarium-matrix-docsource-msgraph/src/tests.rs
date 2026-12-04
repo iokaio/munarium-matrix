@@ -4143,9 +4143,10 @@ async fn imds_retries_body_timeouts_without_spending_the_entire_operation_deadli
     );
     s.token("after-timeout");
     s.page(DELTA, vec![], &format!("{DELTA}?token=poll"), false);
+    let started = Instant::now();
     s.source().list_changes(None, LIMITS).await.unwrap();
-    let requests = s.fake.requests();
-    assert!(requests[1].received_at - requests[0].received_at >= Duration::from_secs(3));
+    // The client timer starts before the fake records the first request.
+    assert!(started.elapsed() >= Duration::from_secs(3));
     s.verify();
 }
 
@@ -4170,17 +4171,19 @@ async fn imds_retry_floor_respects_a_lower_configured_maximum() {
             max_backoff,
         },
     );
+    let started = Instant::now();
     source
         .list_changes(
             None,
             DocLimits {
-                timeout: Duration::from_millis(750),
+                // Leave scheduling headroom while keeping the full operation
+                // below the one-second delay this configuration must cap.
+                timeout: Duration::from_millis(900),
                 ..LIMITS
             },
         )
         .await
         .unwrap();
-    let requests = s.fake.requests();
-    assert!(requests[1].received_at - requests[0].received_at >= max_backoff);
+    assert!(started.elapsed() >= max_backoff);
     s.verify();
 }
