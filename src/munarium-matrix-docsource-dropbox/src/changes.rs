@@ -75,9 +75,9 @@ impl DropboxSource {
             Scan::Reset(pass_id) => pass_id.clone(),
             _ => None,
         };
-        if superseded.is_some() && self.pass_restarted.swap(true, Ordering::Relaxed) {
-            // Leave the input cursor intact. A scheduled sync opens a new
-            // source instance with a fresh restart allowance.
+        if superseded.is_some() && self.pass_opened.load(Ordering::Relaxed) {
+            // Only a pass carried over from an earlier run can be superseded.
+            // The next run opens a new source and resumes the saved cursor.
             return Err(DocError::Unavailable);
         }
         if matches!(scan, Scan::Reset(_))
@@ -172,13 +172,16 @@ impl DropboxSource {
             }
             pass.seen = seen.into_iter().collect();
         }
+        let opens_pass = enumeration.as_ref().is_some_and(|pass| pass.first);
         let mut sync_page = DocumentSyncPage::from(DocumentListing { page, enumeration });
         if let Some(pass_id) = superseded {
             sync_page = sync_page.superseding(pass_id);
         }
         sync_page.validate(cursor, max_items)?;
-        if !more || sync_page.superseded_pass_id().is_none() {
-            self.pass_restarted.store(false, Ordering::Relaxed);
+        if !more {
+            self.pass_opened.store(false, Ordering::Relaxed);
+        } else if opens_pass {
+            self.pass_opened.store(true, Ordering::Relaxed);
         }
         Ok(sync_page)
     }

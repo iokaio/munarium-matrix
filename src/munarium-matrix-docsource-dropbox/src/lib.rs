@@ -208,7 +208,7 @@ pub struct DropboxSource {
     folder_path: String,
     scope: String,
     account_id: String,
-    pass_restarted: AtomicBool,
+    pass_opened: AtomicBool,
 }
 
 impl fmt::Debug for DropboxSource {
@@ -295,7 +295,7 @@ impl DropboxSource {
             folder_path,
             scope,
             account_id,
-            pass_restarted: AtomicBool::new(false),
+            pass_opened: AtomicBool::new(false),
         })
     }
 

@@ -176,11 +176,21 @@ fn secret_references_use_matrix_environment_names() {
         "other:fixture",
         "env:NAME=value",
         "bad ref",
+        "eyJ-fictional",
+        "env:sk-fictional",
+        &"a".repeat(129),
+        &format!("env:{}", "A".repeat(129)),
+        "file:/fixture/refresh=value",
+        "file:/fixture/refresh?value",
+        "file:/fixture/refresh#value",
+        "file:/fixture/refresh\nvalue",
+        "file:/fixture/refresh\rvalue",
+        "file:/fixture/refresh\0value",
     ] {
-        assert!(matches!(
-            SecretRef::parse(reference),
-            Err(DocError::Invalid)
-        ));
+        assert!(
+            matches!(SecretRef::parse(reference), Err(DocError::Invalid)),
+            "accepted invalid reference {reference:?}"
+        );
     }
 }
 
@@ -1138,225 +1148,181 @@ async fn approximate_page_limit_and_path_tombstone_survive_reopening() {
     assert_eq!(fake.remaining(), 0);
 }
 
-#[tokio::test]
-async fn a_changed_replay_prefix_supersedes_only_the_active_pass() {
+// The foundation testkit's scenarios own their run boundaries. Drive the same
+// page validation and pass transitions here with Dropbox-specific schedules.
+#[derive(Default)]
+struct EnumerationRunFixture {
+    cursor: Option<Cursor>,
+    active_pass: Option<String>,
+}
+
+impl EnumerationRunFixture {
+    async fn run(&mut self, source: &DropboxSource, limits: DocLimits) -> Result<DocumentListing> {
+        let mut opened_pass = false;
+        for _ in 0..8 {
+            let page = source
+                .list_sync_page(self.cursor.as_ref(), limits, &mut NoKnownDocuments)
+                .await?;
+            page.validate(self.cursor.as_ref(), limits.max_items)?;
+            let listing = &page.listing.listing;
+            let pass = listing.enumeration.as_ref().expect("enumeration page");
+            assert_eq!(pass.scope, source.scope_id());
+            if pass.first {
+                let superseded = page.superseded_pass_id();
+                if self.active_pass.as_deref() != superseded
+                    || (opened_pass && superseded.is_some())
+                {
+                    return Err(DocError::Invalid);
+                }
+                opened_pass = true;
+            } else if self.active_pass.as_deref() != Some(&pass.id) {
+                return Err(DocError::Invalid);
+            }
+            self.active_pass = listing.page.more.then(|| pass.id.clone());
+            self.cursor = listing.page.next_cursor.clone();
+            if !listing.page.more {
+                return Ok(page.listing.listing);
+            }
+        }
+        panic!("fixture run did not terminate");
+    }
+}
+
+async fn assert_fresh_pass_restart_is_deferred(split_page: bool) {
+    let mut replies = auth(TOKEN);
     let limits = DocLimits {
         max_items: 1,
         ..LIMITS
     };
-    let mut replies = auth(TOKEN);
-    replies.push(list(
-        vec![file(ID, PATH, OLD), file("id:other", "/other.txt", OLD)],
-        "initial",
-        false,
-    ));
-    replies.extend(acl(&[]));
-    replies.push(list(
-        vec![file(ID, PATH, NEW), file("id:other", "/other.txt", OLD)],
-        "changed-replay",
-        false,
-    ));
-    ok_file(&mut replies, ID, PATH, NEW, "fresh", false);
-    let fake = FakeHttp::start(replies).await;
-    let connector = source(&fake, config()).unwrap();
-    let mut known = NoKnownDocuments;
-    let first = connector
-        .list_sync_page(None, limits, &mut known)
-        .await
-        .unwrap();
-    let active = first.listing.listing.enumeration.unwrap();
-    assert!(active.first && !active.complete && first.listing.listing.page.more);
-    let cursor = first.listing.listing.page.next_cursor.as_ref();
-    let restarted = connector
-        .list_sync_page(cursor, limits, &mut known)
-        .await
-        .unwrap();
-    assert_eq!(restarted.superseded_pass_id(), Some(active.id.as_str()));
-    let pass = restarted.listing.listing.enumeration.unwrap();
-    assert_ne!(pass.id, active.id);
-    assert_eq!(pass.scope, active.scope);
-    assert!(pass.first && pass.complete && !restarted.listing.listing.page.more);
-    assert_eq!(item(&restarted.listing.listing.page).version, NEW);
-    assert_eq!(fake.remaining(), 0);
-}
-
-#[tokio::test]
-async fn repeated_mid_pass_cursor_resets_stop_and_leave_a_resumable_cursor() {
-    let mut replies = auth(TOKEN);
-    ok_file(&mut replies, ID, PATH, OLD, "first", true);
-    replies.push(conflict("reset"));
-    ok_file(&mut replies, ID, PATH, OLD, "replacement", true);
-    replies.push(conflict("reset"));
-    replies.extend(auth(TOKEN));
-    ok_file(&mut replies, ID, PATH, NEW, "completed", false);
-    let fake = FakeHttp::start(replies).await;
-    let connector = source(&fake, config()).unwrap();
-    let mut known = NoKnownDocuments;
-
-    let first = connector
-        .list_sync_page(None, LIMITS, &mut known)
-        .await
-        .unwrap();
-    let replaced = connector
-        .list_sync_page(
-            first.listing.listing.page.next_cursor.as_ref(),
-            LIMITS,
-            &mut known,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        replaced.superseded_pass_id(),
-        Some(first.listing.listing.enumeration.unwrap().id.as_str())
-    );
-    assert!(replaced.listing.listing.page.more);
-    let active = replaced.listing.listing.enumeration.unwrap();
-    let saved = replaced.listing.listing.page.next_cursor.unwrap();
-    assert_eq!(
-        connector
-            .list_sync_page(Some(&saved), LIMITS, &mut known)
-            .await,
-        Err(DocError::Unavailable)
-    );
-    assert_eq!(
-        fake.requests().last().unwrap().path_and_query,
-        "/2/files/list_folder/continue"
-    );
-    assert_eq!(fake.remaining(), 5);
-
-    let reopened = source(&fake, config()).unwrap();
-    let completed = reopened
-        .list_sync_page(Some(&saved), LIMITS, &mut known)
-        .await
-        .unwrap();
-    let pass = completed.listing.listing.enumeration.unwrap();
-    assert_eq!(pass.id, active.id);
-    assert!(!pass.first && pass.complete);
-    assert_eq!(fake.remaining(), 0);
-}
-
-#[tokio::test]
-async fn repeated_split_page_mismatches_stop_and_leave_a_resumable_cursor() {
-    let limits = DocLimits {
-        max_items: 1,
-        ..LIMITS
+    let folder = |name: &str| {
+        json!({".tag": "folder", "id": format!("id:{name}"), "name": name,
+            "path_lower": format!("/{name}")})
     };
-    let old_page = vec![file(ID, PATH, OLD), file("id:tail", "/tail.txt", OLD)];
-    let mut new_page = old_page.clone();
-    new_page[0]["rev"] = json!(NEW);
-    let mut replies = auth(TOKEN);
-    replies.push(list(old_page.clone(), "first", false));
-    replies.extend(acl(&[]));
-    replies.push(list(new_page.clone(), "first-replay", false));
-    replies.push(list(new_page.clone(), "replacement", false));
-    replies.extend(acl(&[]));
-    replies.push(list(old_page, "replacement-replay", false));
-    replies.extend(auth(TOKEN));
-    replies.push(list(new_page, "completed", false));
-    replies.extend(acl(&[]));
+    let invalidation = || {
+        if split_page {
+            list(
+                vec![folder("changed"), folder("tail")],
+                "changed-prefix",
+                false,
+            )
+        } else {
+            conflict("reset")
+        }
+    };
+    if split_page {
+        replies.push(list(vec![folder("first"), folder("tail")], "split", false));
+    } else {
+        replies.push(list(vec![], "first", true));
+    }
+    replies.push(invalidation());
     let fake = FakeHttp::start(replies).await;
-    let connector = source(&fake, config()).unwrap();
-    let mut known = NoKnownDocuments;
+    let mut checkpoint = EnumerationRunFixture::default();
+    let first_run = source(&fake, config()).unwrap();
 
-    let first = connector
-        .list_sync_page(None, limits, &mut known)
-        .await
-        .unwrap();
-    let replaced = connector
-        .list_sync_page(
-            first.listing.listing.page.next_cursor.as_ref(),
-            limits,
-            &mut known,
-        )
-        .await
-        .unwrap();
     assert_eq!(
-        replaced.superseded_pass_id(),
-        Some(first.listing.listing.enumeration.unwrap().id.as_str())
-    );
-    assert!(replaced.listing.listing.page.more);
-    let active = replaced.listing.listing.enumeration.unwrap();
-    let saved = replaced.listing.listing.page.next_cursor.unwrap();
-    assert_eq!(
-        connector
-            .list_sync_page(Some(&saved), limits, &mut known)
-            .await,
+        checkpoint.run(&first_run, limits).await,
         Err(DocError::Unavailable)
     );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4, "the failed run must not re-list");
+    let failed = &requests[3];
     assert_eq!(
-        fake.requests().last().unwrap().path_and_query,
-        "/2/files/list_folder"
+        failed.path_and_query,
+        if split_page {
+            "/2/files/list_folder"
+        } else {
+            "/2/files/list_folder/continue"
+        }
     );
-    assert_eq!(fake.remaining(), 5);
+    let saved = checkpoint.cursor.clone().expect("first page committed");
+    let original_pass = checkpoint.active_pass.clone().expect("initial pass");
 
-    let reopened = source(&fake, config()).unwrap();
-    let completed = reopened
-        .list_sync_page(Some(&saved), limits, &mut known)
-        .await
-        .unwrap();
-    let pass = completed.listing.listing.enumeration.unwrap();
-    assert_eq!(pass.id, active.id);
-    assert!(!pass.first && pass.complete);
-    assert_eq!(item(&completed.listing.listing.page).id, "id:tail");
+    let mut replies = auth(TOKEN);
+    replies.push(invalidation());
+    ok_file(&mut replies, ID, PATH, NEW, "replacement", false);
+    for response in replies {
+        fake.push(response);
+    }
+    let next_run = source(&fake, config()).unwrap();
+
+    let listing = checkpoint.run(&next_run, limits).await.unwrap();
+    let pass = listing.enumeration.unwrap();
+    assert!(pass.first && pass.complete);
+    assert_ne!(pass.id, original_pass);
+    assert_eq!(item(&listing.page).version, NEW);
+    assert_eq!(checkpoint.active_pass, None);
+    assert_ne!(checkpoint.cursor.as_ref(), Some(&saved));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 10);
+    assert_eq!(requests[6].path_and_query, failed.path_and_query);
+    assert_eq!(body(&requests[6]), body(failed));
+    assert_eq!(requests[7].path_and_query, "/2/files/list_folder");
     assert_eq!(fake.remaining(), 0);
 }
 
 #[tokio::test]
-async fn a_normal_page_restores_the_mid_pass_restart_allowance() {
-    let mut replies = auth(TOKEN);
-    ok_file(&mut replies, ID, PATH, OLD, "first", true);
-    replies.push(conflict("reset"));
-    ok_file(&mut replies, ID, PATH, OLD, "replacement", true);
-    ok_file(
-        &mut replies,
-        "id:middle",
-        "/middle.txt",
-        OLD,
-        "normal",
-        true,
-    );
-    replies.push(conflict("reset"));
-    ok_file(&mut replies, ID, PATH, NEW, "completed-replacement", false);
-    let fake = FakeHttp::start(replies).await;
-    let connector = source(&fake, config()).unwrap();
-    let mut known = NoKnownDocuments;
+async fn a_cursor_reset_in_a_fresh_pass_is_deferred_to_the_next_run() {
+    assert_fresh_pass_restart_is_deferred(false).await;
+}
 
-    let first = connector
-        .list_sync_page(None, LIMITS, &mut known)
-        .await
-        .unwrap();
-    let replaced = connector
-        .list_sync_page(
-            first.listing.listing.page.next_cursor.as_ref(),
-            LIMITS,
-            &mut known,
-        )
-        .await
-        .unwrap();
-    let active = replaced.listing.listing.enumeration.as_ref().unwrap();
-    let normal = connector
-        .list_sync_page(
-            replaced.listing.listing.page.next_cursor.as_ref(),
-            LIMITS,
-            &mut known,
-        )
-        .await
-        .unwrap();
-    assert_eq!(normal.superseded_pass_id(), None);
+#[tokio::test]
+async fn a_split_page_mismatch_in_a_fresh_pass_is_deferred_to_the_next_run() {
+    assert_fresh_pass_restart_is_deferred(true).await;
+}
+
+#[tokio::test]
+async fn an_intermediate_page_does_not_allow_a_second_supersession_in_one_run() {
+    let mut replies = auth(TOKEN);
+    replies.push(list(vec![], "first", true));
+    replies.push(rate_limited(60));
+    replies.extend(auth(TOKEN));
+    replies.push(conflict("reset"));
+    replies.push(list(vec![], "replacement", true));
+    replies.push(list(vec![], "normal", true));
+    replies.push(conflict("reset"));
+    let fake = FakeHttp::start(replies).await;
+    let mut checkpoint = EnumerationRunFixture::default();
+    let first_run = source(&fake, config()).unwrap();
+
     assert_eq!(
-        normal.listing.listing.enumeration.as_ref().unwrap().id,
-        active.id
+        checkpoint.run(&first_run, LIMITS).await,
+        Err(DocError::Throttled {
+            retry_after: Duration::from_secs(60)
+        })
     );
-    let completed = connector
-        .list_sync_page(
-            normal.listing.listing.page.next_cursor.as_ref(),
-            LIMITS,
-            &mut known,
-        )
-        .await
-        .unwrap();
-    assert_eq!(completed.superseded_pass_id(), Some(active.id.as_str()));
-    assert!(completed.listing.listing.enumeration.unwrap().complete);
+    let original_pass = checkpoint.active_pass.clone().expect("initial pass");
+
+    let next_run = source(&fake, config()).unwrap();
+    assert_eq!(
+        checkpoint.run(&next_run, LIMITS).await,
+        Err(DocError::Unavailable)
+    );
+    let replacement = checkpoint.active_pass.clone().expect("replacement pass");
+    assert_ne!(replacement, original_pass);
+    let saved = checkpoint.cursor.clone().expect("middle page committed");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 10, "the second reset must not re-list");
+    assert_eq!(requests[6].path_and_query, "/2/files/list_folder/continue");
+    assert_eq!(body(&requests[6]), json!({"cursor": "first"}));
+    assert_eq!(requests[7].path_and_query, "/2/files/list_folder");
+    assert_eq!(body(&requests[8]), json!({"cursor": "replacement"}));
+    assert_eq!(body(&requests[9]), json!({"cursor": "normal"}));
+
+    for response in auth(TOKEN) {
+        fake.push(response);
+    }
+    fake.push(list(vec![], "completed", false));
+    let resumed_run = source(&fake, config()).unwrap();
+    let listing = checkpoint.run(&resumed_run, LIMITS).await.unwrap();
+    let pass = listing.enumeration.unwrap();
+    assert!(!pass.first && pass.complete);
+    assert_eq!(pass.id, replacement);
+    assert_eq!(checkpoint.active_pass, None);
+    assert_ne!(checkpoint.cursor.as_ref(), Some(&saved));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 13);
+    assert_eq!(requests[12].path_and_query, "/2/files/list_folder/continue");
+    assert_eq!(body(&requests[12]), json!({"cursor": "normal"}));
     assert_eq!(fake.remaining(), 0);
 }
 

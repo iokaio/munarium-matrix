@@ -110,10 +110,11 @@ subset at refresh and verifies the scopes Dropbox returns.
   during an active enumeration, or a split-page replay no longer matches
   its recorded prefix, the connector names the old pass when opening its
   replacement. Matrix uses a fresh set of observations for deletion
-  reconciliation. A connector instance allows one consecutive mid-pass
-  restart. A successful normal or terminal page restores that allowance.
-  A second consecutive restart returns a source-unavailable refusal before
-  another re-list. The next scheduled sync can retry the saved checkpoint.
+  reconciliation. Each sync run can replace at most one pass carried over
+  from an earlier run. If Dropbox invalidates a pass opened in the current
+  run, Matrix returns `source_unavailable` before re-listing. Intermediate
+  pages leave that rule in effect. The next scheduled sync resumes from
+  the saved checkpoint and can replace the pass if it is still invalid.
   [Enumeration and recovery](document-sources.md#full-enumeration-and-cursor-state)
   A feed tombstone at the configured folder re-lists that folder. If
   Dropbox reports the folder missing, Matrix returns a source unavailable
