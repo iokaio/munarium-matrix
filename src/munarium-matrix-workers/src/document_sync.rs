@@ -35,6 +35,7 @@ type ClientMap = BTreeMap<String, Box<dyn ServerClient>>;
 pub struct DocumentSyncOutcome {
     pub meter: DocumentMeter,
     pub pages: u64,
+    /// Age of the newest modification observed this run, not cursor or denial lag.
     pub lag_seconds: Option<i64>,
     pub cancelled: bool,
 }
@@ -106,6 +107,9 @@ pub async fn run_document_sync(
                 return Err(DocError::OutOfScope.to_refusal());
             }
             if pass.first {
+                if tx.enumeration_id().is_some() {
+                    return Err(DocError::Invalid.to_refusal());
+                }
                 tx.start_enumeration(pass.id.clone())
                     .map_err(store_refusal)?;
             } else if tx.enumeration_id() != Some(pass.id.as_str()) {
@@ -147,9 +151,7 @@ pub async fn run_document_sync(
                 return Err(DocError::Invalid.to_refusal());
             }
             plan.meter.items += ids.len() as u64;
-            if !ids.is_empty() {
-                *plan.meter.skips.entry("unchanged").or_default() += ids.len() as u64;
-            }
+            plan.meter.unchanged += ids.len() as u64;
             plan.items
                 .keys()
                 .chain(&skipped_ids)
@@ -205,7 +207,7 @@ pub async fn run_document_sync(
             state.mapped_class = Some(class.clone());
             state.server_path = Some(document.path.clone());
             if already_synced {
-                *plan.meter.skips.entry("unchanged").or_default() += 1;
+                plan.meter.unchanged += 1;
             } else {
                 uploads.entry(class).or_default().push(document);
             }
@@ -258,9 +260,14 @@ pub async fn run_document_sync(
             )
             .await
             .map_err(store_refusal)?;
+        if commit.cancelled {
+            outcome.cancelled = true;
+            break;
+        }
         outcome.pages += 1;
         outcome.meter.items += plan.meter.items + commit.deletions;
         outcome.meter.bytes += plan.meter.bytes;
+        outcome.meter.unchanged += plan.meter.unchanged;
         for (reason, count) in plan.meter.skips {
             *outcome.meter.skips.entry(reason).or_default() += count;
         }
@@ -268,10 +275,6 @@ pub async fn run_document_sync(
             .meter
             .latest_modified_at
             .max(plan.meter.latest_modified_at);
-        if commit.cancelled {
-            outcome.cancelled = true;
-            break;
-        }
         if !page.more {
             break;
         }
@@ -462,18 +465,7 @@ impl PagePlan {
             }
         }
         if let Some(state) = previous.as_mut() {
-            let removed = state
-                .mapped_class
-                .as_deref()
-                .is_some_and(|old| Some(old) != class);
-            let moved = state.server_path.is_some() && state.path != item.path.as_str();
-            if removed || moved {
-                self.retire(
-                    &id,
-                    Some(state),
-                    if removed { "acl_removed" } else { "moved" },
-                )?;
-            }
+            self.retire_changed_upload(&id, state, path, class)?;
         }
         let mut state = previous.unwrap_or(DocumentItemState {
             path: String::new(),
@@ -511,31 +503,47 @@ impl PagePlan {
         Ok(())
     }
 
+    fn retire_changed_upload(
+        &mut self,
+        id: &str,
+        state: &mut DocumentItemState,
+        path: &str,
+        class: Option<&str>,
+    ) -> Result<(), Refusal> {
+        if state
+            .mapped_class
+            .as_deref()
+            .is_some_and(|old| Some(old) != class)
+        {
+            self.retire(id, Some(state), "acl_removed")?;
+        } else if state.path != path {
+            self.retire(id, Some(state), "moved")?;
+        }
+        Ok(())
+    }
+
     fn retire(
         &mut self,
         id: &str,
         state: Option<&mut DocumentItemState>,
         reason: &'static str,
     ) -> Result<(), Refusal> {
-        let (mapped_class, server_path) = match state {
-            Some(state) => {
-                if state.server_path.is_some() {
-                    state.generation = state
-                        .generation
-                        .checked_add(1)
-                        .ok_or_else(|| DocError::Invalid.to_refusal())?;
-                }
-                state.content_hash = None;
-                (state.mapped_class.take(), state.server_path.take())
+        if let Some(state) = state {
+            if state.server_path.is_some() {
+                state.generation = state
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| DocError::Invalid.to_refusal())?;
+                self.denials.push(DocumentDenial {
+                    item_id: id.into(),
+                    reason,
+                    mapped_class: state.mapped_class.take(),
+                    server_path: state.server_path.take(),
+                });
             }
-            None => (None, None),
-        };
-        self.denials.push(DocumentDenial {
-            item_id: id.into(),
-            reason,
-            mapped_class,
-            server_path,
-        });
+            state.mapped_class = None;
+            state.content_hash = None;
+        }
         Ok(())
     }
 }
@@ -543,6 +551,125 @@ impl PagePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use munarium_matrix_docsource::ReadPrincipal;
+
+    fn access_fixture() -> (DocumentSourceSpec, DocumentRef) {
+        let spec = serde_json::from_value(serde_json::json!({
+            "connector": "box",
+            "connection": {},
+            "egress": {"allowHosts": ["example.com"]},
+            "scope": {"id": "example-scope", "mediaTypes": ["text/plain"]},
+            "maxBytes": 1024,
+            "serverTargets": {},
+            "aclMapping": {"user:reader": "readers", "user:editor": "editors"},
+            "unmapped": "skip"
+        }))
+        .unwrap();
+        let item = DocumentRef {
+            id: "a".into(),
+            scope: "example-scope".into(),
+            path: LogicalPath::new("manuals/a.txt").unwrap(),
+            version: "v1".into(),
+            size: None,
+            media_type: "text/plain".into(),
+            modified_at: chrono::DateTime::UNIX_EPOCH,
+            read_principals: vec![ReadPrincipal {
+                kind: PrincipalKind::User,
+                id: "reader".into(),
+            }],
+            export_media_type: None,
+        };
+        (spec, item)
+    }
+
+    fn uploaded(item: &DocumentRef, class: &str) -> DocumentItemState {
+        DocumentItemState {
+            path: item.path.as_str().into(),
+            version: item.version.clone(),
+            content_hash: Some("test-hash".into()),
+            mapped_class: Some(class.into()),
+            server_path: Some("uploads/a.txt".into()),
+            generation: 0,
+            principal_digest: None,
+            present: true,
+        }
+    }
+
+    #[test]
+    fn link_and_anyone_never_inherit_a_mapped_users_authorization() {
+        let (spec, mut item) = access_fixture();
+        assert_eq!(
+            mapped_class(&spec, &item, AclSupport::PerItem),
+            Some("readers")
+        );
+        for kind in [PrincipalKind::Link, PrincipalKind::Anyone] {
+            let grant = ReadPrincipal {
+                kind,
+                id: "reader".into(),
+            };
+            item.read_principals.push(grant.clone());
+            assert_eq!(mapped_class(&spec, &item, AclSupport::PerItem), None);
+            item.read_principals = vec![grant];
+            assert_eq!(mapped_class(&spec, &item, AclSupport::PerItem), None);
+            item.read_principals[0].kind = PrincipalKind::User;
+        }
+    }
+
+    #[test]
+    fn moving_or_changing_the_read_class_retires_the_uploaded_path() {
+        for (path, kind, principal, reason) in [
+            (
+                "manuals/a.txt",
+                PrincipalKind::Link,
+                "reader",
+                "acl_removed",
+            ),
+            ("manuals/new.txt", PrincipalKind::User, "reader", "moved"),
+            (
+                "manuals/a.txt",
+                PrincipalKind::User,
+                "editor",
+                "acl_removed",
+            ),
+        ] {
+            let (spec, mut item) = access_fixture();
+            let mut state = uploaded(
+                &item,
+                mapped_class(&spec, &item, AclSupport::PerItem).unwrap(),
+            );
+            item.read_principals = vec![ReadPrincipal {
+                kind,
+                id: principal.into(),
+            }];
+            let class = mapped_class(&spec, &item, AclSupport::PerItem);
+            let mut plan = PagePlan::default();
+            plan.retire_changed_upload(&item.id, &mut state, path, class)
+                .unwrap();
+            assert_eq!(plan.denials.len(), 1);
+            let denial = &plan.denials[0];
+            assert_eq!(denial.reason, reason);
+            assert_eq!(denial.mapped_class.as_deref(), Some("readers"));
+            assert_eq!(denial.server_path.as_deref(), Some("uploads/a.txt"));
+            assert_eq!(state.generation, 1);
+            assert!(state.server_path.is_none());
+        }
+    }
+
+    #[test]
+    fn retiring_requires_an_upload_and_consumes_its_path_once() {
+        let (_, item) = access_fixture();
+        let mut state = uploaded(&item, "readers");
+        let mut plan = PagePlan::default();
+        plan.retire(&item.id, None, "deleted").unwrap();
+        plan.retire(&item.id, Some(&mut state), "deleted").unwrap();
+        plan.retire(&item.id, Some(&mut state), "deleted").unwrap();
+        assert_eq!(plan.denials.len(), 1);
+        assert_eq!(
+            plan.denials[0].server_path.as_deref(),
+            Some("uploads/a.txt")
+        );
+        assert_eq!(state.generation, 1);
+    }
 
     #[test]
     fn long_source_paths_keep_a_stable_locator_in_the_class_namespace() {

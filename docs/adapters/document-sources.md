@@ -82,7 +82,14 @@ source asset version and scope. Omitted items become pending deletion denials
 only when a pass completes. If cancellation interrupts completion, Matrix
 keeps the input cursor and the prior visit marks so the terminal page can be
 retried. Keep the pass ID and vendor paging position in the cursor to resume an
-interrupted pass. A new opening page starts a new pass.
+interrupted pass. Matrix accepts an opening page when there is no active pass.
+A page marked `first` while a pass is active is refused, even if it names the
+same pass. If a cursor cannot resume the stored pass, use a Matrix management
+credential to run `mxctl reset-document-pass <name>` or send
+`POST /v1/document-sources/{name}/reset-pass`. This clears the active pass and
+its cursor and preserves item state and visit marks. A subsequent sync starts
+with no cursor and uses a fresh epoch. The reset can be retried safely and
+leaves a completed feed checkpoint in place.
 
 `list_page` receives a `KnownDocumentLookup`. Look up an item by its source ID
 to obtain its last committed path, version and principal digest. Use
@@ -147,8 +154,11 @@ class replaces the previous bytes. A move creates a new Server path and
 queues the old path for denial. If a grant is restored after a removal,
 Matrix uses a new generation because Server path denial is permanent.
 Each applied asset version has a separate cursor and upload namespace.
-Plan the cutover of earlier paths separately before changing a source's
-scope or mapping.
+Completing a new version's first pass leaves earlier versions' uploads
+in place, including items absent from the new scope. Comparing those versions
+requires a cutover that fences in-flight older workers and accounts for changes
+to vendor scope, Server paths and authorization mappings. Inventory and deny
+superseded Server paths separately when rolling out a new asset version.
 
 ## Sync and apply pending denials
 
@@ -158,8 +168,9 @@ stages each page before publishing, verifies successful completion for
 every class batch, and then commits the page's cursor, item state and
 denial events in one PostgreSQL transaction. Replaying the page uses the
 same paths and hashes. Job journals record observed items, bytes fetched,
-skips by reason and the age of the newest source modification seen in
-that run.
+unchanged items, and skips by reason. The `lagSeconds` field is the age of the
+newest source modification observed during that run and can be absent when no
+modification was observed. Measure cursor freshness and denial lag separately.
 
 Cancellation before publication discards the staged page. Once
 publication starts, cooperative cancellation waits for page completion.
@@ -182,10 +193,9 @@ Content-Type: application/json
 ```
 
 Confirm the Server denial before running `mxctl document-denials acknowledge
-<id>` with the Matrix management credential. An event with no Server path
-records a source deletion for which this asset had no known upload. Verify
-that outcome before acknowledging it. Server denial can make a collection
-unavailable until it is rebuilt without the denied source. Consult the
+<id>` with the Matrix management credential. If a legacy event lacks a Server
+path, verify it had no upload before acknowledging it. Server denial can make
+a collection unavailable until it is rebuilt without the denied source. Consult the
 [Server source-retention runbook](https://github.com/iokaio/munarium/blob/main/server/docs/ops/source-retention.md).
 
 Denial lag includes the connector's detection interval, Matrix sync, operator
@@ -200,6 +210,9 @@ Checked 3 December 2026.
 
 - Bulk session manifest, chunks, completion status and ingestion authorization
   [Server REST reference](https://github.com/iokaio/munarium/blob/main/server/docs/api/rest.md).
+- `Complete` checks each declared path and hash and returns the session status
+  and cumulative `stored` and `skipped_existing` counts.
+  [Server v1.4.0 implementation](https://github.com/iokaio/munarium/blob/25012c22087fbaa8ce29ddd68d2880d6e9499b1c/server/src/munarium-server/src/ingest_api.rs#L816-L894).
 - Path-and-hash replay, runbook matchers and clearance
   [Server file ingest guide](https://github.com/iokaio/munarium/blob/main/clients/docs/guides/ingest-v2.md).
 - Source denial, path rules and application with a management credential

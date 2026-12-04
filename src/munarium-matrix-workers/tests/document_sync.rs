@@ -18,7 +18,7 @@ use munarium_matrix_docsource::{
 };
 use munarium_matrix_server_client::{MockServer, ServerClient, ServerError};
 use munarium_matrix_store::{
-    document_sources::{DocumentEnumerationPage, DocumentSourceKey},
+    document_sources::{DocumentEnumerationPage, DocumentMeter, DocumentSourceKey},
     new_id, MatrixStore,
 };
 use munarium_matrix_types::{parse_asset, Asset};
@@ -268,7 +268,8 @@ async fn upload_failure_preserves_cursor_and_replayed_page_is_idempotent() {
     let result = run_document_sync(&store, &key, &replay, &spec, &clients, &cancel)
         .await
         .unwrap();
-    assert_eq!(result.meter.skips["unchanged"], 1);
+    assert_eq!(result.meter.unchanged, 1);
+    assert!(result.meter.skips.is_empty());
     assert_eq!(server.document_count(), 1);
 }
 
@@ -293,6 +294,101 @@ fn initial_enumeration(scope: &str, ids: &[&str]) -> Source {
             &[],
         ),
     )])
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn an_active_pass_cannot_restart_without_an_operator_reset() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let scope = &spec.scope.id;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    for source in [
+        initial_enumeration(scope, &["keep", "gone"]),
+        full(&[(
+            "refresh",
+            scan(
+                "refresh",
+                scope,
+                true,
+                false,
+                page(vec![], "resume", false),
+                &["keep"],
+            ),
+        )]),
+    ] {
+        run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+            .await
+            .unwrap();
+    }
+    let restarted = full(&[(
+        "resume",
+        scan(
+            "wrong-pass",
+            scope,
+            true,
+            true,
+            page(vec![], "done", false),
+            &[],
+        ),
+    )]);
+    let refusal = run_document_sync(&store, &key, &restarted, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "invalid_asset");
+    assert_eq!(cursor(&store, &key).await.as_deref(), Some("resume"));
+    assert!(store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let visit = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT seen_epoch FROM matrix.document_source_items
+         WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = 'keep'",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .fetch_one(store.pool())
+    };
+    let old_visit = visit().await.unwrap();
+    let neighbor = DocumentSourceKey {
+        tenant: "other-tenant".into(),
+        ..key.clone()
+    };
+    assert!(!store.reset_document_pass(&neighbor).await.unwrap());
+    assert!(store.reset_document_pass(&key).await.unwrap());
+    assert!(!store.reset_document_pass(&key).await.unwrap());
+    assert_eq!(cursor(&store, &key).await, None);
+    assert_eq!(visit().await.unwrap(), old_visit);
+
+    let fresh = full(&[(
+        "",
+        scan(
+            "fresh",
+            scope,
+            true,
+            true,
+            page(vec![], "done", false),
+            &["keep"],
+        ),
+    )]);
+    run_document_sync(&store, &key, &fresh, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert!(visit().await.unwrap() > old_visit);
+    assert!(!store.reset_document_pass(&key).await.unwrap());
+    assert_eq!(cursor(&store, &key).await.as_deref(), Some("done"));
+    let denials = store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(denials.len(), 1);
+    assert_eq!(denials[0].item_id, "gone");
 }
 
 #[tokio::test]
@@ -719,6 +815,16 @@ async fn cancelling_the_terminal_enumeration_page_does_not_infer_deletions() {
 
     // The same pass must also preserve its cursor if cancellation is
     // already visible at the completion step after publication.
+    let totals = || {
+        sqlx::query_as::<_, (i64, i64, String)>(
+            "SELECT items, bytes, skips::text FROM matrix.document_source_cursors
+         WHERE tenant_id = $1 AND asset_ref = $2",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .fetch_one(store.pool())
+    };
+    let before = totals().await.unwrap();
     let commit = store
         .begin_document_page(&key)
         .await
@@ -727,7 +833,12 @@ async fn cancelling_the_terminal_enumeration_page_does_not_infer_deletions() {
             Some("after"),
             &BTreeMap::new(),
             &[],
-            &Default::default(),
+            &DocumentMeter {
+                items: 1,
+                bytes: 8,
+                skips: BTreeMap::from([("unmapped", 1)]),
+                ..DocumentMeter::default()
+            },
             Some(DocumentEnumerationPage {
                 seen: &["absent".into()],
                 complete: true,
@@ -738,6 +849,7 @@ async fn cancelling_the_terminal_enumeration_page_does_not_infer_deletions() {
         .unwrap();
     assert!(commit.cancelled);
     assert_eq!(commit.deletions, 0);
+    assert_eq!(totals().await.unwrap(), before);
     assert_eq!(cursor(&store, &key).await.as_deref(), Some("next"));
     assert!(store
         .list_document_denials(&key.tenant, "", 10)
@@ -887,6 +999,29 @@ async fn deletion_and_acl_removal_queue_denial_without_deleting_or_falling_back(
         .unwrap();
     store
         .acknowledge_document_denial(&key.tenant, &events[0].id)
+        .await
+        .unwrap();
+    let remaining = store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, events[1].id);
+
+    let replay = setup(&[(
+        "next",
+        page(
+            ["deleted", "unmapped", "unknown"]
+                .map(|id| DocChange::Delete {
+                    id: id.into(),
+                    scope: spec.scope.id.clone(),
+                })
+                .into(),
+            "after-replay",
+            false,
+        ),
+    )]);
+    run_document_sync(&store, &key, &replay, &spec, &clients, &cancel)
         .await
         .unwrap();
     let remaining = store

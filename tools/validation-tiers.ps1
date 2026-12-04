@@ -122,6 +122,13 @@ function Add-MatrixValidationTiers {
             $filter = "scenarios::${scope}::"
             Add-ValidationStep "matrix.$scope" { Invoke-MatrixPostgresTests $filter }.GetNewClosure() -Requires cargo -DependsOn 'matrix.postgres.setup'
         }
+        if ($Postgres) {
+            Add-ValidationStep 'matrix.document-sync' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-workers','--test','document_sync','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
+        }
     }
     if ($BlackBox) {
         Add-ValidationStep 'matrix.blackbox.environment' {

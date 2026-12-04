@@ -44,6 +44,7 @@ pub struct DocumentDenial {
 pub struct DocumentMeter {
     pub items: u64,
     pub bytes: u64,
+    pub unchanged: u64,
     pub skips: BTreeMap<&'static str, u64>,
     pub latest_modified_at: Option<DateTime<Utc>>,
 }
@@ -71,6 +72,22 @@ pub struct DocumentPageCommit {
 }
 
 impl MatrixStore {
+    /// Abandon an active traversal without discarding item state or visit marks.
+    /// The next traversal starts without a cursor and uses a fresh epoch.
+    pub async fn reset_document_pass(&self, key: &DocumentSourceKey) -> Result<bool> {
+        let affected = sqlx::query(
+            "UPDATE matrix.document_source_cursors
+             SET cursor = NULL, enumeration_id = NULL, updated_at = now()
+             WHERE tenant_id = $1 AND asset_ref = $2 AND enumeration_id IS NOT NULL",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .execute(self.pool())
+        .await?
+        .rows_affected();
+        Ok(affected != 0)
+    }
+
     pub async fn begin_document_page(&self, key: &DocumentSourceKey) -> Result<DocumentPage> {
         let mut tx = self.pool().begin().await?;
         sqlx::query(
@@ -293,12 +310,15 @@ impl DocumentPage {
                     delete_unseen(&mut sweep, &self.key, self.enumeration_epoch, cancel).await?;
                 if cancel.load(Ordering::Acquire) {
                     sweep.rollback().await?;
-                    outcome.cancelled = true;
-                } else {
-                    sweep.commit().await?;
-                    outcome.deletions = deletions;
-                    self.enumeration_id = None;
+                    self.tx.commit().await?;
+                    return Ok(DocumentPageCommit {
+                        deletions: 0,
+                        cancelled: true,
+                    });
                 }
+                sweep.commit().await?;
+                outcome.deletions = deletions;
+                self.enumeration_id = None;
             } else {
                 mark_seen(&mut self.tx, &self.key, self.enumeration_epoch, pass.seen).await?;
                 if cursor.is_none() {
@@ -307,11 +327,12 @@ impl DocumentPage {
             }
         }
 
-        let cursor = if outcome.cancelled {
-            self.cursor.as_deref()
-        } else {
-            cursor
-        };
+        // Keep the reserved key in the checkpoint's existing JSON counter
+        // storage. Run metrics expose unchanged separately from skip reasons.
+        let mut counters = meter.skips.clone();
+        if meter.unchanged != 0 {
+            counters.insert("unchanged", meter.unchanged);
+        }
         sqlx::query(
             "UPDATE matrix.document_source_cursors
              SET cursor = $3, items = items + $4, bytes = bytes + $5,
@@ -321,8 +342,7 @@ impl DocumentPage {
                           UNION ALL SELECT * FROM jsonb_each_text($6)) AS counts
                     GROUP BY key) AS totals),
                  latest_modified_at = greatest(latest_modified_at, $7), updated_at = now(),
-                 enumeration_id = CASE WHEN $10 THEN enumeration_id ELSE $8 END,
-                 enumeration_epoch = CASE WHEN $10 THEN enumeration_epoch ELSE $9 END
+                 enumeration_id = $8, enumeration_epoch = $9
              WHERE tenant_id = $1 AND asset_ref = $2",
         )
         .bind(&self.key.tenant)
@@ -330,11 +350,10 @@ impl DocumentPage {
         .bind(cursor)
         .bind(meter.items.saturating_add(outcome.deletions) as i64)
         .bind(meter.bytes as i64)
-        .bind(sqlx::types::Json(&meter.skips))
+        .bind(sqlx::types::Json(&counters))
         .bind(meter.latest_modified_at)
         .bind(&self.enumeration_id)
         .bind(self.enumeration_epoch)
-        .bind(outcome.cancelled)
         .execute(&mut *self.tx)
         .await?;
         self.tx.commit().await?;
@@ -418,18 +437,9 @@ async fn delete_unseen(
             break;
         }
         after = rows.last().map(|row| row.0.clone());
-        let denials: Vec<_> = rows
-            .into_iter()
-            .map(|(item_id, mapped_class, server_path)| DocumentDenial {
-                item_id,
-                reason: "deleted",
-                mapped_class,
-                server_path,
-            })
-            .collect();
-        let ids: Vec<_> = denials
+        let ids: Vec<_> = rows
             .iter()
-            .map(|denial| denial.item_id.as_str())
+            .map(|(item_id, _, _)| item_id.as_str())
             .collect();
         sqlx::query(
             "UPDATE matrix.document_source_items
@@ -443,8 +453,19 @@ async fn delete_unseen(
         .bind(&ids)
         .execute(&mut **tx)
         .await?;
-        insert_denials(tx, key, &denials).await?;
         deleted += ids.len() as u64;
+        let denials: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(item_id, mapped_class, server_path)| {
+                Some(DocumentDenial {
+                    item_id,
+                    reason: "deleted",
+                    mapped_class,
+                    server_path: Some(server_path?),
+                })
+            })
+            .collect();
+        insert_denials(tx, key, &denials).await?;
     }
     Ok(deleted)
 }

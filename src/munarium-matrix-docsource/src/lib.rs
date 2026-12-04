@@ -505,6 +505,10 @@ mod tests {
         };
         assert_eq!(
             principal_digest(&[user.clone(), group.clone()]),
+            "sha256:6e08702cab7aea465a1d6105c0f14810ebae05c6198f89e698b343de5bea4c76"
+        );
+        assert_eq!(
+            principal_digest(&[user.clone(), group.clone()]),
             principal_digest(&[group.clone(), user.clone(), group.clone()])
         );
         assert_ne!(principal_digest(&[user]), principal_digest(&[group]));
