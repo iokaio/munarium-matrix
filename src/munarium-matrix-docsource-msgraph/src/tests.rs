@@ -5,8 +5,9 @@ use std::{collections::BTreeMap, time::Duration};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use munarium_matrix_docsource::{
+    principal_digest,
     testkit::{assert_conformance, ConnectorFixture, FakeHttp, Scenario, ScriptedResponse},
-    DocChange, PrincipalKind,
+    DocChange, PrincipalKind, MAX_CURSOR_BYTES,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
@@ -16,6 +17,7 @@ use super::*;
 const TENANT: Uuid = Uuid::from_u128(1);
 const CLIENT: Uuid = Uuid::from_u128(2);
 const DELTA: &str = "/v1.0/drives/drive/root/delta";
+const CHILDREN: &str = "/v1.0/drives/drive/items/parent/children";
 const SITE: &str = "contoso.sharepoint.com,00000000-0000-0000-0000-000000000003,00000000-0000-0000-0000-000000000004";
 const IMDS: &str = "/metadata/identity/oauth2/token";
 const MARKER: &str = "fictional-sensitive-marker";
@@ -290,12 +292,13 @@ impl Script {
                 assert_eq!(params["client_id"], CLIENT.to_string());
             } else if wanted.query().is_some() {
                 assert_eq!(actual.query(), wanted.query());
-            } else if actual.path().ends_with("/root/delta") {
+            } else if actual.path().ends_with("/root/delta") || actual.path().ends_with("/children")
+            {
                 assert_eq!(params.len(), 2);
                 assert_eq!(params["$top"], "100");
                 assert_eq!(
                     params["$select"],
-                    "id,file,folder,root,deleted,remoteItem,package"
+                    "id,file,folder,root,deleted,remoteItem,package,eTag,cTag,parentReference,name"
                 );
             } else if actual.path().contains("/items/")
                 && !actual.path().ends_with("/permissions")
@@ -387,6 +390,7 @@ impl ConnectorFixture for Fixture {
                 s.item(folder("root-id", "root", None));
                 s.acl("a", vec![]);
                 s.page(&poll, vec![json!({"id": "parent", "folder": {"childCount": 1}})], &done, false);
+                s.json(CHILDREN, json!({"value": [feed("a")]}));
                 s.item(tagged("a", "parent", "report.txt", "\"first\""));
                 s.item(folder("parent", "new", Some("root-id")));
                 s.item(folder("root-id", "root", None));
@@ -413,6 +417,7 @@ impl ConnectorFixture for Fixture {
             Deletion => {
                 s.first("a", vec![]);
                 s.page(&poll, vec![json!({"id": "a", "deleted": {"state": "deleted"}})], &done, false);
+                s.graph("/v1.0/drives/drive/items/a", error(StatusCode::NOT_FOUND, "itemNotFound"));
             }
             AclRemoval => {
                 s.first("a", vec![grant("person-a"), grant("person-b")]);
@@ -461,6 +466,47 @@ fn upsert(page: &ChangePage) -> &DocumentRef {
     item
 }
 
+#[derive(Default)]
+struct WorkerState(BTreeMap<String, KnownDocument>);
+
+#[async_trait]
+impl KnownDocumentLookup for WorkerState {
+    async fn lookup(&mut self, id: &str) -> Result<Option<KnownDocument>> {
+        Ok(self.0.get(id).cloned())
+    }
+}
+
+impl WorkerState {
+    async fn list(
+        &mut self,
+        source: &GraphSource,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+    ) -> Result<DocumentListing> {
+        let listing = source.list_page(cursor, limits, self).await?;
+        for change in &listing.page.changes {
+            match change {
+                DocChange::Upsert { item }
+                | DocChange::Moved { item, .. }
+                | DocChange::AccessChanged { item } => {
+                    self.0.insert(
+                        item.id.clone(),
+                        KnownDocument {
+                            path: item.path.clone(),
+                            version: item.version.clone(),
+                            principal_digest: Some(principal_digest(&item.read_principals)),
+                        },
+                    );
+                }
+                DocChange::Delete { id, .. } => {
+                    self.0.remove(id);
+                }
+            }
+        }
+        Ok(listing)
+    }
+}
+
 #[tokio::test]
 async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     let mut s = Script::start().await;
@@ -469,12 +515,19 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     let next = format!("{DELTA}?$skiptoken=resume");
     let done = format!("{DELTA}?(token='new-poll')&$top=100&$select=id,file");
     s.token("initial");
-    s.page(DELTA, vec![feed("a"), feed("b"), feed("c")], &poll, false);
+    s.page(
+        DELTA,
+        vec![feed("a"), feed("b"), feed("c"), feed("d")],
+        &poll,
+        false,
+    );
     s.report("a", vec![]);
     s.item(tagged("b", "root-id", "b.txt", "\"first\""));
     s.acl("b", vec![]);
     s.item(tagged("c", "root-id", "c.txt", "\"first\""));
     s.acl("c", vec![]);
+    s.item(tagged("d", "root-id", "d.txt", "\"first\""));
+    s.acl("d", vec![]);
     let mut expired = ScriptedResponse::json(
         json!({"error":{"code":"resyncRequired","innererror":{"code":"resyncApplyDifferences"}}}),
     );
@@ -482,11 +535,17 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     s.graph(&poll, with_header(expired, "location", &s.url(restart)));
     s.page(
         restart,
-        vec![feed("a"), json!({"id":"b","deleted":{"state":"deleted"}})],
+        vec![
+            feed("a"),
+            json!({"id":"b","deleted":{"state":"deleted"}}),
+            feed("d"),
+        ],
         &next,
         true,
     );
     s.report("a", vec![]);
+    s.item(tagged("d", "root-id", "d.txt", "\"first\""));
+    s.acl("d", vec![]);
     for _ in 0..2 {
         s.graph(
             &next,
@@ -498,40 +557,49 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     s.page(&done, vec![], &done, false);
 
     let source = s.source();
-    let initial = source.list_changes(None, LIMITS).await.unwrap();
-    let first = source
-        .list_changes(initial.next_cursor.as_ref(), LIMITS)
+    let mut known = WorkerState::default();
+    let initial = known.list(&source, None, LIMITS).await.unwrap();
+    assert!(initial.enumeration.unwrap().complete);
+    known.0.get_mut("drive:d").unwrap().principal_digest = None;
+    let first = known
+        .list(&source, initial.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert!(first.more && first.changes.is_empty());
+    let pass = first.enumeration.unwrap();
+    assert!(pass.first && !pass.complete && first.page.more);
+    assert_eq!(pass.seen, ["drive:a"]);
+    assert_eq!(upsert(&first.page).id, "drive:d");
     assert_eq!(
-        source
-            .list_changes(first.next_cursor.as_ref(), LIMITS)
+        known
+            .list(&source, first.page.next_cursor.as_ref(), LIMITS)
             .await,
         Err(DocError::Unavailable)
     );
-    let limits = DocLimits {
-        max_items: 1,
-        ..LIMITS
-    };
     let source = s.source();
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), limits)
+    let second = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert!(second.more);
-    assert!(matches!(&second.changes[..], [DocChange::Delete { id, .. }] if id == "drive:b"));
-    let third = source
-        .list_changes(second.next_cursor.as_ref(), limits)
+    let complete = second.enumeration.unwrap();
+    assert_eq!(complete.id, pass.id);
+    assert_eq!(complete.scope, pass.scope);
+    assert!(!complete.first && complete.complete && !second.page.more);
+    assert!(second.page.changes.is_empty() && complete.seen.is_empty());
+    // Matrix derives both omitted IDs from the committed pass. The Graph
+    // tombstone for b and omission of c never produce an explicit pass delete.
+    assert_eq!(
+        known
+            .0
+            .keys()
+            .filter(|id| !pass.seen.contains(id) && **id != "drive:d")
+            .collect::<Vec<_>>(),
+        ["drive:b", "drive:c"]
+    );
+    let resumed = known
+        .list(&source, second.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert!(!third.more);
-    assert!(matches!(&third.changes[..], [DocChange::Delete { id, .. }] if id == "drive:c"));
-    let resumed = source
-        .list_changes(third.next_cursor.as_ref(), LIMITS)
-        .await
-        .unwrap();
-    assert!(resumed.changes.is_empty());
+    assert!(resumed.enumeration.is_none() && resumed.page.changes.is_empty());
     s.verify();
 }
 
@@ -566,6 +634,8 @@ async fn site_pages_libraries_and_checks_their_membership_on_fetch() {
         json!({"value":[]}),
     );
     s.json(&libraries, json!({"value":[{"id":"drive"}]}));
+    s.json(&libraries, json!({"value":[{"id":"drive"}]}));
+    s.first("a", vec![]);
     let source = managed(
         &s.fake,
         Scope::Site {
@@ -573,16 +643,26 @@ async fn site_pages_libraries_and_checks_their_membership_on_fetch() {
         },
     );
     assert_eq!(source.kind(), "sharepoint");
-    let inventory = source.list_changes(None, LIMITS).await.unwrap();
-    assert!(inventory.more && inventory.changes.is_empty());
-    let first = source
-        .list_changes(inventory.next_cursor.as_ref(), LIMITS)
+    let mut known = WorkerState::default();
+    let inventory = known.list(&source, None, LIMITS).await.unwrap();
+    let pass = inventory.enumeration.unwrap();
+    assert!(
+        pass.first && !pass.complete && inventory.page.more && inventory.page.changes.is_empty()
+    );
+    let first = known
+        .list(&source, inventory.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let second = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
+    assert_eq!(first.enumeration.as_ref().unwrap().id, pass.id);
+    assert!(!first.enumeration.as_ref().unwrap().complete);
+    assert_eq!(second.enumeration.as_ref().unwrap().id, pass.id);
+    assert!(second.enumeration.as_ref().unwrap().complete);
+    let (first, second) = (first.page, second.page);
+    let cursor = second.next_cursor.as_ref().unwrap();
     assert!(first.more && !second.more);
     let (first, second) = (upsert(&first), upsert(&second));
     assert_ne!(first.id, second.id);
@@ -592,11 +672,18 @@ async fn site_pages_libraries_and_checks_their_membership_on_fetch() {
         source.fetch(second, LIMITS).await,
         Err(DocError::OutOfScope)
     );
+    let replacement = known.list(&source, Some(cursor), LIMITS).await.unwrap();
+    let new_pass = replacement.enumeration.unwrap();
+    assert!(new_pass.first && new_pass.complete && !replacement.page.more);
+    assert_ne!(new_pass.id, pass.id);
+    assert_eq!(new_pass.seen, std::slice::from_ref(&first.id));
+    assert!(replacement.page.changes.is_empty());
+    assert!(!new_pass.seen.contains(&second.id));
     s.verify();
 }
 
 #[tokio::test]
-async fn folder_move_into_scope_recovers_descendants_and_does_not_fetch_outside_permissions() {
+async fn folder_moves_into_and_out_of_scope_refresh_descendants_without_outside_permissions() {
     let mut s = Script::start().await;
     let poll = format!("{DELTA}?token=poll");
     let moved = format!("{DELTA}?token=moved");
@@ -612,11 +699,28 @@ async fn folder_move_into_scope_recovers_descendants_and_does_not_fetch_outside_
         &moved,
         false,
     );
+    s.json(
+        "/v1.0/drives/drive/items/branch/children",
+        json!({"value":[feed("a")]}),
+    );
     s.item(item.clone());
     s.item(folder("branch", "Branch", Some("selected")));
     s.item(folder("selected", "Selected", Some("root-id")));
     s.item(folder("root-id", "root", None));
     s.acl("a", vec![]);
+    s.item(item.clone());
+    s.item(folder("branch", "Branch", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.page(
+        &moved,
+        vec![json!({"id":"branch","folder":{"childCount": 1}})],
+        &format!("{DELTA}?token=outside"),
+        false,
+    );
+    s.json(
+        "/v1.0/drives/drive/items/branch/children",
+        json!({"value":[feed("a")]}),
+    );
     s.item(item);
     s.item(folder("branch", "Branch", Some("root-id")));
     s.item(folder("root-id", "root", None));
@@ -628,18 +732,212 @@ async fn folder_move_into_scope_recovers_descendants_and_does_not_fetch_outside_
             folder_id: Some("selected".into()),
         },
     );
-    let first = source.list_changes(None, LIMITS).await.unwrap();
-    assert!(first.changes.is_empty());
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    assert!(first.page.changes.is_empty() && first.enumeration.unwrap().complete);
+    let second = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    let listed = upsert(&second);
+    let listed = upsert(&second.page);
     assert_eq!(listed.path.as_str(), "Branch/report.txt");
     assert_eq!(
         source.fetch(listed, LIMITS).await,
         Err(DocError::OutOfScope)
     );
+    let outside = known
+        .list(&source, second.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(outside.enumeration.is_none() && !outside.page.more);
+    assert!(
+        matches!(&outside.page.changes[..], [DocChange::Delete { id, .. }] if id == &listed.id)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn folder_refresh_resumes_nested_children_and_binds_the_next_link() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let done = format!("{DELTA}?token=done");
+    let nested = "/v1.0/drives/drive/items/nested/children";
+    let next = format!("{CHILDREN}/?$skipToken=next");
+    let folder_delta = || vec![json!({"id":"parent","folder":{"childCount":2}})];
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &poll, false);
+    s.item(tagged("a", "nested", "report.txt", "\"first\""));
+    s.item(folder("nested", "Nested", Some("parent")));
+    s.item(folder("parent", "Old", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.page(&poll, folder_delta(), &done, false);
+    s.json(
+        CHILDREN,
+        json!({"value":[{"id":"nested","folder":{}}], "@odata.nextLink":s.url(&next)}),
+    );
+    s.json(nested, json!({"value":[feed("a")]}));
+    s.item(tagged("a", "nested", "report.txt", "\"first\""));
+    s.item(folder("nested", "Nested", Some("parent")));
+    s.item(folder("parent", "New", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.token("reopened");
+    s.page(&poll, folder_delta(), &done, false);
+    s.json(&next, json!({"value":[feed("b")]}));
+    s.item(tagged("b", "parent", "other.txt", "\"first\""));
+    s.item(folder("parent", "New", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("b", vec![]);
+    s.page(&done, folder_delta(), &poll, false);
+    s.json(
+        CHILDREN,
+        json!({"value": [], "@odata.nextLink": s.url(nested)}),
+    );
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let limits = DocLimits {
+        max_items: 1,
+        ..LIMITS
+    };
+    let first = known.list(&source, None, limits).await.unwrap().page;
+    let second = known
+        .list(&source, first.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    let [DocChange::Moved { item, old_path }] = second.page.changes.as_slice() else {
+        panic!("expected a nested file move");
+    };
+    assert_eq!(
+        (item.id.as_str(), old_path.as_str(), item.path.as_str()),
+        ("drive:a", "Old/Nested/report.txt", "New/Nested/report.txt")
+    );
+    assert!(second.enumeration.is_none() && second.page.more);
+    let source = s.source();
+    let third = known
+        .list(&source, second.page.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert!(third.enumeration.is_none() && !third.page.more);
+    assert_eq!(upsert(&third.page).id, "drive:b");
+    assert_eq!(
+        known
+            .list(&source, third.page.next_cursor.as_ref(), limits)
+            .await,
+        Err(DocError::OutOfScope)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn a_drifting_vendor_page_restarts_the_pass_without_skipping_new_items() {
+    let mut s = Script::start().await;
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.page(DELTA, vec![feed("b"), feed("c")], &done, false);
+    s.report("b", vec![]);
+    s.page(DELTA, vec![feed("a"), feed("b")], &done, false);
+    s.page(DELTA, vec![feed("a"), feed("b")], &done, false);
+    s.report("a", vec![]);
+    s.page(DELTA, vec![feed("a"), feed("b")], &done, false);
+    s.report("b", vec![]);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let limits = DocLimits {
+        max_items: 1,
+        ..LIMITS
+    };
+    let old_cursor = Cursor::try_new(
+        json!({
+            "version": 2, "binding": source.cursor_binding, "drives":{"drive":{"link":"old"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let first = known
+        .list(&source, Some(&old_cursor), limits)
+        .await
+        .unwrap();
+    let original = first.enumeration.unwrap();
+    assert!(original.first && !original.complete);
+    assert_eq!(upsert(&first.page).id, "drive:b");
+    let second = known
+        .list(&source, first.page.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    let replacement = second.enumeration.unwrap();
+    assert_ne!(replacement.id, original.id);
+    assert!(replacement.first && !replacement.complete && second.page.changes.is_empty());
+    let third = known
+        .list(&source, second.page.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert_eq!(third.enumeration.unwrap().id, replacement.id);
+    assert_eq!(upsert(&third.page).id, "drive:a");
+    let last = known
+        .list(&source, third.page.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert!(last.page.changes.is_empty() && !last.page.more);
+    let completed = last.enumeration.unwrap();
+    assert_eq!(completed.id, replacement.id);
+    assert!(!completed.first && completed.complete);
+    assert_eq!(completed.seen, ["drive:b"]);
+    s.verify();
+}
+
+#[tokio::test]
+async fn a_folder_tombstone_enumerates_omitted_descendants() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &poll, false);
+    s.item(tagged("a", "parent", "report.txt", "\"first\""));
+    s.item(folder("parent", "Old", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.page(
+        &poll,
+        vec![json!({"id":"parent","deleted":{"state":"deleted"}})],
+        &done,
+        false,
+    );
+    s.graph(
+        "/v1.0/drives/drive/items/parent",
+        error(StatusCode::NOT_FOUND, "itemNotFound"),
+    );
+    s.page(DELTA, vec![], &done, false);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let removed = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = removed.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !removed.page.more);
+    assert!(removed.page.changes.is_empty() && pass.seen.is_empty());
+    assert_eq!(known.0.keys().collect::<Vec<_>>(), ["drive:a"]);
+    s.verify();
+}
+
+#[tokio::test]
+async fn an_oversized_vendor_position_cannot_be_returned_as_a_cursor() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    let next = format!("{DELTA}?$skiptoken={}", "x".repeat(MAX_CURSOR_BYTES));
+    s.page(DELTA, vec![], &next, true);
+    let source = s.source();
+    let mut known = WorkerState::default();
+    assert_eq!(
+        known.list(&source, None, LIMITS).await,
+        Err(DocError::TooLarge)
+    );
+    assert!(known.0.is_empty());
     s.verify();
 }
 
@@ -1066,6 +1364,7 @@ async fn latest_delta_occurrence_cancels_an_earlier_tombstone() {
         &next,
         true,
     );
+    s.item(tagged("a", "root-id", "report.txt", "\"first\""));
     s.page(
         &next,
         vec![json!({"id":"a","deleted":{"state":"deleted"}}), feed("a")],
@@ -1074,16 +1373,19 @@ async fn latest_delta_occurrence_cancels_an_earlier_tombstone() {
     );
     s.report("a", vec![]);
     let source = s.source();
-    let first = source.list_changes(None, LIMITS).await.unwrap();
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap().page;
+    let second = known
+        .list(&source, first.next_cursor.as_ref(), LIMITS)
         .await
-        .unwrap();
+        .unwrap()
+        .page;
     assert!(second.more && second.changes.is_empty());
-    let third = source
-        .list_changes(second.next_cursor.as_ref(), LIMITS)
+    let third = known
+        .list(&source, second.next_cursor.as_ref(), LIMITS)
         .await
-        .unwrap();
+        .unwrap()
+        .page;
     assert!(!third.more && third.changes.is_empty());
     s.verify();
 }
@@ -1184,12 +1486,6 @@ async fn first_sync_checkpoints_unread_ids_in_a_large_graph_page() {
     let done = format!("{DELTA}?token=complete");
     let ids: Vec<_> = (0..42).map(|index| format!("item-{index:02}")).collect();
     s.token("initial");
-    s.page(
-        DELTA,
-        ids[..40].iter().map(|id| feed(id)).collect(),
-        &next,
-        true,
-    );
     let limits = DocLimits {
         max_items: 13,
         ..LIMITS
@@ -1198,6 +1494,12 @@ async fn first_sync_checkpoints_unread_ids_in_a_large_graph_page() {
         if index == 1 {
             s.token("reopened");
         }
+        s.page(
+            DELTA,
+            ids[..40].iter().map(|id| feed(id)).collect(),
+            &next,
+            true,
+        );
         for (offset, id) in batch.iter().enumerate() {
             s.item(tagged(id, "root-id", &format!("{id}.txt"), "\"first\""));
             if offset == 0 {
@@ -1219,8 +1521,17 @@ async fn first_sync_checkpoints_unread_ids_in_a_large_graph_page() {
     let mut source = s.source();
     let mut cursor = None;
     let mut listed = Vec::new();
+    let mut known = WorkerState::default();
+    let mut pass_id = None;
     for (index, expected_count) in [13, 13, 13, 1, 2].into_iter().enumerate() {
-        let page = source.list_changes(cursor.as_ref(), limits).await.unwrap();
+        let listing = known.list(&source, cursor.as_ref(), limits).await.unwrap();
+        let pass = listing.enumeration.unwrap();
+        assert_eq!(pass.first, index == 0);
+        assert_eq!(pass.complete, index == 4);
+        assert_eq!(&pass.id, pass_id.get_or_insert_with(|| pass.id.clone()));
+        let page = listing.page;
+        let value = page.next_cursor.as_ref().unwrap().as_str();
+        assert!(value.len() < 512 && !value.contains("item-"));
         assert_eq!(page.changes.len(), expected_count);
         assert_eq!(page.more, index < 4);
         page.validate(cursor.as_ref(), limits.max_items).unwrap();
@@ -1500,7 +1811,10 @@ async fn invalid_delta_and_resync_links_never_advance_coverage() {
     first_page
         .query_pairs_mut()
         .append_pair("$top", "100")
-        .append_pair("$select", "id,file,folder,root,deleted,remoteItem,package");
+        .append_pair(
+            "$select",
+            "id,file,folder,root,deleted,remoteItem,package,eTag,cTag,parentReference,name",
+        );
     let done = format!("{DELTA}?token=done");
     let bad_restart = s.url("/v1.0/drives/other/root/delta?token=restart");
     let cases = vec![
@@ -1747,66 +2061,55 @@ async fn matching_download_ctag_cannot_hide_an_etag_change() {
 }
 
 #[tokio::test]
-async fn compact_checkpoint_retains_unemitted_file_changes_without_document_refs() {
+async fn feed_move_carries_version_and_acl_at_one_item_per_page() {
     let mut s = Script::start().await;
     let poll = format!("{DELTA}?token=poll");
     let done = format!("{DELTA}?token=done");
     s.token("initial");
     s.first("a", vec![grant("user-removed-from-item")]);
     s.page(&poll, vec![feed("a")], &done, false);
-    for _ in 0..3 {
-        s.item(tagged("a", "root-id", "moved.txt", "\"second\""));
-        s.item(folder("root-id", "root", None));
-        s.acl("a", vec![]);
-    }
+    s.item(tagged("a", "root-id", "moved.txt", "\"second\""));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
 
     let source = s.source();
     let limits = DocLimits {
         max_items: 1,
         ..LIMITS
     };
-    let first = source.list_changes(None, limits).await.unwrap();
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, limits).await.unwrap().page;
     let cursor = first.next_cursor.as_ref().unwrap().as_str();
     for not_persisted in [
+        "drive:a",
+        "report.txt",
         "user-removed-from-item",
-        "readPrincipals",
-        "mediaType",
-        "modifiedAt",
+        "first",
         "text/plain",
     ] {
         assert!(!cursor.contains(not_persisted));
     }
-    let acl = source
-        .list_changes(first.next_cursor.as_ref(), limits)
+    let moved = known
+        .list(&source, first.next_cursor.as_ref(), limits)
         .await
         .unwrap();
-    assert!(acl.more);
-    assert!(
-        matches!(&acl.changes[..], [DocChange::AccessChanged { item }] if item.read_principals.is_empty())
-    );
-    let moved = source
-        .list_changes(acl.next_cursor.as_ref(), limits)
-        .await
-        .unwrap();
-    assert!(moved.more);
-    assert!(
-        matches!(&moved.changes[..], [DocChange::Moved { old_path, item }] if old_path.as_str() == "report.txt" && item.path.as_str() == "moved.txt")
-    );
-    let replaced = source
-        .list_changes(moved.next_cursor.as_ref(), limits)
-        .await
-        .unwrap();
-    assert!(!replaced.more);
-    assert_eq!(upsert(&replaced).version, "\"second\"");
+    assert!(moved.enumeration.is_none() && !moved.page.more);
+    let [DocChange::Moved { old_path, item }] = moved.page.changes.as_slice() else {
+        panic!("expected one complete move observation");
+    };
+    assert_eq!(old_path.as_str(), "report.txt");
+    assert_eq!(item.path.as_str(), "moved.txt");
+    assert_eq!(item.version, "\"second\"");
+    assert!(item.read_principals.is_empty());
     s.verify();
 }
 
 #[tokio::test]
-async fn large_inventory_refuses_an_oversized_checkpoint_without_advancing() {
+async fn large_inventory_completes_without_growing_the_cursor_and_rejects_oversized_input() {
     let mut s = Script::start().await;
     s.token("initial");
     let source = s.source();
-    let cap = crate::delta::CURSOR_MAX_BYTES;
+    let cap = MAX_CURSOR_BYTES;
     assert_eq!(
         source
             .list_changes(Some(&Cursor::new("é".repeat(cap / 2 + 1))), LIMITS)
@@ -1817,6 +2120,7 @@ async fn large_inventory_refuses_an_oversized_checkpoint_without_advancing() {
 
     let mut cursor: Option<Cursor> = None;
     let mut listed = 0;
+    let mut known = WorkerState::default();
     for page in 0..16 {
         let request = if page == 0 {
             DELTA.into()
@@ -1836,7 +2140,7 @@ async fn large_inventory_refuses_an_oversized_checkpoint_without_advancing() {
             &request,
             ids.iter().map(|id| feed(id)).collect(),
             &next,
-            true,
+            page < 15,
         );
         for (index, id) in ids.iter().enumerate() {
             s.item(tagged(
@@ -1850,27 +2154,16 @@ async fn large_inventory_refuses_an_oversized_checkpoint_without_advancing() {
             }
             s.acl(id, vec![]);
         }
-        match source.list_changes(cursor.as_ref(), LIMITS).await {
-            Ok(page) => {
-                assert_eq!(page.changes.len(), 32);
-                assert!(page.more);
-                cursor = page.next_cursor;
-                assert!(cursor.as_ref().unwrap().as_str().len() <= cap);
-                listed += page.changes.len();
-            }
-            Err(DocError::TooLarge) => {
-                assert!(
-                    listed >= 128,
-                    "a substantial inventory should fit in the compact checkpoint"
-                );
-                assert_eq!(s.fake.remaining(), 0);
-                s.verify();
-                return;
-            }
-            Err(reason) => panic!("unexpected listing refusal {reason:?}"),
-        }
+        let listing = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
+        assert_eq!(listing.page.changes.len(), 32);
+        assert_eq!(listing.enumeration.unwrap().complete, page == 15);
+        cursor = listing.page.next_cursor;
+        assert!(cursor.as_ref().unwrap().as_str().len() < 512);
+        listed += listing.page.changes.len();
     }
-    panic!("oversized inventory returned a checkpoint");
+    assert_eq!(listed, 512);
+    assert_eq!(known.0.len(), 512);
+    s.verify();
 }
 
 #[test]
@@ -2006,16 +2299,19 @@ async fn named_link_recipient_revocation_changes_acl_without_granting_direct_use
     s.page(&next, vec![feed("a")], &done, false);
     s.report("a", vec![permission("grantedToIdentitiesV2", &["a"])]);
     let source = s.source();
-    let first = source.list_changes(None, LIMITS).await.unwrap();
-    let reorder = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap().page;
+    let reorder = known
+        .list(&source, first.next_cursor.as_ref(), LIMITS)
         .await
-        .unwrap();
+        .unwrap()
+        .page;
     assert!(reorder.changes.is_empty());
-    let revoked = source
-        .list_changes(reorder.next_cursor.as_ref(), LIMITS)
+    let revoked = known
+        .list(&source, reorder.next_cursor.as_ref(), LIMITS)
         .await
-        .unwrap();
+        .unwrap()
+        .page;
     let [DocChange::AccessChanged { item }] = revoked.changes.as_slice() else {
         panic!("expected recipient removal")
     };

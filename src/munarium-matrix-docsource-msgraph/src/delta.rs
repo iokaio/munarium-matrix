@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use munarium_matrix_docsource::{
-    ChangePage, Cursor, DocChange, DocError, DocLimits, DocSkip, DocumentRef, LogicalPath, Result,
+    principal_digest, ChangePage, Cursor, DocChange, DocError, DocLimits, DocSkip, DocumentListing,
+    DocumentRef, EnumerationPass, KnownDocument, KnownDocumentLookup, LogicalPath, Result,
 };
 use reqwest::{header::LOCATION, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::{
     fingerprint, http,
@@ -15,118 +17,256 @@ use crate::{
     valid_component, Continuation, Folder, GraphSource, Scope,
 };
 
-const CURSOR_VERSION: u8 = 2;
-pub(crate) const CURSOR_MAX_BYTES: usize = 64 * 1024;
+const CURSOR_VERSION: u8 = 3;
 const GRAPH_PAGE_SIZE: &str = "100";
 const ITEM_READS_PER_PAGE: usize = 32;
+const MAX_FOLDER_DEPTH: usize = 128;
 
 #[derive(Serialize, Deserialize)]
 struct State {
     version: u8,
     binding: String,
-    drives: BTreeMap<String, DriveState>,
+    links: BTreeMap<String, Option<String>>,
     inventory: Option<Inventory>,
-    /// Drives remaining in this poll, including any in-progress vendor page.
-    remaining: VecDeque<String>,
-    pending_deletions: VecDeque<String>,
+    work: Option<DriveWork>,
+    pass: Option<Uuid>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Inventory {
     next: Option<String>,
     ids: BTreeSet<String>,
-    visited: BTreeSet<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct DriveState {
-    link: Option<String>,
-    files: BTreeMap<String, Tracked>,
-    /// Present on initial or replacement enumerations. Retain the previous
-    /// inventory until Graph delivers a terminal deltaLink for this drive.
-    seen: Option<BTreeSet<String>>,
-    tombstones: BTreeSet<String>,
-    visited: BTreeSet<String>,
-    work: Option<DriveWork>,
-}
-
-impl Default for DriveState {
-    fn default() -> Self {
-        Self {
-            link: None,
-            files: BTreeMap::new(),
-            seen: Some(BTreeSet::new()),
-            tombstones: BTreeSet::new(),
-            visited: BTreeSet::new(),
-            work: None,
-        }
-    }
+    cycle: LinkCycle,
 }
 
 #[derive(Serialize, Deserialize)]
 struct DriveWork {
-    next: String,
-    terminal: bool,
-    items: VecDeque<String>,
+    drive: String,
+    position: PageOffset,
+    folders: Vec<FolderPosition>,
+    cycle: LinkCycle,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Tracked {
-    ancestors: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    published: Option<Published>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Published {
-    version: String,
-    path: LogicalPath,
-    acl_hash: String,
-    metadata_hash: String,
-}
-
-impl Published {
-    fn from_item(item: &DocumentRef) -> Result<Self> {
-        Ok(Self {
-            version: item.version.clone(),
-            path: item.path.clone(),
-            acl_hash: fingerprint(&item.read_principals)?,
-            metadata_hash: fingerprint(&(&item.media_type, item.size, item.modified_at))?,
-        })
-    }
-}
-
-struct Output {
-    max_items: usize,
-    changes: Vec<DocChange>,
-    skipped: Vec<DocSkip>,
-}
-
-impl Output {
-    fn full(&self) -> bool {
-        self.changes.len().saturating_add(self.skipped.len()) >= self.max_items
-    }
-}
-
-enum SkipReason {
-    Invalid,
-    UnsupportedMedia,
-    MissingVersion,
-}
-
-impl From<SkipReason> for DocError {
-    fn from(reason: SkipReason) -> Self {
-        match reason {
-            SkipReason::Invalid => Self::Invalid,
-            SkipReason::UnsupportedMedia => Self::UnsupportedMedia,
-            SkipReason::MissingVersion => Self::VersionChanged,
+impl DriveWork {
+    fn new(drive: String) -> Self {
+        Self {
+            drive,
+            position: PageOffset::default(),
+            folders: Vec::new(),
+            cycle: LinkCycle::default(),
         }
     }
 }
 
-enum Delta {
-    Page(Collection<DriveItem>),
-    Expired(Url),
+// A bounded cycle check over pagination positions.
+#[derive(Default, Serialize, Deserialize)]
+struct LinkCycle {
+    anchor: String,
+    span: u64,
+    limit: u64,
+}
+
+impl LinkCycle {
+    fn advance(&mut self, current: &Url, next: &Url) -> Result<()> {
+        if self.span == self.limit {
+            self.anchor = fingerprint(&current.as_str())?;
+            self.limit = self.limit.saturating_mul(2).max(1);
+            self.span = 0;
+        }
+        if current == next || self.anchor == fingerprint(&next.as_str())? {
+            return Err(DocError::Invalid);
+        }
+        self.span = self.span.saturating_add(1);
+        Ok(())
+    }
+}
+
+// Replay the vendor page if Matrix's budget only covered a prefix. The
+// fingerprint detects drift before the offset can skip any changed entries.
+#[derive(Default, Serialize, Deserialize)]
+struct PageOffset {
+    index: usize,
+    fingerprint: Option<String>,
+}
+
+impl PageOffset {
+    fn resume(&mut self, entries: &[Entry]) -> Result<bool> {
+        let actual = fingerprint(&entries)?;
+        if self.index > entries.len()
+            || self
+                .fingerprint
+                .as_ref()
+                .is_some_and(|previous| previous != &actual)
+        {
+            return Ok(false);
+        }
+        self.fingerprint = Some(actual);
+        Ok(true)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct FolderPosition {
+    id: String,
+    next: Option<String>,
+    offset: PageOffset,
+    cycle: LinkCycle,
+}
+
+impl FolderPosition {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            next: None,
+            offset: PageOffset::default(),
+            cycle: LinkCycle::default(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Entry {
+    id: String,
+    kind: EntryKind,
+    version: Option<String>,
+    content_tag: Option<String>,
+    name: Option<String>,
+    parent: Option<String>,
+}
+
+#[derive(Serialize)]
+enum EntryKind {
+    File,
+    Folder,
+    Deleted { folder: bool, file: bool },
+}
+
+fn entries(drive: &str, page: Vec<DriveItem>) -> Result<Vec<Entry>> {
+    let mut latest = BTreeMap::new();
+    for item in page {
+        if !valid_component(&item.id) {
+            return Err(DocError::Invalid);
+        }
+        if item
+            .parent_reference
+            .as_ref()
+            .and_then(|parent| parent.drive_id.as_deref())
+            .is_some_and(|id| id != drive)
+        {
+            return Err(DocError::OutOfScope);
+        }
+        let entry = if item.deleted.is_some() {
+            Some(EntryKind::Deleted {
+                folder: item.folder.is_some(),
+                file: item.file.is_some(),
+            })
+        } else if item.root.is_some() {
+            None
+        } else if item.folder.is_some() && item.remote_item.is_none() && item.package.is_none() {
+            Some(EntryKind::Folder)
+        } else {
+            Some(EntryKind::File)
+        };
+        let id = item.id.clone();
+        let version = item.version().ok().map(str::to_owned);
+        latest.insert(
+            id,
+            entry.map(|kind| Entry {
+                id: item.id,
+                kind,
+                version,
+                content_tag: item.ctag,
+                name: item.name,
+                parent: item.parent_reference.and_then(|parent| parent.id),
+            }),
+        );
+    }
+    Ok(latest.into_values().flatten().collect())
+}
+
+struct Listing<'a> {
+    known: &'a mut dyn KnownDocumentLookup,
+    limits: DocLimits,
+    pass: bool,
+    observed: BTreeSet<String>,
+    changes: Vec<DocChange>,
+    skips: Vec<DocSkip>,
+    seen: Vec<String>,
+    deadline: Instant,
+    defer_at: Instant,
+    work_count: usize,
+}
+
+impl Listing<'_> {
+    fn can_read(&self) -> bool {
+        self.changes.len() + self.skips.len() + self.seen.len() < self.limits.max_items
+            && self.work_count < ITEM_READS_PER_PAGE
+            && (self.work_count == 0 || Instant::now() < self.defer_at)
+    }
+
+    fn clear(&mut self) {
+        self.observed.clear();
+        self.changes.clear();
+        self.skips.clear();
+        self.seen.clear();
+        self.work_count = 0;
+    }
+}
+
+enum Progress {
+    More,
+    Done,
+    Restart(Option<String>),
+}
+
+impl State {
+    fn baseline(binding: &str) -> Self {
+        Self {
+            version: CURSOR_VERSION,
+            binding: binding.to_owned(),
+            links: BTreeMap::new(),
+            inventory: None,
+            work: None,
+            pass: Some(Uuid::new_v4()),
+        }
+    }
+
+    fn set_drives(&mut self, drives: BTreeSet<String>) {
+        if self.links.keys().ne(drives.iter()) {
+            if self.pass.is_none() {
+                self.pass = Some(Uuid::new_v4());
+            }
+            self.links = drives.into_iter().map(|id| (id, None)).collect();
+        }
+        self.work = self
+            .links
+            .first_key_value()
+            .map(|(drive, _)| DriveWork::new(drive.clone()));
+    }
+
+    fn restart(&mut self, drive: String, link: Option<String>) {
+        self.pass = Some(Uuid::new_v4());
+        for checkpoint in self.links.values_mut() {
+            *checkpoint = None;
+        }
+        self.links.insert(drive, link);
+        self.work = self
+            .links
+            .first_key_value()
+            .map(|(drive, _)| DriveWork::new(drive.clone()));
+    }
+
+    fn next_drive(&mut self, finished: &str) -> bool {
+        self.work = self
+            .links
+            .range::<str, _>((
+                std::ops::Bound::Excluded(finished),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .map(|(drive, _)| DriveWork::new(drive.clone()));
+        self.work.is_some()
+    }
 }
 
 impl GraphSource {
@@ -134,101 +274,114 @@ impl GraphSource {
         &self,
         cursor: Option<&Cursor>,
         limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
-    ) -> Result<ChangePage> {
+    ) -> Result<DocumentListing> {
         if limits.max_items == 0 {
             return Err(DocError::Invalid);
         }
-        // Stop starting item reads halfway through the call budget. An item
-        // already in progress can use the rest of the budget as usual.
-        let started = Instant::now();
-        let defer_at = started + deadline.saturating_duration_since(started) / 2;
-        let mut state: State = match cursor {
-            Some(cursor) if cursor.as_str().len() > CURSOR_MAX_BYTES => {
-                return Err(DocError::TooLarge)
-            }
-            Some(cursor) => serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?,
-            None => State {
-                version: CURSOR_VERSION,
-                binding: self.cursor_binding.clone(),
-                drives: BTreeMap::new(),
-                inventory: None,
-                remaining: VecDeque::new(),
-                pending_deletions: VecDeque::new(),
-            },
-        };
-        if state.version != CURSOR_VERSION || state.binding != self.cursor_binding {
-            return Err(DocError::OutOfScope);
-        }
-        let mut output = Output {
-            max_items: limits.max_items,
-            changes: Vec::new(),
-            skipped: Vec::new(),
-        };
-        if state.pending_deletions.is_empty() && state.remaining.is_empty() {
-            if let Some(drives) = self.inventory(&mut state, deadline).await? {
-                state.drives.retain(|id, drive| {
-                    if drives.contains(id) {
-                        return true;
-                    }
-                    for (file_id, item) in &drive.files {
-                        if item.published.is_some() {
-                            state.pending_deletions.push_back(format!("{id}:{file_id}"));
-                        }
-                    }
-                    false
-                });
-                for drive in &drives {
-                    state.drives.entry(drive.clone()).or_default();
-                }
-                state.remaining.extend(drives);
-            }
-        }
-        if state.pending_deletions.is_empty() {
-            if let Some(drive) = state.remaining.front() {
-                if !valid_component(drive) {
+        let (mut state, previous_pass) = match cursor {
+            Some(cursor) => {
+                cursor.validate()?;
+                let value: serde_json::Value =
+                    serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
+                if value.get("binding").and_then(serde_json::Value::as_str)
+                    != Some(self.cursor_binding.as_str())
+                {
                     return Err(DocError::OutOfScope);
                 }
-                let drive_state = state.drives.get_mut(drive).ok_or(DocError::Invalid)?;
-                let terminal = self
-                    .apply_delta(
-                        drive,
-                        drive_state,
-                        &mut state.pending_deletions,
-                        &mut output,
-                        defer_at,
-                        deadline,
-                    )
-                    .await?;
-                if terminal {
-                    state.remaining.pop_front();
+                match value.get("version").and_then(serde_json::Value::as_u64) {
+                    Some(1 | 2) => (State::baseline(&self.cursor_binding), None),
+                    Some(version) if version == u64::from(CURSOR_VERSION) => {
+                        let state: State =
+                            serde_json::from_value(value).map_err(|_| DocError::Invalid)?;
+                        let pass = state.pass;
+                        (state, pass)
+                    }
+                    _ => return Err(DocError::OutOfScope),
+                }
+            }
+            None => (State::baseline(&self.cursor_binding), None),
+        };
+        let started = Instant::now();
+        let mut listing = Listing {
+            known,
+            limits,
+            pass: state.pass.is_some(),
+            observed: BTreeSet::new(),
+            changes: Vec::new(),
+            skips: Vec::new(),
+            seen: Vec::new(),
+            deadline,
+            defer_at: started + deadline.saturating_duration_since(started) / 2,
+            work_count: 0,
+        };
+        let more = self.advance(&mut state, &mut listing).await?;
+        let enumeration = state.pass.map(|id| EnumerationPass {
+            id: id.to_string(),
+            scope: self.scope_id.clone(),
+            first: previous_pass != Some(id),
+            complete: !more,
+            seen: listing.seen,
+        });
+        if !more {
+            state.pass = None;
+        }
+        let result = DocumentListing {
+            page: ChangePage {
+                changes: listing.changes,
+                skipped: listing.skips,
+                next_cursor: Some(Cursor::try_new(
+                    serde_json::to_string(&state).map_err(|_| DocError::Invalid)?,
+                )?),
+                more,
+            },
+            enumeration,
+        };
+        result.validate(cursor, limits.max_items)?;
+        Ok(result)
+    }
+
+    async fn advance(&self, state: &mut State, out: &mut Listing<'_>) -> Result<bool> {
+        if state.work.is_none() {
+            let Some(drives) = self.inventory(state, out.deadline).await? else {
+                return Ok(true);
+            };
+            state.set_drives(drives);
+        }
+        for restarted in [false, true] {
+            let Some(mut work) = state.work.take() else {
+                return Ok(false);
+            };
+            let drive = work.drive.clone();
+            if !valid_component(&drive)
+                || work.folders.len() > MAX_FOLDER_DEPTH
+                || matches!(&self.scope, Scope::Drive { drive_id, .. } if drive != *drive_id)
+            {
+                return Err(DocError::OutOfScope);
+            }
+            let link = state.links.get_mut(&drive).ok_or(DocError::Invalid)?;
+            out.pass = state.pass.is_some();
+            match self.read_drive(link, &mut work, out).await? {
+                Progress::More => {
+                    state.work = Some(work);
+                    return Ok(true);
+                }
+                Progress::Done => return Ok(state.next_drive(&drive)),
+                Progress::Restart(restart) => {
+                    if restarted {
+                        return Err(DocError::Unavailable);
+                    }
+                    let drift = work.position.index != 0 || !work.folders.is_empty();
+                    state.restart(drive.clone(), restart);
+                    out.clear();
+                    if drift || state.work.as_ref().is_some_and(|work| work.drive != drive) {
+                        return Ok(true);
+                    }
                 }
             }
         }
-        while !output.full() {
-            let Some(id) = state.pending_deletions.pop_front() else {
-                break;
-            };
-            output.changes.push(DocChange::Delete {
-                id,
-                scope: self.scope_id.clone(),
-            });
-        }
-        let more = state.inventory.is_some()
-            || !state.pending_deletions.is_empty()
-            || !state.remaining.is_empty();
-        let next_cursor = serde_json::to_string(&state).map_err(|_| DocError::Invalid)?;
-        if next_cursor.len() > CURSOR_MAX_BYTES {
-            return Err(DocError::TooLarge);
-        }
-        let page = ChangePage {
-            changes: output.changes,
-            skipped: output.skipped,
-            next_cursor: Some(Cursor::new(next_cursor)),
-            more,
-        };
-        page.validate(cursor, limits.max_items)?;
-        Ok(page)
+        Err(DocError::Unavailable)
     }
 
     async fn inventory(
@@ -236,23 +389,19 @@ impl GraphSource {
         state: &mut State,
         deadline: Instant,
     ) -> Result<Option<BTreeSet<String>>> {
-        let site_id = match &self.scope {
+        let site = match &self.scope {
             Scope::Drive { drive_id, .. } => return Ok(Some(BTreeSet::from([drive_id.clone()]))),
             Scope::Site { site_id } => site_id,
         };
-        let route = self.route(&["sites", site_id, "drives"])?;
         let mut inventory = state.inventory.take().unwrap_or_default();
-        let url = match inventory.next.take() {
-            Some(link) => self.continuation(&link, Continuation::SiteDrives(site_id))?,
-            None => route.clone(),
+        let url = match &inventory.next {
+            Some(link) => self.continuation(link, Continuation::SiteDrives(site))?,
+            None => self.route(&["sites", site, "drives"])?,
         };
-        inventory.visited.insert(url.to_string());
-        let page = self.read_libraries(site_id, url, deadline).await?;
+        let page = self.read_libraries(site, url.clone(), deadline).await?;
         inventory.ids.extend(page.ids);
         if let Some(next) = page.next {
-            if inventory.visited.contains(next.as_str()) {
-                return Err(DocError::Invalid);
-            }
+            inventory.cycle.advance(&url, &next)?;
             inventory.next = Some(next.into());
             state.inventory = Some(inventory);
             return Ok(None);
@@ -260,292 +409,310 @@ impl GraphSource {
         Ok(Some(inventory.ids))
     }
 
-    async fn delta(&self, drive: &str, route: &Url, url: Url, deadline: Instant) -> Result<Delta> {
-        let response = self.http.get(url, deadline).await?;
+    async fn read_drive(
+        &self,
+        link: &mut Option<String>,
+        work: &mut DriveWork,
+        out: &mut Listing<'_>,
+    ) -> Result<Progress> {
+        let drive = &work.drive;
+        let scope = Continuation::DriveDelta(drive);
+        let url = match link {
+            Some(link) => self.continuation(link, scope)?,
+            None => self.collection_route(&["drives", drive, "root", "delta"])?,
+        };
+        let response = self.http.get(url.clone(), out.deadline).await?;
         if response.status() == StatusCode::GONE {
-            let restart = match response.headers().get(LOCATION) {
-                Some(link) => self.continuation(
-                    link.to_str().map_err(|_| DocError::Invalid)?,
-                    Continuation::DriveDelta(drive),
-                )?,
-                None => route.clone(),
-            };
-            return Ok(Delta::Expired(restart));
+            let restart = response
+                .headers()
+                .get(LOCATION)
+                .map(|value| {
+                    self.continuation(value.to_str().map_err(|_| DocError::Invalid)?, scope)
+                })
+                .transpose()?;
+            return Ok(Progress::Restart(restart.map(Into::into)));
         }
-        Ok(Delta::Page(http::json(response).await?))
-    }
-
-    async fn apply_delta(
-        &self,
-        drive: &str,
-        state: &mut DriveState,
-        pending_deletions: &mut VecDeque<String>,
-        output: &mut Output,
-        defer_at: Instant,
-        deadline: Instant,
-    ) -> Result<bool> {
-        let resuming = state.work.is_some();
-        let mut work = match state.work.take() {
-            Some(work) => work,
-            None => self.prepare_delta(drive, state, deadline).await?,
-        };
-        let mut folders = BTreeMap::new();
-        for index in 0..output.max_items.min(ITEM_READS_PER_PAGE) {
-            if output.full() || (index > 0 || !resuming) && Instant::now() >= defer_at {
-                break;
-            }
-            let Some(id) = work.items.pop_front() else {
-                break;
-            };
-            if !valid_component(&id) {
-                return Err(DocError::OutOfScope);
-            }
-            if !self
-                .refresh_item(drive, &id, state, &mut folders, output, deadline)
-                .await?
-            {
-                work.items.push_front(id);
-                break;
-            }
-        }
-        if !work.items.is_empty() {
-            state.work = Some(work);
-            return Ok(false);
-        }
-        if work.terminal {
-            let seen = state.seen.take();
-            state.files.retain(|id, item| {
-                let absent = if let Some(seen) = &seen {
-                    !seen.contains(id)
-                } else {
-                    state.tombstones.contains(id)
-                        || item
-                            .ancestors
-                            .iter()
-                            .any(|ancestor| state.tombstones.contains(ancestor))
-                };
-                if absent && item.published.is_some() {
-                    pending_deletions.push_back(format!("{drive}:{id}"));
-                }
-                !absent
-            });
-            state.tombstones.clear();
-            state.visited.clear();
-        }
-        state.link = Some(work.next);
-        Ok(work.terminal)
-    }
-
-    async fn prepare_delta(
-        &self,
-        drive: &str,
-        state: &mut DriveState,
-        deadline: Instant,
-    ) -> Result<DriveWork> {
-        let mut route = self.route(&["drives", drive, "root", "delta"])?;
-        route
-            .query_pairs_mut()
-            .append_pair("$top", GRAPH_PAGE_SIZE)
-            .append_pair("$select", "id,file,folder,root,deleted,remoteItem,package");
-        let mut url = match &state.link {
-            Some(link) => self.continuation(link, Continuation::DriveDelta(drive))?,
-            None => route.clone(),
-        };
-        let page = match self.delta(drive, &route, url.clone(), deadline).await? {
-            Delta::Page(page) => page,
-            Delta::Expired(restart) => {
-                state.seen = Some(BTreeSet::new());
-                state.tombstones.clear();
-                state.visited.clear();
-                url = restart;
-                match self.delta(drive, &route, url.clone(), deadline).await? {
-                    Delta::Page(page) => page,
-                    Delta::Expired(_) => return Err(DocError::Unavailable),
-                }
-            }
-        };
+        let page: Collection<DriveItem> = http::json(response).await?;
         let (next, terminal) = match (page.next, page.delta) {
             (Some(link), None) => (link, false),
             (None, Some(link)) => (link, true),
             _ => return Err(DocError::Invalid),
         };
-        let next_url = self.continuation(&next, Continuation::DriveDelta(drive))?;
-        state.visited.insert(url.into());
-        if !terminal && state.visited.contains(next_url.as_str()) {
+        let next = self.continuation(&next, scope)?;
+        if !terminal && next == url {
             return Err(DocError::Invalid);
         }
+        let entries = entries(drive, page.value)?;
+        if !work.position.resume(&entries)? {
+            return Ok(Progress::Restart(None));
+        }
 
-        // Graph may repeat IDs. Its last occurrence in the page wins.
-        let mut latest = BTreeMap::new();
-        for item in page.value {
-            if !valid_component(&item.id) {
-                return Err(DocError::Invalid);
-            }
-            latest.insert(item.id.clone(), item);
-        }
-        let mut changed_folders = BTreeSet::new();
-        let mut changed_files = BTreeSet::new();
-        for (id, item) in latest {
-            if item.deleted.is_some() {
-                state.tombstones.insert(id.clone());
-                if let Some(seen) = &mut state.seen {
-                    // Keep the old document until its absence is confirmed by
-                    // the terminal page of the replacement enumeration.
-                    seen.remove(&id);
+        let mut folders = BTreeMap::new();
+        while out.can_read() {
+            if !work.folders.is_empty() {
+                match self
+                    .read_children(drive, &mut work.folders, &mut folders, out)
+                    .await?
+                {
+                    Progress::Done => (),
+                    progress => return Ok(progress),
                 }
-            } else {
-                state.tombstones.remove(&id);
-                if item.folder.is_some() && item.remote_item.is_none() && item.package.is_none() {
-                    // A folder rename or move can change descendants whose IDs
-                    // Graph does not repeat. Snapshot pages enumerate them all.
-                    if state.seen.is_none() && item.root.is_none() {
-                        changed_folders.insert(id);
-                    }
-                } else if item.root.is_none() {
-                    changed_files.insert(id);
-                }
+                continue;
             }
+            let Some(entry) = entries.get(work.position.index) else {
+                break;
+            };
+            match entry.kind {
+                EntryKind::Folder if !out.pass => {
+                    work.folders.push(FolderPosition::new(entry.id.clone()));
+                }
+                EntryKind::File => {
+                    self.refresh_item(drive, &entry.id, &mut folders, out)
+                        .await?
+                }
+                EntryKind::Deleted { folder, file }
+                    if !out.pass && self.tombstone(drive, &entry.id, folder, file, out).await? =>
+                {
+                    return Ok(Progress::Restart(None));
+                }
+                _ => (),
+            }
+            work.position.index += 1;
+            out.work_count += 1;
         }
-        if !changed_folders.is_empty() {
-            changed_files.extend(
-                state
-                    .files
-                    .iter()
-                    .filter(|(id, item)| {
-                        !state.tombstones.contains(*id)
-                            && !item
-                                .ancestors
-                                .iter()
-                                .any(|ancestor| state.tombstones.contains(ancestor))
-                            && item
-                                .ancestors
-                                .iter()
-                                .any(|ancestor| changed_folders.contains(ancestor))
-                    })
-                    .map(|(id, _)| id.clone()),
+
+        if work.position.index < entries.len() || !work.folders.is_empty() {
+            return Ok(Progress::More);
+        }
+        if !terminal {
+            work.cycle.advance(&url, &next)?;
+        }
+        *link = Some(next.into());
+        work.position = PageOffset::default();
+        if terminal {
+            Ok(Progress::Done)
+        } else {
+            Ok(Progress::More)
+        }
+    }
+
+    fn collection_route(&self, parts: &[&str]) -> Result<Url> {
+        let mut route = self.route(parts)?;
+        route
+            .query_pairs_mut()
+            .append_pair("$top", GRAPH_PAGE_SIZE)
+            .append_pair(
+                "$select",
+                "id,file,folder,root,deleted,remoteItem,package,eTag,cTag,parentReference,name",
             );
+        Ok(route)
+    }
+
+    async fn read_children(
+        &self,
+        drive: &str,
+        stack: &mut Vec<FolderPosition>,
+        folders: &mut BTreeMap<String, Folder>,
+        out: &mut Listing<'_>,
+    ) -> Result<Progress> {
+        let mut pages = BTreeMap::new();
+        while let Some(frame) = stack.last_mut() {
+            if !valid_component(&frame.id) {
+                return Err(DocError::OutOfScope);
+            }
+            let scope = Continuation::Children {
+                drive,
+                item: &frame.id,
+            };
+            let url = match &frame.next {
+                Some(link) => self.continuation(link, scope)?,
+                None => {
+                    self.collection_route(&["drives", drive, "items", &frame.id, "children"])?
+                }
+            };
+            if let std::collections::btree_map::Entry::Vacant(slot) = pages.entry(url.clone()) {
+                if !out.can_read() {
+                    return Ok(Progress::More);
+                }
+                let response = self.http.get(url.clone(), out.deadline).await?;
+                if response.status() == StatusCode::NOT_FOUND {
+                    return Ok(Progress::Restart(None));
+                }
+                let page: Collection<DriveItem> = http::json(response).await?;
+                if page.delta.is_some() {
+                    return Err(DocError::Invalid);
+                }
+                let next = page
+                    .next
+                    .as_deref()
+                    .map(|link| self.continuation(link, scope))
+                    .transpose()?;
+                if next.as_ref() == Some(&url) {
+                    return Err(DocError::Invalid);
+                }
+                let items = entries(drive, page.value)?;
+                if !frame.offset.resume(&items)? {
+                    return Ok(Progress::Restart(None));
+                }
+                slot.insert((items, next));
+            }
+            let (items, next) = &pages[&url];
+            let Some(item) = items.get(frame.offset.index) else {
+                if items.is_empty() {
+                    out.work_count += 1;
+                }
+                if let Some(next) = next {
+                    frame.cycle.advance(&url, next)?;
+                    if pages.contains_key(next) {
+                        return Err(DocError::Invalid);
+                    }
+                    frame.next = Some(next.to_string());
+                    frame.offset = PageOffset::default();
+                } else {
+                    stack.pop();
+                }
+                continue;
+            };
+            if !out.can_read() {
+                return Ok(Progress::More);
+            }
+            frame.offset.index += 1;
+            match item.kind {
+                EntryKind::File => self.refresh_item(drive, &item.id, folders, out).await?,
+                EntryKind::Folder => {
+                    if stack.len() >= MAX_FOLDER_DEPTH
+                        || stack.iter().any(|frame| frame.id == item.id)
+                    {
+                        return Err(DocError::Invalid);
+                    }
+                    stack.push(FolderPosition::new(item.id.clone()));
+                }
+                EntryKind::Deleted { .. } => return Err(DocError::Invalid),
+            }
+            out.work_count += 1;
         }
-        Ok(DriveWork {
-            next,
-            terminal,
-            items: changed_files.into_iter().collect(),
-        })
+        Ok(Progress::Done)
+    }
+
+    async fn tombstone(
+        &self,
+        drive: &str,
+        id: &str,
+        folder: bool,
+        file: bool,
+        out: &mut Listing<'_>,
+    ) -> Result<bool> {
+        // Graph may repeat an item on later pages; verify that the tombstone
+        // still describes the item before issuing a durable denial.
+        if self.metadata(drive, id, out.deadline).await?.is_some() {
+            return Ok(false);
+        }
+        let item_id = format!("{drive}:{id}");
+        if folder || (!file && out.known.lookup(&item_id).await?.is_none()) {
+            // A folder tombstone may omit its descendants. Only Graph's
+            // complete replacement view establishes which of them have gone.
+            return Ok(true);
+        }
+        if out.observed.insert(item_id.clone()) {
+            out.changes.push(DocChange::Delete {
+                id: item_id,
+                scope: self.scope_id.clone(),
+            });
+        }
+        Ok(false)
     }
 
     async fn refresh_item(
         &self,
         drive: &str,
         id: &str,
-        state: &mut DriveState,
         folders: &mut BTreeMap<String, Folder>,
-        output: &mut Output,
-        deadline: Instant,
-    ) -> Result<bool> {
-        // A GET may see a later update than delta. A 404 alone is insufficient
-        // to distinguish deletion, lost permission and a visibility race.
+        out: &mut Listing<'_>,
+    ) -> Result<()> {
+        let item_id = format!("{drive}:{id}");
+        if !out.observed.insert(item_id.clone()) {
+            return Ok(());
+        }
+        // A 404 alone is insufficient to distinguish a visibility race
+        // from deletion. Refuse the page without advancing the checkpoint.
         let metadata = self
-            .metadata(drive, id, deadline)
+            .metadata(drive, id, out.deadline)
             .await?
             .ok_or(DocError::Unavailable)?;
-        let location = self.locate(drive, &metadata, folders, deadline).await?;
-        if let Some(seen) = &mut state.seen {
-            seen.insert(id.to_owned());
-        }
-        let item_id = format!("{drive}:{id}");
-        let mut skip = None;
-        let current = match location.path {
-            None => None,
-            Some(path) => match document_fields(&metadata, path) {
-                Ok((path, version, media_type)) => Some(DocumentRef {
-                    id: item_id.clone(),
+        let location = self.locate(drive, &metadata, folders, out.deadline).await?;
+        let Some(path) = location.path else {
+            if !out.pass && out.known.lookup(&item_id).await?.is_some() {
+                out.changes.push(DocChange::Delete {
+                    id: item_id,
                     scope: self.scope_id.clone(),
-                    path,
-                    version,
-                    size: metadata.size,
-                    media_type,
-                    modified_at: metadata.last_modified_date_time.ok_or(DocError::Invalid)?,
-                    read_principals: self.permissions(drive, id, deadline).await?,
-                    export_media_type: None,
-                }),
-                Err(reason) => {
-                    skip = Some(reason);
-                    None
-                }
-            },
-        };
-        let tracked = state.files.entry(id.to_owned()).or_insert(Tracked {
-            ancestors: Vec::new(),
-            published: None,
-        });
-        tracked.ancestors = location.ancestors;
-        if let Some(item) = current {
-            return record(&mut tracked.published, item, output);
-        }
-        if tracked.published.take().is_some() {
-            output.changes.push(DocChange::Delete {
-                id: item_id.clone(),
-                scope: self.scope_id.clone(),
-            });
-        }
-        if let Some(reason) = skip {
-            if output.full() {
-                return Ok(false);
+                });
             }
-            output.skipped.push(DocSkip {
-                id: Some(item_id),
-                reason: reason.into(),
-            });
-        }
-        Ok(true)
+            return Ok(());
+        };
+        let known = out.known.lookup(&item_id).await?;
+        let (path, version, media_type) = match document_fields(&metadata, path) {
+            Ok(fields) => fields,
+            Err(reason) => {
+                if !out.pass && known.is_some() {
+                    out.changes.push(DocChange::Delete {
+                        id: item_id,
+                        scope: self.scope_id.clone(),
+                    });
+                } else {
+                    out.skips.push(DocSkip {
+                        id: Some(item_id),
+                        reason,
+                    });
+                }
+                return Ok(());
+            }
+        };
+        let item = DocumentRef {
+            id: item_id,
+            scope: self.scope_id.clone(),
+            path,
+            version,
+            size: metadata.size,
+            media_type,
+            modified_at: metadata.last_modified_date_time.ok_or(DocError::Invalid)?,
+            read_principals: self.permissions(drive, id, out.deadline).await?,
+            export_media_type: None,
+        };
+        record(known, item, out);
+        Ok(())
     }
 }
 
 fn document_fields(
     metadata: &DriveItem,
     path: Result<LogicalPath>,
-) -> std::result::Result<(LogicalPath, String, String), SkipReason> {
-    let path = path.map_err(|_| SkipReason::Invalid)?;
-    let media = metadata.media().map_err(|_| SkipReason::UnsupportedMedia)?;
-    let version = metadata.version().map_err(|_| SkipReason::MissingVersion)?;
-    Ok((path, version.to_owned(), media.to_owned()))
+) -> Result<(LogicalPath, String, String)> {
+    let path = path?;
+    let media_type = metadata.media()?.to_owned();
+    Ok((path, metadata.version()?.to_owned(), media_type))
 }
 
-// A small page may split the changes for one file. Keep the old fields for
-// unapplied changes and re-read that ID when the next page starts.
-fn record(
-    published: &mut Option<Published>,
-    item: DocumentRef,
-    output: &mut Output,
-) -> Result<bool> {
-    let current = Published::from_item(&item)?;
-    let Some(previous) = published else {
-        *published = Some(current);
-        output.changes.push(DocChange::Upsert { item });
-        return Ok(true);
+fn record(previous: Option<KnownDocument>, item: DocumentRef, out: &mut Listing<'_>) {
+    let Some(previous) = previous else {
+        out.changes.push(DocChange::Upsert { item });
+        return;
     };
-    if previous.acl_hash != current.acl_hash {
-        previous.acl_hash = current.acl_hash;
-        output
-            .changes
-            .push(DocChange::AccessChanged { item: item.clone() });
-    }
-    if previous.path != current.path {
-        if output.full() {
-            return Ok(false);
-        }
-        let old_path = std::mem::replace(&mut previous.path, current.path);
-        output.changes.push(DocChange::Moved {
-            item: item.clone(),
-            old_path,
+    let digest = principal_digest(&item.read_principals);
+    let version_changed = previous.version != item.version;
+    let acl_changed = previous
+        .principal_digest
+        .as_ref()
+        .is_some_and(|old| *old != digest);
+    if previous.path != item.path {
+        out.changes.push(DocChange::Moved {
+            item,
+            old_path: previous.path,
         });
+    } else if acl_changed && !out.pass {
+        out.changes.push(DocChange::AccessChanged { item });
+    } else if version_changed || acl_changed || previous.principal_digest.is_none() {
+        out.changes.push(DocChange::Upsert { item });
+    } else if out.pass {
+        out.seen.push(item.id);
     }
-    if previous.version != current.version || previous.metadata_hash != current.metadata_hash {
-        if output.full() {
-            return Ok(false);
-        }
-        previous.version = current.version;
-        previous.metadata_hash = current.metadata_hash;
-        output.changes.push(DocChange::Upsert { item });
-    }
-    Ok(true)
 }

@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use munarium_matrix_docsource::{
     http::RetryPolicy, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError,
-    DocLimits, DocPosture, DocumentRef, DocumentSource, FetchedDocument, LogicalPath,
-    ReadPrincipal, Result,
+    DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument,
+    KnownDocument, KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
 };
 use percent_encoding::percent_decode_str;
 use reqwest::{
@@ -72,7 +72,7 @@ struct Endpoints {
     hosted: HostedIdentitySource,
 }
 
-/// A read-only connector. The supplied cursor holds the durable listing state.
+/// A read-only connector. The cursor holds positions, and Matrix holds document state.
 pub struct GraphSource {
     kind: Kind,
     scope: Scope,
@@ -103,6 +103,11 @@ impl GraphSource {
             },
             RetryPolicy::default(),
         )
+    }
+
+    /// The scope identity to use in the Matrix document-source asset.
+    pub fn scope_id(&self) -> &str {
+        &self.scope_id
     }
 
     fn open(config: Config, endpoints: Endpoints, retry: RetryPolicy) -> Result<Self> {
@@ -319,7 +324,7 @@ impl GraphSource {
             names.reverse();
             LogicalPath::new(names.join("/"))
         });
-        Ok(Location { ancestors, path })
+        Ok(Location { path })
     }
 
     async fn permissions(
@@ -486,7 +491,6 @@ struct Folder {
 }
 
 struct Location {
-    ancestors: Vec<String>,
     path: Option<Result<LogicalPath>>,
 }
 
@@ -535,6 +539,7 @@ enum Continuation<'a> {
     DriveDelta(&'a str),
     SiteDrives(&'a str),
     Permissions { drive: &'a str, item: &'a str },
+    Children { drive: &'a str, item: &'a str },
 }
 
 impl Continuation<'_> {
@@ -560,7 +565,9 @@ impl Continuation<'_> {
                     && segments.next().flatten().as_deref() == Some("drives")
                     && segments.next().is_none();
             }
-            Self::DriveDelta(drive) | Self::Permissions { drive, .. } => drive,
+            Self::DriveDelta(drive)
+            | Self::Permissions { drive, .. }
+            | Self::Children { drive, .. } => drive,
         };
         let same_drive = if collection == "drives" {
             segments.next().flatten().as_deref() == Some(drive)
@@ -575,10 +582,14 @@ impl Continuation<'_> {
         }
         match self {
             Self::DriveDelta(_) => segments.next().is_some(),
-            Self::Permissions { item, .. } => {
+            Self::Permissions { item, .. } | Self::Children { item, .. } => {
+                let relation = match self {
+                    Self::Permissions { .. } => "permissions",
+                    _ => "children",
+                };
                 segments.next().flatten().as_deref() == Some("items")
                     && segments.next().flatten().as_deref() == Some(item)
-                    && segments.next().flatten().as_deref() == Some("permissions")
+                    && segments.next().flatten().as_deref() == Some(relation)
                     && segments.next().is_none()
             }
             Self::SiteDrives(_) => false,
@@ -619,6 +630,15 @@ fn is_latest(key: &str, value: &str) -> bool {
 
 fn deadline(timeout: Duration) -> Result<Instant> {
     Instant::now().checked_add(timeout).ok_or(DocError::Invalid)
+}
+
+struct UnknownDocuments;
+
+#[async_trait]
+impl KnownDocumentLookup for UnknownDocuments {
+    async fn lookup(&mut self, _item_id: &str) -> Result<Option<KnownDocument>> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -665,8 +685,20 @@ impl DocumentSource for GraphSource {
     }
 
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
+        Ok(self
+            .list_page(cursor, limits, &mut UnknownDocuments)
+            .await?
+            .page)
+    }
+
+    async fn list_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
         let deadline = deadline(limits.timeout)?;
-        timeout_at(deadline, self.list_inner(cursor, limits, deadline))
+        timeout_at(deadline, self.list_inner(cursor, limits, known, deadline))
             .await
             .map_err(|_| DocError::Unavailable)?
     }

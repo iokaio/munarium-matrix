@@ -3,8 +3,8 @@
 The `munarium-matrix-docsource-msgraph` crate reads files from Microsoft Graph
 v1.0 in the public cloud. Its `GraphSource` constructor accepts `sharepoint` or
 `onedrive`. It emits document references and reads original file bytes,
-including Office formats. The crate is ready to register with the Matrix
-document-source worker when that worker and its registry are available.
+including Office formats. The crate implements the Matrix document-source
+worker interface. Built-in registration remains with the integrator.
 
 ## Set up the source
 
@@ -14,7 +14,8 @@ document-source worker when that worker and its registry are available.
    to a drive scope to cover that folder's descendants. The connector scans the
    containing drive's delta feed so it can detect moves into and out of scope.
    It reads drive metadata outside that folder to resolve ancestry. Permission
-   and content calls for files require in-scope membership.
+   and content calls for files require in-scope membership. Set the Matrix
+   asset's `scope.id` to the value returned by `GraphSource::scope_id()`.
 2. Grant the application read access. Prefer the Microsoft Graph application
    permission `Sites.Selected` with a `read` assignment on the selected site
    collection. The administrator makes that assignment outside Matrix. The
@@ -46,8 +47,9 @@ document-source worker when that worker and its registry are available.
    Client secrets and assertions go only to Entra. Matrix checks Graph paging
    links against the Graph origin and configured resource before following the
    vendor's path and query intact. Site listings stay at the site's drives
-   collection, permission pages stay with the same item, and delta links stay
-   within the drive. Matrix refuses paging links with userinfo or dot segments.
+   collection, permission and children pages stay with the same item and
+   collection, and delta links stay within the drive. Matrix refuses paging
+   links with userinfo or dot segments.
    It follows the Graph content redirect without a bearer token and refuses
    other redirects.
 
@@ -65,26 +67,31 @@ refuses redirects. The VM IMDS exception is limited to its fixed endpoint.
 ## Change, content and access coverage
 
 Graph delta returns the latest state it reports for an item. Matrix checkpoints
-site library discovery and splits Graph pages into bounded batches of item
-reads. A durable cursor holds each drive's continuation or terminal delta link,
-compact item state, unread IDs from the current page and pending deletion IDs.
-Item state includes IDs, versions, ancestry, last reported paths and hashes
-used to detect metadata and ACL changes. The current cursor format is capped
-at 64 KiB of UTF-8. An incoming or newly generated cursor over that limit
-returns a typed `too_large` refusal, so a large scope can stop advancing even
-with small pages. The compact format requires a fresh checkpoint for any
-source using the earlier format. Persist the cursor only after applying the
-entire Matrix page. A `410 Gone` starts a replacement enumeration. Matrix
-reports missing items only after Graph supplies a new terminal delta link. It
-also reports Graph `deleted` facets and files that leave the configured folder
-or the visible library set. A removal from coverage may reflect lost visibility.
-Matrix applies Graph tombstones at the end of each drive poll, after resolving
-duplicate IDs and folder moves.
-Deletion lag depends on Graph delta publication and the worker's poll schedule.
+site library discovery and processes Graph pages in bounded batches. The
+cursor stores each drive's vendor position, a pass ID during enumeration,
+and a depth-bounded traversal position during a folder refresh. A partially
+processed vendor page is retrieved again and checked before resuming at its
+saved offset. Matrix stores document paths, versions and ACL digests in its
+database. Cursor size stays independent of document count. The 64 KiB limit
+still applies to the combined vendor positions and traversal state. An older
+connector cursor for the same scope starts a new baseline.
+
+The first sync and recovery from a Graph `410 Gone` enumerate the entire
+configured scope. A change to the visible library set, or a folder tombstone
+whose descendants Graph may have omitted, also starts a replacement pass.
+Matrix can infer deletions only after every drive in that pass has supplied a
+terminal delta link. Changed items and skips count as observations. Unchanged
+items contribute only their IDs. On incremental feed pages, the connector
+emits explicit deletions for confirmed file tombstones and known files that
+move out of the configured folder. A removal from coverage can reflect lost
+visibility. Detection lag depends on Graph publication, the poll schedule
+and, for omission-based deletions, successful completion of a pass. Applying
+the denial to Server is an operator action.
 
 Files use drive and item IDs for stable identity within a drive. A transfer to
 another drive appears as a removal and a new file. Matrix resolves parent IDs
-into relative paths and emits moves when those paths change. Site-wide paths
+into relative paths and emits moves with the same ID when those paths change.
+A move carries the current version and full observed grant set. Site-wide paths
 start with the drive ID to distinguish libraries with identical paths. Shortcuts
 to other drives, packages such as OneNote, and items with unusable paths or
 media types are outside byte coverage. The connector emits coverage skips for
@@ -124,7 +131,7 @@ the caller. Matrix does not reconstruct effective
 site, library or group entitlements from that partial view. Microsoft documents
 sharing-change delta headers with permission processing that requires
 `Sites.FullControl.All`. Matrix omits those headers and re-reads permissions
-for changed items and known descendants of a changed folder. ACL-only changes,
+for changed items and descendants of a changed folder. ACL-only changes,
 expiries and directory membership changes can remain invisible until a later
 item refresh or full enumeration. A partial ACL page fails the whole Matrix
 page. The downstream worker needs an authorized retention and retrieval policy
@@ -132,8 +139,9 @@ to apply denial events to historical copies.
 
 Each changed file costs one Graph metadata request, one or more permission
 requests for an in-scope file, and a metadata request per ancestor absent
-from the current batch's cache. A folder rename or move re-reads all tracked
-descendants. These calls set sync throughput and count against Graph throttling
+from the current batch's cache. A folder rename or move pages through the
+folder's children and re-reads its descendant files. These calls set sync
+throughput and count against Graph throttling
 limits. Fetching bytes adds a metadata request, the content request and its
 redirect, and a post-download metadata check.
 
@@ -160,6 +168,7 @@ Checked against Microsoft Learn on 3 December 2026.
 | `GET /sites/{site-id}/drives` and drive paging | [List available drives](https://learn.microsoft.com/en-us/graph/api/drive-list?view=graph-rest-1.0), [Site IDs](https://learn.microsoft.com/en-us/graph/api/resources/site?view=graph-rest-1.0), [Microsoft Graph paging](https://learn.microsoft.com/en-us/graph/paging) |
 | `GET /drives/{drive-id}/root/delta`, opaque next and delta links, `deleted`, 410 recovery, and permission delta headers | [Drive item delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0), [Delta query](https://learn.microsoft.com/en-us/graph/delta-query-overview), [Deleted facet](https://learn.microsoft.com/en-us/graph/api/resources/deleted?view=graph-rest-1.0), [OneDrive and SharePoint errors](https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/errors?view=odsp-graph-online) |
 | `GET /drives/{drive-id}/items/{item-id}` and `/root`, metadata, file and folder facets and ancestry | [Get driveItem](https://learn.microsoft.com/en-us/graph/api/driveitem-get?view=graph-rest-1.0), [Drive item resource](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0), [Item reference](https://learn.microsoft.com/en-us/graph/api/resources/itemreference?view=graph-rest-1.0) |
+| `GET /drives/{drive-id}/items/{item-id}/children` and children paging for folders reported by delta | [List children of a driveItem](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children?view=graph-rest-1.0) |
 | `GET /drives/{drive-id}/items/{item-id}/content`, unauthenticated GET of its redirect, and file checksums | [Download drive item content](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0), [File hashes](https://learn.microsoft.com/en-us/graph/api/resources/hashes?view=graph-rest-1.0), [QuickXorHash](https://learn.microsoft.com/en-us/onedrive/developer/code-snippets/quickxorhash?view=odsp-graph-online) |
 | `GET /drives/{drive-id}/items/{item-id}/permissions`, roles, identities and link conditions | [List sharing permissions](https://learn.microsoft.com/en-us/graph/api/driveitem-list-permissions?view=graph-rest-1.0), [Permission](https://learn.microsoft.com/en-us/graph/api/resources/permission?view=graph-rest-1.0), [SharePoint identity set](https://learn.microsoft.com/en-us/graph/api/resources/sharepointidentityset?view=graph-rest-1.0), [Sharing link](https://learn.microsoft.com/en-us/graph/api/resources/sharinglink?view=graph-rest-1.0) |
 | Entra `POST /{tenant}/oauth2/v2.0/token`, certificate assertion and federation | [Client credentials grant](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow), [Certificate credentials](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials), [Workload identity federation](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation) |
