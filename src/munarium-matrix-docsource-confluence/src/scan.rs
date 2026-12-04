@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use munarium_matrix_docsource::{
-    ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentRef, LogicalPath, ReadPrincipal,
-    Result,
+    principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
+    DocumentRef, EnumerationPass, KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -15,8 +17,7 @@ use crate::{
     Confluence,
 };
 
-const CURSOR_LIMIT: usize = 64 * 1024;
-const CURSOR_FORMAT: u8 = 2;
+const CURSOR_FORMAT: u8 = 3;
 const OVERLAP: TimeDelta = TimeDelta::minutes(15);
 
 #[derive(Serialize, Deserialize)]
@@ -31,10 +32,13 @@ struct Checkpoint {
 
 #[derive(Serialize, Deserialize)]
 struct Pass {
+    id: uuid::Uuid,
     started: DateTime<Utc>,
     phase: Phase,
     position: PagePosition,
     children: Option<ChildrenPosition>,
+    /// An item with no usable ID prevents authoritative comparison of this pass.
+    unidentified: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,21 +75,8 @@ struct SearchContent {
 }
 
 impl Confluence {
-    /// Reports whether the emitted position belongs to a full scan. A worker
-    /// may reconcile missing items only after every page of that scan was applied.
-    pub fn is_full_enumeration(&self, cursor: &Cursor) -> Result<bool> {
-        let checkpoint = self.read_checkpoint(cursor)?;
-        Ok(checkpoint
-            .pass
-            .map_or(checkpoint.full_at == checkpoint.watermark, |pass| {
-                pass.phase != Phase::Incremental
-            }))
-    }
-
     fn read_checkpoint(&self, cursor: &Cursor) -> Result<Checkpoint> {
-        if cursor.as_str().len() > CURSOR_LIMIT {
-            return Err(DocError::TooLarge);
-        }
+        cursor.validate()?;
         let checkpoint: Checkpoint =
             serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
         if checkpoint.format != CURSOR_FORMAT || checkpoint.binding != self.binding {
@@ -98,7 +89,8 @@ impl Confluence {
         &self,
         cursor: Option<&Cursor>,
         max_items: usize,
-    ) -> Result<ChangePage> {
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
         if max_items == 0 {
             return Err(DocError::Invalid);
         }
@@ -117,14 +109,28 @@ impl Confluence {
         if state.space_id != space.id {
             return Err(DocError::OutOfScope);
         }
-        let mut output = Output::new(self, self.scope(&space.id), max_items);
+        let scope = self.scope(&space.id);
         if space.status.is_deleted()? {
             state.pass = None;
             state.full_at = None;
             state.watermark = None;
-            return output.finish(state, cursor);
+            // The space's verified status excludes all its items. Supersede a
+            // partially applied traversal so its earlier visits do not count.
+            let enumeration = EnumerationPass {
+                id: uuid::Uuid::now_v7().to_string(),
+                scope: scope.clone(),
+                first: true,
+                complete: true,
+                seen: Vec::new(),
+            };
+            return Output::new(known, scope, max_items, true).finish(
+                state,
+                cursor,
+                Some(enumeration),
+            );
         }
         let grants = self.space_grants(&space).await?;
+        let first = state.pass.is_none();
         let mut pass = state.pass.take().unwrap_or_else(|| {
             let now = Utc::now();
             let full = state.full_at.is_none_or(|at| {
@@ -133,6 +139,7 @@ impl Confluence {
                     .is_ok_and(|age| age >= self.full_scan_interval)
             });
             Pass {
+                id: uuid::Uuid::now_v7(),
                 started: now,
                 phase: if full {
                     Phase::Pages
@@ -141,9 +148,12 @@ impl Confluence {
                 },
                 position: PagePosition::default(),
                 children: None,
+                unidentified: false,
             }
         });
-        loop {
+        let full = pass.phase != Phase::Incremental;
+        let mut output = Output::new(known, scope, max_items, full);
+        let more = loop {
             let page = self.parent_page(&space, &pass, state.watermark).await?;
             if pass.position.index > page.rows.len()
                 || (pass.children.is_some() && pass.position.index == page.rows.len())
@@ -181,38 +191,47 @@ impl Confluence {
                             )?)
                             .await?;
                     }
-                    Listing::Skip(skip) => output.skipped.push(skip),
+                    Listing::Skip(skip) => output.emit(Observed::Skip(skip)).await?,
                 }
                 pass.position.index += 1;
             }
             if pass.position.index < count {
-                state.pass = Some(pass);
-                break;
+                break true;
             }
             if let Some(next) = page.next {
                 pass.position = PagePosition {
                     next: Some(next),
                     index: 0,
                 };
-                state.pass = Some(pass);
-                break;
+                break true;
             }
             if pass.phase == Phase::Pages {
                 pass.phase = Phase::Blogs;
                 pass.position = PagePosition::default();
                 if output.full() {
-                    state.pass = Some(pass);
-                    break;
+                    break true;
                 }
                 continue;
             }
-            if pass.phase == Phase::Blogs {
-                state.full_at = Some(pass.started);
+            break false;
+        };
+        pass.unidentified |= output.unidentified;
+        let enumeration = full.then(|| EnumerationPass {
+            id: pass.id.to_string(),
+            scope: output.scope.clone(),
+            first,
+            complete: !more && !pass.unidentified,
+            seen: std::mem::take(&mut output.seen),
+        });
+        if more {
+            state.pass = Some(pass);
+        } else {
+            if full {
+                state.full_at = (!pass.unidentified).then_some(pass.started);
             }
             state.watermark = Some(pass.started);
-            break;
         }
-        output.finish(state, cursor)
+        output.finish(state, cursor, enumeration)
     }
 
     async fn parent_page(
@@ -332,12 +351,13 @@ impl Confluence {
         {
             return Err(DocError::VersionChanged);
         }
-        if matches!(&item.parent_id, ParentId::Item(id) if !numeric_id(id)) {
+        if item.status == Status::Historical
+            || matches!(&item.parent_id, ParentId::Item(id) if !numeric_id(id))
+        {
             children.take();
-            output
-                .skipped
-                .push(invalid(Some(kind.document_id(&item.id))));
-            return Ok(());
+            return output
+                .emit(Observed::Skip(invalid(Some(kind.document_id(&item.id)))))
+                .await;
         }
         if item.status.is_deleted()? {
             children.take();
@@ -398,7 +418,7 @@ impl Confluence {
             let attachment: Attachment = match record(Kind::Attachment, row) {
                 Ok(row) => row,
                 Err(skip) => {
-                    output.skipped.push(skip);
+                    output.emit(Observed::Skip(skip)).await?;
                     continue;
                 }
             };
@@ -406,8 +426,10 @@ impl Confluence {
                 Ok(parent) => parent,
                 Err(DocError::Invalid) => {
                     output
-                        .skipped
-                        .push(invalid(Some(Kind::Attachment.document_id(&attachment.id))));
+                        .emit(Observed::Skip(invalid(Some(
+                            Kind::Attachment.document_id(&attachment.id),
+                        ))))
+                        .await?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -517,6 +539,9 @@ fn attachment_item(
     grants: Vec<ReadPrincipal>,
 ) -> Result<Observed> {
     let id = Kind::Attachment.document_id(item.numeric_id()?);
+    if item.status == Status::Historical || parent.status == Status::Historical {
+        return Ok(Observed::Skip(invalid(Some(id))));
+    }
     if parent.status.is_deleted()? || item.status.is_deleted()? {
         return Ok(Observed::Delete(id));
     }
@@ -557,48 +582,87 @@ fn attachment_item(
 }
 
 struct Output<'a> {
-    source: &'a Confluence,
+    known: &'a mut dyn KnownDocumentLookup,
     scope: String,
     max_items: usize,
+    full_scan: bool,
+    unidentified: bool,
     changes: Vec<DocChange>,
     skipped: Vec<DocSkip>,
+    seen: Vec<String>,
+    visited: BTreeSet<String>,
 }
 
 impl<'a> Output<'a> {
-    fn new(source: &'a Confluence, scope: String, max_items: usize) -> Self {
+    fn new(
+        known: &'a mut dyn KnownDocumentLookup,
+        scope: String,
+        max_items: usize,
+        full_scan: bool,
+    ) -> Self {
         Self {
-            source,
+            known,
             scope,
             max_items,
+            full_scan,
+            unidentified: false,
             changes: Vec::new(),
             skipped: Vec::new(),
+            seen: Vec::new(),
+            visited: BTreeSet::new(),
         }
     }
 
     fn full(&self) -> bool {
-        self.changes.len() + self.skipped.len() >= self.max_items
+        self.changes.len() + self.skipped.len() + self.seen.len() >= self.max_items
     }
 
     async fn emit(&mut self, observed: Observed) -> Result<()> {
         let event = match observed {
             Observed::Present(item) => {
-                let previous = self.source.history.get(&self.scope, &item.id).await?;
-                match previous {
-                    Some(previous) if previous.read_principals != item.read_principals => {
-                        DocChange::AccessChanged { item }
-                    }
-                    Some(previous) if previous.path != item.path => DocChange::Moved {
-                        item,
-                        old_path: previous.path,
-                    },
-                    _ => DocChange::Upsert { item },
+                if self.full_scan && !self.visited.insert(item.id.clone()) {
+                    return Ok(());
                 }
+                let digest = principal_digest(&item.read_principals);
+                if let Some(previous) = self.known.lookup(&item.id).await? {
+                    if previous.path != item.path {
+                        self.changes.push(DocChange::Moved {
+                            item,
+                            old_path: previous.path,
+                        });
+                        return Ok(());
+                    }
+                    if let Some(previous_digest) = previous.principal_digest {
+                        if previous_digest != digest {
+                            self.changes.push(DocChange::AccessChanged { item });
+                            return Ok(());
+                        }
+                        if previous.version == item.version {
+                            if self.full_scan {
+                                self.seen.push(item.id);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                DocChange::Upsert { item }
             }
+            Observed::Delete(_) if self.full_scan => return Ok(()),
             Observed::Delete(id) => DocChange::Delete {
                 id,
                 scope: self.scope.clone(),
             },
             Observed::Skip(skip) => {
+                if self.full_scan {
+                    let Some(id) = &skip.id else {
+                        // A skip without an identity cannot act as a visit mark.
+                        self.unidentified = true;
+                        return Ok(());
+                    };
+                    if !self.visited.insert(id.clone()) {
+                        return Ok(());
+                    }
+                }
                 self.skipped.push(skip);
                 return Ok(());
             }
@@ -607,18 +671,21 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
-    fn finish(self, state: Checkpoint, previous: Option<&Cursor>) -> Result<ChangePage> {
+    fn finish(
+        self,
+        state: Checkpoint,
+        previous: Option<&Cursor>,
+        enumeration: Option<EnumerationPass>,
+    ) -> Result<DocumentListing> {
         let checkpoint = serde_json::to_string(&state).map_err(|_| DocError::Invalid)?;
-        if checkpoint.len() > CURSOR_LIMIT {
-            return Err(DocError::TooLarge);
-        }
         let page = ChangePage {
             changes: self.changes,
             skipped: self.skipped,
-            next_cursor: Some(Cursor::new(checkpoint)),
+            next_cursor: Some(Cursor::try_new(checkpoint)?),
             more: state.pass.is_some(),
         };
-        page.validate(previous, self.max_items)?;
-        Ok(page)
+        let listing = DocumentListing { page, enumeration };
+        listing.validate(previous, self.max_items)?;
+        Ok(listing)
     }
 }

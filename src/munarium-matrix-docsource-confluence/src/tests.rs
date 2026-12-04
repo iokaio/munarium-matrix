@@ -219,7 +219,6 @@ impl Script {
         TestSite {
             fake: FakeHttp::start(self.replies).await,
             calls: self.calls,
-            history: Arc::new(MemoryHistory::default()),
         }
     }
 }
@@ -227,7 +226,6 @@ impl Script {
 struct TestSite {
     fake: FakeHttp,
     calls: Vec<Call>,
-    history: Arc<MemoryHistory>,
 }
 
 impl TestSite {
@@ -283,7 +281,6 @@ impl TestSite {
                     "example.com".into()
                 }],
                 auth,
-                history: self.history.clone(),
                 full_scan_interval: full,
                 retry: RetryPolicy {
                     max_retries: 0,
@@ -378,69 +375,6 @@ impl TestSite {
 }
 
 struct TokenStore(Mutex<String>);
-
-#[derive(Default)]
-struct MemoryHistory(Mutex<BTreeMap<(String, String), DocumentRef>>);
-
-#[async_trait]
-impl DocumentHistory for MemoryHistory {
-    async fn get(&self, scope: &str, id: &str) -> Result<Option<AppliedDocument>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .get(&(scope.to_owned(), id.to_owned()))
-            .map(|item| AppliedDocument {
-                path: item.path.clone(),
-                read_principals: item.read_principals.clone(),
-            }))
-    }
-}
-
-struct FixtureSource {
-    source: Confluence,
-    history: Arc<MemoryHistory>,
-}
-
-#[async_trait]
-impl DocumentSource for FixtureSource {
-    fn kind(&self) -> &'static str {
-        self.source.kind()
-    }
-    fn connector_version(&self) -> &'static str {
-        self.source.connector_version()
-    }
-    fn capabilities(&self) -> DocCapabilities {
-        self.source.capabilities()
-    }
-    async fn probe(&self) -> Result<DocPosture> {
-        self.source.probe().await
-    }
-    async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
-        self.source.fetch(item, limits).await
-    }
-    async fn list_changes(
-        &self,
-        previous: Option<&Cursor>,
-        limits: DocLimits,
-    ) -> Result<ChangePage> {
-        let page = self.source.list_changes(previous, limits).await?;
-        let mut applied = self.history.0.lock().unwrap();
-        for change in &page.changes {
-            match change {
-                DocChange::Upsert { item }
-                | DocChange::Moved { item, .. }
-                | DocChange::AccessChanged { item } => {
-                    applied.insert((item.scope.clone(), item.id.clone()), item.clone());
-                }
-                DocChange::Delete { id, scope } => {
-                    applied.remove(&(scope.clone(), id.clone()));
-                }
-            }
-        }
-        Ok(page)
-    }
-}
 
 #[async_trait]
 impl OAuthRefreshStore for TokenStore {
@@ -633,11 +567,13 @@ impl ConnectorFixture for Fixture {
                 .open(None, false, Duration::ZERO);
             return Box::new(Refused(result.unwrap_err()));
         }
-        let site = self.site.as_ref().unwrap();
-        Box::new(FixtureSource {
-            source: site.open(self.oauth.clone(), true, Duration::ZERO).unwrap(),
-            history: site.history.clone(),
-        })
+        Box::new(
+            self.site
+                .as_ref()
+                .unwrap()
+                .open(self.oauth.clone(), true, Duration::ZERO)
+                .unwrap(),
+        )
     }
 
     fn verify_requests(&self, scenario: Scenario) {
@@ -720,31 +656,34 @@ async fn incremental_search_pins_space_and_follows_cursor_for_blog_and_attachmen
     s.restriction("blogposts", "61", "OPEN");
     let site = s.start().await;
     let source = site.open(None, true, Duration::from_secs(3600)).unwrap();
-    let first = source.list_changes(None, LIMITS).await.unwrap();
-    assert!(!first.more);
-    assert!(source
-        .is_full_enumeration(first.next_cursor.as_ref().unwrap())
-        .unwrap());
+    let first = source
+        .list_page(None, LIMITS, &mut NoKnownDocuments)
+        .await
+        .unwrap();
+    let baseline = first.enumeration.unwrap();
+    assert!(baseline.first && baseline.complete && !first.page.more);
     let second = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .list_page(
+            first.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
         .await
         .unwrap();
-    assert_eq!(second.changes.len(), 2);
-    assert_eq!(upsert(&second).path.as_str(), "News/release.txt");
-    assert!(second.more);
-    assert!(!source
-        .is_full_enumeration(second.next_cursor.as_ref().unwrap())
-        .unwrap());
+    assert_eq!(second.page.changes.len(), 2);
+    assert_eq!(upsert(&second.page).path.as_str(), "News/release.txt");
+    assert!(second.page.more && second.enumeration.is_none());
     let third = source
-        .list_changes(second.next_cursor.as_ref(), LIMITS)
+        .list_page(
+            second.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
         .await
         .unwrap();
-    assert_eq!(third.changes.len(), 1);
-    assert_eq!(upsert(&third).version, "2");
-    assert!(!third.more);
-    assert!(!source
-        .is_full_enumeration(third.next_cursor.as_ref().unwrap())
-        .unwrap());
+    assert_eq!(third.page.changes.len(), 1);
+    assert_eq!(upsert(&third.page).version, "2");
+    assert!(!third.page.more && third.enumeration.is_none());
     site.verify();
 }
 
@@ -855,11 +794,12 @@ async fn archived_parent_is_deleted_and_attachment_permissions_inherit() {
         assert_eq!(item.read_principals[0].id, "survives");
     }
     let archived = source
-        .list_changes(page.next_cursor.as_ref(), LIMITS)
+        .list_page(page.next_cursor.as_ref(), LIMITS, &mut NoKnownDocuments)
         .await
         .unwrap();
+    assert!(archived.enumeration.is_none());
     assert_eq!(
-        archived.changes,
+        archived.page.changes,
         vec![DocChange::Delete {
             id: "pages:51".into(),
             scope: upsert(&page).scope.clone(),
@@ -1082,6 +1022,7 @@ async fn attachment_pages_resume_at_item_limit_and_keep_vendor_query_intact() {
     s.blogs();
     let site = s.start().await;
     let mut previous = None;
+    let mut pass_id = None;
     for id in [
         "attachments:81",
         "attachments:82",
@@ -1089,34 +1030,202 @@ async fn attachment_pages_resume_at_item_limit_and_keep_vendor_query_intact() {
         "pages:51",
     ] {
         let source = site.open(None, true, Duration::ZERO).unwrap();
-        let page = source
-            .list_changes(
+        let listing = source
+            .list_page(
                 previous.as_ref(),
                 DocLimits {
                     max_items: 1,
                     ..LIMITS
                 },
+                &mut NoKnownDocuments,
             )
             .await
             .unwrap();
+        let pass = listing.enumeration.unwrap();
+        let page = listing.page;
         assert_eq!(page.changes.len(), 1);
         assert_eq!(upsert(&page).id, id);
-        assert!(page.more);
+        assert_eq!(pass.scope, upsert(&page).scope);
+        assert!(page.more && !pass.complete && pass.seen.is_empty());
+        assert_eq!(pass.first, previous.is_none());
+        assert_eq!(&pass.id, pass_id.get_or_insert_with(|| pass.id.clone()));
         let cursor = page.next_cursor.unwrap();
         assert!(cursor.as_str().len() < 1024 && !cursor.as_str().contains("First.txt"));
         previous = Some(cursor);
     }
     let source = site.open(None, true, Duration::ZERO).unwrap();
     let final_page = source
-        .list_changes(previous.as_ref(), LIMITS)
+        .list_page(previous.as_ref(), LIMITS, &mut NoKnownDocuments)
         .await
         .unwrap();
-    assert!(final_page.changes.is_empty() && !final_page.more);
+    let final_pass = final_page.enumeration.unwrap();
+    assert!(final_page.page.changes.is_empty() && !final_page.page.more);
+    assert!(final_pass.complete && !final_pass.first);
+    assert_eq!(Some(final_pass.id), pass_id);
     assert!(site
         .fake
         .requests()
         .iter()
         .any(|request| request.path_and_query.ends_with(query)));
+    site.verify();
+}
+
+struct KnownFixture(BTreeMap<String, KnownDocument>);
+
+#[async_trait]
+impl KnownDocumentLookup for KnownFixture {
+    async fn lookup(&mut self, id: &str) -> Result<Option<KnownDocument>> {
+        Ok(self.0.get(id).cloned())
+    }
+}
+
+#[tokio::test]
+async fn worker_lookup_distinguishes_unchanged_from_missing_acl_digest() {
+    use munarium_matrix_docsource::{principal_digest, LogicalPath, ReadPrincipal};
+
+    let mut s = Script::default();
+    let grants = vec![grant("user", "reader"), grant("group", "readers")];
+    s.begin(grants.clone());
+    s.parent("51", "Known", vec![], None, Some("next"));
+    s.begin(grants);
+    s.parent("52", "Learn", vec![], Some("next"), None);
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let group = ReadPrincipal {
+        kind: PrincipalKind::Group,
+        id: "readers".into(),
+    };
+    let user = ReadPrincipal {
+        kind: PrincipalKind::User,
+        id: "reader".into(),
+    };
+    let mut known = KnownFixture(BTreeMap::from([
+        (
+            "pages:51".into(),
+            KnownDocument {
+                path: LogicalPath::new("pages/51/Known.md").unwrap(),
+                version: "1".into(),
+                principal_digest: Some(principal_digest(&[group.clone(), user, group])),
+            },
+        ),
+        (
+            "pages:52".into(),
+            KnownDocument {
+                path: LogicalPath::new("pages/52/Learn.md").unwrap(),
+                version: "1".into(),
+                principal_digest: None,
+            },
+        ),
+    ]));
+    let first = source
+        .list_page(
+            None,
+            DocLimits {
+                max_items: 1,
+                ..LIMITS
+            },
+            &mut known,
+        )
+        .await
+        .unwrap();
+    assert!(first.page.changes.is_empty() && first.page.more);
+    let baseline = first.enumeration.unwrap();
+    assert_eq!(baseline.seen, ["pages:51"]);
+    let last = source
+        .list_page(first.page.next_cursor.as_ref(), LIMITS, &mut known)
+        .await
+        .unwrap();
+    assert_eq!(upsert(&last.page).id, "pages:52");
+    let final_pass = last.enumeration.unwrap();
+    assert_eq!(final_pass.id, baseline.id);
+    assert!(final_pass.complete && final_pass.seen.is_empty());
+    site.verify();
+}
+
+#[tokio::test]
+async fn unidentified_items_cannot_complete_a_pass_even_after_reopening() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parents(
+        "pages",
+        None,
+        vec![json!({"title":"Missing ID"}), content("51", "Known", 1)],
+        Some("next"),
+    );
+    s.restriction("pages", "51", "OPEN");
+    s.children("pages", "51", vec![]);
+    s.begin(vec![]);
+    s.parent("52", "Later", vec![], Some("next"), None);
+    s.begin(vec![]);
+    s.parents("pages", None, vec![], None);
+    s.blogs();
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::from_secs(3600)).unwrap();
+    let first = source
+        .list_page(None, LIMITS, &mut NoKnownDocuments)
+        .await
+        .unwrap();
+    assert_eq!(upsert(&first.page).id, "pages:51");
+    assert!(first.page.more);
+    let pass = first.enumeration.unwrap();
+    let reopened = site.open(None, true, Duration::from_secs(3600)).unwrap();
+    let terminal = reopened
+        .list_page(
+            first.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap();
+    assert_eq!(upsert(&terminal.page).id, "pages:52");
+    assert!(!terminal.page.more);
+    let incomplete = terminal.enumeration.unwrap();
+    assert_eq!(incomplete.id, pass.id);
+    assert!(!incomplete.first && !incomplete.complete);
+    let replacement = reopened
+        .list_page(
+            terminal.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap()
+        .enumeration
+        .unwrap();
+    assert_ne!(replacement.id, pass.id);
+    assert!(replacement.first && replacement.complete);
+    site.verify();
+}
+
+#[tokio::test]
+async fn archiving_a_space_supersedes_earlier_visit_marks() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parent("51", "Previously visible", vec![], None, Some("next"));
+    let mut archived = space();
+    archived["status"] = json!("archived");
+    s.json("/wiki/api/v2/spaces/42", &[], archived);
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let first = source
+        .list_page(None, LIMITS, &mut NoKnownDocuments)
+        .await
+        .unwrap();
+    assert!(first.page.more);
+    let earlier = first.enumeration.unwrap();
+    let archived = source
+        .list_page(
+            first.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap();
+    assert!(archived.page.changes.is_empty() && !archived.page.more);
+    let empty = archived.enumeration.unwrap();
+    assert_eq!(empty.scope, earlier.scope);
+    assert_ne!(empty.id, earlier.id);
+    assert!(empty.first && empty.complete && empty.seen.is_empty());
     site.verify();
 }
 
@@ -1129,12 +1238,19 @@ async fn malformed_items_are_skipped_and_missing_ancestry_never_widens_access() 
     ]);
     let mut malformed = content("50", "Invalid", 1);
     malformed["version"]["createdAt"] = json!("invalid-timestamp");
+    let mut historical = content("53", "Old", 1);
+    historical["status"] = json!("historical");
     let mut unknown_parent = content("51", "First", 1);
     unknown_parent.as_object_mut().unwrap().remove("parentId");
     s.parents(
         "pages",
         None,
-        vec![malformed, unknown_parent, content("52", "Second", 1)],
+        vec![
+            malformed,
+            historical,
+            unknown_parent,
+            content("52", "Second", 1),
+        ],
         None,
     );
     for id in ["51", "52"] {
@@ -1151,10 +1267,10 @@ async fn malformed_items_are_skipped_and_missing_ancestry_never_widens_access() 
         .unwrap();
     assert_eq!(
         page.skipped,
-        vec![munarium_matrix_docsource::DocSkip {
-            id: Some("pages:50".into()),
+        ["pages:50", "pages:53"].map(|id| munarium_matrix_docsource::DocSkip {
+            id: Some(id.into()),
             reason: DocError::Invalid
-        }]
+        })
     );
     assert!(upsert(&page).read_principals.is_empty());
     assert!(

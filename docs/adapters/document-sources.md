@@ -22,7 +22,7 @@ must declare no deletion detection.
 | `gdrive` | Google Drive | — | — | — | — | — | Not run |
 | `box` | Box | — | — | — | — | — | Not run |
 | `dropbox` | Dropbox | — | — | — | — | — | Not run |
-| `confluence` | Confluence Cloud | — | — | — | — | — | Not run |
+| [`confluence`](confluence.md) | Confluence Cloud | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Local axum fake and foundation conformance |
 | `azblob` | Azure Blob Storage | — | — | — | — | No | Not run |
 | `s3` | Amazon S3 | — | — | — | — | No | Not run |
 | `gcs` | Google Cloud Storage | — | — | — | — | No | Not run |

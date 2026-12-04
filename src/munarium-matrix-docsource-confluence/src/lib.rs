@@ -10,7 +10,8 @@ use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
     http::{EgressPolicy, HttpClient, RetryPolicy},
     AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError, DocLimits,
-    DocPosture, DocumentRef, DocumentSource, FetchedDocument, LogicalPath, ReadPrincipal, Result,
+    DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument, KnownDocument,
+    KnownDocumentLookup, Result,
 };
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -46,30 +47,15 @@ pub struct Config {
     pub credential_identity: String,
     pub allow_hosts: Vec<String>,
     pub auth: Authentication,
-    /// The invoking worker's committed state, scoped to this source installation.
-    pub history: Arc<dyn DocumentHistory>,
     /// How often a terminal cursor starts a full reconciliation. Zero always scans fully.
     pub full_scan_interval: Duration,
     pub retry: RetryPolicy,
-}
-
-/// The last applied path and complete set of known grants for a document.
-pub struct AppliedDocument {
-    pub path: LogicalPath,
-    pub read_principals: Vec<ReadPrincipal>,
-}
-
-/// Compare against committed worker state without putting documents in a cursor.
-#[async_trait]
-pub trait DocumentHistory: Send + Sync {
-    async fn get(&self, scope: &str, id: &str) -> Result<Option<AppliedDocument>>;
 }
 
 pub struct Confluence {
     base: Url,
     http: HttpClient,
     auth: RequestAuth,
-    history: Arc<dyn DocumentHistory>,
     space: SpaceSelector,
     binding: String,
     scope_prefix: String,
@@ -186,7 +172,6 @@ impl Confluence {
             base,
             http,
             auth,
-            history: config.history,
             space: config.space,
             binding,
             scope_prefix: format!("confluence:{tenant}:"),
@@ -251,11 +236,32 @@ impl DocumentSource for Confluence {
     }
 
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
-        within(limits.timeout, self.scan(cursor, limits.max_items)).await
+        Ok(self
+            .list_page(cursor, limits, &mut NoKnownDocuments)
+            .await?
+            .page)
+    }
+
+    async fn list_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
+        within(limits.timeout, self.scan(cursor, limits.max_items, known)).await
     }
 
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
         within(limits.timeout, self.fetch_document(item, limits.max_bytes)).await
+    }
+}
+
+struct NoKnownDocuments;
+
+#[async_trait]
+impl KnownDocumentLookup for NoKnownDocuments {
+    async fn lookup(&mut self, _: &str) -> Result<Option<KnownDocument>> {
+        Ok(None)
     }
 }
 

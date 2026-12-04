@@ -3,10 +3,10 @@
 The connector reads published pages, blog posts and their attachments from one
 Confluence Cloud space. It implements `DocumentSource` in
 [`munarium-matrix-docsource-confluence`](../../src/munarium-matrix-docsource-confluence/Cargo.toml).
-On the interface-only base, callers use `Confluence::new(Config)` directly.
-Bind `DocumentHistory` to committed worker state for the configured source so
-the connector can report moves and ACL changes. Deployment through Matrix assets
-requires the document-source worker and registry.
+Callers can construct the connector with `Confluence::new(Config)`.
+The worker calls `list_page` with its committed document lookup to identify
+unchanged items, moves and ACL changes. Deployment through Matrix assets
+requires registering a connector factory.
 
 ## Setup
 
@@ -75,14 +75,13 @@ on an authenticated read permits one refresh and replay.
   Between scans, CQL reads recent changes with a 15-minute overlap to account
   for minute precision and some search-index delay. Changes outside that overlap
   are picked up by reconciliation. Current items may disappear from CQL when
-  archived, trashed or purged. The connector emits a deletion for each visible
-  tombstone. The worker owns set comparison for missing items, including
-  attachments under an archived or trashed parent. Compare sets only after both
-  collections and all attachment listings finish in a full scan.
-  `Confluence::is_full_enumeration` distinguishes the emitted positions for a
-  full scan from those for an incremental pass. The worker should count skipped
-  items with known IDs as observed and withhold set comparison if a skipped
-  record has no usable ID.
+  archived, trashed or purged. Incremental pages emit `Delete` for verified
+  tombstones. A full scan excludes tombstones and reports an enumeration pass
+  to the worker. The worker compares sets after both collections and all their
+  attachment listings finish and withdraws missing items, including attachments
+  under archived or trashed parents. Items with unusable metadata and a known
+  ID count as observed skips. A missing ID makes the traversal incomplete for
+  deletion comparison, while other readable records can still be applied.
   A disappearance can mean a move outside the configured space, reduced account
   visibility, or a purge. Confluence's cursor listing is a live view, so a full
   scan can race with edits. This is full-enumeration deletion coverage, with lag
