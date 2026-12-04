@@ -632,6 +632,118 @@ async fn zero_retry_after_backs_off_and_reports_a_nonzero_delay() {
 }
 
 #[tokio::test]
+async fn http_date_retry_after_is_used_when_it_exceeds_the_deadline() {
+    let date = chrono::Utc::now() + chrono::TimeDelta::seconds(120);
+    let mut retry = ScriptedResponse::new(StatusCode::SERVICE_UNAVAILABLE, "");
+    retry.headers.insert(
+        "retry-after",
+        date.format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    let fake = FakeHttp::start(auth(TOKEN).into_iter().chain([retry])).await;
+    let result = source(&fake, config())
+        .unwrap()
+        .list_changes(None, LIMITS)
+        .await;
+    assert!(matches!(result, Err(DocError::Throttled { retry_after })
+        if (Duration::from_secs(100)..=Duration::from_secs(120)).contains(&retry_after)));
+    assert_eq!(fake.requests().len(), 3);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn excessive_retry_delays_are_capped_without_reissuing_the_request() {
+    let mut overflow = rate_limited(0);
+    overflow
+        .headers
+        .insert("retry-after", "184467440737095516150".parse().unwrap());
+    let mut body = rate_limited(u64::MAX);
+    body.headers.remove("retry-after");
+    for retry in [rate_limited(u64::MAX), overflow, body] {
+        let fake = FakeHttp::start(auth(TOKEN).into_iter().chain([retry])).await;
+        let long_budget = DocLimits {
+            timeout: Duration::from_secs(7200),
+            ..LIMITS
+        };
+        let connector = source(&fake, config()).unwrap();
+        let result =
+            tokio::time::timeout(LIMITS.timeout, connector.list_changes(None, long_budget))
+                .await
+                .unwrap();
+        assert_eq!(
+            result,
+            Err(DocError::Throttled {
+                retry_after: Duration::from_secs(3600)
+            })
+        );
+        assert_eq!(fake.requests().len(), 3);
+        assert_eq!(fake.remaining(), 0);
+    }
+}
+
+#[tokio::test]
+async fn tombstones_during_enumeration_preserve_observations_without_completing_the_pass() {
+    let mut replies = auth(TOKEN);
+    ok_file(&mut replies, ID, PATH, OLD, "first", true);
+    replies.push(list(
+        vec![deleted(PATH), file("id:healthy", "/healthy.txt", OLD)],
+        "second",
+        true,
+    ));
+    replies.extend(acl(&[]));
+    ok_file(&mut replies, "id:last", "/last.txt", OLD, "third", false);
+    replies.push(list(vec![], "fresh", false));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let first = connector
+        .list_page(None, LIMITS, &mut NoKnownDocuments)
+        .await
+        .unwrap();
+    let first_pass = first.enumeration.unwrap();
+    assert!(first_pass.first && !first_pass.complete);
+    let second = connector
+        .list_page(
+            first.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item(&second.page).id, "id:healthy");
+    assert!(second.page.more && second.page.skipped.is_empty() && second.page.changes.len() == 1);
+    let second_pass = second.enumeration.unwrap();
+    assert_eq!(second_pass.id, first_pass.id);
+    assert!(!second_pass.first && !second_pass.complete);
+    let third = connector
+        .list_page(
+            second.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item(&third.page).id, "id:last");
+    assert!(!third.page.more);
+    let third_pass = third.enumeration.unwrap();
+    assert_eq!(third_pass.id, first_pass.id);
+    assert!(!third_pass.first && !third_pass.complete);
+    let next = connector
+        .list_page(
+            third.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap();
+    let next_pass = next.enumeration.unwrap();
+    assert_ne!(next_pass.id, first_pass.id);
+    assert!(next_pass.first && next_pass.complete);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
 async fn unusual_records_preserve_other_files_and_anonymous_skips_withhold_deletion_evidence() {
     const OPAQUE: &str = "/opaque?CuRsOr=+%2f&unknown=1#tail";
     let mut replies = auth(TOKEN);
@@ -916,6 +1028,30 @@ fn feed_position(connector: &DropboxSource) -> Cursor {
         .advance("before".into(), false, &[()], 1)
         .unwrap()
         .0
+}
+
+#[tokio::test]
+async fn a_scope_folder_tombstone_relists_the_folder_and_reports_it_missing() {
+    let folder = "/projects";
+    let mut replies = auth(TOKEN);
+    replies.push(list(vec![deleted(folder)], "tombstone", false));
+    replies.push(nested_conflict("path", "not_found"));
+    let fake = FakeHttp::start(replies).await;
+    let mut settings = config();
+    settings.folder_path = folder.into();
+    let connector = source(&fake, settings).unwrap();
+    let cursor = feed_position(&connector);
+    assert_eq!(
+        connector
+            .list_page(Some(&cursor), LIMITS, &mut NoKnownDocuments)
+            .await,
+        Err(DocError::Unavailable)
+    );
+    let requests = fake.requests();
+    assert_eq!(requests[2].path_and_query, "/2/files/list_folder/continue");
+    assert_eq!(requests[3].path_and_query, "/2/files/list_folder");
+    assert_eq!(body(&requests[3])["path"], folder);
+    assert_eq!(fake.remaining(), 0);
 }
 
 #[tokio::test]
@@ -1273,6 +1409,33 @@ async fn invalid_page_limits_and_cursors_are_refused_before_network_access() {
         Err(DocError::TooLarge)
     );
     assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_oversized_vendor_cursor_refuses_the_page_without_advancing() {
+    let mut replies = auth(TOKEN);
+    let too_large = "x".repeat(munarium_matrix_docsource::MAX_CURSOR_BYTES);
+    replies.extend([
+        list(vec![], &too_large, false),
+        list(vec![], &too_large, false),
+    ]);
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let cursor = feed_position(&connector);
+    for _ in 0..2 {
+        assert_eq!(
+            connector
+                .list_page(Some(&cursor), LIMITS, &mut NoKnownDocuments)
+                .await,
+            Err(DocError::TooLarge)
+        );
+    }
+    let requests = fake.requests();
+    for request in &requests[2..] {
+        assert_eq!(request.path_and_query, "/2/files/list_folder/continue");
+        assert_eq!(body(request), json!({"cursor": "before"}));
+    }
+    assert_eq!(fake.remaining(), 0);
 }
 
 #[tokio::test]
@@ -1952,8 +2115,32 @@ async fn historical_download_checks_current_path_and_response_identity() {
     );
     assert_eq!(
         connector.fetch(item(&first), LIMITS).await,
-        Err(DocError::OutOfScope)
+        Err(DocError::VersionChanged)
     );
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn fetch_refuses_a_missing_or_replaced_path_before_downloading() {
+    let mut replies = auth(TOKEN);
+    ok_file(&mut replies, ID, PATH, OLD, "position", false);
+    replies.push(nested_conflict("path", "not_found"));
+    replies.push(ScriptedResponse::json(file("id:replacement", PATH, NEW)));
+    replies.push(ScriptedResponse::json(file(ID, "/other/report.txt", OLD)));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    for reason in [
+        DocError::VersionChanged,
+        DocError::VersionChanged,
+        DocError::OutOfScope,
+    ] {
+        assert_eq!(connector.fetch(item(&page), LIMITS).await, Err(reason));
+    }
+    assert!(fake
+        .requests()
+        .iter()
+        .all(|r| r.path_and_query != "/2/files/download"));
     assert_eq!(fake.remaining(), 0);
 }
 

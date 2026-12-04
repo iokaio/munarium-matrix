@@ -64,23 +64,34 @@ subset at refresh and verifies the scopes Dropbox returns.
   suppressed and feed metadata at a new path produces `Moved`, including
   when the metadata arrives on a later page. A path with no known file or
   descendants is ignored. A path with known descendants, an unresolved
-  tombstone, or a 409 `reset` starts a fresh pass. After that pass completes,
-  the worker compares it with its inventory and retires missing IDs.
-  Malformed entries with a stable ID are recorded as skips. If an entry has
-  no stable ID, the connector keeps the usable observations, leaves the
-  pass incomplete and starts a new pass on
-  the next poll after that traversal ends. Only a completed pass can
-  contribute deletion evidence.
-  An inaccessible or missing configured folder fails the read. File deletion
-  lag depends on polling and feed paging. Re-baselines add a full traversal.
+  tombstone, or a 409 `reset` in the feed starts a fresh pass. After that
+  pass completes, the worker compares its observations with the inventory
+  and retires missing IDs. During enumeration, an in-scope tombstone or an
+  entry without a stable ID leaves the pass incomplete. The connector
+  continues that traversal and publishes usable observations. Only a
+  completed pass supplies deletion evidence. Malformed entries with a
+  stable ID are recorded as skips.
+  After a traversal ends incomplete, use the
+  [Matrix pass reset](document-sources.md#full-enumeration-and-cursor-state)
+  before the next sync. The worker retains the active pass when the
+  terminal page has a cursor, and the reset preserves observed item state.
+  A feed tombstone at the configured folder re-lists that folder. If
+  Dropbox reports the folder missing, Matrix returns a source unavailable
+  refusal and retains its checkpoint. File deletion lag depends on polling
+  and feed paging. Re-baselines add a full traversal.
   Dropbox warns that recursive listing can be slow on very large trees.
   [Dropbox List Folder](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder), [List Folder Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder-continue)
 - **Read grants.** The connector reads file memberships, checks inherited
   grants against the containing shared folder's visible membership, and
-  reads visible direct and parent-folder links. It emits users and groups by
-  vendor ID. Public-with-link, signed-in and team-only links are `Link`
-  principals with distinct audience prefixes and digests of the link
-  identifiers. View-only links count even when Dropbox disables downloads.
+  reads visible direct and parent-folder links. Map Dropbox users in
+  `aclMapping` as `user:dbid:<account-id-suffix>` and groups as
+  `group:g:<group-id-suffix>`. The mapping follows the stable Dropbox
+  account ID across email and login changes. An identity directory that
+  starts with email needs an operator-verified mapping to that ID.
+  Public-with-link, signed-in and team-only links are `Link` principals
+  with distinct audience prefixes. Access depends on possession of the
+  bearer URL, so Matrix retains a digest of that URL. View-only links
+  count even when Dropbox disables downloads.
   Expired, password-protected, member-only and unknown-visibility links
   confer no grant in Matrix. Pending invitations,
   traverse-only memberships, and malformed sharing entries confer no grant.
@@ -96,10 +107,11 @@ subset at refresh and verifies the scopes Dropbox returns.
   that item and continues processing the page. A link reset retries the same
   path once. If inherited file grants cannot be checked because folder
   membership is unavailable, Matrix receives no grants for that item.
-  Dropbox's file feed omits sharing-only changes. An empty terminal delta
-  starts a full pass immediately. A delta that contains observations schedules
-  a full pass for the next poll. That pass rechecks grants on otherwise
-  unchanged files. A change in the worker's stored ACL digest produces
+  Dropbox's file feed omits sharing-only changes. Budget a full traversal
+  and per-file ACL requests for each completed feed cycle. An idle feed
+  starts that pass immediately. A feed with changes schedules it for the
+  next sync. The pass rechecks grants on otherwise unchanged files. A
+  change in the worker's stored ACL digest produces
   `AccessChanged` with the observed grants. Lag depends on polling, ACL page
   counts and throttling. There is no fixed propagation bound.
   [Dropbox detecting changes guide](https://docs.dropboxapi.com/dropbox-api/docs/detecting-changes),
@@ -114,7 +126,11 @@ subset at refresh and verifies the scopes Dropbox returns.
   the bytes. A download can also use the scoped metadata hash for the same
   revision. The connector uses Dropbox's Preview export endpoint when a
   file advertises DOCX, XLSX, PPTX or PDF. The exported media type is
-  recorded on the document.
+  recorded on the document. Dropbox exports the current file at the path.
+  The connector compares the returned revision with the listed version and
+  refuses mismatches before releasing the bytes. A file that disappears
+  or is replaced at its listed path during fetch produces a stale-source
+  refusal and leaves the page available for replay.
   For Paper files with an eligible advertised export, the connector also
   checks the live `paper_revision`. Dropbox documents getting that revision
   through `files/export`. During listing the connector reads the revision
@@ -130,19 +146,25 @@ The checkpoint contains Dropbox's cursor, the current pass position, and the
 position within a provider page if Matrix splits the page. It binds the
 account, team selection, namespace, folder and provider origins. The cursor
 limit is 64 KiB. The connector passes provider cursors back unchanged.
-Oversize cursors produce `too_large`. Inventory size does not increase
-the cursor size.
+An oversized cursor produces `too_large` and leaves the checkpoint in
+place. Replaying a response that still supplies an oversized cursor fails
+again. If an enumeration is active, use the
+[Matrix pass reset](document-sources.md#full-enumeration-and-cursor-state)
+to restart it. Escalate a persistent oversized cursor to the operator.
+Inventory size does not increase the cursor size.
 
 The connector retries 429, 500, 502, 503, and 504 responses up to twice
-within the operation deadline. It uses the `Retry-After` header in seconds
-or, on a 429 without a usable header, the structured body's `error.retry_after`.
+within the operation deadline. It accepts a `Retry-After` delay in seconds
+or as an HTTP date. On a 429 without a usable header it reads the structured
+body's `error.retry_after`.
 A zero delay, including Dropbox's `too_many_write_operations` response, or
 an absent delay uses exponential backoff with jitter. If the operation
 cannot retry, a rate limit or explicit delay returns a throttled result
-with a wait of at least one second. Retry the same checkpoint after that wait.
+with a retry hint from one second to one hour. A vendor delay above one
+hour returns that capped hint immediately and causes no in-operation retry.
 Unrecovered transient request or ACL failures leave the checkpoint available
 for replay.
-[Dropbox performance guide](https://docs.dropboxapi.com/dropbox-api/docs/performance), [Dropbox error handling](https://docs.dropboxapi.com/dropbox-api/docs/error-handling)
+[Dropbox performance guide](https://docs.dropboxapi.com/dropbox-api/docs/performance), [Dropbox error handling](https://docs.dropboxapi.com/dropbox-api/docs/error-handling), [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
 
 ## Documentation basis
 

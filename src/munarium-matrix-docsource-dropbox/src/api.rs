@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use munarium_matrix_docsource::{http::EgressPolicy, DocError, Result};
 use reqwest::{header::HeaderValue, Client, RequestBuilder, Response, StatusCode, Url};
@@ -13,6 +16,7 @@ use crate::{DropboxConfig, DropboxRoot, DropboxSelection};
 const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
 const RATE_LIMIT_BODY_LIMIT: u64 = 16 * 1024;
 const MAX_RETRIES: u32 = 2;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Decode a collection member independently of the surrounding page.
@@ -362,9 +366,7 @@ impl Api {
             let retry_after = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse().ok())
-                .map(Duration::from_secs);
+                .and_then(parse_retry_after);
             let retry_after = if status == StatusCode::TOO_MANY_REQUESTS && retry_after.is_none() {
                 let body = read_bytes(response, RATE_LIMIT_BODY_LIMIT).await;
                 body.ok().as_deref().and_then(rate_limit_delay)
@@ -378,12 +380,14 @@ impl Api {
                     let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % 125;
                     Duration::from_millis((250 << attempt) + jitter)
                 });
-            if attempt == MAX_RETRIES || delay >= deadline.saturating_duration_since(Instant::now())
+            if attempt == MAX_RETRIES
+                || delay > MAX_RETRY_AFTER
+                || delay >= deadline.saturating_duration_since(Instant::now())
             {
                 return Err(
                     if status == StatusCode::TOO_MANY_REQUESTS || retry_after.is_some() {
                         DocError::Throttled {
-                            retry_after: delay.max(Duration::from_secs(1)),
+                            retry_after: delay.clamp(Duration::from_secs(1), MAX_RETRY_AFTER),
                         }
                     } else {
                         DocError::Unavailable
@@ -394,6 +398,20 @@ impl Api {
             attempt += 1;
         }
     }
+}
+
+fn parse_retry_after(header: &HeaderValue) -> Option<Duration> {
+    let value = header.to_str().ok()?.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(
+            value
+                .parse()
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::MAX),
+        );
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
 fn rate_limit_delay(body: &[u8]) -> Option<Duration> {

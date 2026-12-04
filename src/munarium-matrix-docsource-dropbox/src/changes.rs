@@ -193,7 +193,14 @@ impl DropboxSource {
                         }),
                     deadline,
                 )
-                .await?,
+                .await
+                .map_err(|error| {
+                    if error.is_conflict("path", Some("not_found")) {
+                        DocError::Unavailable
+                    } else {
+                        error.into()
+                    }
+                })?,
             RequestPosition::Continue { cursor } => {
                 match self
                     .api
@@ -223,13 +230,27 @@ impl DropboxSource {
                 if tombstones.contains(path.as_str()) {
                     continue;
                 }
-                let tombstone = match self.logical_path(path) {
-                    Ok(path) if matches!(position.phase, Phase::Feed) => {
+                let logical_path = if path == &self.folder_path {
+                    None
+                } else {
+                    match self.logical_path(path) {
+                        Ok(path) => Some(path),
+                        Err(DocError::Invalid) => continue,
+                        Err(error) => return Err(error),
+                    }
+                };
+                let tombstone = match (&position.phase, logical_path) {
+                    (Phase::Feed, Some(path)) => {
                         self.resolve_tombstone(&path, known, deadline).await?
                     }
-                    Ok(_) => Tombstone::Rebaseline,
-                    Err(DocError::Invalid) => continue,
-                    Err(error) => return Err(error),
+                    (Phase::Feed, None) => Tombstone::Rebaseline,
+                    _ => {
+                        // The provider may delete an item already seen in this
+                        // traversal. Publish the remaining observations and
+                        // withhold the entire pass as deletion evidence.
+                        position.mark_incomplete();
+                        Tombstone::Ignore
+                    }
                 };
                 match tombstone {
                     Tombstone::Ignore => {}

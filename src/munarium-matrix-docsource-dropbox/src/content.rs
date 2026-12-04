@@ -217,10 +217,8 @@ impl DropboxSource {
         let file = self
             .metadata(&path, deadline)
             .await?
-            .ok_or(DocError::OutOfScope)?;
-        if file.id != item.id {
-            return Err(DocError::OutOfScope);
-        }
+            .filter(|file| file.id == item.id)
+            .ok_or(DocError::VersionChanged)?;
         let media = media_type(item.path.as_str());
         if media != item.media_type {
             return Err(DocError::UnsupportedMedia);
@@ -301,7 +299,7 @@ impl DropboxSource {
                 .await?
                 .is_none_or(|current| current.id != item.id)
         {
-            return Err(DocError::OutOfScope);
+            return Err(DocError::VersionChanged);
         }
         let fetched = FetchedDocument {
             bytes,
