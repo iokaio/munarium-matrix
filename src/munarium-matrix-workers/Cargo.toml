@@ -8,6 +8,10 @@ publish = false
 description = "The role workers: sync (mode A), query (mode B), reconcile (mode C)."
 
 [dependencies]
+munarium-matrix-docsource = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 munarium-matrix-core = { workspace = true }
 munarium-matrix-types = { workspace = true }
 munarium-matrix-adapter = { workspace = true }

@@ -15,6 +15,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod budget;
+pub mod document_sources;
 pub mod journal;
 pub mod metric_views;
 pub mod promotions;
