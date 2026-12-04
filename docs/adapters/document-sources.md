@@ -22,7 +22,7 @@ must declare no deletion detection.
 | `gdrive` | Google Drive | — | — | — | — | — | Not run |
 | `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | None | Box version ID and SHA-1 | Yes | Axum fixture and foundation conformance, including Rename. Live Box qualification pending. |
 | `dropbox` | Dropbox | — | — | — | — | — | Not run |
-| `confluence` | Confluence Cloud | — | — | — | — | — | Not run |
+| [`confluence`](confluence.md) | Confluence Cloud | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Local axum fake and foundation conformance |
 | `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, Azurite |
 | `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, MinIO |
 | `gcs` | [Google Cloud Storage](document-object-stores.md) | Full prefix enumeration | None | No | Object generation | No | Foundation conformance, fake-gcs-server fetch and listing refusal |

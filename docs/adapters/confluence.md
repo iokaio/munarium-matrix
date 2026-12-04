@@ -1,0 +1,187 @@
+# Confluence Cloud document source
+
+The connector reads published pages, blog posts and their attachments from one
+Confluence Cloud space. It implements `DocumentSource` in
+[`munarium-matrix-docsource-confluence`](../../src/munarium-matrix-docsource-confluence/Cargo.toml).
+Callers can construct the connector with `Confluence::new(Config)`.
+The worker calls `list_page` with its committed document lookup to identify
+unchanged items, moves and ACL changes. Deployment through Matrix assets
+requires registering a connector factory.
+
+## Setup
+
+1. Configure the space by key or numeric ID. Matrix resolves it through Confluence
+   and binds each checkpoint to the tenant, space and configured credential
+   identity. Give `credential_identity` a nonsecret label that changes when the
+   Atlassian account or app grant changes. Token rotation for the same grant can
+   keep the label.
+2. Choose an authentication option below. Give the account access to the intended
+   space.
+3. Set `allowHosts` to the API hostname, the OAuth token hostname when using 3LO,
+   and the exact Atlassian download hostnames used by the tenant. Each hop is
+   checked separately and follows a vendor download redirect without the API
+   credential. API and search pagination stays on the configured tenant route.
+4. Set the full-scan interval to the longest reconciliation lag the deployment
+   can tolerate, allowing time for the scan and any retry. Set it to zero if each
+   cycle should run a full scan. Persist the opaque cursor only after applying its
+   entire page and resume until `more` is false.
+
+### Authentication
+
+**Scoped API token.** Use email and token secret references from the runtime
+environment or mounted files. Select `Site::Cloud` with the Cloud ID and allow
+`api.atlassian.com`. Use the read-only scopes below where the token issuer offers
+them. A classic token uses `Site::Classic` and the tenant's `*.atlassian.net`
+hostname. A classic token inherits the account's permissions, so use an account
+whose permissions are read-only. The API-token probe can verify tenant and space
+access. It reports the credential's granted scopes as unverified.
+
+**OAuth 2.0 (3LO).** Use a dedicated Atlassian grant with the read scopes below
+and `offline_access`. Allow `auth.atlassian.com` and `api.atlassian.com` and
+configure the selected Cloud ID with `Site::Cloud`. Supply the application secret
+through an environment or file reference and bind `OAuthRefreshStore` to durable
+secret storage. Its `replace` method must persist the rotated refresh token
+before returning success. Use one refresher per grant, including across
+replicas. Matrix checks the access token's scopes and the configured site's entry
+in Atlassian's accessible-resource response before calling the space API. A 401
+on an authenticated read permits one refresh and replay. Atlassian may return
+additional implied read scopes. Matrix accepts read, read-only and search
+scopes and refuses write or administrative grants. The OAuth probe reports the
+scopes verified in both the token grant and the configured site's entry.
+
+| Read scope | Used for |
+| --- | --- |
+| `read:space:confluence` | Resolve the space and list its permission assignments. |
+| `read:page:confluence` | List and fetch pages and blog posts, and read their direct restrictions. |
+| `read:attachment:confluence` | List attachments, read versioned metadata and request original bytes. The v1 download schema marks this granular scope Beta. |
+| `read:content-details:confluence` | Search `lastmodified` by CQL. The v1 search schema marks this granular scope Beta. |
+| `read:content.metadata:confluence` | Walk the page ancestor chain. |
+| `read:folder:confluence`, `read:whiteboard:confluence`, `read:database:confluence` | Optional for OAuth startup. Include the scopes for any of these ancestor types used in the space. A denied ancestor read leaves the affected items with no proved grants. |
+
+## Content and change coverage
+
+- Pages and blogs export as `text/markdown` from the versioned `atlas_doc_format`
+  body. Matrix records the source item and version, source and export media
+  types, and the `confluence-adf-markdown@1` exporter version. The export
+  preserves headings, paragraph boundaries, fenced code and
+  table row and column order. Legacy-editor items that return only `storage`
+  are refused as unsupported media. A merged cell contributes its text at its first coordinate,
+  with blank placeholders in the remaining coordinates. ADF formatting marks,
+  macros, embedded media and comment content are outside the export. Attachments
+  keep their source bytes and media type. Their paths include the parent kind
+  and ID, the attachment ID, and the parent and file names. Previously listed
+  attachments keep their document ID and appear as moves on reconciliation.
+- `version.number` identifies the listed version. The connector checks the exact
+  body response version and requests the pinned attachment version through the
+  download endpoint. It verifies the attachment's parent, media and byte count
+  against metadata while enforcing the fetch limit. If a download omits
+  `Content-Type`, Matrix requires the versioned metadata to provide the media
+  type and byte count. If a historical version is inaccessible, fetch refuses it.
+- Full scans page through current pages, blogs and attachments in modification
+  order. Initial listing requests use the worker's item limit, capped at 100.
+  Matrix prefers the response body's next link and uses the `Link` header when
+  the body omits it. The continued request stays on the verified tenant route.
+  Between scans, CQL reads recent changes with a 24-hour cushion for the
+  searching account's time zone and another 15 minutes for minute precision
+  and search-index delay. The CQL context requests current and archived
+  records. Incremental pages emit `Delete` for verified tombstones. Archived,
+  trashed or purged items may disappear from CQL altogether. Attachment detail
+  has no status filter, and a 404 cannot establish deletion. These cases wait
+  for full reconciliation. A full scan excludes tombstones and reports a pass
+  to the worker. The worker compares sets after both collections and all their
+  attachment listings finish and withdraws missing items, including attachments
+  under archived or trashed parents. Items with unusable metadata and a known
+  ID count as observed skips. A missing ID or a skipped parent whose attachments
+  were not listed makes the pass incomplete for deletion comparison. A parent
+  that keeps getting skipped blocks deletion reconciliation for the entire
+  space until its attachments can be listed or its removal is verified. Matrix
+  can still apply other readable records. For an item verified in scope, an
+  invalid path or unsupported media type can retire a prior upload and queue an
+  ACL denial. Ambiguous skips keep the prior upload binding. Attachments on
+  custom content are skipped.
+  A disappearance can mean a move outside the configured space, reduced account
+  visibility, or a purge. When the order or membership changes on a page Matrix
+  resumes partway through, it ends the pass without comparing sets. A later
+  sync starts a fresh pass. Confluence's live listing can still change across
+  vendor page boundaries. Deletion lag depends on account visibility, scan
+  cadence, duration and successful retries.
+- The 64 KiB cursor carries the listing position, source binding and incremental
+  watermark. Inventory size is independent of the page and cursor limits.
+  A listing failure leaves the caller's previous checkpoint unchanged. If the
+  upstream cursor has expired, the worker must restart the pass. A search hit
+  that no longer resolves is skipped and reconsidered during full reconciliation.
+
+## ACL coverage and lag
+
+The connector reads space permission assignments, direct viewing restrictions,
+and restrictions inherited from page ancestors. Attachments inherit their
+parent's known grants. User principals use Atlassian account IDs and group
+principals use Atlassian group IDs. Matrix intersects grants across the space,
+each restricted ancestor and the item. Accounts that qualify through different group memberships
+at different levels may be underrepresented. The connector emits `AccessChanged`
+when the known read set changes, including when the set becomes empty.
+
+Without admin visibility, space-level permission information can be incomplete.
+Denied permission reads and an unverifiable ancestor chain leave the affected
+item with no proved grants. Confluence can return a 404 to conceal an ACL denial.
+Matrix uses the HTTP status to recognize masked denials on ACL routes. Other
+client errors are reported as request failures. Matrix
+requires an explicit space `read` assignment on `space`. The API example shows
+legacy `use` on `page`, whose effect on space-wide access remains open for live
+qualification. A space that provides only those assignments yields no proved
+grants.
+Role-derived permissions, anonymous site-wide access,
+public links and organisation-wide sharing links are outside current ACL coverage.
+The documented content permission API exposes only users and groups. The public
+link setting is separate from those grants, and Matrix cannot infer access from
+it or translate it to `Anyone`. A full scan checks ACL-only changes even when no
+content has changed, so ACL withdrawal can lag by a full reconciliation cycle.
+Fetch checks the source's live content visibility and pins the version. ACLs
+come from the listing, so a restriction tightened between listing and fetch
+may still allow ingestion if the connector credential retains access. The next
+successful ACL observation gives the worker and Server the new read set.
+[Confluence permission model](https://support.atlassian.com/confluence-cloud/docs/what-are-confluence-cloud-permissions-and-restrictions/) · [Public links](https://support.atlassian.com/confluence-cloud/docs/share-content-externally-with-public-links/)
+
+## Throttling and validation
+
+The shared HTTP transport gives `Retry-After` precedence on 429 and 503
+responses. On 429 it falls back to the longest usable reset hint from `RateLimit`
+or `X-RateLimit-Reset`. It adds jitter within its retry budget and reports a
+maximum delay of 15 minutes. The connector also defers requests when a
+successful response reports zero remaining quota and a future reset, with the
+same 15-minute cap. `RateLimit-Policy` describes the quota and window. The OAuth
+refresh exchange may rotate the credential and is sent once per refresh attempt.
+
+The local axum fake checks pagination, request methods and scopes, retries and
+auth failures, version and tenant checks, Markdown, attachment downloads, ACL
+withdrawals and deletion reconciliation. No Confluence Cloud tenant was used.
+An official local Confluence Cloud emulator was not identified.
+
+Live qualification remains open for OAuth scope expansion and resource grants,
+gateway and tenant continuation headers, masked ACL denials for non-admins,
+the legacy space View assignment, CQL time-zone and archived visibility,
+legacy-editor body availability, signed downloads, and points-based throttling.
+
+## Documentation basis
+
+Atlassian documentation and the published API schemas were checked on
+2026-12-04. The v2 API provides metadata and ACLs. The v1 endpoints provide
+timestamp-filtered content search and version-specific original attachment
+downloads.
+
+| Implemented request or representation | Official reference |
+| --- | --- |
+| `GET /wiki/api/v2/spaces`, `GET /wiki/api/v2/spaces/{id}` | [Spaces](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-space/) |
+| `GET /wiki/api/v2/pages`, `GET /wiki/api/v2/pages/{id}` with `version` and `body-format` | [Pages](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-page/) |
+| `GET /wiki/api/v2/blogposts`, `GET /wiki/api/v2/blogposts/{id}` | [Blog posts](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-blog-post/) |
+| `GET /wiki/api/v2/pages/{id}/attachments`, `GET /wiki/api/v2/blogposts/{id}/attachments`, `GET /wiki/api/v2/attachments/{id}` | [Attachments](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-attachment/) |
+| `GET /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download?version=…` and the documented 302. Matrix follows 301, 302, 303, 307 and 308 with an egress check on every hop. | [Original attachment download](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content---attachments/#api-wiki-rest-api-content-id-child-attachment-attachmentid-download-get) |
+| `GET /wiki/api/v2/spaces/{id}/permissions` | [Space permissions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-space-permissions/) |
+| `GET …/{id}/restriction-state` and `GET …/{id}/permissions` for pages, blogs, folders, databases and whiteboards | [Content permissions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-content-permissions/) |
+| `GET …/{id}/ancestors` and continuation through the highest returned ancestor | [Ancestors](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-ancestors/) |
+| `GET /wiki/rest/api/search` with CQL, status context, sort and cursor | [Search](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-search/) · [CQL fields](https://developer.atlassian.com/cloud/confluence/cql-fields/) · [v1 OpenAPI schema](https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json) |
+| `Link` and `_links.next` pagination, status and sort values | [v2 pagination](https://developer.atlassian.com/cloud/confluence/rest/v2/intro/) · [v2 OpenAPI schema](https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json) |
+| JSON body nodes and table cell spans | [Atlassian Document Format](https://developer.atlassian.com/cloud/jira/platform/apis/document/structure/) |
+| Basic authorization with scoped or classic API token | [Basic auth](https://developer.atlassian.com/cloud/confluence/basic-auth-for-rest-apis/) · [Scoped API tokens](https://support.atlassian.com/confluence/kb/scoped-api-tokens-in-confluence-cloud/) |
+| `POST https://auth.atlassian.com/oauth/token`, `GET https://api.atlassian.com/oauth/token/accessible-resources` and OAuth scopes | [Confluence OAuth 2.0](https://developer.atlassian.com/cloud/confluence/oauth-2-3lo-apps/) · [Scopes catalog](https://developer.atlassian.com/cloud/confluence/scopes-for-oauth-2-3LO-and-forge-apps/) |
+| `Retry-After`, quota and reset headers, and jitter guidance | [Rate limiting](https://developer.atlassian.com/cloud/confluence/rate-limiting/) |

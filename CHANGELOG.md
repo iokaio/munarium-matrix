@@ -21,6 +21,11 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   `connection.allowMaxObservedWatermark: true` opt-in. Watermark filtering
   still scans the full table. Deletion detection requires comparing full scans.
   The asset grammar now accepts `dynamodb` as a source adapter kind.
+- Add the [Confluence Cloud document source](docs/adapters/confluence.md) for
+  pages, blog posts and attachments in one space, with Markdown export,
+  visible read-grant tracking and periodic deletion reconciliation. It retires
+  prior uploads for verified invalid items, supersedes active enumeration
+  passes, and records export provenance.
 - Add the document-source interface, asset and sync worker for binary
   documents, with Matrix REST and CLI operations for sync, pass reset and
   operator denials. Document sync uses class-specific Server ingest targets

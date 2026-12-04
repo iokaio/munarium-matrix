@@ -19,6 +19,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [adapters/document-object-stores.md](adapters/document-object-stores.md) | Document connector setup and coverage for Azure Blob Storage, Amazon S3 and Google Cloud Storage. |
 | [adapters/box.md](adapters/box.md) | Set up the Box document source and assess download qualification, coverage and ACL lag. |
 | [adapters/document-sources.md](adapters/document-sources.md) | Configure binary document sync, class-specific ingest and operator denials. |
+| [Confluence Cloud document source](adapters/confluence.md) | Configure a space, choose read-only credentials, and assess content, ACL and deletion coverage. |
 | [architecture.md](architecture.md) | The shape in one sitting: three modes, seven guarantees, the runtime roles, the four ground rules, and how a query actually flows. |
 | [errors.md](errors.md) | **The refusal registry** — the six closed classes, every code, and which refusals spend budget. Kept honest by a test. |
 | [api/rest.md](api/rest.md) | The REST surface, beside the generated [openapi.json](api/openapi.json). |
