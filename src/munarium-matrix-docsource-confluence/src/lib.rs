@@ -22,7 +22,10 @@ mod auth;
 mod markdown;
 mod scan;
 
-pub use auth::{Authentication, OAuthRefreshStore, SecretRef};
+pub use auth::{
+    check_refresh_token, Authentication, OAuthAccess, OAuthRefreshStore, OAuthRotation,
+    OAuthSession, RefreshExchange, SecretRef, MAX_REFRESH_TOKEN_BYTES,
+};
 use auth::{OAuth, TIMEOUT};
 
 #[derive(Clone)]
@@ -155,6 +158,7 @@ impl Confluence {
                     client_secret,
                     refresh_tokens,
                     verified_scopes: Mutex::new(Vec::new()),
+                    last_generation: Mutex::new(None),
                 });
                 http = http.with_token_provider(base.clone(), oauth.clone())?;
                 RequestAuth::OAuth(oauth)

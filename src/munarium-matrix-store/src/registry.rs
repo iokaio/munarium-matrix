@@ -13,7 +13,9 @@ use crate::{MatrixStore, Result, StoreError};
 /// asset row, named so the two read paths below agree on its shape by
 /// construction rather than by matching tuple arity at a glance.
 type AssetRow = (String, String, i32, String, String, Option<String>, String);
-use munarium_matrix_types::{parse_asset, Asset};
+use munarium_matrix_types::{
+    document_sources::DocumentConnector, parse_asset, Asset, DocumentSourceDoc,
+};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +51,23 @@ pub struct ApplyOutcome {
 
 fn hash(yaml: &str) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(yaml.as_bytes())))
+}
+
+/// OAuth grants are dedicated to a document source. Policy and scan changes
+/// can advance the asset version without replacing the underlying grant.
+pub fn confluence_grant_id(asset: &DocumentSourceDoc) -> Option<String> {
+    let settings = &asset.spec.connection.settings;
+    if asset.spec.connector != DocumentConnector::Confluence
+        || settings.get("authMode")?.as_str() != "oauth"
+    {
+        return None;
+    }
+    let cloud = settings.get("cloudId")?.parse::<uuid::Uuid>().ok()?;
+    let identity = settings.get("identity")?;
+    let client = settings.get("clientId")?;
+    Some(hex::encode(Sha256::digest(
+        serde_json::json!([cloud, client, identity]).to_string(),
+    )))
 }
 
 /// The source an asset belongs to, denormalized for listing and joins.
@@ -161,6 +180,32 @@ impl MatrixStore {
         .bind(meta.version as i32)
         .execute(&mut *tx)
         .await?;
+
+        if let Asset::DocumentSource(source) = asset {
+            let grant = confluence_grant_id(source);
+            sqlx::query(
+                "DELETE FROM matrix.confluence_oauth_tokens
+                 WHERE tenant_id = $1 AND asset_name = $2 AND asset_version < $3
+                   AND grant_id IS DISTINCT FROM $4",
+            )
+            .bind(tenant)
+            .bind(&meta.name)
+            .bind(meta.version as i32)
+            .bind(grant.as_deref())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE matrix.confluence_oauth_tokens SET asset_version = $3, updated_at = now()
+                 WHERE tenant_id = $1 AND asset_name = $2 AND asset_version < $3
+                   AND grant_id = $4",
+            )
+            .bind(tenant)
+            .bind(&meta.name)
+            .bind(meta.version as i32)
+            .bind(grant.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
 

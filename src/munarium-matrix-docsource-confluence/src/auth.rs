@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use munarium_matrix_docsource::{
     http::{AccessToken, HttpClient, TokenProvider},
     DocError, Result,
@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_REFRESH_TOKEN_BYTES: usize = 16 * 1024;
 pub(crate) const SCOPES: &[&str] = &[
     "read:space:confluence",
     "read:page:confluence",
@@ -33,7 +35,18 @@ fn read_only(scope: &str) -> bool {
         })
 }
 
+fn granted_scopes(scope: &str) -> Result<Vec<&str>> {
+    let granted: Vec<_> = scope.split_ascii_whitespace().collect();
+    if !SCOPES.iter().all(|scope| granted.contains(scope))
+        || !granted.iter().all(|scope| read_only(scope))
+    {
+        return Err(DocError::Denied);
+    }
+    Ok(granted)
+}
+
 /// A credential supplied by the operator via environment or a mounted file.
+#[derive(Clone)]
 pub enum SecretRef {
     Env(String),
     File(PathBuf),
@@ -51,25 +64,59 @@ impl SecretRef {
             Self::Env(name) => std::env::var(name).map_err(|_| DocError::Denied)?,
             Self::File(path) => std::fs::read_to_string(path).map_err(|_| DocError::Denied)?,
         };
-        checked_secret(value.trim_end_matches(['\r', '\n']))?;
+        check_refresh_token(value.trim_end_matches(['\r', '\n']))?;
         Ok(value.trim_end_matches(['\r', '\n']).to_owned())
     }
 }
 
-fn checked_secret(value: &str) -> Result<()> {
-    if value.is_empty() || value.len() > 16 * 1024 || value.chars().any(char::is_control) {
+pub fn check_refresh_token(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > MAX_REFRESH_TOKEN_BYTES
+        || value.chars().any(char::is_control)
+    {
         return Err(DocError::Denied);
     }
     Ok(())
 }
 
-/// An operator-provided, durable secret store for Atlassian's rotating token.
-/// Use a dedicated grant per connector and serialize refreshes across replicas.
+/// An access token and the response metadata needed for independent scope checks.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OAuthAccess {
+    pub token: String,
+    pub scope: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl OAuthAccess {
+    pub fn reusable(&self) -> bool {
+        self.expires_at > Utc::now()
+    }
+}
+
+pub struct OAuthSession {
+    pub generation: i64,
+    pub access: OAuthAccess,
+}
+
+pub struct OAuthRotation {
+    pub refresh_token: String,
+    /// A successful exchange can rotate the refresh token even if its access
+    /// token is unusable. Persist the rotation in either case.
+    pub access: Option<OAuthAccess>,
+}
+
+pub type RefreshExchange =
+    Box<dyn FnOnce(String) -> Pin<Box<dyn Future<Output = Result<OAuthRotation>> + Send>> + Send>;
+
+/// Serialize exchanges for one grant, including across replicas. A reusable
+/// committed access token may satisfy the request without another exchange.
 #[async_trait]
 pub trait OAuthRefreshStore: Send + Sync {
-    async fn load(&self) -> Result<String>;
-    /// Persist `replacement` durably before returning success.
-    async fn replace(&self, replacement: &str) -> Result<()>;
+    async fn refresh(
+        &self,
+        rejected_generation: Option<i64>,
+        exchange: RefreshExchange,
+    ) -> Result<OAuthSession>;
 }
 
 pub enum Authentication {
@@ -114,6 +161,7 @@ pub(crate) struct OAuth {
     pub(crate) client_secret: SecretRef,
     pub(crate) refresh_tokens: Arc<dyn OAuthRefreshStore>,
     pub(crate) verified_scopes: Mutex<Vec<String>>,
+    pub(crate) last_generation: Mutex<Option<i64>>,
 }
 
 #[derive(Serialize)]
@@ -126,10 +174,10 @@ struct RefreshRequest<'a> {
 
 #[derive(Deserialize)]
 struct RefreshResponse {
-    access_token: String,
     refresh_token: String,
-    expires_in: i64,
-    scope: String,
+    access_token: Option<String>,
+    expires_in: Option<i64>,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -141,48 +189,24 @@ struct Resource {
 #[async_trait]
 impl TokenProvider for OAuth {
     async fn refresh(&self) -> Result<AccessToken> {
-        let refresh_token = self.refresh_tokens.load().await?;
-        checked_secret(&refresh_token)?;
-        let request =
-            self.http
-                .request(Method::POST, self.endpoint.clone())
-                .json(&RefreshRequest {
-                    grant_type: "refresh_token",
-                    client_id: &self.client_id,
-                    client_secret: &self.client_secret.resolve()?,
-                    refresh_token: &refresh_token,
-                });
-        let response = self
-            .http
-            .send_without_token(request, TIMEOUT)
-            .await
-            .map_err(|error| {
-                if error == DocError::Invalid {
-                    DocError::Denied
-                } else {
-                    error
-                }
-            })?;
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(DocError::Denied);
-        }
-        let response: RefreshResponse = response.json(64 * 1024).await?;
-        checked_secret(&response.refresh_token)?;
-        self.refresh_tokens.replace(&response.refresh_token).await?;
-        let granted: Vec<_> = response.scope.split_ascii_whitespace().collect();
-        if !SCOPES.iter().all(|scope| granted.contains(scope))
-            || !granted.iter().all(|scope| read_only(scope))
-        {
-            return Err(DocError::Denied);
-        }
-        let expiry = TimeDelta::try_seconds(response.expires_in.saturating_sub(30).max(1))
-            .and_then(|duration| Utc::now().checked_add_signed(duration))
-            .ok_or(DocError::Denied)?;
-        if response.expires_in <= 0 {
-            return Err(DocError::Denied);
-        }
-        let access = AccessToken::new(&response.access_token, expiry)?;
-        let bearer = HeaderValue::from_str(&format!("Bearer {}", response.access_token))
+        let mut last_generation = self.last_generation.lock().await;
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let client_id = self.client_id.clone();
+        let client_secret = self.client_secret.clone();
+        let session = self
+            .refresh_tokens
+            .refresh(
+                *last_generation,
+                Box::new(move |token| {
+                    Box::pin(exchange(http, endpoint, client_id, client_secret, token))
+                }),
+            )
+            .await?;
+        let response = session.access;
+        let granted = granted_scopes(&response.scope)?;
+        let access = AccessToken::new(&response.token, response.expires_at)?;
+        let bearer = HeaderValue::from_str(&format!("Bearer {}", response.token))
             .map_err(|_| DocError::Denied)?;
         let request = self
             .http
@@ -215,6 +239,73 @@ impl TokenProvider for OAuth {
         verified.sort_unstable();
         verified.dedup();
         *self.verified_scopes.lock().await = verified;
+        *last_generation = Some(session.generation);
         Ok(access)
     }
+}
+
+async fn exchange(
+    http: HttpClient,
+    endpoint: Url,
+    client_id: String,
+    client_secret: SecretRef,
+    refresh_token: String,
+) -> Result<OAuthRotation> {
+    check_refresh_token(&refresh_token)?;
+    let request = http.request(Method::POST, endpoint).json(&RefreshRequest {
+        grant_type: "refresh_token",
+        client_id: &client_id,
+        client_secret: &client_secret.resolve()?,
+        refresh_token: &refresh_token,
+    });
+    let response = http
+        .send_without_token(request, EXCHANGE_TIMEOUT)
+        .await
+        .map_err(|error| {
+            if error == DocError::Invalid {
+                DocError::Denied
+            } else {
+                error
+            }
+        })?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(DocError::Denied);
+    }
+    let response: RefreshResponse = response
+        .json(64 * 1024)
+        .await
+        .map_err(|_| DocError::OAuthRebootstrapRequired)?;
+    check_refresh_token(&response.refresh_token).map_err(|_| DocError::OAuthRebootstrapRequired)?;
+    let access = usable_access(response.access_token, response.scope, response.expires_in);
+    Ok(OAuthRotation {
+        refresh_token: response.refresh_token,
+        access,
+    })
+}
+
+fn usable_access(
+    token: Option<String>,
+    scope: Option<String>,
+    expires_in: Option<i64>,
+) -> Option<OAuthAccess> {
+    let token = token?;
+    let scope = scope?;
+    let expires_in = expires_in.filter(|seconds| *seconds > 0)?;
+    let safe_lifetime = expires_in.saturating_sub(30).max(1);
+    let expires_at = Utc::now().checked_add_signed(TimeDelta::try_seconds(safe_lifetime)?)?;
+    check_refresh_token(&token).ok()?;
+    if scope.len() > MAX_REFRESH_TOKEN_BYTES
+        || scope
+            .chars()
+            .any(|character| character.is_control() && !character.is_ascii_whitespace())
+    {
+        return None;
+    }
+    granted_scopes(&scope).ok()?;
+    AccessToken::new(&token, expires_at).ok()?;
+    Some(OAuthAccess {
+        token,
+        scope,
+        expires_at,
+    })
 }

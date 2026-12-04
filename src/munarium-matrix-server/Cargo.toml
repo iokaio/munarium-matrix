@@ -18,6 +18,7 @@ path = "src/main.rs"
 munarium-matrix-docsource = { workspace = true }
 munarium-matrix-docsource-objstore = { workspace = true }
 munarium-matrix-docsource-dropbox = { workspace = true }
+munarium-matrix-docsource-confluence = { workspace = true }
 munarium-matrix-core = { workspace = true }
 munarium-matrix-types = { workspace = true }
 munarium-matrix-adapter = { workspace = true }
@@ -49,6 +50,8 @@ hex = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 async-trait = { workspace = true }
+ring = { workspace = true }
+sqlx = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

@@ -26,6 +26,8 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   visible read-grant tracking and periodic deletion reconciliation. It retires
   prior uploads for verified invalid items, supersedes active enumeration
   passes, and records export provenance.
+- Register Confluence Cloud document sources in the service. OAuth grants
+  use encrypted PostgreSQL storage and serialized refresh across replicas.
 - Add a read-only [Dropbox document source](docs/adapters/dropbox.md) for
   personal and Business namespaces, with cursor-based changes, revision-checked
   content and visible sharing grants.

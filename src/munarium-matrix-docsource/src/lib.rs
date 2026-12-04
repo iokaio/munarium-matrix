@@ -650,6 +650,8 @@ pub fn verify_version(expected: &str, observed: &str) -> Result<()> {
 pub enum DocError {
     #[error("document source denied the request")]
     Denied,
+    #[error("the document source OAuth grant needs re-bootstrapping")]
+    OAuthRebootstrapRequired,
     #[error("document source is throttling requests")]
     Throttled { retry_after: Duration },
     #[error("document source is temporarily unavailable")]
@@ -679,6 +681,7 @@ impl DocError {
     pub fn reason(self) -> &'static str {
         match self {
             Self::Denied => "denied",
+            Self::OAuthRebootstrapRequired => "oauth_rebootstrap_required",
             Self::Throttled { .. } => "throttled",
             Self::Unavailable => "unavailable",
             Self::Invalid => "invalid",
@@ -692,7 +695,9 @@ impl DocError {
     pub fn to_refusal(self) -> Refusal {
         let message = self.to_string();
         match self.cap_retry_after() {
-            Self::Denied | Self::OutOfScope => Refusal::policy_denied(message),
+            Self::Denied | Self::OutOfScope | Self::OAuthRebootstrapRequired => {
+                Refusal::policy_denied(message)
+            }
             Self::Throttled { retry_after } => Refusal::source_unavailable(message)
                 .with_retry_after(
                     retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0),
