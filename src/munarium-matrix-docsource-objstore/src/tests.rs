@@ -1616,10 +1616,14 @@ async fn enumeration_resumes_the_same_pass_and_reports_only_additional_seen_ids(
         );
 
         let reopened = source(kind, &fake);
-        let second = reopened
-            .list_page(Some(&cursor), limits, &mut known)
+        let resumed = reopened
+            .list_sync_page(Some(&cursor), limits, &mut known)
             .await
             .unwrap();
+        resumed.validate(Some(&cursor), limits.max_items).unwrap();
+        assert_eq!(resumed.superseded_pass_id(), None);
+        assert!(resumed.listing.provenance.is_empty());
+        let second = resumed.listing.listing;
         let middle = second.enumeration.unwrap();
         assert_eq!((&middle.id, &middle.scope), (&opening.id, &opening.scope));
         assert!(!middle.first && !middle.complete && middle.seen.is_empty());
