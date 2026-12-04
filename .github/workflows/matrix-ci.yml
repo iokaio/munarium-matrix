@@ -175,6 +175,11 @@ jobs:
           MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
         run: cargo test -p munarium-matrix-workers --test document_sync -- --ignored
 
+      - name: Confluence OAuth store (postgres)
+        env:
+          MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: cargo test -p munarium-matrix-server --lib document_sources::confluence_oauth:: -- --ignored --test-threads=1
+
       - name: openapi generates and parses
         run: |
           cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi > /tmp/openapi.json

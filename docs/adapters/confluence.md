@@ -3,46 +3,51 @@
 The connector reads published pages, blog posts and their attachments from one
 Confluence Cloud space. It implements `DocumentSource` in
 [`munarium-matrix-docsource-confluence`](../../src/munarium-matrix-docsource-confluence/Cargo.toml).
-Callers can construct the connector with `Confluence::new(Config)`.
-The worker calls `list_page` with its committed document lookup to identify
-unchanged items, moves and ACL changes. Deployment through Matrix assets
-requires registering a connector factory.
+Matrix registers the connector as `confluence` for `DocumentSource` assets.
+The worker uses its committed document lookup to identify unchanged items,
+moves and ACL changes.
 
 ## Setup
 
-1. Configure the space by key or numeric ID. Matrix resolves it through Confluence
-   and binds each checkpoint to the tenant, space and configured credential
-   identity. Give `credential_identity` a nonsecret label that changes when the
-   Atlassian account or app grant changes. Token rotation for the same grant can
-   keep the label.
-2. Choose an authentication option below. Give the account access to the intended
-   space.
-3. Set `allowHosts` to the API hostname, the OAuth token hostname when using 3LO,
+1. Set `spec.connector` to `confluence`. In `spec.connection.settings`, set
+   either `spaceKey` or numeric `spaceId` and a nonsecret `identity` label.
+   Change the label when the Atlassian account or app grant changes. Matrix
+   binds checkpoints to the site, space and identity.
+2. Choose an authentication option below and grant the account access to the
+   intended space. Set `scope.id` to `confluence:<site-hash>:<numeric-space-id>`.
+   The site hash is the lowercase hexadecimal SHA-256 of the UTF-8 API base
+   URL, including the trailing slash. For Cloud ID access, hash
+   `https://api.atlassian.com/ex/confluence/<cloud-id>/wiki/` using the
+   canonical lowercase Cloud ID. For classic access, hash
+   `https://<hostname>/wiki/` using the lowercase hostname. Matrix verifies
+   the space ID even when the asset selects it by key.
+3. Set `spec.egress.allowHosts` to the API hostname, the OAuth token hostname when using 3LO,
    and the exact Atlassian download hostnames used by the tenant. Each hop is
    checked separately and follows a vendor download redirect without the API
    credential. API and search pagination stays on the configured tenant route.
-4. Set the full-scan interval to the longest reconciliation lag the deployment
-   can tolerate, allowing time for the scan and any retry. Set it to zero if each
-   cycle should run a full scan. Persist the opaque cursor only after applying its
-   entire page and resume until `more` is false.
+4. Set `fullScanIntervalSeconds` in the connection settings to control how
+   often a sync runs full reconciliation. The default is 86,400 seconds.
+   Set it to `"0"` to run a full scan on every sync. Allow time for both the scan
+   and any retries when planning for deletion and ACL withdrawal lag.
+5. Map visible `user:<account-id>` and `group:<group-id>` principals to
+   `serverTargets` classes in `spec.aclMapping` and set `unmapped: skip`.
+   Follow the upload and scope configuration in [Document sources](document-sources.md).
 
 ### Authentication
 
-**Scoped API token.** Use email and token secret references from the runtime
-environment or mounted files. Select `Site::Cloud` with the Cloud ID and allow
-`api.atlassian.com`. Use the read-only scopes below where the token issuer offers
-them. A classic token uses `Site::Classic` and the tenant's `*.atlassian.net`
-hostname. A classic token inherits the account's permissions, so use an account
-whose permissions are read-only. The API-token probe can verify tenant and space
-access. It reports the credential's granted scopes as unverified.
+**API token.** Set `authMode: apiToken` and supply `email` and `token` in
+`spec.connection.credentialRefs`. Use `cloudId` and allow `api.atlassian.com`
+for a scoped token. Use the read-only scopes below where available. For a
+classic token, set `hostname` to the tenant's `*.atlassian.net` host and use a
+read-only account because the token inherits its permissions. The API-token
+probe verifies tenant and space access and reports granted scopes as
+unverified. This mode can open without the OAuth token store.
 
-**OAuth 2.0 (3LO).** Use a dedicated Atlassian grant with the read scopes below
-and `offline_access`. Allow `auth.atlassian.com` and `api.atlassian.com` and
-configure the selected Cloud ID with `Site::Cloud`. Supply the application secret
-through an environment or file reference and bind `OAuthRefreshStore` to durable
-secret storage. Its `replace` method must persist the rotated refresh token
-before returning success. Use one refresher per grant, including across
-replicas. Matrix checks the access token's scopes and the configured site's entry
+**OAuth 2.0 (3LO).** Set `authMode: oauth`, `cloudId` and `clientId`. Use a
+dedicated Atlassian grant for each asset with the read scopes below and
+`offline_access`. Allow `auth.atlassian.com` and `api.atlassian.com`. Supply
+`clientSecret`, `encryptionKey` and `initialRefreshToken` in
+`spec.connection.credentialRefs`. Matrix checks the access token's scopes and the configured site's entry
 in Atlassian's accessible-resource response before calling the space API. A 401
 on an authenticated read permits one refresh and replay. Atlassian may return
 additional implied read scopes. Matrix accepts read, read-only and search
@@ -57,6 +62,54 @@ scopes verified in both the token grant and the configured site's entry.
 | `read:content-details:confluence` | Search `lastmodified` by CQL. The v1 search schema marks this granular scope Beta. |
 | `read:content.metadata:confluence` | Walk the page ancestor chain. |
 | `read:folder:confluence`, `read:whiteboard:confluence`, `read:database:confluence` | Optional for OAuth startup. Include the scopes for any of these ancestor types used in the space. A denied ancestor read leaves the affected items with no proved grants. |
+
+### OAuth bootstrap and recovery
+
+Configure the same encryption key on every sync replica. Use a bare Matrix
+secret name for `encryptionKey` and set its
+`MUNARIUM_MATRIX_SECRET_<NAME>` variable to a randomly generated 32-byte key
+encoded as 64 hexadecimal characters. The database keeps only the key name.
+The other credential references accept bare Matrix secret names, `env:`
+references and mounted `file:` references.
+
+Set `initialRefreshToken` to a reference containing the refresh token from
+the initial Atlassian grant. On the first successful exchange, Matrix commits
+the rotated refresh token to `matrix.confluence_oauth_tokens`. PostgreSQL is
+then authoritative for that tenant and asset. The bootstrap secret can be
+retired once the row exists. Matrix uses AES-256-GCM with a fresh nonce per
+rotation and authenticates the tenant, asset and grant identity with the
+ciphertext. A missing or incorrect key prevents refresh.
+
+Each replica acquires a bounded PostgreSQL row lock before exchanging the
+refresh token. It advances the generation and commits the encrypted refresh
+token and short-lived access result before returning the access token.
+Set `MUNARIUM_MATRIX_DB_MAX_CONNS` to at least two for the `sync` role and
+three for the `all` role. The sync page and OAuth refresh each hold a
+connection, and the `all` role needs one more for concurrent API work. Budget
+two connections per concurrent document sync and allow additional capacity
+for other work on the replica. Once started, a refresh
+can continue after the caller leaves for up to 20 seconds, including up to
+15 seconds for the exchange and up to five seconds for database work.
+Another replica can reuse the committed access result. If Atlassian rejects
+a reused token at the accessible-resources endpoint with a 401, Matrix
+rejects that generation and retries the check once with a new session.
+An HTTP exchange failure rolls back the transaction. If the provider
+rotates the token and Matrix cannot persist the replacement, the job reports
+that the grant needs re-bootstrapping and stops the exchange.
+
+To re-seed, pause sync for the affected asset and revoke the old grant in
+Atlassian. Authorize a fresh grant, provision its bootstrap secret on the
+replicas and apply a higher asset version with a new `identity` and the
+corresponding `initialRefreshToken` reference. Applying the version deletes
+the old grant's row, and the next sync bootstraps the new grant. Asset versions
+that retain the OAuth client, site and identity retain the row and generation.
+To replace the encryption key for a stored grant, use the same re-seeding
+procedure and set `encryptionKey` to the new secret name. Matrix rejects an
+in-place key name change for a retained grant.
+Changing to API-token mode removes the OAuth row. Physical asset removal
+cascades to the row under the registry's retention policy.
+
+An external secret manager may be added as a refresh-token store on request.
 
 ## Content and change coverage
 
@@ -154,17 +207,20 @@ refresh exchange may rotate the credential and is sent once per refresh attempt.
 
 ## Live validation and registration
 
-**To be validated.** Confluence is currently unregistered. Foundation
-conformance and protocol tests ran against a local Confluence HTTP fake.
-They cover pagination, request methods and scopes, retries and auth failures,
-version and tenant checks, Markdown, attachment downloads, ACL withdrawals
-and deletion reconciliation.
+Foundation conformance and protocol tests use a local Confluence HTTP fake
+to check pagination, request methods and scopes, retries and auth failures,
+version and tenant checks, Markdown, attachment downloads, ACL withdrawals,
+and deletion reconciliation. The PostgreSQL OAuth store tests cover concurrent
+bootstrap and rotation, cached-token rejection and expiry, rollback and commit
+failure, ciphertext isolation, and asset and grant changes.
+
+**Live validation** — To be validated.
 
 Use a dedicated Confluence Cloud test site and the read grants in
 [Authentication](#authentication). Check first sync, incremental changes,
 rename and move, permission changes, deletion and throttling.
 
-Live qualification remains open for OAuth scope expansion and resource grants,
+Validate OAuth scope expansion and resource grants,
 gateway and tenant continuation headers, masked ACL denials for non-admins,
 the legacy space View assignment, CQL time-zone and archived visibility,
 legacy-editor body availability, signed downloads, and points-based throttling.

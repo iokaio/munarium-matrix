@@ -22,7 +22,7 @@ must declare no deletion detection.
 | `gdrive` | [Google Drive](gdrive.md) | Drive changes feed and worker-managed baseline enumeration | Per-item grants, including shared-drive inheritance | Docs, Sheets and Slides to Office | Binary revision and checksum. Native version checked before and after export | Yes | Local Drive HTTP fake and foundation conformance, including Rename | To be validated |
 | `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | None | Box version ID and SHA-1 | Yes | Local Box HTTP fake and foundation conformance, including Rename | To be validated |
 | `dropbox` | [Dropbox](dropbox.md) | Cursor feed with stable-ID file deletes and re-baselines for folder tombstones | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Local Dropbox HTTP fake and foundation conformance, including Rename | To be validated |
-| `confluence` | [Confluence Cloud](confluence.md) | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Local Confluence HTTP fake and foundation conformance | To be validated |
+| `confluence` | [Confluence Cloud](confluence.md) | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Local Confluence HTTP fake, foundation conformance and PostgreSQL OAuth store tests | To be validated |
 | `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Local Azure Blob HTTP fake, foundation conformance and Azurite | To be validated |
 | `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Local S3 HTTP fake, foundation conformance and MinIO | To be validated |
 | `gcs` | [Google Cloud Storage](document-object-stores.md) | Full prefix enumeration | None | No | Object generation | No | Local GCS HTTP fake, foundation conformance and fake-gcs-server fetch and listing refusal | To be validated |
@@ -30,7 +30,7 @@ must declare no deletion detection.
 ## Registration in 1.5
 
 [`DocumentConnectorRegistry::builtins()`](../../src/munarium-matrix-server/src/document_sources.rs)
-registers `dropbox`, `azblob`, `s3` and `gcs`.
+registers `dropbox`, `confluence`, `azblob`, `s3` and `gcs`.
 
 Box, Google Drive, SharePoint and OneDrive ship as reviewed libraries.
 Their built-in registration is deferred beyond 1.5 until live validation with

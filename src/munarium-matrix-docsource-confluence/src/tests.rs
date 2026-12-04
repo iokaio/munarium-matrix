@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use munarium_matrix_docsource::{
@@ -423,16 +419,47 @@ impl TestSite {
     }
 }
 
-struct TokenStore(Mutex<String>);
+struct TokenStore(tokio::sync::Mutex<(zeroize::Zeroizing<String>, i64, Option<OAuthAccess>)>);
+
+impl TokenStore {
+    fn new(initial: &str) -> Self {
+        Self(tokio::sync::Mutex::new((
+            initial.to_owned().into(),
+            0,
+            None,
+        )))
+    }
+}
 
 #[async_trait]
 impl OAuthRefreshStore for TokenStore {
-    async fn load(&self) -> Result<String> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-    async fn replace(&self, value: &str) -> Result<()> {
-        *self.0.lock().unwrap() = value.to_owned();
-        Ok(())
+    async fn refresh(
+        &self,
+        rejected_generation: Option<i64>,
+        exchange: RefreshExchange,
+    ) -> Result<OAuthSession> {
+        let mut row = self.0.lock().await;
+        if let Some(access) = row
+            .2
+            .as_ref()
+            .filter(|access| Some(row.1) != rejected_generation && access.reusable())
+        {
+            return Ok(OAuthSession {
+                generation: row.1,
+                access: access.clone(),
+                reused: true,
+            });
+        }
+        let rotation = exchange(row.0.clone()).await?;
+        row.0 = rotation.refresh_token;
+        row.1 += 1;
+        row.2 = rotation.access;
+        let access = row.2.clone().ok_or(DocError::Denied)?;
+        Ok(OAuthSession {
+            generation: row.1,
+            access,
+            reused: false,
+        })
     }
 }
 
@@ -499,7 +526,7 @@ impl ConnectorFixture for Fixture {
                 s.call("/wiki/api/v2/spaces/42", &[], response);
             }
             TokenRefresh => {
-                self.oauth = Some(Arc::new(TokenStore(Mutex::new("refresh-a".into()))));
+                self.oauth = Some(Arc::new(TokenStore::new("refresh-a")));
                 let scopes = SCOPES.join(" ");
                 s.refresh("refresh-a", "access-a", "refresh-b", &scopes);
                 s.resources("access-a", uuid::Uuid::nil());
@@ -632,7 +659,17 @@ impl ConnectorFixture for Fixture {
     fn verify_requests(&self, scenario: Scenario) {
         self.site.as_ref().unwrap().verify();
         if scenario == Scenario::TokenRefresh {
-            assert!(self.oauth.as_ref().unwrap().0.lock().unwrap().as_str() == "refresh-d");
+            assert!(
+                self.oauth
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .try_lock()
+                    .unwrap()
+                    .0
+                    .as_str()
+                    == "refresh-d"
+            );
         }
     }
 
@@ -1116,11 +1153,67 @@ async fn rejects_oauth_write_scope_and_a_different_cloud() {
     s.refresh("refresh-b", "access-b", "refresh-c", &SCOPES.join(" "));
     s.resources("access-b", uuid::Uuid::from_u128(1));
     let site = s.start().await;
-    let tokens = Arc::new(TokenStore(Mutex::new("refresh-a".into())));
+    let tokens = Arc::new(TokenStore::new("refresh-a"));
     let source = site.open(Some(tokens), true, Duration::ZERO).unwrap();
     assert_eq!(source.probe().await, Err(DocError::Denied));
     assert_eq!(source.probe().await, Err(DocError::OutOfScope));
     site.verify();
+}
+
+#[tokio::test]
+async fn cached_oauth_unauthorized_retries_accessible_resources_only_once() {
+    let mut script = Script::default();
+    script.refresh("refresh-a", "access-a", "refresh-b", &SCOPES.join(" "));
+    script.resources("access-a", uuid::Uuid::nil());
+    script.scope();
+    script.bearer_from(1, "access-a");
+    let unauthorized = problem(StatusCode::UNAUTHORIZED);
+    script.call("/oauth/token/accessible-resources", &[], unauthorized);
+    script.calls.last_mut().unwrap().auth = ExpectedAuth::Bearer("access-a");
+    script.refresh("refresh-b", "access-b", "refresh-c", &SCOPES.join(" "));
+    script.call(
+        "/oauth/token/accessible-resources",
+        &[],
+        problem(StatusCode::UNAUTHORIZED),
+    );
+    script.calls.last_mut().unwrap().auth = ExpectedAuth::Bearer("access-b");
+    let site = script.start().await;
+    let tokens = Arc::new(TokenStore::new("refresh-a"));
+    let first = site
+        .open(Some(tokens.clone()), true, Duration::ZERO)
+        .unwrap();
+    first.probe().await.unwrap();
+    let next = site.open(Some(tokens), true, Duration::ZERO).unwrap();
+    assert_eq!(next.probe().await, Err(DocError::Denied));
+    site.verify();
+}
+
+#[tokio::test]
+async fn oauth_does_not_retry_cached_forbidden_or_fresh_unauthorized() {
+    for (status, reused) in [
+        (StatusCode::FORBIDDEN, true),
+        (StatusCode::UNAUTHORIZED, false),
+    ] {
+        let mut script = Script::default();
+        script.refresh("refresh-a", "access-a", "refresh-b", &SCOPES.join(" "));
+        if reused {
+            script.resources("access-a", uuid::Uuid::nil());
+            script.scope();
+        }
+        script.call("/oauth/token/accessible-resources", &[], problem(status));
+        script.bearer_from(1, "access-a");
+        let site = script.start().await;
+        let tokens = Arc::new(TokenStore::new("refresh-a"));
+        if reused {
+            let first = site
+                .open(Some(tokens.clone()), true, Duration::ZERO)
+                .unwrap();
+            first.probe().await.unwrap();
+        }
+        let source = site.open(Some(tokens), true, Duration::ZERO).unwrap();
+        assert_eq!(source.probe().await, Err(DocError::Denied));
+        site.verify();
+    }
 }
 
 #[tokio::test]
@@ -1159,7 +1252,7 @@ async fn oauth_accepts_documented_blog_scope_and_implied_read_scopes() {
     s.scope();
     s.bearer_from(1, "access-a");
     let site = s.start().await;
-    let tokens = Arc::new(TokenStore(Mutex::new("refresh-a".into())));
+    let tokens = Arc::new(TokenStore::new("refresh-a"));
     let result = site
         .open(Some(tokens), true, Duration::ZERO)
         .unwrap()
@@ -1210,7 +1303,7 @@ async fn oauth_can_read_flat_spaces_without_optional_ancestor_scopes() {
     s.blogs();
     s.bearer_from(1, "access-a");
     let site = s.start().await;
-    let tokens = Arc::new(TokenStore(Mutex::new("refresh-a".into())));
+    let tokens = Arc::new(TokenStore::new("refresh-a"));
     let source = site.open(Some(tokens), true, Duration::ZERO).unwrap();
     let flat = source.list_changes(None, LIMITS).await.unwrap();
     assert_eq!(upsert(&flat).read_principals.len(), 1);
@@ -2518,7 +2611,7 @@ fn invalid_configuration_is_refused_before_network_requests() {
                 Authentication::OAuth {
                     client_id: "client".into(),
                     client_secret: SecretRef::Env("SECRET_REF".into()),
-                    refresh_tokens: Arc::new(TokenStore(Mutex::new(String::new()))),
+                    refresh_tokens: Arc::new(TokenStore::new("")),
                 },
             ),
             DocError::Invalid,
@@ -2839,14 +2932,14 @@ async fn revoking_refresh_grant_is_denied_without_replaying_the_token_request() 
         s.call("/oauth/token", &[], response);
         s.calls.last_mut().unwrap().auth = ExpectedAuth::Token("refresh-a");
         let site = s.start().await;
-        let tokens = Arc::new(TokenStore(Mutex::new("refresh-a".into())));
+        let tokens = Arc::new(TokenStore::new("refresh-a"));
         let source = site
             .open(Some(tokens.clone()), true, Duration::ZERO)
             .unwrap();
         let error = source.probe().await.unwrap_err();
         assert_eq!(error, DocError::Denied);
         assert!(!format!("{source:?} {error:?} {error}").contains(MARKER));
-        assert!(tokens.0.lock().unwrap().as_str() == "refresh-a");
+        assert!(tokens.0.lock().await.0.as_str() == "refresh-a");
         site.verify();
     }
 }

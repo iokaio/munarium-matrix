@@ -1724,6 +1724,7 @@ dependencies = [
  "sha2",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1866,6 +1867,7 @@ dependencies = [
  "munarium-matrix-adapter-sqlserver",
  "munarium-matrix-core",
  "munarium-matrix-docsource",
+ "munarium-matrix-docsource-confluence",
  "munarium-matrix-docsource-dropbox",
  "munarium-matrix-docsource-objstore",
  "munarium-matrix-proto",
@@ -1873,9 +1875,11 @@ dependencies = [
  "munarium-matrix-store",
  "munarium-matrix-types",
  "munarium-matrix-workers",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -1887,6 +1891,7 @@ dependencies = [
  "tracing-subscriber",
  "utoipa",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1939,6 +1944,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]
@@ -4443,6 +4449,9 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"

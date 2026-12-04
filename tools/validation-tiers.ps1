@@ -40,14 +40,15 @@ function Start-MatrixValidationPostgres {
         Copy-Item -LiteralPath (Join-Path $script:Validation.Root $path) -Destination $fixture
     }
     $name = 'munarium-matrix-validation-' + $script:Validation.Receipt.run_id
-    $id = (Invoke-ValidationCommand docker @('create','--rm','--name',$name,'--label',"munarium.validation=$name",'--publish','127.0.0.1::5432','--mount',"type=bind,source=$fixture,target=/docker-entrypoint-initdb.d,readonly",'-e','POSTGRES_USER=matrix','-e','POSTGRES_PASSWORD=matrix-dev','-e','POSTGRES_DB=matrix',$image,'postgres','-c','wal_level=logical') -Capture) -join ''
+    $port = if ($script:MatrixValidationPostgresPort) { $script:MatrixValidationPostgresPort } else { '' }
+    $id = (Invoke-ValidationCommand docker @('create','--rm','--name',$name,'--label',"munarium.validation=$name",'--publish',"127.0.0.1:${port}:5432",'--mount',"type=bind,source=$fixture,target=/docker-entrypoint-initdb.d,readonly",'-e','POSTGRES_USER=matrix','-e','POSTGRES_PASSWORD=matrix-dev','-e','POSTGRES_DB=matrix',$image,'postgres','-c','wal_level=logical') -Capture) -join ''
     if ($id -notmatch '^[a-f0-9]{64}$') { throw 'malformed_output' }
     $script:Validation.Container = $id
     $script:Validation.Receipt.resources += [ordered]@{kind='container'; id=$id; name=$name; cleanup='pending'}
     Save-ValidationReceipt
     Invoke-ValidationCommand docker @('start',$id)
     $binding = (Invoke-ValidationCommand docker @('port',$id,'5432/tcp') -Capture) -join ''
-    if ($binding -notmatch '^127\.0\.0\.1:(\d+)$') { throw 'malformed_output' }
+    if ($binding -notmatch '^127\.0\.0\.1:(\d+)$' -or ($port -and [int]$Matches[1] -ne $port)) { throw 'malformed_output' }
     $script:Validation.DatabaseUrl = "postgres://matrix_owner:matrix-owner-dev@127.0.0.1:$($Matches[1])/matrix"
     foreach ($i in 1..90) {
         $rows = (Invoke-ValidationCommand docker @('exec','-e','PGPASSWORD=matrix-dev',$id,'psql','-h','127.0.0.1','-U','matrix','-d','matrix','-tAc',"SELECT count(*) FROM pg_publication WHERE pubname LIKE 'munarium_matrix_%'") -Capture -AcceptExitCodes @(0,1,2)) -join ''
@@ -65,7 +66,8 @@ function Invoke-MatrixPostgresTests {
 }
 
 function Add-MatrixValidationTiers {
-    param([bool]$Postgres, [bool]$BlackBox, [bool]$Gates, [bool]$Browser, [bool]$MySql)
+    param([bool]$Postgres, [bool]$BlackBox, [bool]$Gates, [bool]$Browser, [bool]$MySql, [int]$PostgresPort)
+    $script:MatrixValidationPostgresPort = $PostgresPort
     $script:MatrixPython = 'munarium-unavailable-python'
     foreach ($candidate in 'py','python3','python') {
         if (-not (Get-Command $candidate -ErrorAction SilentlyContinue)) { continue }
@@ -126,6 +128,12 @@ function Add-MatrixValidationTiers {
             Add-ValidationStep 'matrix.document-sync' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-workers','--test','document_sync','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.confluence-oauth' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    # The commit-failure case installs a deferred trigger on the test table.
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','document_sources::confluence_oauth::','--','--ignored','--test-threads=1')
                 }
             } -Requires cargo -DependsOn 'matrix.postgres.setup'
         }

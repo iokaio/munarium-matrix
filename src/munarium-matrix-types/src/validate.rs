@@ -13,10 +13,11 @@ use munarium_matrix_core::secret_shape::{carries_userinfo, normalize_key, sensit
 use munarium_matrix_core::value::ColumnType;
 use serde::{Deserialize, Serialize};
 
-/// Validate the shared fields; factories must also validate the connector's
-/// own settings and resolve secrets using credentialRefs.
+/// Validate the shared fields and any connector settings needed during apply.
 pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> {
-    use crate::document_sources::{compile_document_glob, MAX_DOCUMENT_BYTES};
+    use crate::document_sources::{
+        compile_document_glob, confluence, DocumentConnector, MAX_DOCUMENT_BYTES,
+    };
     use std::collections::BTreeSet;
 
     fn relative_path(value: &str) -> bool {
@@ -196,6 +197,15 @@ pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> 
         "document-source.targets", "spec.serverTargets",
         "each class needs a distinct upload principal and credential reference and a disjoint path prefix of at most 900 bytes",
     );
+    if spec.connector == DocumentConnector::Confluence {
+        if let Err(error) = confluence::Connection::parse(spec) {
+            findings.push(Finding::new(
+                "document-source.confluence",
+                "spec.connection",
+                error.to_string(),
+            ));
+        }
+    }
     findings
 }
 

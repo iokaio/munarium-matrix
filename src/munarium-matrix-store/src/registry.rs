@@ -13,7 +13,10 @@ use crate::{MatrixStore, Result, StoreError};
 /// asset row, named so the two read paths below agree on its shape by
 /// construction rather than by matching tuple arity at a glance.
 type AssetRow = (String, String, i32, String, String, Option<String>, String);
-use munarium_matrix_types::{parse_asset, Asset};
+use munarium_matrix_types::{
+    document_sources::{confluence, DocumentConnector},
+    parse_asset, Asset, DocumentSourceDoc,
+};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +54,21 @@ fn hash(yaml: &str) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(yaml.as_bytes())))
 }
 
+/// OAuth grants are dedicated to a document source. Policy and scan changes
+/// can advance the asset version without replacing the underlying grant.
+pub fn confluence_grant_id(asset: &DocumentSourceDoc) -> Option<String> {
+    let connection = confluence::Connection::parse(&asset.spec).ok()?;
+    let confluence::Site::Cloud(cloud) = connection.site else {
+        return None;
+    };
+    let confluence::Authentication::OAuth { client_id, .. } = connection.auth else {
+        return None;
+    };
+    Some(hex::encode(Sha256::digest(
+        serde_json::json!([cloud, client_id, connection.identity]).to_string(),
+    )))
+}
+
 /// The source an asset belongs to, denormalized for listing and joins.
 fn source_of(asset: &Asset) -> Option<String> {
     match asset {
@@ -72,6 +90,16 @@ impl MatrixStore {
     ) -> Result<ApplyOutcome> {
         let meta = asset.metadata();
         let kind = asset.kind();
+        if let Asset::DocumentSource(source) = asset {
+            if source.spec.connector == DocumentConnector::Confluence
+                && !munarium_matrix_types::validate::is_valid(&asset.validate())
+            {
+                // Also protect callers that use the store without REST validation.
+                return Err(StoreError::Conflict(
+                    "invalid Confluence document source".into(),
+                ));
+            }
+        }
         let h = hash(yaml);
         let mut tx = self.pool().begin().await?;
         if matches!(asset, Asset::DocumentSource(_)) {
@@ -161,6 +189,42 @@ impl MatrixStore {
         .bind(meta.version as i32)
         .execute(&mut *tx)
         .await?;
+
+        if let Asset::DocumentSource(source) = asset {
+            let grant = confluence_grant_id(source);
+            sqlx::query(
+                "DELETE FROM matrix.confluence_oauth_tokens
+                 WHERE tenant_id = $1 AND asset_name = $2 AND asset_version < $3
+                   AND grant_id IS DISTINCT FROM $4",
+            )
+            .bind(tenant)
+            .bind(&meta.name)
+            .bind(meta.version as i32)
+            .bind(grant.as_deref())
+            .execute(&mut *tx)
+            .await?;
+            let carried_key: Option<String> = sqlx::query_scalar(
+                "UPDATE matrix.confluence_oauth_tokens SET asset_version = $3, updated_at = now()
+                 WHERE tenant_id = $1 AND asset_name = $2 AND asset_version < $3
+                   AND grant_id = $4
+                 RETURNING key_id",
+            )
+            .bind(tenant)
+            .bind(&meta.name)
+            .bind(meta.version as i32)
+            .bind(grant.as_deref())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(carried_key) = carried_key {
+                let configured_key = source.spec.connection.credential_refs.get("encryptionKey");
+                if configured_key != Some(&carried_key) {
+                    tx.rollback().await?;
+                    return Err(StoreError::Conflict(
+                        "cannot change the encryption key of a retained Confluence grant; apply a new identity and re-bootstrap".into(),
+                    ));
+                }
+            }
+        }
 
         tx.commit().await?;
 

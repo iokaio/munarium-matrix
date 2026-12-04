@@ -18,7 +18,7 @@ use munarium_matrix_docsource_dropbox::DropboxSource;
 use munarium_matrix_docsource_objstore::ObjectDocumentSource;
 use munarium_matrix_server_client::{HttpServerClient, ServerClient};
 use munarium_matrix_store::{
-    document_sources::DocumentSourceKey, journal::JournalRecord, queue::ClaimedJob,
+    document_sources::DocumentSourceKey, journal::JournalRecord, queue::ClaimedJob, MatrixStore,
 };
 use munarium_matrix_types::{
     document_sources::DocumentConnector,
@@ -32,9 +32,21 @@ use crate::{
 };
 use munarium_matrix_workers::document_sync::run_document_sync;
 
+mod confluence;
+mod confluence_oauth;
+
 #[async_trait::async_trait]
 pub trait DocumentConnectorFactory: Send + Sync {
     async fn open(&self, asset: &DocumentSourceDoc) -> Result<Box<dyn DocumentSource>, DocError>;
+
+    async fn open_for_tenant(
+        &self,
+        asset: &DocumentSourceDoc,
+        _tenant: &str,
+        _store: &MatrixStore,
+    ) -> Result<Box<dyn DocumentSource>, DocError> {
+        self.open(asset).await
+    }
 }
 
 struct ObjectStoreFactory;
@@ -80,7 +92,10 @@ impl DocumentConnectorRegistry {
         // DocumentConnector::Gdrive — Google Drive
         // DocumentConnector::Box — Box
         registry.register(DocumentConnector::Dropbox, Arc::new(DropboxFactory));
-        // DocumentConnector::Confluence — Confluence Cloud
+        registry.register(
+            DocumentConnector::Confluence,
+            Arc::new(confluence::ConfluenceFactory),
+        );
         registry.register(DocumentConnector::Azblob, Arc::new(ObjectStoreFactory));
         registry.register(DocumentConnector::S3, Arc::new(ObjectStoreFactory));
         registry.register(DocumentConnector::Gcs, Arc::new(ObjectStoreFactory));
@@ -230,7 +245,7 @@ pub(crate) async fn run_job(state: &AppState, job: &ClaimedJob) -> Result<(), Re
     let source = state
         .document_connectors
         .factory(asset.spec.connector)?
-        .open(&asset)
+        .open_for_tenant(&asset, &job.tenant_id, &state.store)
         .await
         .map_err(DocError::to_refusal)?;
     let mut clients = BTreeMap::<String, Box<dyn ServerClient>>::new();
