@@ -62,11 +62,12 @@ deletions for the interrupted pass.
 The connector also reconciles at the first poll at least 15 minutes after a
 completed scan, even when the event stream is idle. Matrix records omissions
 as pending deletion denials after a complete pass over the configured roots.
-A seen file that becomes unsupported is reported as a skip. That skip records
-the item's presence. The connector can return valid siblings when another
-record is unusable, and an incomplete pass cannot establish deletions by
-omission. A denied or failed request leaves the page uncommitted. A root that
-becomes unreadable requires operator attention. Box exposes no atomic tree snapshot.
+A verified file that Matrix cannot ingest, for example under a root-level
+`evidence/` path, is reported as seen through a skip. That file's presence
+still counts toward a complete pass. An unverified record or an unvisited
+folder prevents the pass from establishing deletions by omission. A denied or
+failed request leaves the page uncommitted. A root that becomes unreadable
+requires operator attention. Box exposes no atomic tree snapshot.
 Concurrent changes can affect observations across API pages and are revisited
 on a later scan. The `changes` stream excludes shared-link revocations.
 When no scan is in progress, the next scheduled reconciliation detects a
@@ -78,9 +79,12 @@ Persist the cursor after applying its whole page. Continue while `more` is
 true, including pages that contain no changes. A cursor binds the events
 position, reconciliation time and active pass to the configured source. The
 pass keeps a depth-first stack of up to 100 folder frames and resumes at the
-saved position. Matrix keeps prior paths, versions and grant digests in its
-worker inventory. Renames within scope retain the Box file ID and surface as
-`Moved`. The connector returns `TooLarge` if a cursor exceeds 64 KiB.
+saved position. The running connector reuses unfinished Box pages within an
+8 MiB response-payload budget. On reopen or a cache miss it rereads the page.
+If the item order has changed, it restarts that folder and withholds omission
+deletions for the interrupted pass. Matrix keeps prior paths, versions and
+grant digests in its worker inventory. Renames within scope retain the Box file
+ID and surface as `Moved`. The connector returns `TooLarge` if a cursor exceeds 64 KiB.
 [How Matrix commits enumeration passes](document-sources.md#full-enumeration-and-cursor-state)
 
 The connector pins `GET /files/{id}/content` to the listed

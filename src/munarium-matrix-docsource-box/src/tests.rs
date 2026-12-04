@@ -11,7 +11,7 @@ use axum::body::{Body, Bytes};
 use munarium_matrix_docsource::{
     principal_digest,
     testkit::{assert_conformance, ConnectorFixture, FakeHttp, Scenario, ScriptedResponse},
-    DocChange, PrincipalKind, ReadPrincipal, MAX_CURSOR_BYTES,
+    DocChange, DocSkip, PrincipalKind, ReadPrincipal, MAX_CURSOR_BYTES,
 };
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{json, Value};
@@ -857,7 +857,7 @@ async fn restarts_the_affected_folder_after_box_rejects_its_marker() {
 }
 
 #[tokio::test]
-async fn resumes_siblings_by_replaying_a_box_page_at_the_original_limit() {
+async fn reopens_and_resumes_siblings_by_replaying_a_box_page_at_the_original_limit() {
     let mut script = Script::new().await;
     script.login();
     script.events("now", "10", &[]);
@@ -877,6 +877,7 @@ async fn resumes_siblings_by_replaying_a_box_page_at_the_original_limit() {
         vec![file("201", "601", CONTENT, "report.txt", first_path)],
     );
     script.collabs("file", "201", Vec::new());
+    script.login();
     script.folder_page(root(None, None), siblings);
     let second_path = &[("0", "All Files"), (ROOT, "Projects"), ("102", "second")];
     script.folder_page(
@@ -893,7 +894,8 @@ async fn resumes_siblings_by_replaying_a_box_page_at_the_original_limit() {
     let first = source.list_changes(None, LIMITS).await.unwrap();
     assert!(first.more);
     assert_eq!(listed(&first).id, "201");
-    let second = source
+    let second = script
+        .open()
         .list_changes(
             first.next_cursor.as_ref(),
             DocLimits {
@@ -905,6 +907,122 @@ async fn resumes_siblings_by_replaying_a_box_page_at_the_original_limit() {
         .unwrap();
     assert_eq!(listed(&second).id, "202");
     assert!(!second.more);
+    script.verify();
+}
+
+#[tokio::test]
+async fn buffers_the_unconsumed_portion_of_a_large_box_page() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    let ids = 200..264;
+    let entries = ids
+        .clone()
+        .map(|id| {
+            file(
+                &id.to_string(),
+                "601",
+                CONTENT,
+                &format!("{id}.txt"),
+                ROOT_PATH,
+            )
+        })
+        .collect();
+    script.folder_page(
+        FolderFixture {
+            limit: "64",
+            ..root(None, None)
+        },
+        entries,
+    );
+    for id in ids {
+        script.collabs("file", &id.to_string(), Vec::new());
+    }
+
+    let source = script.open();
+    let limits = DocLimits {
+        max_items: 64,
+        ..LIMITS
+    };
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, limits).await.unwrap();
+    let second = known
+        .list(&source, first.page.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert_eq!(first.page.changes.len(), 32);
+    assert_eq!(second.page.changes.len(), 32);
+    assert_eq!(known.0.len(), 64);
+    assert!(first.page.more && !second.page.more);
+    let before = first.enumeration.unwrap();
+    let after = second.enumeration.unwrap();
+    assert!(before.first && !before.complete && !after.first && after.complete);
+    assert_eq!(before.id, after.id);
+    script.verify();
+}
+
+#[tokio::test]
+async fn restarts_the_folder_when_a_replayed_box_page_has_changed() {
+    let mut script = Script::new().await;
+    let child = |id, name| [ROOT_PATH[0], ROOT_PATH[1], (id, name)];
+    script.login();
+    script.events("now", "10", &[]);
+    script.folder_page(
+        root(None, None),
+        vec![
+            folder("101", "first", ROOT_PATH),
+            folder("102", "second", ROOT_PATH),
+        ],
+    );
+    let first_path = child("101", "first");
+    let second_path = child("102", "second");
+    let replacement = child("103", "replacement");
+    script.folder_page(
+        FolderFixture {
+            chain: &first_path,
+            ..root(None, None)
+        },
+        vec![file("201", "601", CONTENT, "report.txt", &first_path)],
+    );
+    script.collabs("file", "201", Vec::new());
+    script.login();
+    script.folder_page(
+        root(None, None),
+        vec![
+            folder("103", "replacement", ROOT_PATH),
+            folder("102", "second", ROOT_PATH),
+        ],
+    );
+    for (id, chain) in [("203", &replacement[..]), ("202", &second_path[..])] {
+        script.folder_page(
+            FolderFixture {
+                chain,
+                ..root(None, None)
+            },
+            vec![file(id, "601", CONTENT, "report.txt", chain)],
+        );
+        script.collabs("file", id, Vec::new());
+    }
+
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&script.open(), None, LIMITS).await.unwrap();
+    assert_eq!(listed(&first.page).id, "201");
+    let reopened = script.open();
+    let second = known
+        .list(&reopened, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(listed(&second.page).id, "203");
+    assert!(second.page.more);
+    let third = known
+        .list(&reopened, second.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(listed(&third.page).id, "202");
+    assert!(!third.page.more);
+    let interrupted = third.enumeration.unwrap();
+    assert_eq!(interrupted.id, first.enumeration.unwrap().id);
+    assert!(!interrupted.first && !interrupted.complete);
     script.verify();
 }
 
@@ -1374,6 +1492,116 @@ async fn leaves_omission_deletions_to_the_worker_after_the_terminal_marker() {
     assert_eq!(opening.id, final_pass.id);
     assert!(opening.first && !opening.complete && !final_pass.first && final_pass.complete);
     assert!(opening.seen.is_empty() && final_pass.seen.is_empty());
+    script.verify();
+}
+
+#[tokio::test]
+async fn a_verified_file_with_a_reserved_path_keeps_omission_detection_and_events_live() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    for first in [true, false] {
+        let reserved = folder("101", "evidence", ROOT_PATH);
+        let entries = if first {
+            vec![
+                reserved,
+                file("201", "601", CONTENT, "report.txt", ROOT_PATH),
+            ]
+        } else {
+            script.events("10", "11", &["ITEM_UPLOAD"]);
+            vec![reserved]
+        };
+        script.folder_page(root(None, None), entries);
+        let chain = &[ROOT_PATH[0], ROOT_PATH[1], ("101", "evidence")];
+        script.folder_page(
+            FolderFixture {
+                chain,
+                ..root(None, None)
+            },
+            vec![file("202", "601", CONTENT, "report.txt", chain)],
+        );
+        if first {
+            script.collabs("file", "201", Vec::new());
+        }
+    }
+    script.events("11", "12", &[]);
+
+    let source = script.open_with(script.config(), Duration::from_secs(900), 0);
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    assert!(first.page.more);
+    assert_eq!(
+        first.page.skipped,
+        [DocSkip {
+            id: Some("202".into()),
+            reason: DocError::Invalid
+        }]
+    );
+    let second = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(listed(&second.page).id, "201");
+    let complete = second.enumeration.unwrap();
+    assert_eq!(complete.id, first.enumeration.unwrap().id);
+    assert!(!complete.first && complete.complete && !second.page.more);
+
+    let fresh = known
+        .list(&source, second.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = fresh.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !fresh.page.more);
+    assert_ne!(pass.id, complete.id);
+    assert!(fresh.page.changes.is_empty() && pass.seen.is_empty());
+    assert_eq!(fresh.page.skipped, first.page.skipped);
+    let idle = known
+        .list(&source, fresh.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(idle.enumeration.is_none() && idle.page.changes.is_empty() && !idle.page.more);
+    script.verify();
+}
+
+#[tokio::test]
+async fn invalid_non_file_entries_cannot_mask_a_file_with_the_same_id() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    let mut inactive = folder("201", "old", ROOT_PATH);
+    inactive["item_status"] = "trashed".into();
+    let malformed = json!({"id":"201", "type":"web_link", "modified_at":42});
+    let future = json!({"id":"201", "type":"unknown"});
+    script.folder_page(
+        root(None, None),
+        vec![
+            inactive,
+            file("201", "601", CONTENT, "report.txt", ROOT_PATH),
+            malformed,
+            future,
+        ],
+    );
+    script.collabs("file", "201", Vec::new());
+    let source = script.open();
+    let listing = KnownBoxItems::default()
+        .list(&source, None, LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(listed(&listing.page).id, "201");
+    assert_eq!(
+        listing.page.skipped,
+        [
+            DocSkip {
+                id: Some("folder:201".into()),
+                reason: DocError::Invalid
+            },
+            DocSkip {
+                id: Some("web_link:201".into()),
+                reason: DocError::Invalid
+            },
+        ]
+    );
+    assert!(!listing.enumeration.unwrap().complete);
     script.verify();
 }
 

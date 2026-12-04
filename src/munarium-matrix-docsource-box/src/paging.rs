@@ -119,7 +119,40 @@ impl Traversal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use munarium_matrix_docsource::MAX_CURSOR_BYTES;
+    use munarium_matrix_docsource::{Cursor, MAX_CURSOR_BYTES};
+
+    #[test]
+    fn checkpoints_at_depth_one_hundred_and_refuses_the_next_level() {
+        let roots = vec!["100".into()];
+        let mut traversal = Traversal::start(&roots);
+        for id in 101..200 {
+            let child = id.to_string();
+            traversal.check_child(&child, &roots).unwrap();
+            traversal
+                .advance(
+                    Marker::Within {
+                        token: Some(format!("opaque+{}=", "a".repeat(240))),
+                        offset: 1,
+                        limit: 1000,
+                        signature: "a".repeat(64),
+                    },
+                    Some(child),
+                    &roots,
+                )
+                .unwrap();
+        }
+        let cursor = Cursor::try_new(serde_json::to_string(&traversal).unwrap()).unwrap();
+        let mut resumed: Traversal = serde_json::from_str(cursor.as_str()).unwrap();
+        assert_eq!(resumed.chain().len(), 100);
+        assert_eq!(resumed.current().unwrap().id, "199");
+        assert_eq!(resumed.check_child("200", &roots), Err(DocError::TooLarge));
+
+        resumed.stack.push(FolderFrame {
+            id: "200".into(),
+            marker: Marker::Page(None),
+        });
+        assert!(matches!(resumed.current(), Err(DocError::TooLarge)));
+    }
 
     #[test]
     fn depth_first_paging_fits_over_five_thousand_files_and_one_thousand_siblings() {

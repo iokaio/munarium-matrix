@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
@@ -25,6 +25,9 @@ const FOLDER_FIELDS: &str = "id,type,shared_link,path_collection,item_status,tra
 // Box's owned_by field is a User (Mini) resource that includes login.
 const FILE_FIELDS: &str = "id,type,name,size,modified_at,file_version,sha1,owned_by,shared_link,path_collection,item_status,trashed_at,is_accessible_via_shared_link";
 const MAX_LISTING_WORK: usize = 32;
+// Bound retained listing payloads independently of tree depth. A listing
+// evicted from this cache is replayable using the cursor alone.
+const MAX_CACHED_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 pub(crate) struct MarkerPage<T> {
@@ -213,15 +216,41 @@ impl Scan {
 pub(crate) struct FolderCache {
     pass: Option<Uuid>,
     ancestors: Vec<(String, Vec<ReadPrincipal>)>,
+    pages: BTreeMap<String, CachedPage>,
 }
 
 impl FolderCache {
     fn select_pass(&mut self, pass: Uuid) {
         if self.pass != Some(pass) {
             self.ancestors.clear();
+            self.pages.clear();
             self.pass = Some(pass);
         }
     }
+
+    fn take_page(&mut self, chain: &[String], id: &str) -> Option<CachedPage> {
+        self.pages.retain(|folder, _| chain.contains(folder));
+        self.pages.remove(id)
+    }
+
+    fn keep_page(&mut self, id: String, page: CachedPage) {
+        let already_cached: usize = self.pages.values().map(|page| page.listing.bytes).sum();
+        if already_cached + page.listing.bytes <= MAX_CACHED_PAGE_BYTES {
+            self.pages.insert(id, page);
+        }
+    }
+}
+
+struct FolderPage {
+    entries: Vec<Value>,
+    next_marker: Option<String>,
+    bytes: usize,
+}
+
+struct CachedPage {
+    token: Option<String>,
+    limit: usize,
+    listing: FolderPage,
 }
 
 enum Observation {
@@ -229,8 +258,19 @@ enum Observation {
         id: String,
         item: Result<DocumentRef>,
     },
-    Skipped(DocSkip),
+    UnsupportedLink(String),
+    Uncertain(DocSkip),
     FolderRestarted,
+}
+
+fn observed_id(entry: &Value) -> Option<String> {
+    let id = entry.get("id")?.as_str().filter(|id| valid_id(id))?;
+    match entry.get("type")?.as_str()? {
+        "file" => Some(id.to_owned()),
+        "folder" => Some(format!("folder:{id}")),
+        "web_link" => Some(format!("web_link:{id}")),
+        _ => None,
+    }
 }
 
 fn fingerprint(value: &impl Serialize) -> Result<String> {
@@ -342,7 +382,11 @@ impl BoxSource {
             for observation in observations {
                 let (id, item) = match observation {
                     Observation::File { id, item } => (Some(id), item),
-                    Observation::Skipped(skip) => (skip.id, Err(skip.reason)),
+                    Observation::UnsupportedLink(id) => (Some(id), Err(DocError::UnsupportedMedia)),
+                    Observation::Uncertain(skip) => {
+                        scan.incomplete = true;
+                        (skip.id, Err(skip.reason))
+                    }
                     Observation::FolderRestarted => {
                         scan.incomplete = true;
                         continue;
@@ -364,7 +408,6 @@ impl BoxSource {
                         None => seen.push(id),
                     },
                     Err(reason) => {
-                        scan.incomplete |= reason != DocError::UnsupportedMedia;
                         skipped.push(DocSkip {
                             id: Some(id),
                             reason,
@@ -532,12 +575,20 @@ impl BoxSource {
             } => (token, offset, limit, Some(signature)),
             Marker::Complete => return Err(DocError::Invalid),
         };
-        let mut page = self
-            .folder_page(&frame.id, token.as_deref(), limit, deadline)
-            .await?;
+        let mut page = match cache.take_page(&chain, &frame.id) {
+            Some(cached)
+                if replay_signature.is_some() && cached.token == token && cached.limit == limit =>
+            {
+                Some(cached.listing)
+            }
+            _ => {
+                self.folder_page(&frame.id, token.as_deref(), limit, deadline)
+                    .await?
+            }
+        };
         let mut observations = Vec::new();
         let changed = match (&page, replay_signature) {
-            (Some((entries, _)), Some(signature)) => listing_signature(entries)? != signature,
+            (Some(page), Some(signature)) => listing_signature(&page.entries)? != signature,
             _ => false,
         };
         if changed || page.is_none() {
@@ -547,7 +598,8 @@ impl BoxSource {
             offset = 0;
             observations.push(Observation::FolderRestarted);
         }
-        let (entries, next_marker) = page.ok_or(DocError::Invalid)?;
+        let page = page.ok_or(DocError::Invalid)?;
+        let entries = &page.entries;
         if entries.len() > limit || offset > entries.len() {
             return Err(DocError::Invalid);
         }
@@ -560,33 +612,30 @@ impl BoxSource {
             .take(max_items.min(MAX_LISTING_WORK))
         {
             visited += 1;
-            let id = raw
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| valid_id(id))
-                .map(str::to_owned);
+            let id = observed_id(raw);
             let Ok(entry) = Entry::deserialize(raw) else {
-                observations.push(Observation::Skipped(DocSkip {
+                observations.push(Observation::Uncertain(DocSkip {
                     id,
                     reason: DocError::Invalid,
                 }));
                 continue;
             };
-            let scope_ok = entry.path_collection.as_ref().is_none_or(|path| {
-                path.folders().is_ok_and(|folders| {
+            let scope_ok = match entry.path_collection.as_ref() {
+                Some(path) => path.folders().is_ok_and(|folders| {
                     folders.len() >= chain.len()
                         && folders[folders.len() - chain.len()..]
                             .iter()
                             .map(|parent| &parent.id)
                             .eq(&chain)
-                })
-            });
-            if id.is_none()
+                }),
+                None => entry.kind != "file" || chain.len() == 1,
+            };
+            if !valid_id(&entry.id)
                 || !scope_ok
                 || entry.item_status.as_deref() != Some("active")
                 || entry.trashed_at.is_some()
             {
-                observations.push(Observation::Skipped(DocSkip {
+                observations.push(Observation::Uncertain(DocSkip {
                     id,
                     reason: DocError::Invalid,
                 }));
@@ -595,37 +644,46 @@ impl BoxSource {
             match entry.kind.as_str() {
                 "folder" => {
                     if let Err(reason) = traversal.check_child(&entry.id, &self.config.folder_ids) {
-                        observations.push(Observation::Skipped(DocSkip { id, reason }));
+                        observations.push(Observation::Uncertain(DocSkip { id, reason }));
                         continue;
                     }
                     child = Some(entry.id);
                     break;
                 }
-                "web_link" => observations.push(Observation::Skipped(DocSkip {
-                    id: Some(format!("web_link:{}", entry.id)),
-                    reason: DocError::UnsupportedMedia,
-                })),
+                "web_link" => observations.push(Observation::UnsupportedLink(format!(
+                    "web_link:{}",
+                    entry.id
+                ))),
                 "file" => {
                     observations.push(Observation::File {
                         id: entry.id.clone(),
                         item: self.document(entry, &chain, &inherited, deadline).await?,
                     });
                 }
-                _ => observations.push(Observation::Skipped(DocSkip {
+                _ => observations.push(Observation::Uncertain(DocSkip {
                     id,
                     reason: DocError::Invalid,
                 })),
             }
         }
         let marker = if visited < count {
-            Marker::Within {
-                token,
+            let marker = Marker::Within {
+                token: token.clone(),
                 offset: visited,
                 limit,
-                signature: listing_signature(&entries)?,
-            }
+                signature: listing_signature(entries)?,
+            };
+            cache.keep_page(
+                frame.id,
+                CachedPage {
+                    token,
+                    limit,
+                    listing: page,
+                },
+            );
+            marker
         } else {
-            Marker::next(token, next_marker)?
+            Marker::next(token, page.next_marker)?
         };
         traversal.advance(marker, child, &self.config.folder_ids)?;
         Ok(observations)
@@ -638,7 +696,7 @@ impl BoxSource {
         marker: Option<&str>,
         limit: usize,
         deadline: Instant,
-    ) -> Result<Option<(Vec<Value>, Option<String>)>> {
+    ) -> Result<Option<FolderPage>> {
         let page_size = limit.to_string();
         let mut query = vec![
             ("usemarker", "true"),
@@ -658,8 +716,18 @@ impl BoxSource {
                 Err(DocError::Invalid)
             };
         }
-        let page: MarkerPage<Value> = transport::json(response, METADATA_LIMIT).await?;
-        page.into_parts().map(Some)
+        if response.status() != StatusCode::OK {
+            return Err(transport::status_error(response.status()));
+        }
+        let body = transport::bytes(response, METADATA_LIMIT).await?;
+        let page: MarkerPage<Value> =
+            serde_json::from_slice(&body).map_err(|_| DocError::Invalid)?;
+        let (entries, next_marker) = page.into_parts()?;
+        Ok(Some(FolderPage {
+            entries,
+            next_marker,
+            bytes: body.len(),
+        }))
     }
 
     async fn folder_grants(
