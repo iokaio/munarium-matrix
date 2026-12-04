@@ -50,7 +50,11 @@ supplement that coverage. Keep AGENTS.md and CLAUDE.md aligned.
 
 1. Confirm the working directory, Git remote, branch and working-tree status.
    Similar names do not make sibling repositories interchangeable: Matrix lived
-   in `iokaio/munarium` before moving here. The Server stays there. For
+   in `iokaio/munarium` before moving here; the Server stays there. This
+   repository may be checked out on its own or as the `matrix/` submodule of
+   `iokaio/munarium`; either way this file governs work in it, and its Git
+   remote, branch and status are this repository's, not the parent's. Commit and
+   push here first; the parent repository then moves its submodule pointer. For
    PR work, verify the actual base and head before reviewing, editing or pushing.
    When work spans this repository and Munarium, name every file so it resolves
    to the right repository. A relative path resolves against the reader's current

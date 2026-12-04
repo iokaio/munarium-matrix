@@ -52,7 +52,18 @@ clients ([clients/](clients/README.md)). They moved from
 which stays there. The service, container image, Helm app version and clients
 share version 1.5.0.
 
-This Matrix release aligns with Munarium Server 1.5.0.
+`iokaio/munarium` includes this repository as a Git submodule at `matrix/`, so
+Server and Matrix can be read side by side from one checkout
+(`git clone --recurse-submodules https://github.com/iokaio/munarium.git`). The
+submodule is a pointer to a revision of this repository, not a copy: Matrix is
+still developed, reviewed, versioned and released here, under this repository's
+contribution rules and CI. Matrix and Server still share no crate or path
+dependency; they meet only at the versioned wire contract in [contract/](contract/).
+
+Matrix is versioned and released here. This release aligns with Munarium Server
+1.5.0 (see
+[Server versions and verification](https://github.com/iokaio/munarium/blob/main/server/CONTAINER.md#versions-and-verification)).
+
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
 Server's `iokaio/munarium` image contains Server and `mmctl`; it does not contain
 Matrix or `mxctl`. Matrix's compatibility check distinguishes an exact version
