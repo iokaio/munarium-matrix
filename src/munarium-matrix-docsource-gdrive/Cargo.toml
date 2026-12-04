@@ -27,6 +27,9 @@ zeroize = "=1.9.0"
 [dev-dependencies]
 axum = { workspace = true }
 munarium-matrix-docsource = { workspace = true, features = ["testkit"] }
+munarium-matrix-store = { workspace = true }
+munarium-matrix-types = { workspace = true }
+munarium-matrix-workers = { workspace = true }
 rand = "=0.8.8"
 rsa = "=0.9.10"
 tempfile = "=3.27.0"

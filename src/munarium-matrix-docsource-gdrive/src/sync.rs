@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
     DocumentRef, EnumerationPass, KnownDocument, KnownDocumentLookup, Result,
@@ -30,6 +31,8 @@ struct Position {
     scope: String,
     feed: String,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_scan_started_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -137,12 +140,14 @@ impl GoogleDrive {
         previous: Option<&Cursor>,
         max_items: usize,
         deadline: Instant,
+        now: DateTime<Utc>,
         mut known: Option<&mut dyn KnownDocumentLookup>,
     ) -> Result<DocumentListing> {
         if max_items == 0 {
             return Err(DocError::Invalid);
         }
         let count = max_items.min(100);
+        let reconcile = self.config.root.drive_id().is_none();
         let mut position = match previous {
             Some(cursor) => Position::resume(cursor, &self.scope, self.config.root.id(), count)?,
             None => {
@@ -151,6 +156,7 @@ impl GoogleDrive {
                     scope: self.scope.clone(),
                     feed: self.start_token(deadline).await?,
                     phase: Phase::Feed,
+                    last_scan_started_at: None,
                 };
                 position.begin_scan(self.config.root.id(), count)?;
                 position
@@ -187,10 +193,13 @@ impl GoogleDrive {
                     if !(1..=256).contains(&pass_id.len()) {
                         return Err(DocError::Invalid);
                     }
-                    if known.is_some() {
-                        let first = matches!(stack.as_slice(), [root]
+                    let first = matches!(stack.as_slice(), [root]
                         if root.id == self.config.root.id()
                             && root.depth == 1 && root.page.is_none() && root.offset == 0);
+                    if reconcile && (first || position.last_scan_started_at.is_none()) {
+                        position.last_scan_started_at = Some(now);
+                    }
+                    if known.is_some() {
                         result.enumeration = Some(EnumerationPass {
                             id: pass_id.clone(),
                             scope: self.scope.clone(),
@@ -252,7 +261,16 @@ impl GoogleDrive {
                 }
                 Phase::Feed => {
                     self.feed(&mut position, &mut result, count, deadline, &mut known)
-                        .await?
+                        .await?;
+                    if reconcile && matches!(position.phase, Phase::Feed) {
+                        // Give the feed a turn before starting a pass, even
+                        // if the preceding pass took longer than the interval.
+                        let last_scan = *position.last_scan_started_at.get_or_insert(now);
+                        if now < last_scan || now - last_scan >= self.reconciliation_interval {
+                            position.begin_scan(self.config.root.id(), count)?;
+                            result.page.more = true;
+                        }
+                    }
                 }
             }
             return finish(position, result, previous, max_items);

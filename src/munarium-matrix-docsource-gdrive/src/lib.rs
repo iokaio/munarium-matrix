@@ -8,10 +8,10 @@ mod http;
 mod model;
 mod sync;
 
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, time::Duration};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use munarium_matrix_docsource::{
     verify_version, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError,
     DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument,
@@ -31,6 +31,8 @@ use model::{
 };
 
 pub use auth::{DriveAccess, DriveAuth};
+
+const DEFAULT_RECONCILIATION_INTERVAL: TimeDelta = TimeDelta::hours(24);
 
 #[derive(Clone, Debug)]
 pub enum DriveRoot {
@@ -75,6 +77,7 @@ pub struct GoogleDrive {
     http: Http,
     endpoints: Endpoints,
     token: Mutex<Option<Token>>,
+    reconciliation_interval: TimeDelta,
 }
 
 /// Provenance for bytes obtained through Drive's native export endpoint.
@@ -114,6 +117,17 @@ impl GoogleDrive {
         Self::with_endpoints(config, Endpoints::google())
     }
 
+    /// Set the interval between full My Drive reconciliations. Defaults to
+    /// 24 hours. The interval must be positive and fit in a chrono TimeDelta.
+    pub fn with_reconciliation_interval(mut self, interval: Duration) -> Result<Self> {
+        self.reconciliation_interval =
+            TimeDelta::from_std(interval).map_err(|_| DocError::Invalid)?;
+        if self.reconciliation_interval.is_zero() {
+            return Err(DocError::Invalid);
+        }
+        Ok(self)
+    }
+
     fn with_endpoints(config: DriveConfig, endpoints: Endpoints) -> Result<Self> {
         check_id(config.root.id())?;
         check_opaque_id(&config.expected_permission_id)?;
@@ -134,6 +148,7 @@ impl GoogleDrive {
             http,
             endpoints,
             token: Mutex::new(None),
+            reconciliation_interval: DEFAULT_RECONCILIATION_INTERVAL,
         })
     }
 
@@ -546,7 +561,7 @@ impl DocumentSource for GoogleDrive {
         let deadline = deadline(limits)?;
         let listing = tokio::time::timeout_at(
             deadline,
-            self.advance(cursor, limits.max_items, deadline, None),
+            self.advance(cursor, limits.max_items, deadline, Utc::now(), None),
         )
         .await
         .map_err(|_| DocError::Unavailable)??;
@@ -562,7 +577,7 @@ impl DocumentSource for GoogleDrive {
         let deadline = deadline(limits)?;
         tokio::time::timeout_at(
             deadline,
-            self.advance(cursor, limits.max_items, deadline, Some(known)),
+            self.advance(cursor, limits.max_items, deadline, Utc::now(), Some(known)),
         )
         .await
         .map_err(|_| DocError::Unavailable)?

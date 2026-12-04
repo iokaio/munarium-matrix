@@ -865,6 +865,234 @@ async fn feed_ignores_unknown_removals_and_folders_outside_the_scope() {
     assert_requests(&fake, &s.requests);
 }
 
+fn folder_move_reconciliation_fixture() -> Script {
+    let mut s = Script::default();
+    let folder_id = "moved-folder";
+    let child = folder(folder_id, "Moved", &[ROOT]);
+    let surviving = file("surviving-file", "keep.txt", ROOT, "1", FIRST);
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(ROOT, None, None, vec![surviving.clone(), child.clone()]);
+    s.root();
+    s.permissions("surviving-file", vec![]);
+    s.metadata(folder_id, child.clone());
+    s.root();
+    s.snapshot(
+        folder_id,
+        None,
+        None,
+        vec![
+            report(folder_id, "1", FIRST),
+            file("second-descendant", "second.txt", folder_id, "1", SECOND),
+        ],
+    );
+    for id in [DOC, "second-descendant"] {
+        s.metadata(folder_id, child.clone());
+        s.root();
+        s.permissions(id, vec![]);
+    }
+    s.change(
+        "change-1",
+        "after-move",
+        false,
+        vec![entry(folder(folder_id, "Moved", &["other-parent"]))],
+    );
+    s.metadata("other-parent", folder("other-parent", "Outside", &[]));
+    s.token(MARKER);
+    s.change("after-move", "after-reconciliation", false, vec![]);
+    s.direct_document(surviving, vec![]);
+    s
+}
+
+#[tokio::test]
+async fn my_drive_reconciles_at_the_configured_interval_after_a_folder_move() {
+    let s = folder_move_reconciliation_fixture();
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    assert_eq!(drive.reconciliation_interval, TimeDelta::hours(24));
+    let interval = Duration::from_secs(300);
+    let drive = drive.with_reconciliation_interval(interval).unwrap();
+    let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let due = start + TimeDelta::from_std(interval).unwrap();
+    let deadline = Instant::now() + LIMITS.timeout;
+    let mut inventory = AppliedItems::default();
+    let first = drive
+        .advance(
+            None,
+            LIMITS.max_items,
+            deadline,
+            start,
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    inventory.apply(&first.page);
+    let second = drive
+        .advance(
+            first.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            deadline,
+            due - TimeDelta::seconds(2),
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    inventory.apply(&second.page);
+    assert!(second.enumeration.unwrap().complete);
+    assert_eq!(inventory.0.len(), 3);
+    let moved = drive
+        .advance(
+            second.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            deadline,
+            due - TimeDelta::seconds(1),
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    assert!(moved.enumeration.is_none() && !moved.page.more);
+    assert!(moved.page.changes.is_empty());
+    let reopened = source(&fake, false, true)
+        .with_reconciliation_interval(interval)
+        .unwrap();
+    let scheduled = reopened
+        .advance(
+            moved.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            deadline,
+            due,
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    assert!(scheduled.enumeration.is_none() && scheduled.page.more);
+    assert!(scheduled.page.changes.is_empty());
+    let reconciled = reopened
+        .advance(
+            scheduled.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            deadline,
+            due,
+            Some(&mut inventory),
+        )
+        .await
+        .unwrap();
+    let pass = reconciled.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !reconciled.page.more);
+    assert_eq!(pass.seen, ["surviving-file"]);
+    assert!(reconciled.page.changes.is_empty() && reconciled.page.skipped.is_empty());
+    let resume: Value =
+        serde_json::from_str(reconciled.page.next_cursor.as_ref().unwrap().as_str()).unwrap();
+    assert_eq!(resume["feed"], "after-reconciliation");
+    assert_eq!(resume["last_scan_started_at"], json!(due));
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn reconciliation_interval_must_be_positive_and_representable() {
+    let fake = FakeHttp::start(vec![]).await;
+    for interval in [Duration::ZERO, Duration::MAX] {
+        assert_eq!(
+            source(&fake, false, true)
+                .with_reconciliation_interval(interval)
+                .unwrap_err(),
+            DocError::Invalid
+        );
+    }
+    assert_requests(&fake, &[]);
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn scheduled_drive_reconciliation_commits_moved_descendant_deletions() {
+    use munarium_matrix_store::{document_sources::DocumentSourceKey, new_id, MatrixStore};
+    use munarium_matrix_types::{parse_asset, Asset};
+    use munarium_matrix_workers::document_sync::run_document_sync;
+    use std::sync::atomic::AtomicBool;
+
+    let url = std::env::var("MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL")
+        .expect("set MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL to an owned disposable database");
+    let store = MatrixStore::connect(&url, 2).await.unwrap();
+    store.migrate().await.unwrap();
+    let key = DocumentSourceKey {
+        tenant: new_id("gdrive-test"),
+        asset_ref: "reconcile@1".into(),
+    };
+    let s = folder_move_reconciliation_fixture();
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let Asset::DocumentSource(asset) = parse_asset(&json!({
+        "apiVersion":"munarium.ioka.io/v1","kind":"DocumentSource",
+        "metadata":{"name":"reconcile","version":1},
+        "spec":{
+            "connector":"gdrive","connection":{"settings":{}},
+            "egress":{"allowHosts":["example.com"]},
+            "scope":{"id":drive.scope,"mediaTypes":[TEXT]},
+            "maxBytes":2 * 1024 * 1024,
+            "serverTargets":{"readers":{"label":"manuals","pathPrefix":"uploads/readers","principal":"loader","credentialRef":"env:TEST_DRIVE_INGEST"}},
+            "aclMapping":{"group:reader-group":"readers"},"unmapped":"skip"
+        }
+    }).to_string()).unwrap() else { panic!("expected document-source asset") };
+    let cancel = AtomicBool::new(false);
+    let clients = BTreeMap::new();
+    let first = run_document_sync(&store, &key, &drive, &asset.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(first.pages, 2);
+    assert_eq!(first.meter.items, 3);
+    let pre_due = run_document_sync(&store, &key, &drive, &asset.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(pre_due.pages, 1);
+    assert!(store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let mut tx = store.begin_document_page(&key).await.unwrap();
+    for id in [DOC, "second-descendant", "surviving-file"] {
+        assert!(tx.item(id).await.unwrap().unwrap().present);
+    }
+    // Age the durable schedule without waiting for a day in the database test.
+    let mut saved: Value = serde_json::from_str(tx.cursor().unwrap()).unwrap();
+    saved["last_scan_started_at"] = json!(Utc::now() - TimeDelta::days(2));
+    tx.commit(
+        Some(&saved.to_string()),
+        &BTreeMap::new(),
+        &[],
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let reopened = source(&fake, false, true);
+    let reconciled = run_document_sync(&store, &key, &reopened, &asset.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(reconciled.pages, 2);
+    let denials = store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(denials.len(), 2);
+    assert!(denials.iter().all(|event| event.reason == "deleted"));
+    assert_eq!(
+        denials
+            .iter()
+            .map(|event| event.item_id.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([DOC, "second-descendant"])
+    );
+    let mut tx = store.begin_document_page(&key).await.unwrap();
+    for id in [DOC, "second-descendant"] {
+        assert!(!tx.item(id).await.unwrap().unwrap().present);
+    }
+    assert!(tx.item("surviving-file").await.unwrap().unwrap().present);
+    assert_requests(&fake, &s.requests);
+}
+
 #[tokio::test]
 async fn expired_change_tokens_obtain_a_fresh_baseline() {
     for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
@@ -1093,21 +1321,41 @@ async fn old_scan_cursors_restart_while_preserving_the_feed_token() {
         "pass_id":"old-pass", "page_size":32, "stack":[{"id":ROOT,"depth":1,
         "page":FILE_NEXT,"offset":1,"after_id":DOC}]
     }}));
+    let now = Utc::now();
+    let deadline = Instant::now() + LIMITS.timeout;
     let mut inventory = AppliedItems::default();
     let fresh = drive
-        .list_page(Some(&old_scan), LIMITS, &mut inventory)
+        .advance(
+            Some(&old_scan),
+            LIMITS.max_items,
+            deadline,
+            now,
+            Some(&mut inventory),
+        )
         .await
         .unwrap();
     let pass = fresh.enumeration.unwrap();
     assert!(pass.first && pass.complete);
     assert_ne!(pass.id, "old-pass");
     let resumed = drive
-        .list_page(fresh.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .advance(
+            fresh.page.next_cursor.as_ref(),
+            LIMITS.max_items,
+            deadline,
+            now,
+            Some(&mut inventory),
+        )
         .await
         .unwrap();
     assert!(resumed.enumeration.is_none());
     let directly_from_feed = drive
-        .list_page(Some(&old_cursor(json!("Feed"))), LIMITS, &mut inventory)
+        .advance(
+            Some(&old_cursor(json!("Feed"))),
+            LIMITS.max_items,
+            deadline,
+            now,
+            Some(&mut inventory),
+        )
         .await
         .unwrap();
     assert_eq!(resumed, directly_from_feed);

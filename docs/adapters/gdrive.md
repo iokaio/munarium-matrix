@@ -73,6 +73,15 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   backlog determine when changes arrive. If the reader loses feed access,
   restoring access or operator reconciliation is needed to confirm removals.
   See [full enumeration and cursor state](document-sources.md#full-enumeration-and-cursor-state).
+- **Periodic My Drive reconciliation.** A folder moved outside the configured
+  My Drive tree is detected at the next full reconciliation if its descendants
+  are absent from the completed pass. The default interval is 24 hours.
+  Override it with `GoogleDrive::with_reconciliation_interval` using a positive
+  `Duration`. Matrix measures the interval from the start of the last full
+  pass and starts a due pass after reading a feed page. Existing feed
+  checkpoints without a schedule start the timer on their first poll after
+  upgrade. The interval bounds the scheduled detection delay. Actual deletion
+  denials also depend on when sync runs and how long a successful pass takes.
 - **Permissions.** The connector reads `permissions.list` per item and uses
   the shared-drive details supplied by Drive for direct and inherited
   grants. It distinguishes users, groups, discoverable `anyone` grants,
@@ -140,11 +149,8 @@ official Drive API emulator and these tests use no live Drive accounts.
 Qualify folder moves within My Drive and across shared drives, especially
 whether a move produces entries for descendants and whether a removal
 includes the current file resource. On a My Drive folder feed, the current
-parents alone cannot identify a folder that used to be in scope. If the feed
-only reports that folder and its new parents, its descendants can remain
-published until a new enumeration or operator reconciliation. Selective
-recovery needs the worker to retain prior folder membership. The connector
-does not enumerate the destination folder.
+parents alone cannot identify a folder that used to be in scope. The
+periodic pass checks the configured tree for descendants omitted by the feed.
 
 Qualify listing and recovery while folders are renamed, added, or removed
 across Drive page boundaries. Drive's pagination describes a live listing.
