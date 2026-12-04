@@ -14,7 +14,9 @@ with its DynamoDB `kind` and typed Matrix `column`. Attribute names are case
 sensitive. Declare the partition key and any sort key, in that order, as
 non-null attributes.
 `DescribeTable` verifies the key names and DynamoDB types, and accepts tables
-in `ACTIVE` or `UPDATING` status. Matrix refuses projections whose aliased
+in `ACTIVE` or `UPDATING` status. If DynamoDB reports `ResourceNotFound`
+during a scan, Matrix discards the cached description and checks the table
+again before the next scan. Matrix refuses projections whose aliased
 expression would exceed DynamoDB's 4 KB limit.
 
 | DynamoDB tag | Matrix type |
@@ -49,9 +51,10 @@ including when a page returns zero items. Persist the returned checkpoint after
 committing the batch. Resuming uses each segment's `LastEvaluatedKey` as that
 segment's `ExclusiveStartKey` without interpreting its key values as Matrix
 columns. The checkpoint binds that cursor to the configured table, segment, and
-scan settings. An empty or omitted key completes the segment. When AWS omits
-`Count`, Matrix counts the returned items. A filtered page needs `ScannedCount`
-to substantiate the evaluated-row budget and the exclusion count.
+scan settings. If the serialized cursor exceeds 64 KiB, Matrix refuses the
+batch with `checkpoint_gap`. An empty or omitted key completes the segment.
+When AWS omits `Count`, Matrix counts the returned items. A filtered page needs
+`ScannedCount` to substantiate the evaluated-row budget and the exclusion count.
 Replaying a batch against a stable table reproduces its row identities.
 Concurrent writes can change results from a repeated scan.
 A completed checkpoint clears its cursors so the next run can start a new scan.
@@ -159,10 +162,15 @@ endpoint. Matrix continues using its ring-based TLS configuration.
 Matrix disables redirects and proxies and refreshes temporary
 credentials before expiry. DynamoDB requests use AWS Signature Version 4. The
 adapter retries throttling and transient Scan and DescribeTable failures up to
-three times (four attempts total) with jittered exponential backoff and an AWS
-standard-mode retry quota shared across Scan and DescribeTable calls. A new
-client starts with 500 tokens. Initial Scan requests are limited by the
-configured segment count. An expired or unrecognized AWS session triggers
+three times (four attempts total) with jittered exponential backoff. Scan and
+DescribeTable share a retry quota that starts at 500 tokens. Matrix charges
+14 tokens for a transient retry and 5 for a throttling retry, following the
+AWS SDK standard-mode costs documented for the `AWS_NEW_RETRIES_2026=true`
+opt-in. Matrix applies these costs automatically.
+[AWS retry quota](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html#retry-quota).
+
+Initial Scan requests are limited by the configured segment count. An expired
+or unrecognized AWS session triggers
 one refresh within the request attempt limit when using a rotating provider.
 Static credentials that AWS rejects produce `credential_unresolved`.
 Credential requests have a
@@ -194,8 +202,11 @@ The [conformance registry](../../conformance/SCENARIOS.md) includes DynamoDB's
 sealed replay declaration (G2) and refusals for Mode B and per-class
 credentials (G7). The `dynamodb-fake` tier runs in the adapter crate and
 exercises stable record identity (G1), paginated row coverage (G4), and exact
-typed cells used in Matrix derivations (G5). The existing renderer and sealing
-suites cover the shared parts of those guarantees.
+typed cells used in Matrix derivations (G5). Run it with
+`cargo test -p munarium-matrix-adapter-dynamodb` or `cargo test --workspace`.
+The conformance crate verifies the three fake scenario registrations against
+the adapter's test functions. The existing renderer and sealing suites cover
+the shared parts of those guarantees.
 
 | Guarantee | DynamoDB scope |
 |---|---|

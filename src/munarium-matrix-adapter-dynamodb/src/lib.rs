@@ -32,7 +32,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 use transport::{Operation, Transport};
 
 /// One declared table, read by one IAM identity. The host owns asset validation
@@ -125,7 +125,7 @@ pub struct DynamoAdapter {
     config: DynamoConfig,
     transport: Arc<Transport>,
     fingerprint: SchemaFingerprint,
-    table: OnceCell<Table>,
+    table: Arc<Mutex<Option<Arc<Table>>>>,
     projection_expression: String,
 }
 
@@ -244,7 +244,7 @@ impl DynamoAdapter {
             config,
             transport: Arc::new(transport),
             fingerprint,
-            table: OnceCell::new(),
+            table: Arc::new(Mutex::new(None)),
             projection_expression,
         })
     }
@@ -278,72 +278,76 @@ impl DynamoAdapter {
         }
     }
 
-    async fn describe(&self) -> Result<&Table> {
-        self.table
-            .get_or_try_init(|| async {
-                let credentials = self.transport.credentials().await?;
-                let (description, _) = self
-                    .transport
-                    .call::<Description>(
-                        Operation::Describe,
-                        &serde_json::json!({"TableName": self.config.table}),
-                        &credentials,
-                        512 * 1024,
-                    )
-                    .await?;
-                let table = description.table.ok_or_else(|| {
-                    Refusal::result_not_identifiable(
-                        "DynamoDB DescribeTable omitted the table description",
-                    )
-                })?;
-                let mut keys = table.key_schema.iter().collect::<Vec<_>>();
-                keys.sort_by_key(|item| item.key_type.as_str());
-                if !matches!(table.table_status.as_deref(), Some("ACTIVE" | "UPDATING")) {
-                    return Err(Refusal::not_covered(format!(
-                        "DynamoDB table '{}' must be ACTIVE or UPDATING",
-                        self.config.table
-                    )));
-                }
-                if (self.config.table.starts_with("arn:")
-                    && table
-                        .table_arn
-                        .as_ref()
-                        .is_some_and(|arn| arn != &self.config.table))
-                    || table.table_name.as_ref().is_some_and(|name| {
-                        Some(name.as_str()) != table_name(&self.config.table, &self.config.region)
-                    })
-                    || keys.len() != self.config.key.len()
-                    || !keys
-                        .iter()
-                        .zip(&self.config.key)
-                        .zip(["HASH", "RANGE"])
-                        .all(|((actual, expected), kind)| {
-                            actual.attribute_name == *expected && actual.key_type == kind
-                        })
-                {
-                    return Err(Refusal::result_not_identifiable(
-                    "the declared DynamoDB key must match DescribeTable in partition/sort order",
-                ));
-                }
-                for key in &self.config.key {
-                    let attribute = self
-                        .config
-                        .projection
-                        .iter()
-                        .find(|attr| attr.column.name == *key)
-                        .expect("validated key projection");
-                    if !table.attribute_definitions.iter().any(|definition| {
-                        definition.attribute_name == *key
-                            && definition.attribute_type == attribute.kind.tag()
-                    }) {
-                        return Err(Refusal::schema_drift(format!(
-                            "DynamoDB key attribute '{key}' differs from the declared type"
-                        )));
-                    }
-                }
-                Ok(table)
+    async fn describe(&self) -> Result<Arc<Table>> {
+        let mut cached = self.table.lock().await;
+        if let Some(table) = cached.as_ref() {
+            return Ok(table.clone());
+        }
+        let table = Arc::new(self.fetch_table().await?);
+        *cached = Some(table.clone());
+        Ok(table)
+    }
+
+    async fn fetch_table(&self) -> Result<Table> {
+        let credentials = self.transport.credentials().await?;
+        let (description, _) = self
+            .transport
+            .call::<Description>(
+                Operation::Describe,
+                &serde_json::json!({"TableName": self.config.table}),
+                &credentials,
+                512 * 1024,
+            )
+            .await?;
+        let table = description.table.ok_or_else(|| {
+            Refusal::result_not_identifiable("DynamoDB DescribeTable omitted the table description")
+        })?;
+        let mut keys = table.key_schema.iter().collect::<Vec<_>>();
+        keys.sort_by_key(|item| item.key_type.as_str());
+        if !matches!(table.table_status.as_deref(), Some("ACTIVE" | "UPDATING")) {
+            return Err(Refusal::not_covered(format!(
+                "DynamoDB table '{}' must be ACTIVE or UPDATING",
+                self.config.table
+            )));
+        }
+        if (self.config.table.starts_with("arn:")
+            && table
+                .table_arn
+                .as_ref()
+                .is_some_and(|arn| arn != &self.config.table))
+            || table.table_name.as_ref().is_some_and(|name| {
+                Some(name.as_str()) != table_name(&self.config.table, &self.config.region)
             })
-            .await
+            || keys.len() != self.config.key.len()
+            || !keys
+                .iter()
+                .zip(&self.config.key)
+                .zip(["HASH", "RANGE"])
+                .all(|((actual, expected), kind)| {
+                    actual.attribute_name == *expected && actual.key_type == kind
+                })
+        {
+            return Err(Refusal::result_not_identifiable(
+                "the declared DynamoDB key must match DescribeTable in partition/sort order",
+            ));
+        }
+        for key in &self.config.key {
+            let attribute = self
+                .config
+                .projection
+                .iter()
+                .find(|attr| attr.column.name == *key)
+                .expect("validated key projection");
+            if !table.attribute_definitions.iter().any(|definition| {
+                definition.attribute_name == *key
+                    && definition.attribute_type == attribute.kind.tag()
+            }) {
+                return Err(Refusal::schema_drift(format!(
+                    "DynamoDB key attribute '{key}' differs from the declared type"
+                )));
+            }
+        }
+        Ok(table)
     }
 }
 

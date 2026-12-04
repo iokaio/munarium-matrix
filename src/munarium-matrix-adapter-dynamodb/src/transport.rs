@@ -327,6 +327,29 @@ pub(crate) enum Operation {
     Scan,
 }
 
+#[derive(Debug)]
+pub(crate) enum CallError {
+    TableNotFound(String),
+    Refused(Refusal),
+}
+
+impl From<Refusal> for CallError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<CallError> for Refusal {
+    fn from(error: CallError) -> Self {
+        match error {
+            CallError::TableNotFound(table) => {
+                Refusal::not_covered(format!("DynamoDB table '{table}' was not found"))
+            }
+            CallError::Refused(refusal) => refusal,
+        }
+    }
+}
+
 impl Operation {
     fn target(self) -> &'static str {
         match self {
@@ -412,7 +435,7 @@ impl Transport {
         request: &Value,
         credentials: &Credentials,
         max_bytes: usize,
-    ) -> Result<(T, usize)> {
+    ) -> std::result::Result<(T, usize), CallError> {
         let table = request
             .get("TableName")
             .and_then(Value::as_str)
@@ -449,11 +472,12 @@ impl Transport {
                             continue;
                         }
                     }
-                    return Err(if error.is_timeout() {
+                    let refusal = if error.is_timeout() {
                         Refusal::deadline_exceeded("DynamoDB HTTP request timed out")
                     } else {
                         Refusal::source_unavailable("DynamoDB HTTP request failed")
-                    });
+                    };
+                    return Err(refusal.into());
                 }
             };
             let status = response.status();
@@ -474,7 +498,7 @@ impl Transport {
                                 continue;
                             }
                         }
-                        return Err(error);
+                        return Err(error.into());
                     }
                 };
                 let decoded = serde_json::from_slice(&bytes).map_err(|_| {
@@ -491,9 +515,7 @@ impl Transport {
             let code = error_code(response).await;
             match code.as_deref() {
                 Some("ResourceNotFound" | "ResourceNotFoundException") => {
-                    return Err(Refusal::not_covered(format!(
-                        "DynamoDB table '{table}' was not found"
-                    )));
+                    return Err(CallError::TableNotFound(table.into()));
                 }
                 Some(
                     "ExpiredToken"
@@ -502,7 +524,7 @@ impl Transport {
                     | "UnrecognizedClientException",
                 ) => {
                     if attempt == RETRIES || refreshed {
-                        return Err(credential_error());
+                        return Err(credential_error().into());
                     }
                     credentials = self.resolve_credentials(Some(&credentials)).await?;
                     refreshed = true;
@@ -516,27 +538,30 @@ impl Transport {
                     | "IncompleteSignatureException"
                     | "MissingAuthenticationToken"
                     | "MissingAuthenticationTokenException",
-                ) => return Err(credential_error()),
-                Some("AccessDenied" | "AccessDeniedException") => return Err(table_denied(table)),
+                ) => return Err(credential_error().into()),
+                Some("AccessDenied" | "AccessDeniedException") => {
+                    return Err(table_denied(table).into());
+                }
                 None if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
-                    return Err(table_denied(table))
+                    return Err(table_denied(table).into());
                 }
                 _ => {}
             }
             let unavailable =
                 Refusal::source_unavailable(format!("DynamoDB returned HTTP {}", status.as_u16()));
             let Some(kind) = RetryKind::classify(status, code.as_deref()) else {
-                return Err(unavailable);
+                return Err(unavailable.into());
             };
             match self.wait_to_retry(attempt, kind, &hints).await? {
                 Some(cost) => last_retry_cost = cost,
                 None => {
                     let after = hints.delay(Duration::from_secs(1));
-                    return Err(unavailable.with_retry_after(
+                    let refusal = unavailable.with_retry_after(
                         after
                             .as_secs()
                             .saturating_add(u64::from(after.subsec_nanos() != 0)),
-                    ));
+                    );
+                    return Err(refusal.into());
                 }
             }
         }
@@ -1156,7 +1181,7 @@ mod tests {
         let (body, next, repeat_error) = result.unwrap();
         assert_eq!(body, serde_json::json!({}));
         assert_eq!(next.access, "FictionalRole2");
-        assert_eq!(repeat_error.code, "credential_unresolved");
+        assert_eq!(Refusal::from(repeat_error).code, "credential_unresolved");
         assert_eq!(requests.load(Ordering::SeqCst), 4);
     }
 
@@ -1298,7 +1323,10 @@ mod tests {
         let request = serde_json::json!({"TableName":"Inventory"});
         let call = || transport.call::<Value>(Operation::Scan, &request, &credentials, 4096);
         transport.retry_quota.store(13, Ordering::SeqCst);
-        assert_eq!(call().await.unwrap_err().code, "source_unavailable");
+        assert_eq!(
+            Refusal::from(call().await.unwrap_err()).code,
+            "source_unavailable"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(transport.retry_quota.load(Ordering::SeqCst), 13);
         assert!(call().await.is_ok());

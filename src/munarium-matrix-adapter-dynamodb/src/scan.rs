@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
-    transport::Operation,
+    transport::{CallError, Operation},
     value::{decimal, timestamp_text, Item},
     Attribute, AttributeKind, DynamoAdapter,
 };
@@ -16,10 +16,12 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 use tokio::task::JoinSet;
 
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CURSOR_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -134,7 +136,7 @@ impl DynamoAdapter {
                 ))
             }
         };
-        let table = self.describe().await?;
+        let description = self.describe().await?;
         let filter_scope = filter.as_ref().map(|f| {
             (
                 f.spec.column,
@@ -148,8 +150,8 @@ impl DynamoAdapter {
             "dynamodb-scan@1",
             &self.config.region,
             &self.config.table,
-            &table.table_id,
-            &table.creation_date_time,
+            &description.table_id,
+            &description.creation_date_time,
             &self.fingerprint.fingerprint,
             self.config.consistent_read,
             self.config.segments,
@@ -193,19 +195,30 @@ impl DynamoAdapter {
             let call = self.transport.clone();
             let credentials = credentials.clone();
             let table = self.config.table.clone();
+            let cached_table = self.table.clone();
+            let description = description.clone();
             tasks.spawn(async move {
                 let mut limit = page_limit;
                 loop {
                     request["Limit"] = json!(limit);
                     match call.call::<Page>(Operation::Scan, &request, &credentials, bytes_limit.min(MAX_PAGE_BYTES)).await {
                         Ok((page, bytes)) => return Ok((index, page, bytes, limit)),
-                        Err(error) if error.code == "result_too_large" && limit > 1 => {
+                        Err(CallError::Refused(error)) if error.code == "result_too_large" && limit > 1 => {
                             limit /= 2;
                         }
-                        Err(error) if error.code == "result_too_large" => return Err(Refusal::result_too_large(format!(
+                        Err(CallError::Refused(error)) if error.code == "result_too_large" => return Err(Refusal::result_too_large(format!(
                             "DynamoDB table '{table}' returned a single-item Scan page over the byte limit (segment {index})"
                         ))),
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            if matches!(error, CallError::TableNotFound(_)) {
+                                let mut cached = cached_table.lock().await;
+                                // Another scan may already have refreshed this description.
+                                if cached.as_ref().is_some_and(|table| Arc::ptr_eq(table, &description)) {
+                                    *cached = None;
+                                }
+                            }
+                            return Err(error.into());
+                        }
                     }
                 }
             });
@@ -307,9 +320,15 @@ impl DynamoAdapter {
                 next.tie_break = high.tie;
             }
         } else {
-            next.event_position = Some(serde_json::to_string(&position).map_err(|_| {
+            let cursor = serde_json::to_string(&position).map_err(|_| {
                 Refusal::checkpoint_gap("could not encode the DynamoDB Scan cursor")
-            })?);
+            })?;
+            if cursor.len() > MAX_CURSOR_BYTES {
+                return Err(Refusal::checkpoint_gap(
+                    "DynamoDB Scan cursor exceeds the 64 KiB limit",
+                ));
+            }
+            next.event_position = Some(cursor);
         }
         Ok(RecordBatch {
             records,

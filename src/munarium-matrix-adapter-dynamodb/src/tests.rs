@@ -3,11 +3,11 @@ use super::*;
 use axum::{
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::post,
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use munarium_matrix_adapter::Limits;
 use munarium_matrix_core::{checkpoint::WatermarkSpec, Column, ColumnType, Value};
 use serde_json::{json, Value as JsonValue};
@@ -124,9 +124,24 @@ impl Fake {
     async fn new(steps: Vec<Step>) -> Self {
         async fn handle(
             State(steps): State<Arc<Mutex<VecDeque<Step>>>>,
+            method: Method,
+            uri: Uri,
             headers: HeaderMap,
             body: Bytes,
         ) -> Response {
+            // STS and metadata credential requests have their own fakes.
+            let target = headers["x-amz-target"].to_str().unwrap();
+            assert!(
+                method == Method::POST
+                    && uri
+                        .path_and_query()
+                        .is_some_and(|path| path.as_str() == "/")
+                    && matches!(
+                        target,
+                        "DynamoDB_20120810.DescribeTable" | "DynamoDB_20120810.Scan"
+                    ),
+                "unexpected DynamoDB operation {method} {uri} {target}"
+            );
             assert_eq!(headers["content-type"], "application/x-amz-json-1.0");
             assert!(valid_fake_signature(&headers, &body));
             let body: JsonValue = serde_json::from_slice(&body).unwrap();
@@ -134,7 +149,7 @@ impl Fake {
                 let mut steps = steps.lock().unwrap();
                 let index = steps
                     .iter()
-                    .position(|step| step.target == headers["x-amz-target"] && step.request == body)
+                    .position(|step| step.target == target && step.request == body)
                     .unwrap_or_else(|| panic!("unexpected DynamoDB request body {body}"));
                 steps.remove(index).unwrap()
             };
@@ -146,9 +161,7 @@ impl Fake {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/", listener.local_addr().unwrap());
         let steps = Arc::new(Mutex::new(steps.into()));
-        let app = Router::new()
-            .route("/", post(handle))
-            .with_state(steps.clone());
+        let app = Router::new().fallback(handle).with_state(steps.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             endpoint,
@@ -744,6 +757,69 @@ async fn parallel_scan_keeps_its_segment_cursor_and_skips_completed_segments() {
 }
 
 #[tokio::test]
+async fn sixteen_maximum_binary_keys_exceed_the_cursor_limit() {
+    let mut metadata = description();
+    metadata["Table"]["KeySchema"] = json!([
+        {"AttributeName":"id", "KeyType":"HASH"},
+        {"AttributeName":"sort", "KeyType":"RANGE"},
+    ]);
+    metadata["Table"]["AttributeDefinitions"] = json!([
+        {"AttributeName":"id", "AttributeType":"B"},
+        {"AttributeName":"sort", "AttributeType":"B"},
+    ]);
+    let mut steps = vec![response(
+        "DynamoDB_20120810.DescribeTable",
+        json!({"TableName":"Inventory"}),
+        metadata,
+    )];
+    let projection = ["id".into(), "sort".into()];
+    for segment in 0..16u8 {
+        let key = json!({
+            "id": {"B": STANDARD.encode([segment; 2048])},
+            "sort": {"B": STANDARD.encode([segment; 1024])},
+        });
+        let mut expected = request();
+        expected["ExpressionAttributeNames"]["#p1"] = json!("sort");
+        expected["Limit"] = json!(1);
+        expected["Segment"] = json!(segment);
+        expected["TotalSegments"] = json!(16);
+        steps.push(scan_step(
+            expected,
+            json!({"Items":[key.clone()], "Count":1, "ScannedCount":1, "LastEvaluatedKey":key}),
+        ));
+    }
+    let fake = Fake::new(steps).await;
+    let adapter = fake.adapter(DynamoConfig {
+        key: projection.to_vec(),
+        projection: projection
+            .iter()
+            .map(|name| attr(name, AttributeKind::B, ColumnType::Bytes))
+            .collect(),
+        segments: 16,
+        ..config()
+    });
+    let result = adapter
+        .read_batch(
+            "Inventory",
+            &projection,
+            &start(),
+            ReadMode::of(SyncMode::Snapshot),
+            &identity(),
+            Limits {
+                max_rows: 16,
+                max_bytes: 256 * 1024,
+                ..limits()
+            },
+        )
+        .await;
+    fake.complete();
+    let Err(refusal) = result else {
+        panic!("a cursor larger than 64 KiB was accepted");
+    };
+    assert_eq!(refusal.code, "checkpoint_gap");
+}
+
+#[tokio::test]
 async fn watermark_keeps_the_lower_bound_across_unsorted_and_empty_pages() {
     let mut filtered = request();
     filtered["FilterExpression"] = json!(
@@ -1012,6 +1088,52 @@ fn fail_scan(status: StatusCode, body: &'static str) -> Step {
 }
 
 #[tokio::test]
+async fn resource_not_found_invalidates_describe_and_rejects_a_recreated_tables_cursor() {
+    let fake = Fake::new(vec![
+        describe_step(),
+        scan_step(request(), page(&[("old-item", 1)], 1, Some("old-item"))),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let mode = ReadMode::of(SyncMode::Snapshot);
+    let checkpoint = read(&adapter, &start(), mode)
+        .await
+        .unwrap()
+        .next_checkpoint
+        .unwrap();
+    fake.complete();
+
+    let mut missing = fail_scan(
+        StatusCode::BAD_REQUEST,
+        r#"{"Code":"ResourceNotFoundException"}"#,
+    );
+    missing.request["ExclusiveStartKey"] = json!({"id":{"S":"old-item"}});
+    fake.push(missing);
+    let refusal = read(&adapter, &checkpoint, mode).await.unwrap_err();
+    assert_eq!(refusal.code, "not_covered");
+    assert!(refusal.message.contains("Inventory"));
+    fake.complete();
+
+    let mut metadata = description();
+    metadata["Table"]["TableId"] = json!("recreated-table");
+    fake.push(response(
+        "DynamoDB_20120810.DescribeTable",
+        json!({"TableName":"Inventory"}),
+        metadata,
+    ));
+    assert_eq!(
+        read(&adapter, &checkpoint, mode).await.unwrap_err().code,
+        "checkpoint_gap"
+    );
+    fake.complete();
+
+    fake.push(scan_step(request(), page(&[("new-item", 2)], 1, None)));
+    let batch = read(&adapter, &start(), mode).await.unwrap();
+    assert_eq!(batch.records[0].cells[0], Value::String("new-item".into()));
+    fake.complete();
+}
+
+#[tokio::test]
 async fn table_errors_and_refreshable_credential_errors_are_distinct() {
     let mut access = fail_scan(StatusCode::FORBIDDEN, "fictional body");
     access.response.headers_mut().insert(
@@ -1027,10 +1149,6 @@ async fn table_errors_and_refreshable_credential_errors_are_distinct() {
         .insert("x-amzn-errortype", "".parse().unwrap());
     let fake = Fake::new(vec![
         describe_step(),
-        fail_scan(
-            StatusCode::BAD_REQUEST,
-            r#"{"Code":"ResourceNotFoundException"}"#,
-        ),
         fail_scan(
             StatusCode::BAD_REQUEST,
             r#"{"__type":"ExpiredTokenException"}"#,
@@ -1051,9 +1169,6 @@ async fn table_errors_and_refreshable_credential_errors_are_distinct() {
     .await;
     let adapter = fake.adapter(config());
     let mode = ReadMode::of(SyncMode::Snapshot);
-    let missing = read(&adapter, &start(), mode).await.unwrap_err();
-    assert_eq!(missing.code, "not_covered");
-    assert!(missing.message.contains("Inventory"));
     assert_eq!(
         read(&adapter, &start(), mode).await.unwrap_err().code,
         "credential_unresolved"
