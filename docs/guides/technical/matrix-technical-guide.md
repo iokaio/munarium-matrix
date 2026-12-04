@@ -1358,7 +1358,7 @@ from a secret provider; this table names references and nonsecret controls.
 | `MUNARIUM_MATRIX_OPS_ADDR` | `0.0.0.0:9190` | Metrics/liveness/readiness listener. |
 | `MUNARIUM_MATRIX_GRPC_ADDR` | `0.0.0.0:50151`; `disabled` supported | Execute gRPC listener. |
 | `MUNARIUM_MATRIX_DATABASE_URL` | Required | Matrix PostgreSQL connection. |
-| `MUNARIUM_MATRIX_DB_MAX_CONNS` | `10` | Store pool ceiling per process. |
+| `MUNARIUM_MATRIX_DB_MAX_CONNS` | `10` | Store pool ceiling per process. Matrix 1.5 requires at least 2 for `sync` and 3 for `all`. |
 | `MUNARIUM_MATRIX_AUTH_MODE` | `static` | `static` or development-only `disabled`. |
 | `MUNARIUM_MATRIX_STATIC_TOKENS` / `_FILE` | Required in static mode | Comma-separated `token:tenant:ro|rw|mgmt`. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server. |

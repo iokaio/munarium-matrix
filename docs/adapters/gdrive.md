@@ -43,6 +43,30 @@ Metadata and federated credentials used to impersonate a reader go only to
 the IAM Credentials API. The connector refreshes cached Drive tokens with
 60 seconds or less remaining.
 
+### Example library configuration
+
+The 1.5 service has no Google Drive factory to interpret connector-specific
+YAML. Pass these fields to `GoogleDrive::new` and pair the connector with the
+common document asset fields, including the matching `scope.id` and an
+explicit [ACL mapping](document-sources.md#map-source-access-to-server-classes).
+The example scope ID is `gdrive:my:1234567890:exampleFolder`. Use `shared`
+and the drive ID for a shared drive. In each ID component, encode `%` as
+`%25` and `:` as `%3A`.
+
+```rust
+let config = DriveConfig {
+    root: DriveRoot::MyDriveFolder { folder_id: "exampleFolder".into() },
+    expected_permission_id: "1234567890".into(),
+    access: DriveAccess::Content,
+    auth: DriveAuth::ServiceAccount {
+        client_email: "matrix-reader@example-project.iam.gserviceaccount.com".into(),
+        private_key_ref: "file:/run/secrets/drive-key.pem".into(),
+        delegated_subject: None,
+    },
+    allow_hosts: vec!["www.googleapis.com".into(), "oauth2.googleapis.com".into()],
+};
+```
+
 ## Coverage and lag
 
 - **Scope and checkpoints.** The connector obtains a start page token before
@@ -156,6 +180,10 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   `Retry-After` values within the operation's budget, and reports a typed
   throttle when it cannot wait. A Drive HTTP 401 permits one token refresh
   and identity check.
+
+Probe has a 15-second deadline. Listing and content reads use the operation
+budget supplied by the caller. See [document sync refusals](../errors.md#document-sync-and-asset-errors)
+for the worker's error codes.
 
 ## Live validation and registration
 

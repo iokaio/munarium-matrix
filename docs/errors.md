@@ -54,9 +54,9 @@ pacing an `exhausted` refusal should not have to guess.
 
 ## The codes
 
-Grouped by where they come from. Every one is reachable: the contract schema
-requires that each code Matrix can emit is provoked by at least one conformance
-scenario, because **an unreachable code is dead vocabulary**.
+Codes are grouped by the operation that can produce them. The repository's
+coverage test checks that refusal constructors in the workspace name codes
+listed here.
 
 ### Shape and policy
 
@@ -64,7 +64,7 @@ scenario, because **an unreachable code is dead vocabulary**.
 |---|---|---|
 | `not_covered` | not_covered | The generic form. A contract, view or collection cannot answer this. |
 | `contract_not_found` | not_covered | No asset by that name in this tenant's registry. Check `mxctl list`. |
-| `adapter_not_available` | not_covered | This build carries no adapter for the kind the asset names. The asset is valid and the grammar accepts every kind; the implementation is not linked into this binary. The adapters for analytics platforms — `databricks`, `bigquery`, `snowflake`, `cube`, `dbt` — are Munarium Matrix Enterprise. No retry or reconfiguration changes it. |
+| `adapter_not_available` | not_covered | This build has no registered adapter or document connector for the kind named by the asset. See the [adapter support matrix](adapters/build-matrix.md) and [document connector registration](adapters/document-sources.md#registration-in-15). |
 | `policy_denied` | denied | The authorization class does not permit this read. |
 | `policy_delegation_unavailable` | denied | The source resolved no authorization class to act as. |
 | `too_many_classes` | invalid | A collection carries exactly one class; this asset asked for several. |
@@ -85,7 +85,7 @@ scenario, because **an unreachable code is dead vocabulary**.
 | `deadline_exceeded` | exhausted | The intent's deadline passed. Raise it, or narrow the question. |
 | `budget_exceeded` | exhausted | `budgetPerHour` is spent for this source. `retry_after_seconds` says when. |
 | `rate_limited` | exhausted | The engine pushed back. |
-| `result_too_large` | exhausted | A result exceeds `maxRows` or `maxBytes`, or a document-source cursor exceeds 65,536 UTF-8 bytes. |
+| `result_too_large` | exhausted | A result exceeds its row or byte budget, or a document-source cursor exceeds 65,536 UTF-8 bytes. |
 | `result_truncated` | incomplete | Rows came back, and they are not all of them. **Never equal to a complete result** — the logical hash differs by construction. |
 | `partial_result` | incomplete | Some part of a multi-part read did not complete. |
 | `statement_refused` | invalid | The compiler's allowlist walk refused the statement. |
@@ -188,6 +188,44 @@ a source that misbehaved.
 | `question_required` | invalid | Asking a model surface nothing costs money and answers nothing. |
 | `genie_http`, `genie_malformed`, `genie_timeout`, `genie_unreachable`, `genie_failed` | unavailable | **Enterprise adapter.** The planner transport did not answer usefully. The policy half — `genie_asset_not_allowed`, `genie_plan_unpinned` — is core and is emitted by this repository. |
 
+### Document sync and asset errors
+
+Document connector failures use the shared refusal classes and codes.
+
+| Connector failure | Matrix refusal |
+|---|---|
+| Vendor access denied, scope or egress check failed, or Confluence grant requires re-bootstrap | `policy_denied` |
+| Service or transport unavailable, including throttling | `source_unavailable`. Throttling includes `retry_after_seconds`, rounded up and capped at 900 seconds. |
+| Invalid connector configuration, cursor, request or vendor response | `invalid_asset` |
+| File, page or cursor exceeds a byte limit | `result_too_large` |
+| Unsupported media | `not_covered` |
+| Listed version cannot be pinned | `source_stale` |
+
+An item-level skip is recorded in the sync journal instead of failing the job
+when the connector or worker can safely proceed. Skip reasons such as
+`unsupported_media`, `too_large` and `version_changed` describe individual
+items. `deleted`, `moved` and `acl_removed` are pending denial event reasons.
+See the [worker and operator workflow](adapters/document-sources.md#sync-and-apply-pending-denials).
+
+Apply errors can return an `asset-invalid` HTTP problem with status `400`
+for malformed YAML or `422` with a list of validation findings. Validate
+returns `200` with `valid: false` and findings for either case. The findings
+describe field errors, including invalid connector settings, missing secret
+references, scope or class bindings and egress configuration. A conflicting
+immutable version or Confluence grant key change returns `409` with the
+`conflict` problem. See [REST asset operations](api/rest.md#registry--control).
+
+| Validation finding | Field or correction |
+|---|---|
+| `document-source.max-bytes` | Set `spec.maxBytes` to 1–67,108,864. |
+| `document-source.scope`, `document-source.path-prefix`, `document-source.glob`, `document-source.media-types` | Declare the vendor scope ID, a safe relative prefix, supported path patterns and concrete media types. |
+| `document-source.egress` | List exact hosts or IP addresses without ports. |
+| `document-source.connection`, `document-source.credential-ref` | Use non-secret settings and name credentials by reference. |
+| `document-source.acl-mapping`, `document-source.source-class`, `document-source.targets` | Declare one source class or map proven grants as required by the connector. Give each target a distinct credential, principal and disjoint path prefix. |
+| `document-source.confluence` | Check the Confluence site, space, identity, auth mode, credential references and required hosts. |
+| `datasource.cosmos-no-database`, `datasource.cosmos-no-origin` | Declare the database and the account or emulator origin for the selected auth mode. |
+| `datasource.dynamodb-scan` | Check the region and supported scan declaration, including the typed attributes, sync mode and watermark options. |
+
 ## Which refusals spend budget
 
 A refusal that reached the source spends its unit; one that never left the
@@ -207,6 +245,6 @@ that always fail late. Keeping everything would charge for typos.
 ## Keeping this document honest
 
 `munarium-matrix-core` carries a test that every code named in a
-`Refusal` constructor or `Refusal::new` call appears in this file, and that
-every code in this file exists in the source. A registry that drifts from the
-vocabulary is worse than no registry, because it is read as authoritative.
+`Refusal` constructor or literal `Refusal::new` or `Refusal::invalid` call
+appears in this file. Run `cargo test -p munarium-matrix-core
+the_errors_registry_matches_the_vocabulary` to check coverage.

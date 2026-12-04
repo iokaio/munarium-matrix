@@ -54,6 +54,27 @@ worker interface.
    It follows the Graph content redirect without a bearer token and refuses
    other redirects.
 
+### Example library configuration
+
+The 1.5 service has no Graph factory to interpret connector-specific YAML.
+Pass these fields to `GraphSource::new`. Supply the Entra tenant and app IDs
+as `Uuid`s and add the actual tenant download hosts to the list. Use the
+connector's `scope_id()` and an explicit [ACL mapping](document-sources.md#map-source-access-to-server-classes)
+in the document asset.
+
+```rust
+let config = Config {
+    kind: Kind::OneDrive,
+    tenant_id,
+    scope: Scope::Drive { drive_id: "exampleDrive".into(), folder_id: None },
+    auth: Auth::ClientSecret {
+        client_id,
+        secret: SecretRef::Environment("MUNARIUM_MATRIX_SECRET_GRAPH_CLIENT".into()),
+    },
+    allow_hosts: vec!["graph.microsoft.com".into(), "login.microsoftonline.com".into()],
+};
+```
+
 ## Security notes
 
 Read-only posture rests on the operator's Entra role and site-grant configuration.
@@ -180,14 +201,16 @@ throughput and count against Graph throttling
 limits. Fetching bytes adds a metadata request, the content request and its
 redirect, and a post-download metadata check.
 
+Probe has a 30-second deadline. Sync operations use the caller's `DocLimits`.
 Graph and content requests honor `Retry-After` on 429, 503 and 509. Matrix returns a
 typed throttling refusal with the requested delay when the retry budget cannot
 accommodate it. Graph 401 triggers one credential refresh. VM IMDS retries 404,
-410, 429, 5xx and request timeouts with exponential backoff. It starts at one
-second when the configured maximum allows it and caps the backoff at that
-maximum. Microsoft documents an IMDS update window of up to 70 seconds after
-a 410. Matrix stays within the call deadline and retry count, which can end the
-attempts sooner. Exhausted IMDS 404 and 410 retries return `unavailable`.
+410, 429, 5xx and request timeouts. The library allows three retries by default.
+Each IMDS attempt is capped at two seconds and exponential backoff starts at
+one second, within the overall deadline and retry budget. Microsoft documents
+an IMDS update window of up to 70 seconds after a 410, which can outlast that
+budget. Exhausted IMDS 404 and 410 retries return `source_unavailable` through
+the worker. See [document sync refusals](../errors.md#document-sync-and-asset-errors).
 Requests use the `NONISV|Munarium|Matrix/<version>` user agent.
 
 ## Live validation and registration

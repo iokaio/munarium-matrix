@@ -6,14 +6,16 @@ clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
 ## 1.5.0 — unreleased, the standalone repository
 
-Matrix 1.5.0 aligns with Munarium Server 1.5.0. Matrix 1.2 through 1.4 were
+Matrix 1.5.0 aligns with Munarium Server 1.5.0. Matrix 1.1 through 1.4 were
 never released.
 
 - The three clients move to `iokaio/munarium-matrix` and version with Matrix:
   one number, 1.5.0, names the service, container image, Helm app version and clients.
-- The clients' API is unchanged. The clients target Matrix 1.5.0 and support
-  Matrix 1.5 and 1.0 for the REST operations they expose. New server capabilities
-  are listed in the [compatibility notes](README.md#compatibility).
+- Existing client operations support Matrix 1.5 and 1.0. Validating and applying
+  `DocumentSource` or a `DataSource` that uses `cosmos` or `dynamodb` requires
+  Matrix 1.5. Use direct REST on Matrix 1.5 to list, apply, read, sync, inspect
+  status or reset a pass through the dedicated document-source routes, or to
+  list and acknowledge denials. See the [compatibility notes](README.md#compatibility).
 - Package metadata (project, repository, SCM and changelog URLs) names this
   repository. Package ids are unchanged: `munarium-matrix` on PyPI,
   `Ioka.Munarium.Matrix.Client` on NuGet and

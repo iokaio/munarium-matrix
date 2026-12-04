@@ -35,6 +35,29 @@ present. Verify the effective configuration in the Box Developer Console.
 The connector uses GET for source reads and POST for CCG token issuance.
 Authentication supports CCG. JWT app authentication is unavailable.
 
+### Example library configuration
+
+Supply these fields to `BoxSource::new` with a resolver for `box-client`.
+With Matrix's resolver that name selects `MUNARIUM_MATRIX_SECRET_BOX_CLIENT`.
+Set `scope.id` to `box:<enterprise-id>:<user-id>:<scope-hash>`. The hash is
+lowercase SHA-256 of the compact JSON array containing `box@0.1.0`,
+`https://api.box.com/2.0/`, the client ID, the `ServiceAccount` or `ManagedUser`
+subject string and the sorted array of folder IDs. Supply an explicit
+[ACL mapping](document-sources.md#map-source-access-to-server-classes).
+The 1.5 service has no Box factory to interpret connector-specific YAML.
+
+```rust
+let config = BoxConfig {
+    client_id: "example-app".into(),
+    client_secret_ref: "box-client".into(),
+    enterprise_id: "12345".into(),
+    user_id: "67890".into(),
+    subject: BoxSubject::ServiceAccount,
+    folder_ids: vec!["24680".into()],
+    allow_hosts: vec!["api.box.com".into(), "dl.boxcloud.com".into()],
+};
+```
+
 **Download qualification is open.** Box's current scope guide lists
 `root_readwrite` as necessary for file downloads. Qualify `root_readonly`
 first. If Box requires `root_readwrite`, grant a dedicated service account
@@ -147,6 +170,10 @@ records produce ordinary skips. An operator applies pending denials in Server.
 [Apply pending denials](document-sources.md#sync-and-apply-pending-denials)
 
 ## Throttling
+
+The Box probe has a 30-second deadline. Listing and content reads use the
+caller's `DocLimits`. See [document sync refusals](../errors.md#document-sync-and-asset-errors)
+for errors surfaced by the worker.
 
 Box's general API limit is 1,000 requests per minute per user. HTTP 429,
 server errors and unready downloads honor `Retry-After` in seconds or

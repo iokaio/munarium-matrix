@@ -63,11 +63,14 @@ Matrix 1.5 adds the following to the 1.0.0 wire surface.
 - REST adds list, apply, read, sync, status and pass reset under
   `/v1/document-sources`, plus list and acknowledge under `/v1/document-denials`.
   OpenAPI adds `DocumentSourceItemStatus`, `PendingDocumentDenial` and
-  `PendingDocumentDenials`. Item status can include export provenance.
+  `PendingDocumentDenials`. Item status can include export provenance. These
+  packages expose their existing asset methods. Use Matrix 1.5 and the
+  [REST reference](../docs/api/rest.md#document-sources-and-denials--control-matrix-15)
+  to call any of the dedicated document routes directly.
 - Asset validation accepts `DocumentSource` and the `cosmos` and `dynamodb`
   adapter kinds on `DataSource`. These assets require Matrix 1.5 even when
-  submitted through the existing generic asset methods. YAML validation now
-  uses `serde-saphyr` and returns single-line parser diagnostics without source snippets.
+  submitted through the existing generic asset methods. Typed `DocumentSource`
+  parse failures return a redacted diagnostic.
 - The refusal registry adds `invalid_asset` for document-source validation
   failures and uses `result_too_large` for oversized document-source cursors.
 - The gRPC and MCP operations and the versioned cross-repository wire schemas

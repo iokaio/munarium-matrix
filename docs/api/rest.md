@@ -3,8 +3,13 @@
 Port **8180**. The machine-readable spec is
 [`openapi.json`](openapi.json), generated from the code and checked against it
 on every run of `test.ps1` and in CI — `openapi --check` compares the binary's
-own document against the committed copy and exits 1 on drift, so this page and
-that file cannot quietly describe a service that no longer exists.
+own document against the committed copy and exits 1 on drift. From the repository
+root, check or regenerate the file with the server binary.
+
+```powershell
+cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi --check docs/api/openapi.json
+cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi > docs/api/openapi.json
+```
 
 Ops (`/metrics`, liveness) is on **9190**, its own listener.
 [gRPC](grpc.md) is on **50151** and serves `Execute` alone.
@@ -13,11 +18,11 @@ Ops (`/metrics`, liveness) is on **9190**, its own listener.
 
 - **Bearer token** on everything but the meta routes. Three roles: `ro`, `rw`,
   `mgmt`.
-- **Every failure is problem+json** with a `matrix:` slug, and a
-  [typed refusal](../errors.md) travels in the body rather than being flattened
-  to a message.
-- **Every WRITE is journaled**, redacted by default. Reads are not: they change
-  nothing, and journaling them would bury the writes an auditor came for.
+- Matrix handler errors use `application/problem+json` with a `matrix:` slug.
+  A [typed refusal](../errors.md) travels in the body when an operation emits one.
+  Malformed route or query parameters can be rejected before the handler runs.
+- Writes record redacted journal entries. A pass reset records an entry when
+  it clears an active pass.
 - **Role gating is structural.** A `sync` container answers 404 on the
   registry because it does not mount those routes at all.
 
@@ -38,8 +43,8 @@ idempotent by `name@version`, and re-applying identical bytes answers
 
 | Route | |
 |---|---|
-| `POST /v1/assets` | Apply any kind — the kind is sniffed by parsing, so one route takes them all. |
-| `POST /v1/assets/validate` | The same validators, without applying. `valid` is a flag beside the findings: three codes are **advisory**, so a valid asset can carry findings. |
+| `POST /v1/assets` | Apply an asset, with the kind selected by parsing the YAML. Matrix 1.5 adds `DocumentSource` and accepts `cosmos` and `dynamodb` as `DataSource` adapter kinds. |
+| `POST /v1/assets/validate` | Run the same validators without applying. A valid asset can carry advisory findings. If valid YAML fails to deserialize as a `DocumentSource`, Matrix returns a redacted `DocumentSource did not parse` finding. |
 | `GET/POST /v1/{datasources,contracts,metricviews,dataviews,mappings}` | List (`?all_versions=true` for history) and apply. |
 | `GET /v1/{kind}/{name}` | The applied YAML, **verbatim** — the bytes Matrix stored, not a re-serialisation of a parse. |
 
@@ -55,6 +60,35 @@ idempotent by `name@version`, and re-applying identical bytes answers
 `/healthdata` reports **registration, not connectivity**. Probing every source
 on a health call would turn a health endpoint into an outbound-traffic
 amplifier, which is why reachability is the explicit per-source act above.
+
+## Document sources and denials — `control`, Matrix 1.5+
+
+These routes also mount on `all`. They operate within the caller's tenant.
+For source lookups, a bare `name` resolves the current applied version and
+`name@version` selects a specific version. Sync runs on `sync` or `all` and
+rejects a queued asset version that has been superseded before execution.
+
+| Method and path | Access | Request and result |
+|---|---|---|
+| `GET /v1/document-sources` | Any authenticated role | `200` with `AssetListResponse`. Pass `?all_versions=true` for history. |
+| `POST /v1/document-sources` | `rw` | Send the asset YAML. Returns `200` with `ApplyResponse`, `400` on parse failure, `409` on a conflicting asset version or `422` with validation findings. Uses the same generic handler as `POST /v1/assets`. |
+| `GET /v1/document-sources/{name}` | Any authenticated role | `200` with the stored YAML as `text/yaml; charset=utf-8`, or `404` when absent. |
+| `POST /v1/document-sources/{name}/sync` | `rw` | No body. `202` with `JobAccepted` (`accepted: 1`, one job ID in `jobs`, and `detail`). Returns `404` for a missing asset or `422` with `adapter_not_available` for an unregistered connector. |
+| `GET /v1/document-sources/{name}/status` | `mgmt` | Pass the URL-encoded vendor item ID as `?itemId=…`. `200` with `DocumentSourceItemStatus` for the last committed, still-bound upload in the asset's scope. Missing sources, missing uploads and retired uploads return `404`. |
+| `POST /v1/document-sources/{name}/reset-pass` | `mgmt` | No body. `200` with `assetRef` and boolean `reset`, or `404` when the asset is missing. Clears an active enumeration and its cursor. `reset: false` leaves an existing completed checkpoint in place. |
+| `GET /v1/document-denials` | `mgmt` | `200` with `PendingDocumentDenials`. Pass `limit` (default 100, clamped to 1–100) and use the previous page's `next` as `after`. IDs sort ascending. Start again without `after` to pick up events added during a paginated sweep. |
+| `POST /v1/document-denials/{id}/acknowledge` | `mgmt` | No body. `200` with `id` and `acknowledged: true`, including repeat calls. An invalid ID or an event absent from the tenant returns `404`. Acknowledge after confirming the separate Server denial. |
+
+A management route rejects an authenticated caller without `mgmt` with `403`.
+
+| Schema | JSON fields |
+|---|---|
+| `DocumentSourceItemStatus` | `assetRef`, `itemId`, `serverPath`, and `provenance` (an object for derived content, otherwise `null`). |
+| `PendingDocumentDenial` | `id` (`ddn-` followed by a UUID), `assetRef`, `itemId`, `reason` (`deleted`, `moved` or `acl_removed`), `observedAt` (UTC date-time), and nullable `mappedClass` and `serverPath`. |
+| `PendingDocumentDenials` | `events` (array of `PendingDocumentDenial`) and `next` (last returned ID when more events exist, otherwise `null`). |
+
+The [document-source guide](../adapters/document-sources.md) covers the YAML
+schema, derived content provenance, and operator denial workflow.
 
 ## Execution — `query`
 

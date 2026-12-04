@@ -48,6 +48,32 @@ encoded = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("u
 print("s3:" + hashlib.sha256(encoded).hexdigest())
 ```
 
+For example, an EC2 role with access to this S3 prefix can use the following
+asset. Replace `s3:<scope-hash>` with the computed value above.
+
+```yaml
+apiVersion: munarium.ioka.io/v1
+kind: DocumentSource
+metadata: {name: reports, version: 1}
+spec:
+  connector: s3
+  connection:
+    settings: {bucket: reports-bucket, region: us-east-1}
+  egress: {allowHosts: [reports-bucket.s3.us-east-1.amazonaws.com, 169.254.169.254]}
+  scope: {id: 's3:<scope-hash>', pathPrefix: exports, mediaTypes: [application/octet-stream]}
+  maxBytes: 8388608
+  sourceClass: readers
+  serverTargets:
+    readers: {label: reports, pathPrefix: ingest/reports, principal: docs-loader, credentialRef: reports-ingest}
+  unmapped: skip
+```
+
+For `azblob`, use `settings: {account: exampleaccount, container: reports}`
+and the endpoint `https://exampleaccount.blob.core.windows.net/reports`.
+For GCS metadata identity, use `settings: {bucket: reports-bucket}` and
+`https://storage.googleapis.com/reports-bucket`. Recompute `scope.id` for
+the chosen endpoint, set the hosts below and select the expected media type.
+
 | Source | Identity and grant | Data host for `allowHosts` |
 |---|---|---|
 | Azure Blob | Grant **Storage Blob Data Reader** on the container. Container Apps and App Service managed identity use `IDENTITY_ENDPOINT` and `IDENTITY_HEADER` with API version `2019-08-01`. Azure VM IMDS is the fallback. Set `AZURE_CLIENT_ID` for a user-assigned identity. Workload identity uses `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE`. | `<account>.blob.core.windows.net` |
@@ -160,6 +186,9 @@ Scope binds the configured endpoint, namespace, prefix and class. Use
 narrowly scoped credentials when a bucket name could be reassigned.
 Historical versions, provider-side ACL reconciliation, S3 directory buckets
 and GCS service-account impersonation are outside the connector's coverage.
+Missing identity, blocked egress and scope mismatch fail closed. For the
+Matrix codes for permission failures, oversized listings, version changes
+and throttling, see [document sync refusals](../errors.md#document-sync-and-asset-errors).
 
 ## Local verification
 

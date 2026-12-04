@@ -56,6 +56,14 @@ A successful batch reports the rows covered within its declared container or par
 
 The adapter cannot detect deletions. Declare `sync.deletes: { kind: unsupported }`. Deleted, expired or access-revoked items can remain in a materialized collection until the operator's retention or access-revocation process removes them. The latest-version change feed also omits deletes. The all-versions-and-deletes feed could be evaluated later for accounts with continuous backup.
 
+Matrix 1.5 opens `cosmos` directly as a core adapter. It returns
+`policy_delegation_unavailable` for per-class principals, `egress_denied`
+for a blocked endpoint, `credential_unresolved` for invalid identity
+configuration and `policy_denied` for rejected data grants. Unsupported query
+contracts, read modes and missing composite indexes return `not_covered`.
+Read limits can return `result_too_large` or `deadline_exceeded`. See the
+[refusal registry](../errors.md) for the shared codes.
+
 ## Verification
 
 **Live validation. To be validated.** Local tests cover protocol behavior.

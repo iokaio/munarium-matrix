@@ -133,8 +133,10 @@ terminal state.
 ## Versioning
 
 This package targets Matrix `1.5.0` and supports the existing client operations
-on Matrix 1.5 and 1.0. See the [client compatibility notes](../README.md#compatibility)
-for server-side additions that require 1.5.
+on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
+assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source
+and denial operations require Matrix 1.5 and direct REST calls. See the
+[client compatibility notes](../README.md#compatibility).
 
 ## Tests
 
