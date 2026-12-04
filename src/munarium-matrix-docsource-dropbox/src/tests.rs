@@ -466,8 +466,6 @@ impl ConnectorFixture for Fixture {
         match scenario {
             Pagination => {
                 ok_file(&mut responses, ID, PATH, OLD, "position-1", true);
-                responses.extend(auth(TOKEN));
-                responses.push(conflict("reset"));
                 ok_file(
                     &mut responses,
                     "id:second",
@@ -476,11 +474,10 @@ impl ConnectorFixture for Fixture {
                     "position-2",
                     true,
                 );
-                responses.extend(auth(TOKEN));
-                // Dropbox's page limit is approximate. The harness must
-                // persist our split position and replay the original cursor.
+                // Dropbox can return more than the requested limit. Replay
+                // the same provider page to process the unconsumed suffix.
                 let mut split = vec![file("id:third", "/third.txt", OLD)];
-                split.extend((0..32).map(|index| {
+                split.extend((0..31).map(|index| {
                     json!({
                         ".tag": "folder",
                         "id": format!("id:folder-{index}"),
@@ -488,16 +485,15 @@ impl ConnectorFixture for Fixture {
                         "path_lower": format!("/folder-{index}"),
                     })
                 }));
-                responses.push(list(split.clone(), "position-3", false));
+                split.push(file("id:fourth", "/fourth.txt", OLD));
+                responses.push(list(split.clone(), "position-3", true));
                 responses.extend(acl(&["dbid:reader"]));
-                responses.extend(auth(TOKEN));
-                split[1]["name"] = json!("renamed-folder");
-                split[1]["path_lower"] = json!("/renamed-folder");
-                responses.push(list(split, "replayed-position", false));
+                responses.push(list(split, "replayed-position", true));
+                responses.extend(acl(&["dbid:reader"]));
                 ok_file(
                     &mut responses,
-                    "id:fourth",
-                    "/fourth.txt",
+                    "id:fifth",
+                    "/fifth.txt",
                     OLD,
                     "position-4",
                     false,
@@ -646,15 +642,26 @@ impl ConnectorFixture for Fixture {
         assert_eq!(
             positions,
             match scenario {
-                Pagination => vec!["position-1", "position-2", "position-2"],
+                Pagination => vec![
+                    "position-1",
+                    "position-2",
+                    "position-2",
+                    "replayed-position"
+                ],
                 MidPageFailure | TokenRefresh => vec!["position-1", "position-1"],
                 Rename | Deletion => vec!["position-1"],
                 _ => vec![],
             }
         );
         if scenario == Pagination {
-            // Initial enumeration, cursor reset, then changed prefix.
-            assert_eq!(listings.len(), 3);
+            assert_eq!(listings.len(), 1);
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| request.path_and_query == "/oauth2/token")
+                    .count(),
+                1
+            );
         }
         if scenario == TokenRefresh {
             assert_eq!(listings.len(), 2);
