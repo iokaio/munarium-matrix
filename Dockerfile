@@ -1,16 +1,6 @@
 # syntax=docker/dockerfile:1
-# Multi-stage build: static musl binaries -> distroless, for linux/amd64 and
-# linux/arm64. Target <= 30 MB, the same ceiling the server holds itself to,
-# and the size gate in CI fails the job on a regression.
-#
-# `lto = "fat"` in the workspace profile is LOAD-BEARING for that ceiling, and
-# is the reason this build is slow. Measured with the full adapter
-# set, tonic and the admin console in the binary: thin LTO produced
-# 31.8 MB and failed the gate; fat produced 28.6 MB (munarium-matrix 22.5 ->
-# ~20 MB, mxctl 7.2 -> ~6 MB, distroless base ~2 MB). Raising the ceiling was
-# the alternative, and a ceiling that moves whenever it is reached is not a
-# ceiling. `panic = "abort"` would save more and was rejected: a panic in one
-# request would take the process down instead of the connection.
+# Multi-stage build: static musl release binaries -> distroless, for
+# linux/amd64 and linux/arm64.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -20,7 +10,7 @@
 # is the drift net.
 #
 # Both architectures compile on the BUILDER's CPU (tonistiigi/xx supplies the
-# cross linker and target C libraries for aws-lc, ring and sqlite), the same
+# cross linker and target C libraries for ring and sqlite), the same
 # recipe as the Munarium Server image, so an arm64 build needs no emulation
 # for the compile. `xx-verify --static` proves each binary is static for the
 # requested target. build.rs scripts run on the builder, which is why the

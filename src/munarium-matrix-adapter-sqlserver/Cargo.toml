@@ -18,8 +18,8 @@ rust_decimal = { workspace = true }
 # RESOLVED BY THE OWNER, 2026-08-30: this is `tiberius-ng`, a community
 # continuation, and NOT the Prisma-published `tiberius`.
 #
-# Why the swap. `tiberius` 0.12.3 is the last release upstream published, and
-# it pins tokio-rustls 0.24 -> rustls 0.21 -> rustls-webpki 0.101, which
+# At the time of the swap, upstream's latest release was `tiberius` 0.12.3.
+# It pins tokio-rustls 0.24 -> rustls 0.21 -> rustls-webpki 0.101, which
 # carries three open advisories: RUSTSEC-2026-0098 and -0099
 # (name-constraint validation accepted where it should not be) and -0104 (a
 # reachable panic parsing CRLs). The first two are certificate-CHAIN flaws in
@@ -37,16 +37,16 @@ rust_decimal = { workspace = true }
 # certificate validation is known-broken while a gate stayed green by
 # suppression — and a suppressed gate is worse than a red one.
 #
-# Re-evaluate when: upstream `tiberius` publishes past 0.12.3 (switch back —
-# this is a `package =` rename and nothing else), or `tiberius-ng` itself goes
-# quiet, or any advisory lands against it.
+# Re-evaluate when upstream `tiberius` supports rustls with ring, or when
+# `tiberius-ng` becomes unmaintained or has a security advisory.
 #
 # `default-features = false` is separately load-bearing and predates all of
 # this: the defaults include `native-tls`, which deny.toml BANS — the whole
 # workspace is rustls, and a driver that quietly linked OpenSSL would break
 # the distroless image long after this line was written.
-tiberius = { package = "tiberius-ng", version = "0.13", default-features = false, features = [
-    "rustls", "tds73", "chrono", "rust_decimal",
+# Use the process's ring provider. The driver's `rustls` feature enables AWS-LC.
+tiberius = { package = "tiberius-ng", version = "0.13.2", default-features = false, features = [
+    "rustls-no-provider", "tds73", "chrono", "rust_decimal",
 ] }
 # tiberius speaks futures-io, tokio speaks tokio-io. `compat_write()` is the
 # adapter between them and is the documented way to drive tiberius on tokio.
@@ -55,3 +55,4 @@ tokio-util = { version = "0.7", features = ["compat"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
+tokio-util = { version = "0.7", features = ["io"] }

@@ -878,9 +878,13 @@ label in the request.
 `egressDefaultDeny` is true by default, and every source declares allowed
 hosts. This is a destination control, not a content firewall. Network policy
 should independently restrict each role to Matrix PostgreSQL, Server, and its
-approved sources. The shipping dependency graph is rustls-only. Provider TLS
-settings still matter: do not enable SQL Server `TrustServerCertificate` or a
-warehouse's insecure certificate mode except in isolated development.
+approved sources. The shipping dependency graph is rustls-only. The SQL Server
+adapter offers TLS 1.2 and 1.3 using rustls's default protocol versions. Microsoft
+SQL Server requires TDS 8.0 to negotiate TLS 1.3. Matrix's TDS 7.x adapter
+negotiates TLS 1.2 with Microsoft SQL Server. See
+[SQL Server TDS and TLS support](https://learn.microsoft.com/en-us/sql/relational-databases/security/networking/tds-8-and-tls-1-3).
+Use SQL Server `TrustServerCertificate` and warehouse settings that skip
+certificate verification only in isolated development.
 
 ### 12.4 Evidence and refusal privacy
 
@@ -1008,13 +1012,12 @@ PostgreSQL initialization scripts do not rerun on an old volume.
 
 ### 14.2 Container image
 
-The multistage build targets musl, uses fat LTO as part of the size constraint,
-and ships a distroless, non-root runtime. CI checks the shipping dependency
-graph and a 30 MB image ceiling. The runtime must receive writable network
-access but does not require a writable application filesystem except configured
-secret files/landing roots. Kubernetes manifests set non-root uid 65532,
-read-only root filesystem, seccomp, no privilege escalation, and dropped
-capabilities.
+The multistage build compiles both binaries for musl with Cargo's release
+profile, including stripping and fat LTO. CI checks the shipping dependency
+graph, builds the distroless image and runs a smoke test. The runtime needs
+network access and can use a read-only application filesystem outside configured
+secret files and landing roots. Kubernetes manifests set non-root uid 65532,
+read-only root filesystem, seccomp, no privilege escalation, and dropped capabilities.
 
 ### 14.3 Kubernetes/Helm
 

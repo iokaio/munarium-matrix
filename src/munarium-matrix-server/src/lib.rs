@@ -101,8 +101,6 @@ pub async fn run() {
     }
 
     // Step 2: the TLS crypto provider, before anything can open a connection.
-    // rustls 0.23 refuses to guess when more than one provider feature is
-    // enabled, and this workspace has two — see the function's own docs.
     munarium_matrix_adapter::install_crypto_provider();
 
     // Step 4: tracing.

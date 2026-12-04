@@ -522,22 +522,9 @@ mod tests {
 
 /// Choose the process-level rustls crypto provider, explicitly and once.
 ///
-/// **Why this has to exist.** rustls 0.23 picks a default provider from crate
-/// features, and refuses to guess when more than one is enabled: it panics
-/// with *"Could not automatically determine the process-level CryptoProvider
-/// from Rustls crate features"* at the first TLS handshake. The workspace
-/// resolves `ring` through reqwest, hyper-rustls and tonic — and
-/// `tiberius-ng`, adopted on 2026-08-30 to answer three certificate CVEs,
-/// brings `tokio-rustls` with default features, which enables `aws-lc-rs`
-/// beside it. Cargo features are additive, so no `default-features = false`
-/// anywhere in this tree can take that back.
-///
-/// **How it was found.** Not by reading the graph. A live run behind real
-/// TLS ingress failed five gRPC scenarios — and only the five that open
-/// a TLS channel; the two in the same module that use REST passed. Compose
-/// could never have caught it: compose serves gRPC as **h2c**, so rustls is
-/// never reached there, and the tier was 106/106 green the whole time. TLS on
-/// the gRPC client path happens only over real ingress.
+/// The SQL Server driver reads the installed provider when its
+/// `rustls-no-provider` feature is selected. Explicit installation also keeps
+/// client TLS working if a consumer enables additional rustls providers.
 ///
 /// Calling this is **idempotent and never fatal**: a second call, or a call
 /// after some other component installed a provider, is a no-op. Every binary
@@ -556,15 +543,7 @@ pub fn install_crypto_provider() {
 mod crypto_provider_tests {
     /// After `install_crypto_provider`, rustls has a process-level default.
     ///
-    /// This asserts the exact condition rustls checks before it panics —
-    /// `CryptoProvider::get_default()` being `None` with two provider features
-    /// enabled is what produced *"Could not automatically determine the
-    /// process-level CryptoProvider"* on cycle `3wnsdqum`.
-    ///
-    /// It is worth having as a unit test precisely because the failure it
-    /// guards is invisible to the compose tier: compose serves gRPC as h2c,
-    /// so no TLS handshake happens there and 106 scenarios passed while this
-    /// was broken.
+    /// Provider-free SQL Server TLS requires `get_default()` to return a provider.
     #[test]
     fn installing_the_provider_gives_rustls_a_default() {
         assert!(
