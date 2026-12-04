@@ -24,11 +24,11 @@ const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Page {
-    items: Vec<Item>,
-    count: u64,
-    scanned_count: u64,
     #[serde(default)]
-    last_evaluated_key: Item,
+    items: Vec<Item>,
+    count: Option<u64>,
+    scanned_count: Option<u64>,
+    last_evaluated_key: Option<Item>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -144,6 +144,7 @@ impl DynamoAdapter {
         }
         let credentials = self.transport.credentials().await?;
         let base_request = self.scan_request(filter.as_ref(), lower.as_ref());
+        let filtered = base_request.get("FilterExpression").is_some();
         let page_limit = (limits.max_rows / active.len() as u64).min(i32::MAX as u64);
         let bytes_limit = usize::try_from(limits.max_bytes).unwrap_or(usize::MAX);
 
@@ -191,25 +192,36 @@ impl DynamoAdapter {
         let mut keys = BTreeSet::new();
         for (index, page) in pages {
             let segment = &mut position.segments[index];
-            if page.items.len() as u64 != page.count
-                || page.count > page.scanned_count
-                || page.scanned_count > page_limit
+            let count = page.items.len() as u64;
+            let scanned = match page.scanned_count {
+                Some(scanned) => scanned,
+                None if !filtered => count,
+                None => {
+                    return Err(Refusal::partial_result(
+                        "DynamoDB filtered Scan omitted the evaluated row count",
+                    ));
+                }
+            };
+            if page.count.is_some_and(|reported| reported != count)
+                || count > scanned
+                || (!filtered && count != scanned)
+                || scanned > page_limit
             {
                 return Err(Refusal::partial_result(
                     "DynamoDB returned inconsistent Scan counts",
                 ));
             }
-            excluded += page.scanned_count - page.count;
-            if !page.last_evaluated_key.is_empty() {
-                self.validate_key(&page.last_evaluated_key)?;
-                if page.last_evaluated_key == segment.key {
-                    return Err(Refusal::checkpoint_gap(
-                        "DynamoDB Scan returned the same cursor twice",
-                    ));
-                }
+            excluded += scanned - count;
+            let next_key = page.last_evaluated_key.unwrap_or_default();
+            // AWS owns the key values. Matrix owns the checkpoint scope and
+            // must detect a cursor that stops making progress.
+            if !next_key.is_empty() && next_key == segment.key {
+                return Err(Refusal::checkpoint_gap(
+                    "DynamoDB Scan returned the same cursor twice",
+                ));
             }
-            segment.done = page.last_evaluated_key.is_empty();
-            segment.key = page.last_evaluated_key;
+            segment.done = next_key.is_empty();
+            segment.key = next_key;
             for item in page.items {
                 let record = self.record(&item)?;
                 if !keys.insert(record.row_key.clone()) {
@@ -287,13 +299,10 @@ impl DynamoAdapter {
             ));
         }
         for segment in &position.segments {
-            if !segment.key.is_empty() {
-                if segment.done {
-                    return Err(Refusal::checkpoint_gap(
-                        "completed DynamoDB segment has a cursor",
-                    ));
-                }
-                self.validate_key(&segment.key)?;
+            if segment.done && !segment.key.is_empty() {
+                return Err(Refusal::checkpoint_gap(
+                    "completed DynamoDB segment has a cursor",
+                ));
             }
         }
         if let Some(high) = &position.high {
@@ -304,28 +313,6 @@ impl DynamoAdapter {
                 .check_boundary(high)?;
         }
         Ok(position)
-    }
-
-    fn validate_key(&self, item: &Item) -> Result<()> {
-        if item.len() != self.config.key.len() {
-            return Err(Refusal::checkpoint_gap(
-                "DynamoDB Scan cursor does not contain the declared table key",
-            ));
-        }
-        for name in &self.config.key {
-            let attr = self
-                .config
-                .projection
-                .iter()
-                .find(|a| a.column.name == *name)
-                .expect("validated key projection");
-            attr.decode(item).map_err(|_| {
-                Refusal::checkpoint_gap(format!(
-                    "DynamoDB Scan cursor has an invalid key attribute '{name}'"
-                ))
-            })?;
-        }
-        Ok(())
     }
 
     fn scan_request(&self, filter: Option<&Filter<'_>>, lower: Option<&Boundary>) -> Json {

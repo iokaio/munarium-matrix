@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::transport::{
-    check_endpoint_host, credential_error, read_bytes, Credentials, SessionCredentials,
+    check_endpoint_host, credential_bytes, credential_error, Credentials, SessionCredentials,
 };
 use chrono::{TimeDelta, Utc};
 use munarium_matrix_adapter::Result;
@@ -195,17 +195,7 @@ async fn decode_metadata(
 }
 
 async fn metadata_bytes(request: RequestBuilder, limit: usize) -> Result<Vec<u8>> {
-    let response = request
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .map_err(|_| credential_error())?;
-    if !response.status().is_success() {
-        return Err(credential_error());
-    }
-    read_bytes(response, limit)
-        .await
-        .map_err(|_| credential_error())
+    credential_bytes(request.timeout(Duration::from_secs(2)), limit, false).await
 }
 
 fn sensitive(value: &str) -> Result<HeaderValue> {

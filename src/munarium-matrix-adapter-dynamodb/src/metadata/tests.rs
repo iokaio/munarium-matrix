@@ -143,12 +143,27 @@ async fn container_credential_get_honors_inline_and_file_authorization() {
 
 #[tokio::test]
 async fn imdsv2_exchanges_a_token_before_reading_role_credentials() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let retry = Arc::new(AtomicBool::new(false));
     let router = Router::new()
         .route(
             "/latest/api/token",
-            put(|headers: HeaderMap| async move {
-                assert_eq!(headers[IMDS_TOKEN_TTL], "60");
-                "fictional-imds-session"
+            put(move |headers: HeaderMap| {
+                let retry = retry.clone();
+                async move {
+                    assert_eq!(headers[IMDS_TOKEN_TTL], "60");
+                    if retry.swap(true, Ordering::SeqCst) {
+                        (StatusCode::OK, "fictional-imds-session")
+                    } else {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "fictional-metadata-unavailable",
+                        )
+                    }
+                }
             }),
         )
         .route(

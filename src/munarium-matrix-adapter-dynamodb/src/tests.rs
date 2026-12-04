@@ -476,9 +476,7 @@ async fn invalid_and_duplicate_keys_or_projection_attributes_are_refused() {
 }
 
 #[tokio::test]
-async fn malformed_scan_pages_refuse_nulls_duplicates_and_unusable_cursors() {
-    let mut malformed_key = page(&[("item-1", 1)], 1, Some("item-1"));
-    malformed_key["LastEvaluatedKey"]["id"] = json!({"N":"5"});
+async fn malformed_scan_pages_refuse_nulls_duplicates_and_stalled_cursors() {
     let mut null = page(&[("item-1", 1)], 1, None);
     null["Items"][0]["id"] = json!({"NULL":true});
     let mut missing = page(&[("item-1", 1)], 1, None);
@@ -494,7 +492,6 @@ async fn malformed_scan_pages_refuse_nulls_duplicates_and_unusable_cursors() {
         scan_step(request(), missing),
         scan_step(request(), page(&[("item-1", 1), ("item-1", 2)], 2, None)),
         scan_step(request(), page(&[("item-1", 1)], 3, None)),
-        scan_step(request(), malformed_key),
         scan_step(request(), page(&[("item-1", 1)], 1, Some("item-1"))),
         scan_step(next_req, page(&[], 0, Some("item-1"))),
     ])
@@ -506,7 +503,6 @@ async fn malformed_scan_pages_refuse_nulls_duplicates_and_unusable_cursors() {
         ("schema_drift", "modified.on"),
         ("partial_result", "row key"),
         ("partial_result", "counts"),
-        ("checkpoint_gap", "id"),
     ] {
         let error = read(&adapter, &start(), mode).await.unwrap_err();
         assert_eq!(error.code, code);
@@ -521,6 +517,58 @@ async fn malformed_scan_pages_refuse_nulls_duplicates_and_unusable_cursors() {
         read(&adapter, &checkpoint, mode).await.unwrap_err().code,
         "checkpoint_gap"
     );
+    fake.complete();
+}
+
+#[tokio::test]
+async fn scan_round_trips_an_opaque_cursor_and_accepts_omitted_response_fields() {
+    let cursor = json!({"id":{"N":"12345678901234567890123456789012345678"}});
+    let mut metadata = description();
+    metadata["Table"]
+        .as_object_mut()
+        .unwrap()
+        .remove("TableName");
+    metadata["Table"]["AttributeDefinitions"][0]["AttributeType"] = json!("N");
+    let mut initial = request();
+    initial["FilterExpression"] = json!("(#p1 >= :wm) OR NOT attribute_type(#p1, :wm_type)");
+    initial["ExpressionAttributeValues"] = json!({":wm":{"N":"10"}, ":wm_type":{"S":"N"}});
+    let mut continuation = initial.clone();
+    continuation["ExclusiveStartKey"] = cursor.clone();
+    let fake = Fake::new(vec![
+        response("DynamoDB_20120810.DescribeTable", json!({"TableName":"Inventory"}), metadata),
+        scan_step(initial.clone(), json!({"LastEvaluatedKey":cursor})),
+        scan_step(initial, json!({"ScannedCount":1, "LastEvaluatedKey":cursor})),
+        scan_step(continuation, json!({"Items":[{"id":{"N":"1"}, "modified.on":{"N":"10"}}, {"id":{"N":"2"}, "modified.on":{"N":"11"}}], "ScannedCount":2})),
+        scan_step(request(), json!({"Items":[{"id":{"N":"3"}, "modified.on":{"N":"12"}}]})),
+    ]).await;
+    let mut config = config();
+    config.projection[0] = attr("id", AttributeKind::N, ColumnType::Int64);
+    let adapter = fake.adapter(config);
+    let mut checkpoint = start();
+    checkpoint.watermark = Some("10".into());
+    let watermark = WatermarkSpec {
+        column: "modified.on".into(),
+        tie_break: None,
+        inclusive: true,
+    };
+    let mode = ReadMode::watermark(&watermark);
+    assert_eq!(
+        read(&adapter, &checkpoint, mode).await.unwrap_err().code,
+        "partial_result"
+    );
+    let first = read(&adapter, &checkpoint, mode).await.unwrap();
+    assert!(first.records.is_empty());
+    assert_eq!(first.excluded, 1);
+    let resumed = read(&adapter, &first.next_checkpoint.unwrap(), mode)
+        .await
+        .unwrap();
+    assert_eq!(resumed.records.len(), 2);
+    assert!(resumed.next_checkpoint.unwrap().event_position.is_none());
+    let unfiltered = read(&adapter, &start(), ReadMode::of(SyncMode::Snapshot))
+        .await
+        .unwrap();
+    assert_eq!(unfiltered.records.len(), 1);
+    assert_eq!(unfiltered.excluded, 0);
     fake.complete();
 }
 
@@ -641,10 +689,82 @@ async fn throttling_retries_both_wire_codes_and_stops_at_the_cap() {
         read(&adapter, &start(), mode).await.unwrap().records.len(),
         1
     );
-    let err = read(&adapter, &start(), mode).await.unwrap_err();
+    let err = adapter
+        .read_batch(
+            "Inventory",
+            &["id".into(), "modified.on".into()],
+            &start(),
+            mode,
+            &identity(),
+            Limits {
+                timeout_ms: 20_000,
+                ..limits()
+            },
+        )
+        .await
+        .unwrap_err();
     assert_eq!(err.code, "source_unavailable");
     assert!(!format!("{err:?} {err}").contains("fictional echo"));
     fake.complete();
+}
+
+#[tokio::test]
+async fn transient_scan_errors_follow_retry_after_and_permanent_errors_stop() {
+    let mut overloaded = fail_scan(StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable");
+    overloaded.response.headers_mut().insert(
+        axum::http::HeaderName::from_bytes(b"rEtRy-AfTeR").unwrap(),
+        "1".parse().unwrap(),
+    );
+    let mut defer = fail_scan(StatusCode::TOO_MANY_REQUESTS, "slow down");
+    defer
+        .response
+        .headers_mut()
+        .insert("retry-after", "120".parse().unwrap());
+    let fake = Fake::new(vec![
+        describe_step(),
+        fail_scan(StatusCode::BAD_GATEWAY, "intermediary response"),
+        overloaded,
+        scan_step(request(), page(&[("item-1", 1)], 1, None)),
+        defer,
+        fail_scan(
+            StatusCode::BAD_REQUEST,
+            r#"{"__type":"ValidationException"}"#,
+        ),
+        scan_step(request(), page(&[("item-2", 2)], 1, None)),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let mode = ReadMode::of(SyncMode::Snapshot);
+    let begun = std::time::Instant::now();
+    assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap().records.len(),
+        1
+    );
+    assert!(begun.elapsed() >= std::time::Duration::from_secs(1));
+    assert_eq!(
+        read(&adapter, &start(), mode)
+            .await
+            .unwrap_err()
+            .retry_after_seconds,
+        Some(120)
+    );
+    assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap_err().code,
+        "source_unavailable"
+    );
+    assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap().records[0].row_key,
+        r#"["item-2"]"#
+    );
+    fake.complete();
+}
+
+fn fail_scan(status: StatusCode, body: &'static str) -> Step {
+    Step {
+        target: "DynamoDB_20120810.Scan",
+        request: request(),
+        response: (status, body).into_response(),
+    }
 }
 
 #[tokio::test]
@@ -785,6 +905,7 @@ async fn fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name()
     };
     let mut price = attr("modified.on", AttributeKind::N, ColumnType::Decimal);
     price.column.scale = Some(2);
+    price.column.nullable = true;
     let mut config = config();
     config.projection[1] = price;
     let result = |value| json!({"Count":1,"ScannedCount":1,"Items":[{"id":{"S":"item-1"},"modified.on":value}]});
@@ -798,6 +919,10 @@ async fn fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name()
         ),
         scan_step(request(), result(json!({"N":"0.001"}))),
         scan_step(request(), result(json!({"S":"900000.75"}))),
+        scan_step(
+            request(),
+            json!({"Items":[{"id":{"S":"a"},"modified.on":{"N":"7"}},{"id":{"S":"b"}}]}),
+        ),
     ])
     .await;
     let adapter = fake.adapter(config);
@@ -850,6 +975,9 @@ async fn fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name()
         assert_eq!(error.code, "schema_drift");
         assert!(error.message.contains("modified.on"));
     }
+    let sparse = read(&adapter, &start(), mode).await.unwrap();
+    assert_eq!(sparse.records.len(), 2);
+    assert_eq!(sparse.records[1].cells[1], Value::Null);
     fake.complete();
 }
 

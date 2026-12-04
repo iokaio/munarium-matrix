@@ -120,16 +120,18 @@ pub struct DynamoAdapter {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Description {
-    table: Table,
+    table: Option<Table>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Table {
-    table_name: String,
+    table_name: Option<String>,
     table_id: Option<String>,
     creation_date_time: Option<serde_json::Number>,
+    #[serde(default)]
     key_schema: Vec<KeyAttribute>,
+    #[serde(default)]
     attribute_definitions: Vec<AttributeDefinition>,
 }
 
@@ -269,10 +271,17 @@ impl DynamoAdapter {
                         512 * 1024,
                     )
                     .await?;
-                let table = description.table;
+                let table = description.table.ok_or_else(|| {
+                    Refusal::result_not_identifiable(
+                        "DynamoDB DescribeTable omitted the table description",
+                    )
+                })?;
                 let mut keys = table.key_schema.iter().collect::<Vec<_>>();
                 keys.sort_by_key(|item| item.key_type.as_str());
-                if table.table_name != self.config.table
+                if table
+                    .table_name
+                    .as_ref()
+                    .is_some_and(|name| name != &self.config.table)
                     || keys.len() != self.config.key.len()
                     || !keys
                         .iter()

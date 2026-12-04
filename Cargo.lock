@@ -1493,6 +1493,7 @@ dependencies = [
  "base64",
  "chrono",
  "hex",
+ "httpdate",
  "munarium-matrix-adapter",
  "munarium-matrix-core",
  "munarium-matrix-types",

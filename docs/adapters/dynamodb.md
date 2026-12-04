@@ -43,7 +43,12 @@ continues in subsequent batches, including on the initial sync. A continuation
 remains active while any segment has pages left,
 including when a page returns zero items. Persist the returned checkpoint after
 committing the batch. Resuming uses each segment's `LastEvaluatedKey` as that
-segment's `ExclusiveStartKey`. Replaying a batch against a stable table reproduces
+segment's `ExclusiveStartKey` without interpreting its key values as Matrix
+columns. The checkpoint binds that cursor to the configured table, segment, and
+scan settings. An empty or omitted key completes the segment. When AWS omits
+`Count`, Matrix counts the returned items. A filtered page needs `ScannedCount`
+to substantiate the evaluated-row budget and the exclusion count.
+Replaying a batch against a stable table reproduces
 its row identities. Concurrent writes can change results from a repeated scan.
 A completed checkpoint clears its cursors so the next run can start a new scan.
 The Matrix scheduler advances one batch per run. Its current evidence describes
@@ -105,8 +110,12 @@ endpoint in `egress.allowHosts`. Link-local and loopback endpoints also require
 endpoints use HTTPS, or HTTP on AWS agent addresses and literal loopback
 addresses. Matrix disables redirects and proxies and refreshes temporary
 credentials before expiry. DynamoDB requests use AWS Signature Version 4. The
-adapter retries the two documented throttle exceptions with at most four retries
-and jittered exponential backoff.
+adapter retries throttling and transient Scan and DescribeTable failures up to
+four times with jittered exponential backoff. Credential requests have a
+separate two-retry limit. Retry delays respect `Retry-After` and AWS's
+`x-amz-retry-after` guidance within the operation deadline. A standard
+`Retry-After` longer than the adapter's per-retry limit stops the current
+operation. Successful JSON responses require no checksum or request-ID header.
 
 ## Local qualification
 
@@ -139,6 +148,7 @@ Checked on 2026-12-03.
   [Expression aliases](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.ExpressionAttributeNames.html).
 - `DescribeTable` request and response and the table-scoped IAM actions.
   [DescribeTable API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_DescribeTable.html),
+  [Optional table fields](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_TableDescription.html),
   [DynamoDB IAM actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_dynamodb.html).
 - Typed values, numeric precision, JSON protocol, and throttling responses.
   [AttributeValue API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_AttributeValue.html),
@@ -146,6 +156,10 @@ Checked on 2026-12-03.
   [Low-level API](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.LowLevelAPI.html),
   [Error handling](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.Errors.html),
   [Matrix's decimal representation](https://docs.rs/rust_decimal/1.42.1/rust_decimal/struct.Decimal.html).
+- Transient failures, retry timing, and server-provided delay hints.
+  [AWS retry behavior](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html),
+  [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after),
+  [EC2 metadata response codes](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html).
 - Regional hosts, web identity exchange, and signing.
   [DynamoDB endpoints](https://docs.aws.amazon.com/general/latest/gr/ddb.html),
   [STS endpoints](https://docs.aws.amazon.com/general/latest/gr/sts.html),

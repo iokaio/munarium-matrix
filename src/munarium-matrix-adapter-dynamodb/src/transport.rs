@@ -6,8 +6,8 @@ use munarium_matrix_core::Refusal;
 use munarium_matrix_types::{assets::EgressSpec, validate::is_dynamodb_region};
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
-    header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST},
-    Client, Response, Url,
+    header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER},
+    Client, RequestBuilder, Response, StatusCode, Url,
 };
 use ring::{
     hmac,
@@ -17,12 +17,18 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap, ffi::OsString, net::IpAddr, path::PathBuf, sync::Arc, time::Duration,
+    collections::BTreeMap,
+    ffi::OsString,
+    net::IpAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
 };
 use tokio::sync::Mutex;
 
 const CONTENT: &str = "application/x-amz-json-1.0";
 const RETRIES: u32 = 4;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(25);
 
 // Credential-bearing structures intentionally do not implement Debug or Display.
 #[derive(Clone)]
@@ -86,6 +92,18 @@ struct StsResponse {
 #[serde(rename_all = "PascalCase")]
 struct StsResult {
     credentials: SessionCredentials,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StsError {
+    error: Option<StsErrorDetail>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StsErrorDetail {
+    code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -193,23 +211,14 @@ impl WebIdentity {
     }
 
     async fn exchange(&self, client: &Client, token: &str) -> Result<SessionCredentials> {
-        let response = client
-            .post(self.url.clone())
-            .form(&[
-                ("Action", "AssumeRoleWithWebIdentity"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", &self.role),
-                ("RoleSessionName", &self.session_name),
-                ("WebIdentityToken", token),
-            ])
-            .send()
-            .await
-            .map_err(|_| credential_error())?
-            .error_for_status()
-            .map_err(|_| credential_error())?;
-        let bytes = read_bytes(response, 128 * 1024)
-            .await
-            .map_err(|_| credential_error())?;
+        let request = client.post(self.url.clone()).form(&[
+            ("Action", "AssumeRoleWithWebIdentity"),
+            ("Version", "2011-06-15"),
+            ("RoleArn", &self.role),
+            ("RoleSessionName", &self.session_name),
+            ("WebIdentityToken", token),
+        ]);
+        let bytes = credential_bytes(request, 128 * 1024, true).await?;
         let response: StsResponse =
             quick_xml::de::from_reader(bytes.as_slice()).map_err(|_| credential_error())?;
         Ok(response.assume_role_with_web_identity_result.credentials)
@@ -347,17 +356,29 @@ impl Transport {
                 .headers(headers)
                 .body(body.clone())
                 .send()
-                .await
-                .map_err(|e| {
-                    if e.is_timeout() {
-                        Refusal::deadline_exceeded("DynamoDB HTTP request timed out")
-                    } else {
-                        Refusal::source_unavailable("DynamoDB HTTP request failed")
-                    }
-                })?;
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) if retry < RETRIES && (error.is_timeout() || error.is_connect()) => {
+                    tokio::time::sleep(backoff(RetryKind::Transient, retry)?).await;
+                    continue;
+                }
+                Err(error) if error.is_timeout() => {
+                    return Err(Refusal::deadline_exceeded(
+                        "DynamoDB HTTP request timed out",
+                    ));
+                }
+                Err(_) => return Err(Refusal::source_unavailable("DynamoDB HTTP request failed")),
+            };
             let status = response.status();
             if status.is_success() {
-                let bytes = read_bytes(response, max_bytes).await?;
+                let bytes = match read_bytes(response, max_bytes).await {
+                    Err(error) if retry < RETRIES && error.code == "partial_result" => {
+                        tokio::time::sleep(backoff(RetryKind::Transient, retry)?).await;
+                        continue;
+                    }
+                    result => result?,
+                };
                 return Ok((
                     serde_json::from_slice(&bytes).map_err(|_| {
                         Refusal::partial_result("DynamoDB returned an invalid response")
@@ -365,45 +386,183 @@ impl Transport {
                     bytes.len(),
                 ));
             }
-            let bytes = read_bytes(response, 64 * 1024).await?;
-            let error: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let hints = RetryHints::from_headers(response.headers(), SystemTime::now());
+            let error: Value = read_bytes(response, 64 * 1024)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or(Value::Null);
             let code = error
                 .get("__type")
                 .or_else(|| error.get("code"))
                 .and_then(Value::as_str)
                 .and_then(|code| code.rsplit('#').next());
-            match code {
-                Some("ProvisionedThroughputExceededException" | "ThrottlingException")
-                    if retry < RETRIES =>
-                {
-                    let mut jitter = [0; 2];
-                    SystemRandom::new().fill(&mut jitter).map_err(|_| {
-                        Refusal::source_unavailable("DynamoDB retry jitter unavailable")
-                    })?;
-                    let cap = 25 << retry;
-                    let delay = u64::from(u16::from_be_bytes(jitter)) % (cap + 1);
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-                Some("ProvisionedThroughputExceededException" | "ThrottlingException") => {
-                    return Err(Refusal::source_unavailable(
-                        "DynamoDB throttled the request after bounded retries",
-                    )
-                    .with_retry_after(1));
-                }
-                Some("AccessDenied" | "AccessDeniedException") => {
-                    return Err(Refusal::policy_denied(
-                        "AWS denied access to the DynamoDB table",
-                    ));
-                }
-                _ => {
-                    return Err(Refusal::source_unavailable(format!(
-                        "DynamoDB returned HTTP {}",
-                        status.as_u16()
-                    )))
-                }
+            if matches!(code, Some("AccessDenied" | "AccessDeniedException")) {
+                return Err(Refusal::policy_denied(
+                    "AWS denied access to the DynamoDB table",
+                ));
             }
+            let unavailable = || {
+                Refusal::source_unavailable(format!("DynamoDB returned HTTP {}", status.as_u16()))
+            };
+            let Some(kind) = RetryKind::classify(status, code) else {
+                return Err(unavailable());
+            };
+            if retry == RETRIES || hints.http.is_some_and(|delay| delay > MAX_RETRY_DELAY) {
+                let after = hints.delay(Duration::from_secs(1));
+                return Err(unavailable().with_retry_after(
+                    after
+                        .as_secs()
+                        .saturating_add(u64::from(after.subsec_nanos() != 0)),
+                ));
+            }
+            tokio::time::sleep(hints.delay(backoff(kind, retry)?)).await;
         }
         unreachable!("the last attempt always returns")
+    }
+}
+
+enum RetryKind {
+    Transient,
+    Throttle,
+}
+
+impl RetryKind {
+    fn classify(status: StatusCode, code: Option<&str>) -> Option<Self> {
+        match code {
+            Some(
+                "ProvisionedThroughputExceededException"
+                | "ThrottlingException"
+                | "Throttling"
+                | "RequestLimitExceeded"
+                | "LimitExceededException"
+                | "TooManyRequestsException",
+            ) => Some(Self::Throttle),
+            Some(
+                "ValidationException"
+                | "ResourceNotFoundException"
+                | "AccessDenied"
+                | "AccessDeniedException",
+            ) => None,
+            Some(
+                "InternalServerError"
+                | "InternalError"
+                | "RequestTimeout"
+                | "RequestTimeoutException"
+                | "IDPCommunicationError",
+            ) => Some(Self::Transient),
+            _ if status == StatusCode::TOO_MANY_REQUESTS => Some(Self::Throttle),
+            _ if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT => {
+                Some(Self::Transient)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) async fn credential_bytes(
+    request: RequestBuilder,
+    limit: usize,
+    sts: bool,
+) -> Result<Vec<u8>> {
+    for retry in 0..3 {
+        let response = request
+            .try_clone()
+            .ok_or_else(credential_error)?
+            .send()
+            .await;
+        let (kind, hints) = match response {
+            Ok(response) if response.status().is_success() => {
+                return read_bytes(response, limit)
+                    .await
+                    .map_err(|_| credential_error());
+            }
+            Ok(response) => {
+                let status = response.status();
+                let hints = RetryHints::from_headers(response.headers(), SystemTime::now());
+                let code = if sts {
+                    read_bytes(response, limit)
+                        .await
+                        .ok()
+                        .and_then(|body| {
+                            quick_xml::de::from_reader::<_, StsError>(body.as_slice()).ok()
+                        })
+                        .and_then(|envelope| envelope.error?.code)
+                } else {
+                    None
+                };
+                if status == StatusCode::HTTP_VERSION_NOT_SUPPORTED {
+                    return Err(credential_error());
+                }
+                (RetryKind::classify(status, code.as_deref()), hints)
+            }
+            Err(error) if error.is_timeout() || error.is_connect() => (
+                Some(RetryKind::Transient),
+                RetryHints {
+                    http: None,
+                    aws: None,
+                },
+            ),
+            Err(_) => return Err(credential_error()),
+        };
+        let Some(kind) =
+            kind.filter(|_| retry < 2 && hints.http.is_none_or(|delay| delay <= MAX_RETRY_DELAY))
+        else {
+            return Err(credential_error());
+        };
+        tokio::time::sleep(hints.delay(backoff(kind, retry).map_err(|_| credential_error())?))
+            .await;
+    }
+    unreachable!("the last attempt always returns")
+}
+
+fn backoff(kind: RetryKind, attempt: u32) -> Result<Duration> {
+    let base_ms = match kind {
+        RetryKind::Transient => 25,
+        RetryKind::Throttle => 1000,
+    };
+    let cap = (base_ms << attempt).min(20_000);
+    let mut random = [0; 4];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| Refusal::source_unavailable("DynamoDB retry jitter unavailable"))?;
+    Ok(Duration::from_millis(u64::from(
+        u32::from_be_bytes(random) % (cap + 1),
+    )))
+}
+
+struct RetryHints {
+    http: Option<Duration>,
+    aws: Option<Duration>,
+}
+
+impl RetryHints {
+    fn from_headers(headers: &HeaderMap, now: SystemTime) -> Self {
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let http = header(RETRY_AFTER.as_str()).and_then(|value| {
+            let value = value.trim();
+            value
+                .parse::<u64>()
+                .ok()
+                .map(Duration::from_secs)
+                .or_else(|| {
+                    httpdate::parse_http_date(value)
+                        .ok()
+                        .map(|date| date.duration_since(now).unwrap_or_default())
+                })
+        });
+        let aws = header("x-amz-retry-after")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_millis);
+        Self { http, aws }
+    }
+
+    fn delay(&self, backoff: Duration) -> Duration {
+        let aws_delay = self
+            .aws
+            .unwrap_or_default()
+            .min(backoff + Duration::from_secs(5));
+        backoff.max(aws_delay).max(self.http.unwrap_or_default())
     }
 }
 
@@ -614,6 +773,28 @@ mod tests {
     use axum::{body::Bytes, http::StatusCode, routing::post, Router};
 
     #[test]
+    fn retry_honors_http_date_and_bounds_the_aws_millisecond_hint() {
+        let now = httpdate::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        let backoff = Duration::from_millis(25);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:39 GMT"),
+        );
+        headers.insert("x-amz-retry-after", HeaderValue::from_static("17"));
+        assert_eq!(
+            RetryHints::from_headers(&headers, now).delay(backoff),
+            Duration::from_secs(2)
+        );
+        headers.remove(RETRY_AFTER);
+        headers.insert("x-amz-retry-after", HeaderValue::from_static("8000"));
+        assert_eq!(
+            RetryHints::from_headers(&headers, now).delay(backoff),
+            Duration::from_millis(5025)
+        );
+    }
+
+    #[test]
     fn configured_web_identity_takes_precedence_and_sts_requires_its_own_host() {
         let egress = EgressSpec {
             allow_hosts: vec![
@@ -724,10 +905,14 @@ mod tests {
 
     #[tokio::test]
     async fn web_identity_uses_an_unsigned_query_form_and_decodes_sts_xml() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let retry = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(async move {
-            axum::serve(listener, Router::new().route("/", post(|headers: HeaderMap, body: Bytes| async move {
+            axum::serve(listener, Router::new().route("/", post(move |headers: HeaderMap, body: Bytes| {
+                let retry = retry.clone();
+                async move {
                 assert!(!headers.contains_key(AUTHORIZATION));
                 let mut form = Url::parse("http://127.0.0.1/").unwrap();
                 form.set_query(Some(std::str::from_utf8(&body).unwrap()));
@@ -736,12 +921,14 @@ mod tests {
                 assert_eq!(fields["Version"], "2011-06-15");
                 assert_eq!(fields["RoleArn"], "fictional-role");
                 assert_eq!(fields["RoleSessionName"], "fictional-session");
-                if fields["WebIdentityToken"] == "fictional-jwt" {
+                if fields["WebIdentityToken"] == "fictional-jwt" && !retry.swap(true, Ordering::SeqCst) {
+                    (StatusCode::BAD_REQUEST, "<ErrorResponse><Error><Code>IDPCommunicationError</Code></Error></ErrorResponse>")
+                } else if fields["WebIdentityToken"] == "fictional-jwt" {
                     (StatusCode::OK, r#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>FictionalKey</AccessKeyId><SecretAccessKey>fictional-secret</SecretAccessKey><SessionToken>fictional-temporary-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"#)
                 } else {
                     (StatusCode::BAD_REQUEST, "fictional-jwt-rejected")
                 }
-            }))).await.unwrap()
+            }}))).await.unwrap()
         });
         let web = WebIdentity {
             url: Url::parse(&format!("http://{address}/")).unwrap(),
