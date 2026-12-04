@@ -52,6 +52,16 @@ supplement that coverage. Keep AGENTS.md and CLAUDE.md aligned.
    Similar names do not make sibling repositories interchangeable: Matrix lived
    in `iokaio/munarium` before moving here. The Server stays there. For
    PR work, verify the actual base and head before reviewing, editing or pushing.
+   When work spans this repository and Munarium, name every file so it resolves
+   to the right repository. A relative path resolves against the reader's current
+   checkout or page, so a Server path written from here opens the wrong file or
+   none. In reports, handoffs, terminal output and agent briefs, give another
+   repository's files as absolute local paths or as `iokaio/munarium` paths with
+   the revision. In PR descriptions, issues and comments, link files with full
+   `https://github.com/<owner>/<repo>/blob/<ref>/<path>` URLs, because relative
+   links there do not resolve to repository files. In committed Markdown, use
+   relative links only within the same repository and pinned full URLs for the
+   other one.
 2. Read the relevant implementation, tests, documentation and diff. Identify the
    expected behavior and the smallest coherent change that satisfies the request.
 3. Preserve unrelated edits, untracked files and work owned by another person or
