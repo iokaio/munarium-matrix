@@ -72,6 +72,14 @@ pub async fn run_document_sync(
             "document sources without ACL support require a configured sourceClass",
         ));
     }
+    if caps.acl_support != AclSupport::None
+        && (spec.source_class.is_some() || spec.acl_mapping.is_empty())
+    {
+        return Err(Refusal::invalid(
+            "invalid_asset",
+            "document sources with ACL support require a non-empty aclMapping and no sourceClass",
+        ));
+    }
     // Bound aggregate staging memory as well as each object.
     let limits = DocLimits {
         max_items: (MAX_DOCUMENT_BYTES / spec.max_bytes).clamp(1, 64) as usize,

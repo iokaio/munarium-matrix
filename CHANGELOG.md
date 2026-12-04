@@ -18,6 +18,15 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   operator denials. Document sync uses class-specific Server ingest targets
   and records source deletions and ACL removals for operator denial in Server.
   See [document sources](docs/adapters/document-sources.md).
+- Bind ACL-free document sources to a Server class with `sourceClass`. On the
+  first committed sync page after a class change, Matrix queues denials for
+  earlier uploads of that source under a different class. ACL-capable sources
+  require a non-empty `aclMapping`.
+- Add `KnownDocumentLookup::lookup_path` and `has_present_descendants` so
+  connectors can handle path-only file and folder deletions.
+- Unreleased migration 0009 changed in place for the document path index.
+  Recreate disposable developer databases that applied an earlier 0009
+  because the migration checksum changed.
 - Add the `invalid_asset` refusal code. The published cross-repository
   contract under `contract/` keeps its existing version.
 - Update rustls to 0.23.45 and refresh third-party notices.
