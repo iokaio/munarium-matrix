@@ -78,11 +78,12 @@ CORE_ADAPTERS = {
     "munarium-matrix-adapter-sqlserver",
 }
 
-# Cargo features this workspace is allowed to declare. Empty, deliberately:
-# every feature it declared was empty, gated code needing absent crates, and
-# was never built by CI. A feature added without a CI job that builds it is the
-# defect this list exists to prevent -- add the job, then add the name here.
-ALLOWED_FEATURES: set[str] = set()
+# Cargo features this workspace is allowed to declare. Key by crate and
+# feature, so another crate cannot reuse a name to evade the CI requirement.
+ALLOWED_FEATURES = {
+    ("munarium-matrix-docsource", "testkit"),  # CI clippy and tests build all features.
+}
+DEV_ONLY_FEATURES = {("munarium-matrix-docsource", "testkit")}
 
 # Ground rule 3: rustls only. Named exactly, never by prefix.
 TLS_BANNED = [
@@ -151,8 +152,8 @@ def core_adapter_failures(workspace: list[str]) -> list[str]:
     return failures
 
 
-def unexercised_feature_failures() -> list[str]:
-    """Every Cargo feature declared by a workspace member must be allowlisted."""
+def cargo_feature_failures() -> list[str]:
+    """Check CI coverage and enforce test-only features on dependency edges."""
     out = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=ROOT,
@@ -163,15 +164,31 @@ def unexercised_feature_failures() -> list[str]:
     meta = json.loads(out.stdout)
     failures = []
     for pkg in meta["packages"]:
-        for feature in pkg.get("features", {}):
+        features = pkg.get("features", {})
+        for feature in features:
             if feature == "default":
                 continue
-            if feature not in ALLOWED_FEATURES:
+            if (pkg["name"], feature) not in ALLOWED_FEATURES:
                 failures.append(
                     f"{pkg['name']} declares feature '{feature}', which no CI job builds. "
                     "Add a job that builds it, then add the name to ALLOWED_FEATURES "
                     "in scripts/boundaries.py."
                 )
+        for crate, feature in DEV_ONLY_FEATURES:
+            if crate == pkg["name"] and feature in features.get("default", []):
+                failures.append(f"{crate} enables dev-only feature '{feature}' by default")
+            for dep in pkg["dependencies"]:
+                if dep["kind"] == "dev" or dep["name"] != crate:
+                    continue
+                alias = dep.get("rename") or crate
+                activations = {f"{alias}/{feature}", f"{alias}?/{feature}"}
+                forwards_feature = any(
+                    activations.intersection(enabled) for enabled in features.values()
+                )
+                if feature in dep["features"] or forwards_feature:
+                    failures.append(
+                        f"{pkg['name']} enables {crate}/{feature} outside dev-dependencies"
+                    )
     return failures
 
 
@@ -203,7 +220,7 @@ def main() -> int:
     # No feature this workspace declares may go unbuilt by CI. This is the rule
     # whose absence let an empty `enterprise-adapters` feature gate ~2,300 lines
     # that no gate ever compiled.
-    failures.extend(unexercised_feature_failures())
+    failures.extend(cargo_feature_failures())
 
     # A migration that drops, retypes or renames is how an operator loses data
     # during a rolling deploy. Crude on purpose: a rule that cannot be argued
@@ -227,7 +244,8 @@ def main() -> int:
         f"boundaries: {len(workspace)} crates in the shipping graph ({TARGET}): "
         f"no server crate, core is pure, rustls only, migrations additive; "
         f"exactly the {len(CORE_ADAPTERS)} core adapters, no Enterprise adapter named "
-        f"anywhere in source or manifests, no unexercised Cargo feature"
+        f"anywhere in source or manifests, no unexercised Cargo feature, "
+        f"dev-only features confined to dev-dependencies"
         + (f"; allowed beside rustls: {allowed}" if allowed else "")
     )
     return 0

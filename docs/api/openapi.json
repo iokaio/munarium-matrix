@@ -478,6 +478,66 @@
         ],
         "type": "object"
       },
+      "PendingDocumentDenial": {
+        "properties": {
+          "assetRef": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "itemId": {
+            "type": "string"
+          },
+          "mappedClass": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "serverPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "assetRef",
+          "itemId",
+          "reason",
+          "observedAt"
+        ],
+        "type": "object"
+      },
+      "PendingDocumentDenials": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/PendingDocumentDenial"
+            },
+            "type": "array"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "events"
+        ],
+        "type": "object"
+      },
       "PlannerAskRequest": {
         "description": "`POST /v1/datasources/{name}/planner/ask`.",
         "properties": {
@@ -1288,6 +1348,131 @@
           }
         },
         "summary": "Run the data view’s verified questions and record the table definition’s fingerprint (rw)"
+      }
+    },
+    "/v1/document-denials": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingDocumentDenials"
+                }
+              }
+            },
+            "description": "pending denials"
+          }
+        },
+        "summary": "List pending document denials (mgmt)"
+      }
+    },
+    "/v1/document-denials/{id}/acknowledge": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "responses": {
+          "200": {
+            "description": "acknowledged"
+          },
+          "404": {
+            "description": "not found"
+          }
+        },
+        "summary": "Acknowledge a document denial applied by the operator (mgmt)"
+      }
+    },
+    "/v1/document-sources": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "assets"
+          }
+        },
+        "summary": "List document sources (control role)"
+      },
+      "post": {
+        "responses": {
+          "200": {
+            "description": "applied"
+          },
+          "422": {
+            "description": "validation findings"
+          }
+        },
+        "summary": "Apply a document source (rw)"
+      }
+    },
+    "/v1/document-sources/{name}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "asset YAML"
+          },
+          "404": {
+            "description": "not found"
+          }
+        },
+        "summary": "Read an applied document source (control role)"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "/v1/document-sources/{name}/sync": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "responses": {
+          "202": {
+            "description": "queued job id"
+          },
+          "422": {
+            "description": "connector unavailable in this build"
+          }
+        },
+        "summary": "Enqueue document sync (rw)"
       }
     },
     "/v1/journal": {
