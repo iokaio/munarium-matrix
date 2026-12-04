@@ -52,7 +52,7 @@ struct Source {
     expected_paths: Vec<(&'static str, PathLookupResult)>,
     expected_descendants: Vec<(&'static str, bool)>,
     provenance: BTreeMap<usize, DocumentProvenance>,
-    supersedes: Option<&'static str>,
+    supersedes: BTreeMap<&'static str, &'static str>,
     unavailable_at: Option<&'static str>,
     skip_retirements: Vec<(usize, String)>,
     cancel_on_fetch: Option<(String, Arc<AtomicBool>)>,
@@ -138,8 +138,8 @@ impl DocumentSource for Source {
             .list_page_with_provenance(cursor, limits, known)
             .await?;
         let page = DocumentSyncPage::from(listed);
-        let mut page = match self.supersedes {
-            Some(id) => page.superseding(id),
+        let mut page = match self.supersedes.get(cursor.map_or("", Cursor::as_str)) {
+            Some(&id) => page.superseding(id),
             None => page,
         };
         for (index, scope) in &self.skip_retirements {
@@ -217,7 +217,7 @@ fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection
         expected_paths: Vec::new(),
         expected_descendants: Vec::new(),
         provenance: BTreeMap::new(),
-        supersedes: None,
+        supersedes: BTreeMap::new(),
         unavailable_at: None,
         skip_retirements: Vec::new(),
         cancel_on_fetch: None,
@@ -660,6 +660,13 @@ async fn source_class_is_required_without_acls_and_never_fills_an_empty_acl() {
     let source = setup(&[]);
     let mut source_class = spec.clone();
     source_class.source_class = Some("readers".into());
+    let mut acl_free = setup(&[]);
+    acl_free.acl_support = AclSupport::None;
+    let conflict = run_document_sync(&store, &key, &acl_free, &source_class, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, "invalid_asset");
+    assert_eq!(cursor(&store, &key).await, None);
     for invalid in [&no_mapping, &source_class] {
         let refusal = run_document_sync(&store, &key, &source, invalid, &clients, &cancel)
             .await
@@ -1049,6 +1056,114 @@ async fn an_active_pass_cannot_restart_without_an_operator_reset() {
 
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn refuses_supersession_of_a_pass_started_in_this_run() {
+    check_supersession_limit(None, "next").await;
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn refuses_chained_supersession_within_one_run() {
+    check_supersession_limit(Some("old"), "next").await;
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn refuses_ping_pong_supersession_within_one_run() {
+    check_supersession_limit(Some("old"), "old").await;
+}
+
+async fn check_supersession_limit(prior_pass: Option<&'static str>, replacement: &str) {
+    let store = store().await;
+    let spec = spec().spec;
+    let scope = &spec.scope.id;
+    let clients = client(&MockServer::new());
+    let cancel = AtomicBool::new(false);
+    let key = key();
+    run_document_sync(
+        &store,
+        &key,
+        &initial_enumeration(scope, &["keep"]),
+        &spec,
+        &clients,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    if let Some(id) = prior_pass {
+        let seed = full(&[(
+            "refresh",
+            scan(id, scope, true, false, page(vec![], "old-next", true), &[]),
+        )])
+        .interrupted_at("old-next");
+        let interrupted = run_document_sync(&store, &key, &seed, &spec, &clients, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(interrupted.code, "source_unavailable");
+    }
+    let start = if prior_pass.is_some() {
+        "old-next"
+    } else {
+        "refresh"
+    };
+    let mut source = full(&[
+        (
+            start,
+            scan(
+                "current",
+                scope,
+                true,
+                false,
+                page(vec![], "current-next", true),
+                &["keep"],
+            ),
+        ),
+        (
+            "current-next",
+            scan(
+                replacement,
+                scope,
+                true,
+                true,
+                page(vec![], "bad", false),
+                &[],
+            ),
+        ),
+    ]);
+    source.supersedes.insert("current-next", "current");
+    if let Some(id) = prior_pass {
+        source.supersedes.insert(start, id);
+    }
+    let refusal = run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .expect_err("supersession of a pass opened in this run must be refused");
+    assert_eq!(refusal.code, "invalid_asset");
+    let stored = store.begin_document_page(&key).await.unwrap();
+    assert_eq!(stored.cursor(), Some("current-next"));
+    assert_eq!(stored.enumeration_id(), Some("current"));
+    drop(stored);
+    assert!(store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A later invocation can recover the same unfinished pass.
+    run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(cursor(&store, &key).await.as_deref(), Some("bad"));
+    assert_eq!(
+        store
+            .list_document_denials(&key.tenant, "", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn closed_or_superseded_passes_preserve_visits_without_authorizing_deletions() {
     let store = store().await;
     let spec = spec().spec;
@@ -1110,13 +1225,13 @@ async fn closed_or_superseded_passes_preserve_visits_without_authorizing_deletio
             &["keep"],
         );
         let mut replacement = full(&[("old-next", opening.clone())]).interrupted_at("new-next");
-        replacement.supersedes = supersedes;
+        replacement.supersedes = supersedes.into_iter().map(|id| ("old-next", id)).collect();
         let interrupted = run_document_sync(&store, &key, &replacement, &spec, &clients, &cancel)
             .await
             .unwrap_err();
         assert_eq!(interrupted.code, "source_unavailable");
         let mut stale = full(&[("new-next", opening)]);
-        stale.supersedes = supersedes;
+        stale.supersedes = supersedes.into_iter().map(|id| ("new-next", id)).collect();
         let replay = run_document_sync(&store, &key, &stale, &spec, &clients, &cancel)
             .await
             .unwrap_err();
