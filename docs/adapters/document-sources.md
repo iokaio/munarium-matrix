@@ -1,0 +1,150 @@
+# Document sources
+
+A Matrix `DocumentSource` reads file bytes and preserves the source item ID,
+relative path, version and known read grants. A source rename keeps the same
+item ID. The worker validates the listed scope, selects the export media type
+when supplied, and checks that the fetched bytes match the listed version.
+Binary documents go through Munarium Server's bulk ingest API.
+
+## Connector coverage
+
+Each connector declares its change detection, ACL coverage, native export and
+version pinning. Matrix requires version pinning to sync. A connector that can
+enumerate a complete scope may detect omissions by comparing complete sets.
+An interrupted or partial enumeration provides no deletion evidence. A
+connector with snapshot or watermark reads and no authoritative set comparison
+must declare no deletion detection.
+
+| Asset connector | Store | Status |
+|---|---|---|
+| `sharepoint` | SharePoint Online | Registration slot |
+| `onedrive` | OneDrive | Registration slot |
+| `gdrive` | Google Drive | Registration slot |
+| `box` | Box | Registration slot |
+| `dropbox` | Dropbox | Registration slot |
+| `confluence` | Confluence Cloud | Registration slot |
+| `azblob` | Azure Blob Storage | Registration slot |
+| `s3` | Amazon S3 | Registration slot |
+| `gcs` | Google Cloud Storage | Registration slot |
+
+Core accepts the grammar for every listed connector. Scheduling a sync for a
+connector that the build lacks returns `adapter_not_available` and names the
+connector. Each connector's documentation specifies vendor calls, permission
+scopes, and tested coverage.
+
+Connector crates enable the `munarium-matrix-docsource/testkit` feature in
+dev-dependencies. A fixture implements `ConnectorFixture` with vendor-shaped
+HTTP responses, then runs `assert_conformance` against the real connector.
+The harness checks cursor recovery, version integrity, scope and access
+changes. Fixture assertions also check the outbound requests against the
+vendor documentation.
+
+## Configure an asset
+
+Give the connector a stable vendor scope identity in `scope.id` that covers the
+tenant, site or account as applicable. Scope IDs come from the connector's
+documentation. An optional `scope.pathPrefix` constrains paths by segment.
+`scope.include` and `scope.exclude` accept case-sensitive patterns with
+`*` and `?` within a segment and `**` for recursive matching. An empty
+include list admits all paths in scope. Exclusions take precedence. List concrete
+`scope.mediaTypes` for the bytes Matrix can ingest. For native exports, list the
+export media type. Set `maxBytes` from 1 through 67,108,864. Matrix also bounds
+the total content staged for a page to 64 MiB.
+
+Use `connection.settings` for non-secret connector values. Put environment or
+file references in `connection.credentialRefs`. Give the connector the narrowest
+vendor read scopes, and set `egress.allowHosts` to the exact API, token and any
+download hosts it needs. The shared REST transport checks each request, uses
+HTTPS outside numeric loopback, binds its bearer to the configured origin, and
+leaves redirects for the connector to validate. Probe reports the identity and
+granted scopes and warns when read-only posture is unproven.
+
+## Map source access to Server classes
+
+Set `unmapped: skip`. Under `aclMapping`, map stable `user:<id>` and
+`group:<id>` principals to a class named in `serverTargets`. Matrix uploads a
+document only when the connector proves grants and every grant maps to one
+class. Empty ACLs, link or anyone grants, unknown principals and mixed-class
+ACLs cause a skip. Connector coverage determines which ACLs Matrix can observe.
+
+Provision a dedicated Server principal and an ingest-scoped capability
+credential for each class. Give it clearance for only its intended
+destination. Configure a distinct `serverTargets.<class>.pathPrefix` of at
+most 900 bytes and bind that prefix to the
+intended collection using a Server runbook matcher. Check that other
+collections have no overlapping matcher reachable by that principal.
+`serverTargets.<class>.label` names the bulk session. Collection matching
+uses the upload path and credential clearance. The bulk request has no
+per-document authorization-class field. This operates as class separation
+and cannot reproduce a source's per-document ACL.
+
+A Server path includes the class prefix, a stable item-derived segment, an
+upload generation and the source path. If the combined path exceeds Server's
+1,024-byte limit, Matrix uses a short suffix and retains the original path
+in item state. New content for the same path and
+class replaces the previous bytes. A move creates a new Server path and
+queues the old path for denial. If a grant is restored after a removal,
+Matrix uses a new generation because Server path denial is permanent.
+Each applied asset version has a separate cursor and upload namespace.
+Plan the cutover of earlier paths separately before changing a source's
+scope or mapping.
+
+## Sync and apply pending denials
+
+Apply the asset with `mxctl apply -f <file>`, then enqueue it with
+`mxctl sync-documents <name>` using a Matrix write credential. Matrix
+stages each page before publishing, verifies successful completion for
+every class batch, and then commits the page's cursor, item state and
+denial events in one PostgreSQL transaction. Replaying the page uses the
+same paths and hashes. Job journals record observed items, bytes fetched,
+skips by reason and the age of the newest source modification seen in
+that run.
+
+Cancellation before publication discards the staged page. Once
+publication starts, cooperative cancellation waits for page completion.
+Server bulk ingest stores items individually, so a crash or upload error
+during publication can leave Server effects ahead of the Matrix cursor.
+A retry checks them by path and hash. Atomic publication across all Server
+writes on a page would require a Server staging and commit operation.
+
+For a deletion or class removal, use a Matrix management credential to run
+`mxctl document-denials list`. Pass its `next` value back as `--after` to
+continue. For each event with a `serverPath`, inspect the affected Server
+collection and apply the following request with your own Server management
+credential.
+
+```http
+POST /v1/source-retention
+Content-Type: application/json
+
+{"path":"<serverPath from the denial event>","action":"deny"}
+```
+
+Confirm the Server denial before running `mxctl document-denials acknowledge
+<id>` with the Matrix management credential. An event with no Server path
+records a source deletion for which this asset had no known upload. Verify
+that outcome before acknowledging it. Server denial can make a collection
+unavailable until it is rebuilt without the denied source. Consult the
+[Server source-retention runbook](https://github.com/iokaio/munarium/blob/main/server/docs/ops/source-retention.md).
+
+Denial lag includes the connector's detection interval, Matrix sync, operator
+action and any Server cutover needed for the affected collection. Matrix never
+performs a Server denial or erasure. For a connector that lacks deletion or
+ACL-removal detection, that lag is unbounded and source operators must
+reconcile retirement or grant changes independently.
+
+## Documentation basis
+
+Checked 3 December 2026.
+
+- Bulk session manifest, chunks, completion status and ingestion authorization
+  [Server REST reference](https://github.com/iokaio/munarium/blob/main/server/docs/api/rest.md).
+- Path-and-hash replay, runbook matchers and clearance
+  [Server file ingest guide](https://github.com/iokaio/munarium/blob/main/clients/docs/guides/ingest-v2.md).
+- Source denial, path rules and application with a management credential
+  [Server source-retention runbook](https://github.com/iokaio/munarium/blob/main/server/docs/ops/source-retention.md).
+- Conditional requests and Retry-After
+  [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after),
+  [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html#section-4).
+- Expired OAuth bearer credentials
+  [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html#section-3.1).

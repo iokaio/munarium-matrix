@@ -295,7 +295,9 @@ impl DocError {
             Self::Denied | Self::OutOfScope => Refusal::policy_denied(message),
             Self::Throttled { retry_after } => Refusal::source_unavailable(message)
                 .with_retry_after(
-                    retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0),
+                    retry_after
+                        .as_secs()
+                        .saturating_add(u64::from(retry_after.subsec_nanos() > 0)),
                 ),
             Self::Unavailable => Refusal::source_unavailable(message),
             Self::Invalid => Refusal::invalid("invalid_asset", message),
@@ -326,6 +328,33 @@ pub trait DocumentSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetched_bytes_must_match_the_pinned_version_and_export_type() {
+        let item = DocumentRef {
+            id: "fictional-report".into(),
+            scope: "test-site".into(),
+            path: LogicalPath::new("report.doc").unwrap(),
+            version: "v1".into(),
+            size: None,
+            media_type: "application/x-native".into(),
+            modified_at: Utc::now(),
+            read_principals: Vec::new(),
+            export_media_type: Some("application/pdf".into()),
+        };
+        let mut fetched = FetchedDocument {
+            bytes: vec![1, 2],
+            media_type: "application/pdf".into(),
+            version: "v2".into(),
+        };
+        assert_eq!(fetched.validate(&item, 2), Err(DocError::VersionChanged));
+        fetched.version = item.version.clone();
+        assert_eq!(fetched.validate(&item, 1), Err(DocError::TooLarge));
+        fetched.media_type.clone_from(&item.media_type);
+        assert_eq!(fetched.validate(&item, 2), Err(DocError::UnsupportedMedia));
+        fetched.media_type = "application/pdf".into();
+        assert!(fetched.validate(&item, 2).is_ok());
+    }
 
     #[test]
     fn path_validation_also_runs_on_deserialization() {

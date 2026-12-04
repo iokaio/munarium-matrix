@@ -27,20 +27,37 @@ pub struct ClaimedJob {
     pub target: String,
     pub entity: String,
     pub attempts: i32,
+    pub is_document: bool,
 }
 
 impl MatrixStore {
     // ---- sync ---------------------------------------------------------------
 
     pub async fn enqueue_sync(&self, tenant: &str, source: &str, entity: &str) -> Result<String> {
+        self.enqueue_sync_job(tenant, source, entity, false).await
+    }
+
+    pub async fn enqueue_document_sync(&self, tenant: &str, asset_ref: &str) -> Result<String> {
+        self.enqueue_sync_job(tenant, asset_ref, "", true).await
+    }
+
+    async fn enqueue_sync_job(
+        &self,
+        tenant: &str,
+        source: &str,
+        entity: &str,
+        is_document: bool,
+    ) -> Result<String> {
         let id = new_id("sjb");
         sqlx::query(
-            "INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity) VALUES ($1,$2,$3,$4)",
+            "INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, is_document)
+             VALUES ($1,$2,$3,$4,$5)",
         )
         .bind(&id)
         .bind(tenant)
         .bind(source)
         .bind(entity)
+        .bind(is_document)
         .execute(self.pool())
         .await?;
         Ok(id)
@@ -61,7 +78,7 @@ impl MatrixStore {
         worker: &str,
         lease_secs: i64,
     ) -> Result<Option<ClaimedJob>> {
-        let row: Option<(String, String, String, String, i32)> = sqlx::query_as(
+        let row: Option<(String, String, String, String, i32, bool)> = sqlx::query_as(
             "UPDATE matrix.sync_jobs SET state = 'running', claimed_by = $1, claimed_at = now(),
                                         attempts = attempts + 1, updated_at = now()
               WHERE id = (
@@ -73,21 +90,22 @@ impl MatrixStore {
                      ORDER BY scheduled_at
                      FOR UPDATE SKIP LOCKED
                      LIMIT 1)
-             RETURNING id, tenant_id, source_name, entity, attempts",
+             RETURNING id, tenant_id, source_name, entity, attempts, is_document",
         )
         .bind(worker)
         .bind(lease_secs as f64)
         .fetch_optional(self.pool())
         .await?;
-        Ok(
-            row.map(|(id, tenant_id, target, entity, attempts)| ClaimedJob {
+        Ok(row.map(
+            |(id, tenant_id, target, entity, attempts, is_document)| ClaimedJob {
                 id,
                 tenant_id,
                 target,
                 entity,
                 attempts,
-            }),
-        )
+                is_document,
+            },
+        ))
     }
 
     pub async fn finish_sync_job(
@@ -362,6 +380,7 @@ impl MatrixStore {
             target,
             entity: String::new(),
             attempts,
+            is_document: false,
         }))
     }
 

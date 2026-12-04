@@ -70,6 +70,7 @@ pub struct AppState {
     /// fills it at start-up through [`AppState::with_adapters`]; a kind nobody
     /// registered is refused by name rather than mis-served.
     pub adapters: Arc<crate::adapters::AdapterRegistry>,
+    pub document_connectors: Arc<crate::document_sources::DocumentConnectorRegistry>,
 }
 
 impl AppState {
@@ -105,6 +106,22 @@ impl AppState {
         server_version: Option<String>,
         adapters: Arc<crate::adapters::AdapterRegistry>,
     ) -> Arc<Self> {
+        Self::with_registries(
+            config,
+            store,
+            server_version,
+            adapters,
+            Arc::new(crate::document_sources::DocumentConnectorRegistry::builtins()),
+        )
+    }
+
+    pub fn with_registries(
+        config: Config,
+        store: MatrixStore,
+        server_version: Option<String>,
+        adapters: Arc<crate::adapters::AdapterRegistry>,
+        document_connectors: Arc<crate::document_sources::DocumentConnectorRegistry>,
+    ) -> Arc<Self> {
         let server_compatibility =
             crate::compat::compare(&config.target_server_version, server_version.as_deref());
         Arc::new(Self {
@@ -116,6 +133,7 @@ impl AppState {
             draining: std::sync::atomic::AtomicBool::new(false),
             metrics: Arc::new(crate::metrics::Metrics::default()),
             adapters,
+            document_connectors,
         })
     }
 
@@ -211,6 +229,9 @@ mod tests {
             draining: std::sync::atomic::AtomicBool::new(false),
             metrics: Arc::new(crate::metrics::Metrics::default()),
             adapters: Arc::new(crate::adapters::AdapterRegistry::new()),
+            document_connectors: Arc::new(
+                crate::document_sources::DocumentConnectorRegistry::builtins(),
+            ),
         }
     }
 
