@@ -14,13 +14,14 @@ use uuid::Uuid;
 use crate::{
     fingerprint, http,
     model::{Collection, DriveItem},
-    valid_component, Continuation, Folder, GraphSource, Scope,
+    valid_component, Continuation, Folder, GraphSource, ItemAddress, Scope,
 };
 
 const CURSOR_VERSION: u8 = 3;
 const GRAPH_PAGE_SIZE: &str = "100";
 const ITEM_READS_PER_PAGE: usize = 32;
 const MAX_FOLDER_DEPTH: usize = 128;
+const MAX_RESTARTS: usize = 3;
 
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -30,6 +31,14 @@ struct State {
     inventory: Option<Inventory>,
     work: Option<DriveWork>,
     pass: Option<Uuid>,
+    #[serde(default)]
+    recovery: Recovery,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Recovery {
+    restarts: usize,
+    confirmed_gone: BTreeSet<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -216,7 +225,12 @@ impl Listing<'_> {
 enum Progress {
     More,
     Done,
-    Restart(Option<String>),
+    Restart(Restart),
+}
+
+enum Restart {
+    Scan(Option<String>),
+    Tombstone(String),
 }
 
 impl State {
@@ -232,6 +246,7 @@ impl State {
             inventory: None,
             work: None,
             pass: Some(Uuid::new_v4()),
+            recovery: Recovery::default(),
         }
     }
 
@@ -248,7 +263,24 @@ impl State {
             .map(|(drive, _)| DriveWork::new(drive.clone()));
     }
 
-    fn restart(&mut self, drive: String, link: Option<String>) {
+    fn restart(&mut self, drive: String, restart: Restart) -> Result<()> {
+        if self.recovery.restarts >= MAX_RESTARTS {
+            tracing::warn!(
+                reason = "msgraph_enumeration_restart_limit",
+                max_restarts = MAX_RESTARTS,
+                "Graph enumeration did not complete within its restart budget"
+            );
+            return Err(DocError::Unavailable);
+        }
+        self.recovery.restarts += 1;
+        let link = match restart {
+            Restart::Scan(link) => link,
+            Restart::Tombstone(key) => {
+                self.recovery.confirmed_gone.insert(key);
+                None
+            }
+        };
+        self.inventory = None;
         self.pass = Some(Uuid::new_v4());
         for checkpoint in self.links.values_mut() {
             *checkpoint = None;
@@ -258,6 +290,7 @@ impl State {
             .links
             .first_key_value()
             .map(|(drive, _)| DriveWork::new(drive.clone()));
+        Ok(())
     }
 
     fn next_drive(&mut self, finished: &str) -> bool {
@@ -334,6 +367,7 @@ impl GraphSource {
         let mut pass = state.pass;
         if !more {
             state.pass = None;
+            state.recovery = Recovery::default();
         }
         let next_cursor = match state.cursor() {
             Err(DocError::TooLarge)
@@ -343,7 +377,7 @@ impl GraphSource {
                     .is_some_and(|work| !work.folders.is_empty()) =>
             {
                 let work = state.work.take().ok_or(DocError::Invalid)?;
-                state.restart(work.drive, None);
+                state.restart(work.drive, Restart::Scan(None))?;
                 listing.clear();
                 pass = state.pass;
                 state.cursor()?
@@ -390,7 +424,10 @@ impl GraphSource {
             }
             let link = state.links.get_mut(&drive).ok_or(DocError::Invalid)?;
             out.pass = state.pass.is_some();
-            match self.read_drive(link, &mut work, out).await? {
+            match self
+                .read_drive(link, &mut work, &mut state.recovery.confirmed_gone, out)
+                .await?
+            {
                 Progress::More => {
                     state.work = Some(work);
                     return Ok(true);
@@ -401,7 +438,7 @@ impl GraphSource {
                         return Err(DocError::Unavailable);
                     }
                     let drift = work.position.index != 0 || !work.folders.is_empty();
-                    state.restart(drive.clone(), restart);
+                    state.restart(drive.clone(), restart)?;
                     out.clear();
                     if drift || state.work.as_ref().is_some_and(|work| work.drive != drive) {
                         return Ok(true);
@@ -441,6 +478,7 @@ impl GraphSource {
         &self,
         link: &mut Option<String>,
         work: &mut DriveWork,
+        confirmed_gone: &mut BTreeSet<String>,
         out: &mut Listing<'_>,
     ) -> Result<Progress> {
         let drive = &work.drive;
@@ -458,7 +496,7 @@ impl GraphSource {
                     self.continuation(value.to_str().map_err(|_| DocError::Invalid)?, scope)
                 })
                 .transpose()?;
-            return Ok(Progress::Restart(restart.map(Into::into)));
+            return Ok(Progress::Restart(Restart::Scan(restart.map(Into::into))));
         }
         let page: Collection<DriveItem> = http::json(response).await?;
         let (next, terminal) = match (page.next, page.delta) {
@@ -472,12 +510,9 @@ impl GraphSource {
         }
         let entries = entries(drive, page.value)?;
         if !work.position.resume(&entries)? {
-            return Ok(Progress::Restart(None));
+            return Ok(Progress::Restart(Restart::Scan(None)));
         }
 
-        // A later tombstone can invalidate marks from already committed
-        // pages of this drive. The opening page has no prior marks to clear.
-        let earlier_pages = work.cycle.span != 0 || work.position.index != 0;
         let mut folders = BTreeMap::new();
         while out.can_read() {
             if !work.folders.is_empty() {
@@ -493,21 +528,43 @@ impl GraphSource {
             let Some(entry) = entries.get(work.position.index) else {
                 break;
             };
-            match entry.kind {
+            // A tombstone can invalidate observations from any earlier
+            // entry in this drive, including entries processed on this page.
+            let earlier_pages = work.cycle.span != 0 || work.position.index != 0;
+            let mut still_gone = false;
+            if !confirmed_gone.is_empty() {
+                let key = fingerprint(&(drive, &entry.id))?;
+                if confirmed_gone.contains(&key) {
+                    still_gone = matches!(entry.kind, EntryKind::Deleted { .. })
+                        || self
+                            .metadata(drive, &entry.id, out.deadline)
+                            .await?
+                            .is_none();
+                    if !still_gone {
+                        confirmed_gone.remove(&key);
+                    }
+                }
+            }
+            let restart = match entry.kind {
+                _ if still_gone => false,
                 EntryKind::Folder if !out.pass => {
                     work.folders.push(FolderPosition::new(entry.id.clone()));
+                    false
                 }
                 EntryKind::File => {
                     self.refresh_item(drive, &entry.id, &mut folders, out)
-                        .await?
+                        .await?;
+                    false
                 }
-                EntryKind::Deleted { folder, file }
-                    if (!out.pass || earlier_pages)
-                        && self.tombstone(drive, &entry.id, folder, file, out).await? =>
-                {
-                    return Ok(Progress::Restart(None));
+                EntryKind::Deleted { .. } if !out.pass || earlier_pages => {
+                    self.tombstone(drive, entry, &mut folders, out).await?
                 }
-                _ => (),
+                _ => false,
+            };
+            if restart {
+                return Ok(Progress::Restart(Restart::Tombstone(fingerprint(&(
+                    drive, &entry.id,
+                ))?)));
             }
             work.position.index += 1;
             out.work_count += 1;
@@ -568,7 +625,7 @@ impl GraphSource {
                 }
                 let response = self.http.get(url.clone(), out.deadline).await?;
                 if response.status() == StatusCode::NOT_FOUND {
-                    return Ok(Progress::Restart(None));
+                    return Ok(Progress::Restart(Restart::Scan(None)));
                 }
                 let page: Collection<DriveItem> = http::json(response).await?;
                 if page.delta.is_some() {
@@ -584,7 +641,7 @@ impl GraphSource {
                 }
                 let items = entries(drive, page.value)?;
                 if !frame.offset.resume(&items)? {
-                    return Ok(Progress::Restart(None));
+                    return Ok(Progress::Restart(Restart::Scan(None)));
                 }
                 slot.insert((items, next));
             }
@@ -616,7 +673,7 @@ impl GraphSource {
                         return Err(DocError::Invalid);
                     }
                     if stack.len() >= MAX_FOLDER_DEPTH {
-                        return Ok(Progress::Restart(None));
+                        return Ok(Progress::Restart(Restart::Scan(None)));
                     }
                     stack.push(FolderPosition::new(item.id.clone()));
                 }
@@ -630,11 +687,14 @@ impl GraphSource {
     async fn tombstone(
         &self,
         drive: &str,
-        id: &str,
-        folder: bool,
-        file: bool,
+        entry: &Entry,
+        folders: &mut BTreeMap<String, Folder>,
         out: &mut Listing<'_>,
     ) -> Result<bool> {
+        let EntryKind::Deleted { folder, file } = entry.kind else {
+            return Err(DocError::Invalid);
+        };
+        let id = entry.id.as_str();
         let item_id = format!("{drive}:{id}");
         let needs_membership = out.pass || self.folder_id().is_some();
         let known =
@@ -646,6 +706,17 @@ impl GraphSource {
         // Graph may repeat an item on later pages; verify that the tombstone
         // still describes the item before issuing a durable denial.
         if self.metadata(drive, id, out.deadline).await?.is_some() {
+            return Ok(false);
+        }
+        if !out.pass
+            && !folder
+            && !file
+            && !known
+            && self.folder_id().is_some_and(|selected| selected != id)
+            && self
+                .untracked_outside_folder(drive, entry, folders, out)
+                .await?
+        {
             return Ok(false);
         }
         if out.pass || may_be_folder {
@@ -660,6 +731,31 @@ impl GraphSource {
             });
         }
         Ok(false)
+    }
+
+    async fn untracked_outside_folder(
+        &self,
+        drive: &str,
+        entry: &Entry,
+        folders: &mut BTreeMap<String, Folder>,
+        out: &mut Listing<'_>,
+    ) -> Result<bool> {
+        let (Some(name), Some(parent)) = (&entry.name, &entry.parent) else {
+            return Ok(false);
+        };
+        let address = ItemAddress {
+            id: &entry.id,
+            name,
+            parent,
+        };
+        match self
+            .locate_address(drive, address, folders, out.deadline)
+            .await
+        {
+            Ok((Ok(path), false)) => Ok(!out.known.has_present_descendants(&path).await?),
+            Ok(_) | Err(DocError::Invalid | DocError::Unavailable) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn refresh_item(
@@ -747,5 +843,26 @@ fn record(previous: Option<KnownDocument>, item: DocumentRef, out: &mut Listing<
         out.changes.push(DocChange::Upsert { item });
     } else if out.pass {
         out.seen.push(item.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_discards_partial_library_discovery() {
+        let mut state = State::baseline("scope-binding");
+        state
+            .links
+            .insert("drive".into(), Some("old-cursor".into()));
+        state.inventory = Some(Inventory {
+            next: Some("old-inventory-cursor".into()),
+            ..Inventory::default()
+        });
+        state.restart("drive".into(), Restart::Scan(None)).unwrap();
+        assert!(state.inventory.is_none());
+        assert_eq!(state.links["drive"], None);
+        assert_eq!(state.work.unwrap().drive, "drive");
     }
 }

@@ -273,16 +273,41 @@ impl GraphSource {
         folders: &mut BTreeMap<String, Folder>,
         deadline: Instant,
     ) -> Result<Location> {
-        let mut ancestor = item
+        let parent = item
             .parent_reference
             .as_ref()
-            .and_then(|parent| parent.id.clone())
+            .and_then(|parent| parent.id.as_deref())
             .ok_or(DocError::Invalid)?;
+        let name = item.name.as_deref().ok_or(DocError::Invalid)?;
+        let address = ItemAddress {
+            id: &item.id,
+            name,
+            parent,
+        };
+        let (path, in_scope) = self
+            .locate_address(drive, address, folders, deadline)
+            .await?;
+        Ok(Location {
+            path: in_scope.then_some(path),
+        })
+    }
+
+    async fn locate_address(
+        &self,
+        drive: &str,
+        address: ItemAddress<'_>,
+        folders: &mut BTreeMap<String, Folder>,
+        deadline: Instant,
+    ) -> Result<(Result<LogicalPath>, bool)> {
+        let mut ancestor = address.parent.to_owned();
         let mut ancestors = Vec::new();
-        let mut names = vec![item.name.clone().ok_or(DocError::Invalid)?];
+        let mut names = vec![address.name.to_owned()];
         let mut in_scope = self.folder_id().is_none();
         loop {
-            if !valid_component(&ancestor) || ancestor == item.id || ancestors.contains(&ancestor) {
+            if !valid_component(&ancestor)
+                || ancestor == address.id
+                || ancestors.contains(&ancestor)
+            {
                 return Err(DocError::Invalid);
             }
             if !folders.contains_key(&ancestor) {
@@ -314,17 +339,16 @@ impl GraphSource {
             }
             ancestor = folder.parent.clone().ok_or(DocError::Invalid)?;
         }
-        let path = in_scope.then(|| {
-            if names.iter().any(|name| name.contains('/')) {
-                return Err(DocError::Invalid);
-            }
+        let path = if names.iter().any(|name| name.contains('/')) {
+            Err(DocError::Invalid)
+        } else {
             if matches!(self.scope, Scope::Site { .. }) {
                 names.push(drive.to_owned());
             }
             names.reverse();
             LogicalPath::new(names.join("/"))
-        });
-        Ok(Location { path })
+        };
+        Ok((path, in_scope))
     }
 
     async fn permissions(
@@ -488,6 +512,12 @@ struct Folder {
     name: String,
     parent: Option<String>,
     root: bool,
+}
+
+struct ItemAddress<'a> {
+    id: &'a str,
+    name: &'a str,
+    parent: &'a str,
 }
 
 struct Location {

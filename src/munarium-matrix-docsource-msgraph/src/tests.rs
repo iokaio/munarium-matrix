@@ -467,12 +467,23 @@ fn upsert(page: &ChangePage) -> &DocumentRef {
 }
 
 #[derive(Default)]
-struct WorkerState(BTreeMap<String, KnownDocument>);
+struct WorkerState(BTreeMap<String, KnownDocument>, Vec<LogicalPath>);
 
 #[async_trait]
 impl KnownDocumentLookup for WorkerState {
     async fn lookup(&mut self, id: &str) -> Result<Option<KnownDocument>> {
         Ok(self.0.get(id).cloned())
+    }
+
+    async fn has_present_descendants(&mut self, prefix: &LogicalPath) -> Result<bool> {
+        self.1.push(prefix.clone());
+        Ok(self.0.values().any(|known| {
+            known
+                .path
+                .as_str()
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+        }))
     }
 }
 
@@ -517,13 +528,15 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     s.token("initial");
     s.page(
         DELTA,
-        vec![feed("a"), feed("b"), feed("c"), feed("d")],
+        vec![feed("0"), feed("a"), feed("c"), feed("d")],
         &poll,
         false,
     );
-    s.report("a", vec![]);
-    s.item(tagged("b", "root-id", "b.txt", "\"first\""));
-    s.acl("b", vec![]);
+    s.item(tagged("0", "root-id", "b.txt", "\"first\""));
+    s.item(folder("root-id", "root", None));
+    s.acl("0", vec![]);
+    s.item(tagged("a", "root-id", "report.txt", "\"first\""));
+    s.acl("a", vec![]);
     s.item(tagged("c", "root-id", "c.txt", "\"first\""));
     s.acl("c", vec![]);
     s.item(tagged("d", "root-id", "d.txt", "\"first\""));
@@ -537,7 +550,7 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
         restart,
         vec![
             feed("a"),
-            json!({"id":"b","deleted":{"state":"deleted"}}),
+            json!({"id":"0","deleted":{"state":"deleted"}}),
             feed("d"),
         ],
         &next,
@@ -586,14 +599,14 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     assert!(!complete.first && complete.complete && !second.page.more);
     assert!(second.page.changes.is_empty() && complete.seen.is_empty());
     // Matrix derives both omitted IDs from the committed pass. The Graph
-    // tombstone for b and omission of c never produce an explicit pass delete.
+    // tombstone for 0 and omission of c never produce an explicit pass delete.
     assert_eq!(
         known
             .0
             .keys()
             .filter(|id| !pass.seen.contains(id) && **id != "drive:d")
             .collect::<Vec<_>>(),
-        ["drive:b", "drive:c"]
+        ["drive:0", "drive:c"]
     );
     let resumed = known
         .list(&source, second.page.next_cursor.as_ref(), LIMITS)
@@ -683,6 +696,171 @@ async fn late_file_and_folder_tombstones_replace_incomplete_passes() {
         assert!(next.enumeration.is_none() && next.page.changes.is_empty());
         s.verify();
     }
+}
+
+#[tokio::test]
+async fn a_tombstone_after_opening_page_observations_restarts_the_pass() {
+    let mut s = Script::start().await;
+    let discarded = format!("{DELTA}?token=discarded");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.page(
+        DELTA,
+        vec![feed("a"), json!({"id":"parent","folder":{},"deleted":{}})],
+        &discarded,
+        false,
+    );
+    s.item(tagged("a", "parent", "report.txt", "\"first\""));
+    s.item(folder("parent", "Folder", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.graph(
+        "/v1.0/drives/drive/items/parent",
+        error(StatusCode::NOT_FOUND, "itemNotFound"),
+    );
+    s.page(DELTA, vec![], &done, false);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let replacement = first.enumeration.unwrap();
+    assert!(replacement.first && !replacement.complete && first.page.more);
+    assert!(replacement.seen.is_empty() && first.page.changes.is_empty());
+    let last = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = last.enumeration.unwrap();
+    assert!(!pass.first && pass.complete && !last.page.more);
+    assert_eq!(pass.id, replacement.id);
+    assert!(known.0.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn repeated_page_two_tombstone_completes_the_replacement_pass() {
+    let mut s = Script::start().await;
+    let second = format!("{DELTA}?$skipToken=second");
+    let done = format!("{DELTA}?token=done");
+    let tombstone = || vec![json!({"id":"a","file":{},"deleted":{}})];
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &second, true);
+    s.report("a", vec![]);
+    s.page(&second, tombstone(), &done, false);
+    s.graph(
+        "/v1.0/drives/drive/items/a",
+        error(StatusCode::NOT_FOUND, "itemNotFound"),
+    );
+    s.page(DELTA, vec![feed("b")], &second, true);
+    s.report("b", vec![]);
+    s.page(&second, tombstone(), &done, false);
+    s.page(&done, vec![], &done, false);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let original = first.enumeration.unwrap();
+    let next = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let replacement = next.enumeration.unwrap();
+    assert!(original.first && replacement.first && !replacement.complete);
+    assert_ne!(original.id, replacement.id);
+    assert_eq!(upsert(&next.page).id, "drive:b");
+    let last = known
+        .list(&source, next.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let complete = last.enumeration.unwrap();
+    assert_eq!(complete.id, replacement.id);
+    assert!(complete.complete && !complete.first && !last.page.more);
+    assert!(complete.seen.is_empty() && last.page.changes.is_empty());
+    let cursor = last.page.next_cursor.as_ref().unwrap();
+    let state: Value = serde_json::from_str(cursor.as_str()).unwrap();
+    assert_eq!(state["recovery"]["restarts"], 0);
+    assert_eq!(state["recovery"]["confirmed_gone"], json!([]));
+    let resumed = known.list(&source, Some(cursor), LIMITS).await.unwrap();
+    assert!(resumed.enumeration.is_none());
+    s.verify();
+}
+
+#[tokio::test]
+async fn distinct_confirmed_tombstones_exhaust_the_restart_budget() {
+    let mut s = Script::start().await;
+    let done = format!("{DELTA}?token=discarded");
+    s.token("initial");
+    for index in 0..=3 {
+        let second = format!("{DELTA}?$skipToken=pass-{index}");
+        let id = format!("folder-{index}");
+        s.page(DELTA, vec![], &second, true);
+        s.page(
+            &second,
+            vec![json!({"id":id,"folder":{},"deleted":{}})],
+            &done,
+            false,
+        );
+        s.graph(
+            &format!("/v1.0/drives/drive/items/{id}"),
+            error(StatusCode::NOT_FOUND, "itemNotFound"),
+        );
+    }
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let mut cursor = None;
+    for _ in 0..=3 {
+        let listed = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
+        assert!(listed.page.more && !listed.enumeration.unwrap().complete);
+        cursor = listed.page.next_cursor;
+    }
+    assert_eq!(
+        known.list(&source, cursor.as_ref(), LIMITS).await,
+        Err(DocError::Unavailable)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn a_confirmed_restoration_allows_the_same_id_to_trigger_recovery_again() {
+    let mut s = Script::start().await;
+    let second = format!("{DELTA}?$skipToken=second");
+    let done = format!("{DELTA}?token=done");
+    let tombstone = || vec![json!({"id":"a","file":{},"deleted":{}})];
+    s.token("initial");
+    for restored in [false, true] {
+        s.page(DELTA, vec![feed("a")], &second, true);
+        if restored {
+            s.item(tagged("a", "root-id", "report.txt", "\"first\""));
+        }
+        s.report("a", vec![]);
+        s.page(&second, tombstone(), &done, false);
+        s.graph(
+            "/v1.0/drives/drive/items/a",
+            error(StatusCode::NOT_FOUND, "itemNotFound"),
+        );
+    }
+    s.page(DELTA, vec![], &done, false);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let restored = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let current = restored.enumeration.unwrap();
+    assert!(current.first && !current.complete && restored.page.more);
+    assert_eq!(current.seen, ["drive:a"]);
+    let last = known
+        .list(&source, restored.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = last.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !last.page.more);
+    assert_ne!(pass.id, current.id);
+    assert!(pass.seen.is_empty() && last.page.changes.is_empty());
+    s.verify();
 }
 
 #[tokio::test]
@@ -778,6 +956,70 @@ async fn folder_feed_deletes_only_known_file_tombstones() {
         matches!(&removed.page.changes[..], [DocChange::Delete { id, scope }] if id == "drive:a" && scope == source.scope_id())
     );
     s.verify();
+}
+
+#[tokio::test]
+async fn facetless_outside_tombstones_only_restart_with_known_descendants() {
+    for has_descendants in [false, true] {
+        let mut s = Script::start().await;
+        let poll = format!("{DELTA}?token=poll");
+        let done = format!("{DELTA}?token=done");
+        s.token("initial");
+        s.page(DELTA, vec![], &poll, false);
+        s.page(
+            &poll,
+            vec![json!({
+                "id":"outside","name":"Outside","deleted":{},
+                "parentReference":{"driveId":"drive","id":"root-id"}
+            })],
+            &done,
+            false,
+        );
+        s.graph(
+            "/v1.0/drives/drive/items/outside",
+            error(StatusCode::NOT_FOUND, "itemNotFound"),
+        );
+        s.item(folder("root-id", "root", None));
+        if has_descendants {
+            s.page(DELTA, vec![], &done, false);
+        }
+
+        let source = managed(
+            &s.fake,
+            Scope::Drive {
+                drive_id: "drive".into(),
+                folder_id: Some("selected".into()),
+            },
+        );
+        let mut known = WorkerState::default();
+        let first = known.list(&source, None, LIMITS).await.unwrap();
+        let known_path = if has_descendants {
+            "Outside/report.txt"
+        } else {
+            "Outside-other/report.txt"
+        };
+        known.0.insert(
+            "drive:retained".into(),
+            KnownDocument {
+                path: LogicalPath::new(known_path).unwrap(),
+                version: "\"first\"".into(),
+                principal_digest: None,
+            },
+        );
+        let listed = known
+            .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert_eq!(known.1, [LogicalPath::new("Outside").unwrap()]);
+        assert!(
+            !listed.page.more && listed.page.changes.is_empty() && listed.page.skipped.is_empty()
+        );
+        assert_eq!(listed.enumeration.is_some(), has_descendants);
+        if let Some(pass) = listed.enumeration {
+            assert!(pass.first && pass.complete && pass.seen.is_empty());
+        }
+        s.verify();
+    }
 }
 
 #[tokio::test]
@@ -1183,6 +1425,10 @@ async fn deep_incremental_folder_refresh_falls_back_to_a_flat_pass() {
     let fallback = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
     let pass = fallback.enumeration.unwrap();
     assert!(pass.first && !pass.complete && fallback.page.more);
+    let cursor = fallback.page.next_cursor.as_ref().unwrap();
+    let state: Value = serde_json::from_str(cursor.as_str()).unwrap();
+    assert_eq!(state["recovery"]["restarts"], 1);
+    assert_eq!(state["work"]["folders"], json!([]));
     assert!(!fallback
         .page
         .next_cursor

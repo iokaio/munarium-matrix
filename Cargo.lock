@@ -1663,6 +1663,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-stream",
+ "tracing",
  "uuid",
 ]
 

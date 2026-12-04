@@ -84,13 +84,25 @@ configured scope. A change to the visible library set or a folder tombstone
 whose descendants Graph may have omitted also starts a replacement pass.
 Graph may repeat an item on later pages. If a later tombstone confirms that
 an item already counted in the pass may have disappeared, Matrix abandons
-that pass and starts a fresh one from the drive roots.
+that pass and starts a fresh one from the drive roots. Replacement passes
+ignore repeated tombstones that already triggered recovery unless Graph
+subsequently confirms the item is live. After three consecutive restarts
+without a completed pass, the next restart returns `unavailable` and logs
+the fixed reason `msgraph_enumeration_restart_limit`.
+The current worker requires an operator reset before it will accept a
+replacement for an active pass. Use the
+[document pass reset](document-sources.md#full-enumeration-and-cursor-state)
+to clear that pass and start a fresh sync.
 Matrix can infer deletions only after every drive in that pass has supplied a
 terminal delta link. Changed items and skips count as observations. Unchanged
 items contribute only their IDs. On incremental feed pages, the connector
 emits explicit deletions for confirmed file tombstones and known files that
 move out of the configured folder. For a folder scope, a file tombstone needs
-a matching item already known to Matrix. A removal from coverage can reflect lost
+a matching item already known to Matrix. A facetless tombstone with a
+verifiable path outside the selected folder can be skipped when Matrix
+has no known descendants under that path. When Graph omits the name or
+enough ancestry to resolve the path, Matrix keeps the conservative
+replacement pass. A removal from coverage can reflect lost
 visibility. Detection lag depends on Graph publication, the poll schedule
 and, for omission-based deletions, successful completion of a pass. Applying
 the denial to Server is an operator action.
