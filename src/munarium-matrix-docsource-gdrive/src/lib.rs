@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A read-only Google Drive v3 source for a folder tree or a shared drive.
+
+#![forbid(unsafe_code)]
+
+mod auth;
+mod http;
+mod model;
+mod sync;
+
+use std::{collections::BTreeSet, fmt};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use munarium_matrix_docsource::{
+    verify_version, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError,
+    DocLimits, DocPosture, DocumentRef, DocumentSource, FetchedDocument, LogicalPath,
+    ReadPrincipal, Result,
+};
+use reqwest::{
+    header::{HeaderValue, AUTHORIZATION, CACHE_CONTROL},
+    Response,
+};
+use tokio::{sync::Mutex, time::Instant};
+
+use auth::{Endpoints, Token};
+use http::{at, bytes, check_media, json, Failure, Http, META_LIMIT};
+use model::{
+    check_id, export_type, About, File, PermissionPage, EXPORT_LIMIT, FILE_FIELDS, FOLDER,
+    PERMISSION_FIELDS,
+};
+
+pub use auth::{DriveAccess, DriveAuth};
+
+#[derive(Clone, Debug)]
+pub enum DriveRoot {
+    MyDriveFolder { folder_id: String },
+    SharedDrive { drive_id: String },
+}
+
+impl DriveRoot {
+    fn id(&self) -> &str {
+        match self {
+            Self::MyDriveFolder { folder_id } => folder_id,
+            Self::SharedDrive { drive_id } => drive_id,
+        }
+    }
+
+    fn drive_id(&self) -> Option<&str> {
+        match self {
+            Self::MyDriveFolder { .. } => None,
+            Self::SharedDrive { drive_id } => Some(drive_id),
+        }
+    }
+
+    fn contains(&self, file: &File) -> bool {
+        // The shared drive ID is also the ID of its top-level folder.
+        file.drive_id.as_deref() == self.drive_id()
+            || (self.drive_id() == Some(file.id.as_str()) && file.drive_id.is_none())
+    }
+}
+
+pub struct DriveConfig {
+    pub root: DriveRoot,
+    /// Stable Drive permission ID of the identity expected in about.get.
+    pub expected_permission_id: String,
+    pub access: DriveAccess,
+    pub auth: DriveAuth,
+    pub allow_hosts: Vec<String>,
+}
+
+pub struct GoogleDrive {
+    config: DriveConfig,
+    scope: String,
+    http: Http,
+    endpoints: Endpoints,
+    token: Mutex<Option<Token>>,
+}
+
+enum ScopePath {
+    Absent,
+    Unrepresentable,
+    Present(LogicalPath),
+}
+
+impl ScopePath {
+    fn require(self) -> Result<LogicalPath> {
+        match self {
+            Self::Absent => Err(DocError::OutOfScope),
+            Self::Unrepresentable => Err(DocError::Invalid),
+            Self::Present(path) => Ok(path),
+        }
+    }
+}
+
+impl fmt::Debug for GoogleDrive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleDrive").finish_non_exhaustive()
+    }
+}
+
+impl GoogleDrive {
+    pub fn new(config: DriveConfig) -> Result<Self> {
+        Self::with_endpoints(config, Endpoints::google())
+    }
+
+    fn with_endpoints(config: DriveConfig, endpoints: Endpoints) -> Result<Self> {
+        check_id(config.root.id())?;
+        check_id(&config.expected_permission_id)?;
+        let kind = if config.root.drive_id().is_some() {
+            "shared"
+        } else {
+            "my"
+        };
+        let scope = format!(
+            "gdrive:{kind}:{}:{}",
+            config.expected_permission_id,
+            config.root.id()
+        );
+        let http = Http::new(config.allow_hosts.clone())?;
+        Ok(Self {
+            config,
+            scope,
+            http,
+            endpoints,
+            token: Mutex::new(None),
+        })
+    }
+
+    async fn authorization(
+        &self,
+        deadline: Instant,
+        rejected: Option<&HeaderValue>,
+    ) -> Result<HeaderValue> {
+        let mut cached = self.token.lock().await;
+        if let Some(token) = &*cached {
+            if token.expires > Utc::now() && Some(&token.bearer) != rejected {
+                return Ok(token.bearer.clone());
+            }
+        }
+        *cached = None;
+        let token = self
+            .config
+            .auth
+            .issue(&self.http, &self.endpoints, self.config.access, deadline)
+            .await?;
+        if token.expires <= Utc::now() {
+            return Err(DocError::Denied);
+        }
+        let request = self
+            .http
+            .client
+            .get(at(&self.endpoints.drive, &["about"]))
+            .query(&[("fields", "user(permissionId)")])
+            .header(AUTHORIZATION, token.bearer.clone());
+        let user = json::<About>(self.http.send(request, deadline, false).await?, META_LIMIT)
+            .await?
+            .user;
+        if user.permission_id != self.config.expected_permission_id {
+            return Err(DocError::OutOfScope);
+        }
+        let bearer = token.bearer.clone();
+        *cached = Some(token);
+        Ok(bearer)
+    }
+
+    async fn get(
+        &self,
+        path: &[&str],
+        query: &[(&str, &str)],
+        deadline: Instant,
+    ) -> std::result::Result<Response, Failure> {
+        let url = at(&self.endpoints.drive, path);
+        self.http.check(&url, false)?;
+        let request = self
+            .http
+            .client
+            .get(url)
+            .query(query)
+            .header(CACHE_CONTROL, "no-cache");
+        let initial = self.authorization(deadline, None).await?;
+        match self
+            .http
+            .send(
+                request
+                    .try_clone()
+                    .ok_or(DocError::Invalid)?
+                    .header(AUTHORIZATION, initial.clone()),
+                deadline,
+                false,
+            )
+            .await
+        {
+            Err(Failure::Auth) => {
+                let fresh = self.authorization(deadline, Some(&initial)).await?;
+                self.http
+                    .send(request.header(AUTHORIZATION, fresh), deadline, false)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn file(&self, id: &str, deadline: Instant) -> std::result::Result<File, Failure> {
+        check_id(id)?;
+        let response = self
+            .get(
+                &["files", id],
+                &[("fields", FILE_FIELDS), ("supportsAllDrives", "true")],
+                deadline,
+            )
+            .await?;
+        let file: File = json(response, META_LIMIT).await?;
+        if file.id != id {
+            return Err(DocError::Invalid.into());
+        }
+        Ok(file)
+    }
+
+    async fn root_visible(&self, deadline: Instant) -> Result<bool> {
+        match self.file(self.config.root.id(), deadline).await {
+            Ok(root) => {
+                Ok(!root.trashed && root.mime_type == FOLDER && self.config.root.contains(&root))
+            }
+            Err(Failure::Missing) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Verify every live parent against the configured scope. Never follow a
+    /// shortcut or issue a content request on the strength of a caller's ref.
+    async fn path(&self, file: &File, deadline: Instant) -> Result<ScopePath> {
+        if file.trashed || !self.config.root.contains(file) || file.id == self.config.root.id() {
+            return Ok(ScopePath::Absent);
+        }
+        let mut names = vec![file.name.clone()];
+        let mut parents = file.parents.clone();
+        let mut seen = BTreeSet::from([file.id.clone()]);
+        for _ in 0..100 {
+            let [parent] = parents.as_slice() else {
+                return Ok(ScopePath::Absent);
+            };
+            if parent == self.config.root.id() {
+                if !self.root_visible(deadline).await? {
+                    return Ok(ScopePath::Absent);
+                }
+                names.reverse();
+                if names.iter().any(|name| segment(name).is_err()) {
+                    return Ok(ScopePath::Unrepresentable);
+                }
+                return Ok(match LogicalPath::new(names.join("/")) {
+                    Ok(path) => ScopePath::Present(path),
+                    Err(_) => ScopePath::Unrepresentable,
+                });
+            }
+            if !seen.insert(parent.clone()) {
+                return Err(DocError::Invalid);
+            }
+            let parent = match self.file(parent, deadline).await {
+                Ok(parent) => parent,
+                Err(Failure::Missing) => return Ok(ScopePath::Absent),
+                Err(error) => return Err(error.into()),
+            };
+            if parent.trashed || parent.mime_type != FOLDER || !self.config.root.contains(&parent) {
+                return Ok(ScopePath::Absent);
+            }
+            names.push(parent.name);
+            parents = parent.parents;
+        }
+        Err(DocError::Invalid)
+    }
+
+    async fn principals(&self, id: &str, deadline: Instant) -> Result<Vec<ReadPrincipal>> {
+        let mut cursor = None;
+        let mut seen = BTreeSet::new();
+        let mut principals = Vec::new();
+        let now = Utc::now();
+        loop {
+            let mut query = vec![
+                ("fields", PERMISSION_FIELDS),
+                ("supportsAllDrives", "true"),
+                ("pageSize", "100"),
+            ];
+            if let Some(token) = cursor.as_deref() {
+                query.push(("pageToken", token));
+            }
+            let response = self
+                .get(&["files", id, "permissions"], &query, deadline)
+                .await?;
+            let page: PermissionPage = json(response, META_LIMIT).await?;
+            for permission in page.permissions {
+                principals.extend(permission.principal(now)?);
+            }
+            let Some(next) = page.next_page_token else {
+                break;
+            };
+            if next.is_empty() || !seen.insert(next.clone()) || seen.len() > 100 {
+                return Err(DocError::Invalid);
+            }
+            cursor = Some(next);
+        }
+        principals.sort_unstable_by(|left, right| {
+            left.id
+                .cmp(&right.id)
+                .then_with(|| principal_order(&left.kind).cmp(&principal_order(&right.kind)))
+        });
+        principals.dedup();
+        Ok(principals)
+    }
+
+    fn make_ref(&self, file: &File, path: LogicalPath) -> Result<DocumentRef> {
+        let export = export_type(&file.mime_type)?;
+        let version = file.version()?;
+        let size = if export.is_some() { None } else { file.size()? };
+        let modified_at = file.modified_time.ok_or(DocError::Invalid)?;
+        Ok(DocumentRef {
+            id: file.id.clone(),
+            scope: self.scope.clone(),
+            path,
+            version,
+            size,
+            media_type: file.mime_type.clone(),
+            modified_at,
+            read_principals: Vec::new(),
+            export_media_type: export.map(str::to_owned),
+        })
+    }
+
+    async fn fetch_inner(
+        &self,
+        item: &DocumentRef,
+        limits: DocLimits,
+        deadline: Instant,
+    ) -> Result<FetchedDocument> {
+        if item.scope != self.scope {
+            return Err(DocError::OutOfScope);
+        }
+        if self.config.access == DriveAccess::MetadataOnly {
+            return Err(DocError::Denied);
+        }
+        if item.size.is_some_and(|size| size > limits.max_bytes) {
+            return Err(DocError::TooLarge);
+        }
+        let file = self.file(&item.id, deadline).await?;
+        verify_version(&item.version, &file.version()?)?;
+        if self.path(&file, deadline).await?.require()? != item.path {
+            return Err(DocError::VersionChanged);
+        }
+        if !file.can_download() {
+            return Err(DocError::Denied);
+        }
+        let export = export_type(&file.mime_type)?;
+        if item.media_type != file.mime_type || item.export_media_type.as_deref() != export {
+            return Err(DocError::UnsupportedMedia);
+        }
+        if let Some(target) = export {
+            let response = self
+                .get(
+                    &["files", &item.id, "export"],
+                    &[("mimeType", target)],
+                    deadline,
+                )
+                .await?;
+            check_media(&response, target)?;
+            bytes(response, limits.max_bytes.min(EXPORT_LIMIT)).await?;
+            // files.export has no revision input or documented version marker.
+            // Its bytes cannot satisfy FetchedDocument's proof requirement.
+            return Err(DocError::VersionChanged);
+        }
+        if file.size()?.is_some_and(|size| size > limits.max_bytes) {
+            return Err(DocError::TooLarge);
+        }
+        let response = self
+            .get(
+                &["files", &item.id],
+                &[("alt", "media"), ("supportsAllDrives", "true")],
+                deadline,
+            )
+            .await?;
+        check_media(&response, &file.mime_type)?;
+        let bytes = bytes(response, limits.max_bytes).await?;
+        file.check_digest(&bytes)?;
+        let after = self.file(&item.id, deadline).await?;
+        let version = after.version()?;
+        verify_version(&item.version, &version)?;
+        if self.path(&after, deadline).await?.require()? != item.path {
+            return Err(DocError::VersionChanged);
+        }
+        let fetched = FetchedDocument {
+            bytes,
+            version,
+            media_type: file.mime_type,
+        };
+        fetched.validate(item, limits.max_bytes)?;
+        Ok(fetched)
+    }
+}
+
+fn deadline(limits: DocLimits) -> Result<Instant> {
+    Instant::now()
+        .checked_add(limits.timeout)
+        .ok_or(DocError::Invalid)
+}
+
+fn principal_order(kind: &munarium_matrix_docsource::PrincipalKind) -> u8 {
+    use munarium_matrix_docsource::PrincipalKind::*;
+    match kind {
+        User => 0,
+        Group => 1,
+        Link => 2,
+        Anyone => 3,
+    }
+}
+
+fn segment(name: &str) -> Result<&str> {
+    if name.contains('/') {
+        return Err(DocError::Invalid);
+    }
+    LogicalPath::new(name)?;
+    Ok(name)
+}
+
+#[async_trait]
+impl DocumentSource for GoogleDrive {
+    fn kind(&self) -> &'static str {
+        "gdrive"
+    }
+
+    fn connector_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn capabilities(&self) -> DocCapabilities {
+        DocCapabilities {
+            change_detection: ChangeDetection::FeedWithDeletions,
+            acl_support: AclSupport::Inherited,
+            native_export: false,
+            version_pinning: self.config.access == DriveAccess::Content,
+        }
+    }
+
+    async fn probe(&self) -> Result<DocPosture> {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        let visible = tokio::time::timeout_at(deadline, self.root_visible(deadline))
+            .await
+            .map_err(|_| DocError::Unavailable)??;
+        if !visible {
+            return Err(DocError::OutOfScope);
+        }
+        Ok(DocPosture {
+            identity: self.config.expected_permission_id.clone(),
+            granted_scopes: vec![self.config.access.scope().to_owned()],
+            read_only_proven: true,
+            warning: None,
+        })
+    }
+
+    async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
+        let deadline = deadline(limits)?;
+        tokio::time::timeout_at(deadline, self.advance(cursor, limits.max_items, deadline))
+            .await
+            .map_err(|_| DocError::Unavailable)?
+    }
+
+    async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
+        let deadline = deadline(limits)?;
+        tokio::time::timeout_at(deadline, self.fetch_inner(item, limits, deadline))
+            .await
+            .map_err(|_| DocError::Unavailable)?
+    }
+}
+
+#[cfg(test)]
+mod tests;

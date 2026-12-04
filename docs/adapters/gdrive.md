@@ -1,0 +1,110 @@
+# Google Drive document source
+
+The Google Drive connector reads a My Drive folder tree or an entire shared
+drive using Drive API v3. It verifies binary downloads against Drive's
+checksums and reports file moves, deletions and changes to readable principals.
+This crate exposes a `GoogleDrive::new(DriveConfig)` constructor for Matrix
+integration.
+
+## Set up the reader
+
+1. Enable Drive API v3. Give a dedicated reader access to the My Drive folder
+   or shared drive and verify that it can list the permissions and download the
+   files you expect Matrix to read. Scope and Drive sharing are separate grants.
+2. Configure `DriveRoot::MyDriveFolder` with the concrete folder ID or
+   `DriveRoot::SharedDrive` with the shared drive ID. Set
+   `expected_permission_id` to the reader's `user.permissionId` from Drive
+   `about.get`. Matrix verifies it whenever it obtains a Drive token. A
+   mismatch stops the page before it can enumerate files.
+3. Choose an authentication mode and include `www.googleapis.com` and the
+   applicable credential hosts below in `allowHosts`. The connector checks
+   every request, disables proxies and refuses redirects.
+
+| Authentication | Configuration | Additional allowed hosts |
+| --- | --- | --- |
+| Service account | Provide the service account email and a PKCS#8 PEM key through `env:NAME`, `file:PATH` or a named `MUNARIUM_MATRIX_SECRET_<NAME>` reference. The connector signs an RS256 bearer assertion. An optional delegated subject requires a Google Workspace administrator to authorize domain-wide delegation for that account and scope. | `oauth2.googleapis.com` |
+| Compute Engine metadata | Attach a service account with the chosen Drive scope available to the VM. The connector requests a downscoped token with `enforce_scopes=true`. | `169.254.169.254` |
+| GKE metadata | Run with Workload Identity Federation and an IAM service account identity. Grant that identity `iam.serviceAccounts.getAccessToken` on the named Drive reader and enable the IAM Service Account Credentials API. The metadata token goes to the IAM Credentials API, which issues a token with the chosen Drive scope. | `169.254.169.254`, `iamcredentials.googleapis.com` |
+| Cloud Run metadata | Assign a Cloud Run service identity and grant it `iam.serviceAccounts.getAccessToken` on the named Drive reader. Enable the IAM Service Account Credentials API. The connector exchanges the metadata token for a token scoped to Drive. | `metadata.google.internal`, `iamcredentials.googleapis.com` |
+| Workload Identity Federation | Configure an OIDC workload identity pool provider and grant its principal `roles/iam.workloadIdentityUser` on the Drive reader. Enable the Security Token Service and IAM Service Account Credentials APIs. Provide the full provider resource name and a secret reference to a projected JWT. The connector reads the current token on refresh, exchanges it for an IAM-scoped token, and uses that token to obtain the chosen Drive scope. | `sts.googleapis.com`, `iamcredentials.googleapis.com` |
+
+Use `https://www.googleapis.com/auth/drive.readonly` (`DriveAccess::Content`)
+for metadata, permissions and content. Use
+`https://www.googleapis.com/auth/drive.metadata.readonly` (`MetadataOnly`)
+to list changes and permissions without content fetches. Google classifies both
+as restricted scopes. Metadata authentication uses fixed token routes with
+`Metadata-Flavor: Google`. Metadata and federated credentials used to
+impersonate a reader go only to the IAM Credentials API.
+
+## Coverage and lag
+
+- **Scope and checkpoints.** The connector obtains a start page token before
+  listing the folder tree. It then polls the user or shared-drive change log
+  and persists each returned page token with the prior paths and grants. Save
+  the cursor only after applying the whole page. The cursor includes source
+  paths and permission IDs, and its serialized size is capped at 16 MiB.
+  Store it with the same access controls as other connector state. An
+  interrupted page can be replayed from its preceding cursor. A rejected
+  vendor token requires operator recovery against the last applied inventory.
+- **Deletion and moves.** Removed, trashed and out-of-scope items previously
+  seen by the connector produce deletions. A removal can mean loss of access
+  for the reader. Folder changes can trigger a subtree reconciliation. The
+  connector checks currently missing items individually before deleting prior
+  records. The polling interval, vendor delay, page backlog and reconciliation
+  determine when changes arrive. A reader that loses the feed itself cannot
+  confirm further removals until access is restored or an operator reconciles
+  the source.
+- **Permissions.** The connector reads `permissions.list` per item and uses
+  the shared-drive details supplied by Drive for direct and inherited
+  grants. It distinguishes users, groups, discoverable `anyone` grants,
+  public links and domain links. Link IDs identify the grant and carry no
+  sharing URL. Discoverable domain grants are omitted pending a domain
+  principal kind in the document-source interface. Group membership and changes
+  in external identity directories are outside this feed. Expired, deleted
+  and view-only grants are omitted on observation. A removal takes precedence
+  when the same record also changed path or version. ACL observations depend
+  on the reader's visibility, Drive's propagation, and the same polling and
+  backlog as deletions. There is no measured bound for denial or ACL lag.
+- **Folders and shortcuts.** Folders establish the relative path. Shortcut
+  targets are never traversed. Other unsupported native media and invalid
+  path components are reported as coverage gaps. Drive allows siblings with
+  the same name, so the file ID is the stable key when display paths collide.
+- **Content and version.** For binary files, `files.get?alt=media` returns
+  bytes that must match Drive's SHA-256 checksum or MD5 fallback. Metadata and
+  ancestry are checked before and after the read. Native Docs, Sheets and Slides
+  carry their DOCX, XLSX and PPTX export media types in the listing. Drive
+  limits `files.export` to 10 MB. The connector applies that limit and the
+  caller's byte limit. Successful native responses currently return
+  `version_changed` because `files.export` supplies no documented revision
+  selector or response version marker. Native export coverage remains
+  unavailable for retrieval.
+- **Throttling.** The connector retries HTTP 429 and Drive's HTTP 403
+  `rateLimitExceeded` and `userRateLimitExceeded` with bounded exponential
+  backoff. It respects longer `Retry-After` values within the operation's
+  budget and reports a typed throttle when it cannot wait. A Drive HTTP 401
+  permits one token refresh and identity check.
+
+The connector is tested against a local Axum fake. Google has no documented
+official Drive API emulator and these tests use no live Drive accounts.
+
+## Documentation basis
+
+Google's official sources were checked on 3 December 2026.
+
+| API or behavior | Official source |
+| --- | --- |
+| Drive reader identity and the fields mask | [about.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/about/get) |
+| Folder listing, corpus, paging and shared-drive flags | [files.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list), [Shared drive support](https://developers.google.com/workspace/drive/api/guides/enable-shareddrives) |
+| File metadata, version, digests and blob content | [files.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get), [File resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/files), [Download and export](https://developers.google.com/workspace/drive/api/guides/manage-downloads) |
+| Native Office formats, bytes and export ceiling | [files.export](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/export), [Export formats](https://developers.google.com/workspace/drive/api/guides/ref-export-formats) |
+| Start token, incremental pages and removals | [changes.getStartPageToken](https://developers.google.com/workspace/drive/api/reference/rest/v3/changes/getStartPageToken), [changes.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/changes/list), [Change resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/changes), [Track changes](https://developers.google.com/workspace/drive/api/guides/about-changes) |
+| Per-item permissions, inherited details and read roles | [permissions.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions/list), [Permission resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions), [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles) |
+| Service account JWT exchange and Drive scopes | [OAuth service accounts](https://developers.google.com/identity/protocols/oauth2/service-account), [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) |
+| Compute Engine, GKE and Cloud Run token paths | [VM metadata](https://docs.cloud.google.com/compute/docs/metadata/querying-metadata), [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), [Cloud Run service identity](https://docs.cloud.google.com/run/docs/securing/service-identity) |
+| OIDC token exchange and the IAM scope exchange | [Workload Identity Federation](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-other-providers), [Security Token Service token](https://docs.cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token), [generateAccessToken](https://docs.cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken) |
+| Drive error bodies and rate-limit reasons | [Resolve errors](https://developers.google.com/workspace/drive/api/guides/handle-errors) |
+
+Google documents the export size limit and the connector also recognizes the
+legacy `exportSizeLimitExceeded` reason in a Drive error envelope. The
+current error reference did not verify that specific reason. The independent
+response byte limit applies regardless of the reason.
