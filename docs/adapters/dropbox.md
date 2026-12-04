@@ -1,0 +1,139 @@
+# Dropbox document source
+
+The Dropbox API v2 source reads files, revision metadata and visible sharing
+grants from one configured folder or namespace. It supports personal Dropbox,
+Business team folders and Business team spaces. The current integration point
+is the Rust constructor, `munarium_matrix_docsource_dropbox::DropboxSource::new`.
+Service asset configuration, scheduled sync and downstream denial propagation
+depend on the document-source worker and registry integration.
+
+## Setup
+
+1. Create a scoped **Full Dropbox** app. Authorize the app with the OAuth 2
+   authorization-code flow and `token_access_type=offline`. Exchange the
+   authorization code for a refresh token at setup time. [Dropbox authorization reference](https://docs.dropboxapi.com/dropbox-api/docs/get-started/authorization)
+2. Supply the app key, app secret and refresh token as `SecretRef` values.
+   `SecretRef::parse` accepts `env:VARIABLE` and `file:/path/to/credential`.
+   Provision these in the process environment or protected files. The connector
+   resolves them on refresh, caches the short-lived access token and refreshes
+   once after a 401. [Dropbox OAuth guide](https://docs.dropboxapi.com/dropbox-api/docs/oauth)
+3. Set the expected Dropbox account ID and, for a Business account, the team
+   ID. For a team-linked app, set one member ID as `DropboxSelection::User`
+   or `DropboxSelection::Admin`. Use the member with the access needed to
+   read the intended folder. Choose the admin selection only for a scope that
+   needs team-admin visibility. User-linked credentials leave selection unset.
+   [Dropbox authentication types](https://docs.dropboxapi.com/dropbox-api/docs/auth-types)
+4. Set `DropboxRoot::Home` for the verified home namespace, `DropboxRoot::Root`
+   for the account's verified root (including a team space), or
+   `DropboxRoot::Namespace` for an explicit accessible namespace, such as a
+   team-folder namespace. Set `folder_path` to a folder within that root,
+   for example `/Projects`, or leave it empty to enumerate the root.
+   [Path-Root modes](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/path-root-header-modes)
+5. Add `api.dropboxapi.com` and `content.dropboxapi.com` to `allowHosts`
+   (`DropboxConfig::allow_hosts`). The constructor checks both HTTPS origins.
+   The clients use fixed endpoints and refuse redirects.
+
+`DropboxSource::scope_id` returns the value for the integrating asset's
+`scope.id`. A successful probe verifies the identity and namespace and
+checks that the folder can be listed.
+
+Authorize only the scopes in this table. The connector requests this exact
+subset at refresh and verifies the scopes Dropbox returns.
+
+| Scope | Used for |
+| --- | --- |
+| `account_info.read` | Verify the account, team and expected home or root ID using `users/get_current_account`. |
+| `files.metadata.read` | Enumerate the scope, follow its change cursor and verify current file location. |
+| `files.content.read` | Download a pinned revision or fetch a documented native export. |
+| `sharing.read` | Read file and folder members and sharing links. |
+| `team_data.member` | Required only for a team-linked app using Select-User or Select-Admin with the above read scopes. |
+
+## Coverage and lag
+
+- **Inventory and deletions.** One recursive `files/list_folder` scan includes
+  mounted folders and non-downloadable entries visible to the selected
+  identity. Logical paths use Dropbox's `path_lower`, relative to the configured
+  folder. Case-only renames have no change event. After a full pass, the next
+  poll reads the change feed with `files/list_folder/continue`. Dropbox reports
+  tombstones by path, including folder tombstones that cover descendants.
+  A tombstone or 409 `reset` starts a fresh pass. The connector reports when
+  that pass completes so the worker can compare it with its document
+  inventory and retire missing IDs. An inaccessible or missing configured
+  folder fails the read. Deletion lag depends on polling and the time needed
+  to finish a pass. [Dropbox List Folder](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder), [List Folder Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder-continue)
+- **Read grants.** The connector reads file memberships, checks inherited
+  grants against the containing shared folder's visible membership, and
+  reads visible direct and parent-folder links. It emits users and groups by
+  vendor ID. Public-with-link, signed-in and team-only links are `Link`
+  principals with distinct audience prefixes and digests of the link
+  identifiers. Expired, password-protected, download-disabled, member-only
+  and unknown-visibility links confer no grant in Matrix. Pending invitations
+  and traverse-only memberships confer no grant. Group expansion and implicit
+  rights that Dropbox does not report are outside coverage.
+  [Dropbox Sharing guide](https://docs.dropboxapi.com/dropbox-api/docs/sharing)
+- **ACL lag and team folders.** Dropbox reports a different view of sharing
+  for each selected identity. Links created by other users, unmounted
+  namespaces and grants hidden by team-folder policy can be absent. The
+  connector does not enumerate every team member as another identity.
+  Dropbox's file feed omits sharing-only changes. An empty terminal delta
+  starts a full pass immediately. A delta that contains observations schedules
+  a full pass for the next poll. That pass rechecks grants on otherwise
+  unchanged files. A change in the worker's stored ACL digest produces
+  `AccessChanged` with the observed grants. Lag depends on polling, ACL page
+  counts and throttling. There is no fixed propagation bound.
+  [Dropbox detecting changes guide](https://docs.dropboxapi.com/dropbox-api/docs/detecting-changes),
+  [Dropbox team files guide](https://docs.dropboxapi.com/dropbox-api/docs/team-files),
+  [Dropbox sharing visibility](https://docs.dropboxapi.com/dropbox-api/docs/sharing#detecting-shared-links)
+- **Bytes and exports.** Downloads request `rev:<revision>` and check the
+  returned file ID, path, revision, byte count and byte ceiling. The connector
+  verifies the file's current location in the configured folder before
+  and after downloading a revision. Old revisions remain subject to Dropbox
+  retention. Native files can be exported when Dropbox advertises DOCX, XLSX,
+  PPTX or PDF for the particular file. The exported media type is recorded
+  on the document.
+  For Paper files with an eligible advertised export, the connector also
+  checks the live `paper_revision`. Dropbox can update it before the filesystem
+  revision. Paper files offering only Markdown, HTML or plain text,
+  legacy Paper outside the file tree, and other files with no eligible export
+  fall outside coverage. Enumerated files with no eligible export and symlinks
+  are skipped as `unsupported_media`. [Dropbox file access guide](https://docs.dropboxapi.com/dropbox-api/docs/file-access), [Paper migration](https://docs.dropboxapi.com/dropbox-api/docs/paper-migration), [Paper revision behavior](https://dropbox.tech/developers/new-paper-endpoints-released-in-preview)
+
+Persist the complete checkpoint only after applying its entire change page.
+The checkpoint contains Dropbox's cursor, the current pass position, and the
+position within a provider page if Matrix splits the page. It binds the
+account, team selection, namespace, folder and provider origins. The cursor
+limit is 64 KiB.
+Oversize cursors produce `too_large`. Inventory size does not increase
+the cursor size.
+
+For 429 `too_many_requests`, the connector returns a throttled result with the
+`Retry-After` delay in seconds. Retry the same checkpoint after that delay.
+Transient request or ACL failures leave the checkpoint available for replay.
+[Dropbox performance guide](https://docs.dropboxapi.com/dropbox-api/docs/performance), [Dropbox error handling](https://docs.dropboxapi.com/dropbox-api/docs/error-handling)
+
+## Documentation basis
+
+Checked 3 December 2026 against the Dropbox API v2 reference and published
+specifications. The tests use an axum loopback fake with the documented RPC,
+binary download, cursor, permission, rate-limit and error shapes. Dropbox's
+developer documentation describes account-backed API testing. No official
+local Dropbox API emulator was identified. Live account behavior remains
+unverified. The Paper PDF fixture tests behavior **if** Dropbox advertises
+that format for a file. Dropbox's Paper guide documents text-based exports.
+
+| API calls | Official reference |
+| --- | --- |
+| `POST /oauth2/token` | [OAuth token endpoint](https://docs.dropboxapi.com/dropbox-api/docs/get-started/authorization#oauth2token) |
+| `POST /2/users/get_current_account` | [Get Current Account](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/users/get-current-account) |
+| `POST /2/files/list_folder`, `POST /2/files/list_folder/continue` | [List Folder](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder), [List Folder Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder-continue) |
+| `POST /2/files/get_metadata` | [Get Metadata](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/get-metadata) |
+| `POST /2/files/download`, `POST /2/files/export` | [Download](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/download), [Export](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/export), [Files API specification](https://github.com/dropbox/dropbox-api-spec/blob/main/files.stone) |
+| `POST /2/sharing/list_file_members`, `POST /2/sharing/list_file_members/continue` | [List File Members](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/sharing/list-file-members), [List File Members Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/sharing/list-file-members-continue) |
+| `POST /2/sharing/list_folder_members`, `POST /2/sharing/list_folder_members/continue` | [List Folder Members](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/sharing/list-folder-members), [List Folder Members Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/sharing/list-folder-members-continue) |
+| `POST /2/sharing/list_shared_links` | [List Shared Links](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/sharing/list-shared-links), [Sharing API specification](https://github.com/dropbox/dropbox-api-spec/blob/main/sharing.stone) |
+
+The transport follows Dropbox's [request and response formats](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/request-response-formats)
+and [JSON header encoding](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/json-encoding).
+Dropbox confirms that `include_deleted` controls already-deleted entries at
+the start of a listing. New deletions still appear in continuation results.
+[Dropbox developer support](https://community.dropbox.com/en/discussion/457381/help-understanding-how-files-list-folder-continue)

@@ -14,6 +14,9 @@ Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
 service, its container image and its clients take one version number, 1.2.0.
 Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 
+- Add a read-only [Dropbox document source](docs/adapters/dropbox.md) for
+  personal and Business namespaces, with cursor-based changes, revision-checked
+  content and visible sharing grants.
 - **No wire change.** The REST, gRPC and MCP surfaces, the contract under
   `contract/` (VERSION unchanged), the asset grammar and the refusal registry
   are the 1.0.0 ones. The clients' API is unchanged.
