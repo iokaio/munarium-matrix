@@ -559,6 +559,109 @@ mod postgres {
     use munarium_matrix_store::MatrixStore;
     use munarium_matrix_types::parse_asset;
 
+    #[tokio::test]
+    #[ignore = "needs the T0 Postgres fixture"]
+    async fn mode_b_seals_exact_keyed_rows_and_marks_truncation() {
+        use munarium_matrix_adapter::{EffectiveIdentity, Limits};
+        use munarium_matrix_adapter_postgres::PostgresAdapter;
+        use munarium_matrix_server_client::{MockServer, ServerClient};
+        use munarium_matrix_types::contract::{EvidenceBlock, QueryIntent};
+        use munarium_matrix_types::Asset;
+        use munarium_matrix_workers::{execute, ExecuteContext};
+
+        if crate::database_url().is_none() {
+            eprintln!("SKIP: no database url");
+            return;
+        }
+        let url = super::cdc::fixture_reader_url()
+            .await
+            .expect("fixture reader URL");
+        let adapter = PostgresAdapter::connect("crm", &url, "crm", 2)
+            .await
+            .expect("fictional T0 fixture is reachable");
+        let asset = parse_asset(include_str!(
+            "../../fixtures/clearview/mode-b-contract.yaml"
+        ))
+        .unwrap();
+        assert!(munarium_matrix_types::is_valid(&asset.validate()));
+        let Asset::QueryContract(contract) = asset else {
+            panic!("expected a query contract")
+        };
+        let identity = EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "matrix_reader".into(),
+        };
+        let ctx = ExecuteContext {
+            source_id: "crm",
+            source_version: 1,
+            dialect: "postgres",
+            pinned_domains: &Default::default(),
+            identity: &identity,
+            authorization_class: Default::default(),
+            source_limits: Limits {
+                max_rows: 100,
+                max_bytes: 1 << 20,
+                timeout_ms: 5000,
+            },
+        };
+        let mut intent: QueryIntent = serde_json::from_value(serde_json::json!({
+            "kind": "structured_query",
+            "contract": contract.metadata.asset_ref(),
+            "authorization": { "tenant": "evaluation-orchard", "access_level": 0 },
+            "limits": { "max_rows": 100, "max_bytes": 1048576 }
+        }))
+        .unwrap();
+        let server = MockServer::new();
+        let complete = execute(&adapter, &server, &contract, &intent, &ctx)
+            .await
+            .unwrap();
+        let EvidenceBlock::CompleteTable {
+            evidence_id,
+            manifest,
+            rows,
+            truncated,
+            derivations,
+            ..
+        } = complete
+        else {
+            panic!("expected a sealed table")
+        };
+        assert!(!truncated && !manifest.completeness.truncated);
+        assert_eq!(manifest.completeness.rows_covered, Some(4));
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.row_id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "7", "8"]
+        );
+        assert_eq!(rows[3].cells[1].as_deref(), Some("900000.50"));
+        assert_eq!(derivations[0].value.as_deref(), Some("2770001.00"));
+        assert_eq!(server.evidence_bytes(&evidence_id).unwrap(),
+            b"\"id\",\"amount\"\n\"1\",\"1500000.00\"\n\"2\",\"250000.50\"\n\"7\",\"120000.00\"\n\"8\",\"900000.50\"\n");
+
+        intent.limits.max_rows = 1;
+        let limited = execute(&adapter, &server, &contract, &intent, &ctx)
+            .await
+            .unwrap();
+        let EvidenceBlock::CompleteTable {
+            evidence_id: limited_id,
+            manifest: limited_manifest,
+            rows: limited_rows,
+            truncated,
+            ..
+        } = limited
+        else {
+            panic!("expected a sealed truncated table")
+        };
+        assert!(truncated && limited_manifest.completeness.truncated);
+        assert_eq!(limited_rows, rows[..1]);
+        assert_ne!(limited_id, evidence_id);
+        let stored = server.get_evidence(&limited_id).await.unwrap();
+        assert!(stored.completeness.truncated);
+        assert_ne!(stored.logical_result_hash, manifest.logical_result_hash);
+    }
+
     /// The store these scenarios run against, or `None` when no database is
     /// configured at all.
     ///
@@ -3792,7 +3895,7 @@ mod cdc {
     /// ever passed in compose, which is exactly what that run existed to
     /// catch. `to_regclass` decides which world this is, so neither is
     /// guessed.
-    async fn fixture_reader_url() -> Option<String> {
+    pub(super) async fn fixture_reader_url() -> Option<String> {
         let tail = crate::database_url()?.split_once('@')?.1.to_string();
         let beside_store = format!("postgres://matrix_reader:matrix-reader-dev@{tail}");
         if let Ok(probe) = PgPoolOptions::new()

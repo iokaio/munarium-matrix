@@ -267,12 +267,20 @@ impl ServerClient for HttpServerClient {
                 .await
                 .map_err(|e| ServerError::Transport(e.to_string()))?;
             let v: serde_json::Value = Self::json(Self::check(resp).await?).await?;
-            outcome.stored += v.get("stored").and_then(|n| n.as_u64()).unwrap_or(0);
-            outcome.failed += v.get("failed").and_then(|n| n.as_u64()).unwrap_or(0);
-            outcome.skipped_existing += v
+            // Chunk replies report session totals, including the manifest diff
+            // and the outcomes of earlier chunks.
+            outcome.stored = v
+                .get("stored")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(outcome.stored);
+            outcome.failed = v
+                .get("failed")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(outcome.failed);
+            outcome.skipped_existing = v
                 .get("skipped_existing")
                 .and_then(|n| n.as_u64())
-                .unwrap_or(0);
+                .unwrap_or(outcome.skipped_existing);
         }
 
         let resp = self

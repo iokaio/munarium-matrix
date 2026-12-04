@@ -16,21 +16,24 @@ spec:
   sync:
     entity:
       table: opportunities
-      keyColumns: [id]
-    modes: [Snapshot, Watermark]      # or [Cdf] / [Cdc] where supported
+      key: [id]
+    mode: watermark
     watermark:
       column: updated_at
       tieBreak: id
     projection: [id, name, amount, region, updated_at]
 ```
 
-**`keyColumns` is the citation's shape.** `row_key` is rendered from them
-joined with `|`, whatever adapter produced the row — so a citation does not
-change shape when a deployment moves from Postgres to a landing export.
+**`entity.key` defines the record path.** Matrix percent-encodes the key
+values, joins composite key parts with `~` and writes under
+`<source>/<entity>/`. Keeping the source, entity and keys preserves the path
+when switching adapters.
 
-**`projection` is an allowlist, not a convenience.** A column absent from it is
-never read, and a column the source's policy denies is removed **before**
-rendering rather than masked after.
+**`projection` is an allowlist for rendered fields.** Include the key columns
+so each record gets a stable path. SQL adapters request the projected columns
+from the source. Landing opens the entire file to verify its hash and decodes
+only the projected fields for materialization. Apply any data-access restrictions
+before making the export available to Matrix.
 
 ## Running it
 
@@ -51,6 +54,7 @@ out at submit time keeps each independently retryable.
 | Mode | Position it keeps | Sees a delete? |
 |---|---|---|
 | `Snapshot` | none — reads everything | n/a |
+| `Manifest` | the landing export's `snapshotId` | No |
 | `Watermark` | a column value + tie-break | **No** |
 | `Cdf` | the Delta version | Yes |
 | `Cdc` | the WAL LSN | Yes |
@@ -64,6 +68,38 @@ have.
 Where a change feed exists, a delete arrives as a **tombstone document** at the
 row's own path, so the collection records the removal rather than quietly
 lacking the row.
+
+## Materializing a filesystem export
+
+Publish an immutable CSV or JSONL export and its manifest together. Declare
+stable keys, column types, a distinct `snapshotId` for each revision, and a
+SHA-256 for each file. Configure one landing DataSource and one authorization
+class per export, with a distinct principal and destination for each class.
+The filesystem permissions or worker mounts must enforce that separation.
+Matrix uses the configured export for the whole run. Class labels describe
+the source and destination boundary, and the adapter provides no per-document
+ACL evaluation or synchronization.
+
+After a partial upload, retry with the same checkpoint. The worker returns
+`partial_result` and seals no count for the failed run. The retry can reuse
+documents the peer already accepted. A successful run seals the count and
+coverage before returning the next checkpoint. A rerun from the current
+snapshot checkpoint has no new work. Renaming the DataSource gives the
+documents new paths under the new source name. Manage the prior paths through
+the destination's retention workflow.
+
+The Server can reuse an existing seal for the same logical count in the same
+tenant and class. Check the evidence manifest's source and snapshot before
+citing it as coverage for a specific run.
+
+A changed file under its declared hash or an incompatible type fails with
+`schema_drift` before upload. When a row limit excludes records, the count
+describes the materialized rows and its manifest reports the excluded rows.
+An advanced checkpoint identifies the snapshot even when a row limit excluded
+part of it. Configure a limit that covers the whole export when full coverage
+is required.
+
+[Fictional fixtures and qualification commands](../../fixtures/clearview/README.md)
 
 ## Reading the coverage statement
 

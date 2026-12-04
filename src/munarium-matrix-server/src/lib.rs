@@ -24,6 +24,8 @@
 
 pub mod adapters;
 pub mod admin;
+#[cfg(test)]
+mod bulk_upload_tests;
 pub mod compat;
 pub mod config;
 pub mod execute;
