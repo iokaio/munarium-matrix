@@ -5,6 +5,7 @@ use munarium_matrix_docsource::{verify_version, DocError, DocumentRef, FetchedDo
 use reqwest::{header::CONTENT_TYPE, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
 };
 
 const OCTET_STREAM: &str = "application/octet-stream";
+const HASH_BLOCK_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct File {
@@ -25,6 +27,7 @@ pub(crate) struct File {
     is_downloadable: bool,
     export_info: Option<ExportInfo>,
     pub sharing_info: Option<SharingInfo>,
+    content_hash: Option<String>,
     #[serde(default, deserialize_with = "is_present")]
     symlink_info: bool,
 }
@@ -61,6 +64,7 @@ struct ExportMetadata {
     name: String,
     size: u64,
     paper_revision: Option<i64>,
+    export_hash: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -173,8 +177,19 @@ impl DropboxSource {
             Err(error) => return Err(error.into()),
         };
         match entry {
-            crate::changes::Entry::File(file) if file.path()? == path => Ok(Some(file)),
-            crate::changes::Entry::File(_) => Err(DocError::OutOfScope),
+            crate::changes::Entry::File(mut file) => {
+                if file
+                    .path_lower
+                    .as_deref()
+                    .is_some_and(|observed| observed != path)
+                {
+                    return Err(DocError::OutOfScope);
+                }
+                // This lookup was addressed by the scoped path even when
+                // Dropbox omits the optional path_lower in the result.
+                file.path_lower.get_or_insert_with(|| path.into());
+                Ok(Some(file))
+            }
             _ => Ok(None),
         }
     }
@@ -203,7 +218,7 @@ impl DropboxSource {
         if media != item.media_type {
             return Err(DocError::UnsupportedMedia);
         }
-        let (response, version, size, observed_media) =
+        let (response, version, size, observed_media, content_hash) =
             if let Some((format, explicit)) = file.export()? {
                 if item.export_media_type.as_deref() != Some(format.media_type) {
                     return Err(DocError::UnsupportedMedia);
@@ -217,6 +232,7 @@ impl DropboxSource {
                     version,
                     metadata.export_metadata.size,
                     format.media_type,
+                    metadata.export_metadata.export_hash,
                 )
             } else {
                 if item.export_media_type.is_some() {
@@ -241,7 +257,21 @@ impl DropboxSource {
                     .map_err(content_error)?;
                 let observed: File = result_header(&response)?;
                 verify_identity(&file, &observed)?;
-                (response, observed.rev, observed.size, media)
+                let listed_hash = (observed.rev == file.rev)
+                    .then_some(file.content_hash)
+                    .flatten();
+                if let (Some(listed), Some(downloaded)) = (&listed_hash, &observed.content_hash) {
+                    if !listed.eq_ignore_ascii_case(downloaded) {
+                        return Err(DocError::VersionChanged);
+                    }
+                }
+                (
+                    response,
+                    observed.rev,
+                    observed.size,
+                    media,
+                    observed.content_hash.or(listed_hash),
+                )
             };
         verify_version(&item.version, &version)?;
         if size > max_bytes {
@@ -255,6 +285,7 @@ impl DropboxSource {
         if bytes.len() as u64 != size {
             return Err(DocError::Invalid);
         }
+        verify_content_hash(&bytes, content_hash.as_deref())?;
         // A revision locator is independent of its path. Recheck the scoped
         // path after the download in case the file moved while it was read.
         if item.export_media_type.is_none()
@@ -315,8 +346,27 @@ fn content_error(error: crate::api::ApiError) -> DocError {
 }
 
 fn verify_identity(expected: &File, observed: &File) -> Result<()> {
-    if expected.id != observed.id || expected.path()? != observed.path()? {
+    if expected.id != observed.id
+        || observed
+            .path_lower
+            .as_ref()
+            .is_some_and(|path| Some(path) != expected.path_lower.as_ref())
+    {
         return Err(DocError::OutOfScope);
+    }
+    Ok(())
+}
+
+fn verify_content_hash(bytes: &[u8], expected: Option<&str>) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let mut hash = Sha256::new();
+    for block in bytes.chunks(HASH_BLOCK_BYTES) {
+        hash.update(Sha256::digest(block));
+    }
+    if !hex::encode(hash.finalize()).eq_ignore_ascii_case(expected) {
+        return Err(DocError::VersionChanged);
     }
     Ok(())
 }
@@ -373,5 +423,30 @@ fn media_type(path: &str) -> &'static str {
         "gsheet" => "application/vnd.google-apps.spreadsheet",
         "gslides" => "application/vnd.google-apps.presentation",
         _ => OCTET_STREAM,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_hash_uses_binary_four_mebibyte_block_digests() {
+        let mut bytes = vec![b'x'; 4 * 1024 * 1024];
+        bytes.extend_from_slice(b"abc");
+        assert_eq!(
+            verify_content_hash(
+                &bytes,
+                Some("292b88b0966a15a828bcd7fd17b7fac8739f1d1ae77cdd84894055ede47b0225")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_content_hash(
+                &[],
+                Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            ),
+            Ok(())
+        );
     }
 }

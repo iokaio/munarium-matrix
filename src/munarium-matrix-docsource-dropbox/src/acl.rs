@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::{api::Route, qualified_id, DropboxSource};
+use crate::{
+    api::{Route, VendorRecord},
+    qualified_id, DropboxSource,
+};
 
 #[derive(Deserialize)]
 struct Tag {
@@ -48,14 +51,14 @@ struct Group {
 
 #[derive(Deserialize)]
 struct Members {
-    users: Vec<Membership<UserMember>>,
-    groups: Vec<Membership<GroupMember>>,
+    users: Vec<VendorRecord<Membership<UserMember>>>,
+    groups: Vec<VendorRecord<Membership<GroupMember>>>,
     cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Links {
-    links: Vec<Link>,
+    links: Vec<VendorRecord<Link>>,
     has_more: bool,
     cursor: Option<String>,
 }
@@ -152,7 +155,12 @@ impl DropboxSource {
         let mut seen = BTreeSet::new();
         loop {
             let page: Links = self.api.rpc(Route::Links, args, deadline).await?;
-            for principal in page.links.into_iter().filter_map(Link::principal) {
+            for principal in page
+                .links
+                .into_iter()
+                .filter_map(VendorRecord::item)
+                .filter_map(Link::principal)
+            {
                 principals.insert((2, principal.id.clone()), principal);
             }
             if !page.has_more {
@@ -184,7 +192,7 @@ impl DropboxSource {
                 }
                 Err(error) => return Err(error.into()),
             };
-            for membership in page.users {
+            for membership in page.users.into_iter().filter_map(VendorRecord::item) {
                 let id = membership.member.user.account_id;
                 if qualified_id(&id, "dbid:") && can_read(&membership.access_type) {
                     insert_member(
@@ -196,7 +204,7 @@ impl DropboxSource {
                     );
                 }
             }
-            for membership in page.groups {
+            for membership in page.groups.into_iter().filter_map(VendorRecord::item) {
                 let id = membership.member.group.group_id;
                 if qualified_id(&id, "g:") && can_read(&membership.access_type) {
                     insert_member(

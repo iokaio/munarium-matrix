@@ -18,6 +18,7 @@ use crate::changes::{Observation, Scan};
 const TOKEN: &str = "fictional-redaction-marker";
 const OLD: &str = "111111111abc";
 const NEW: &str = "222222222abc";
+const ABC_HASH: &str = "4f8b42c22dd3729b519ba6f68d2da7cc5b2d606d05daed5ad5128cc03e6c6358";
 const ID: &str = "id:report";
 const PATH: &str = "/old/report.txt";
 const LIMITS: DocLimits = DocLimits {
@@ -185,6 +186,20 @@ fn unauthorized() -> ScriptedResponse {
     )
 }
 
+fn rate_limited(seconds: u64) -> ScriptedResponse {
+    let mut response = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({
+            "error_summary": "too_many_requests/",
+            "error": {"reason": {".tag": "too_many_requests"}, "retry_after": seconds}
+        }),
+    );
+    response
+        .headers
+        .insert("retry-after", seconds.to_string().parse().unwrap());
+    response
+}
+
 fn conflict(tag: &str) -> ScriptedResponse {
     error(
         StatusCode::CONFLICT,
@@ -328,20 +343,15 @@ impl ConnectorFixture for Fixture {
                 ok_file(&mut responses, ID, PATH, OLD, "position-1", true);
                 let next = file("id:second", "/second.txt", NEW);
                 responses.push(list(vec![next.clone()], "position-2", false));
-                responses.push(ScriptedResponse::new(StatusCode::SERVICE_UNAVAILABLE, ""));
+                for _ in 0..3 {
+                    responses.push(ScriptedResponse::new(StatusCode::SERVICE_UNAVAILABLE, ""));
+                }
                 responses.extend(auth(TOKEN));
                 responses.push(list(vec![next], "position-2", false));
                 responses.extend(acl(&[]));
             }
             Throttled => {
-                let mut limited = error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    json!({
-                        "error_summary": "too_many_requests/", "error": {"reason": {".tag": "too_many_requests"}, "retry_after": 3}
-                    }),
-                );
-                limited.headers.insert("retry-after", "3".parse().unwrap());
-                responses.push(limited);
+                responses.extend([rate_limited(1), rate_limited(1), rate_limited(3)]);
             }
             TokenRefresh => {
                 responses.push(unauthorized());
@@ -476,6 +486,15 @@ impl ConnectorFixture for Fixture {
                 "Bearer fictional-final"
             );
         }
+        if scenario == Throttled {
+            assert_eq!(listings.len(), 3);
+            for pair in listings.windows(2) {
+                assert!(
+                    pair[1].received_at.duration_since(pair[0].received_at)
+                        >= Duration::from_secs(1)
+                );
+            }
+        }
         let downloads: Vec<_> = requests
             .iter()
             .filter(|r| r.path_and_query == "/2/files/download")
@@ -503,6 +522,143 @@ impl ConnectorFixture for Fixture {
 #[tokio::test]
 async fn foundation_conformance() {
     assert_conformance(&mut Fixture::default()).await;
+}
+
+#[tokio::test]
+async fn transient_responses_back_off_and_preserve_retry_after_beyond_the_deadline() {
+    let mut replies = auth(TOKEN);
+    replies.push(ScriptedResponse::new(StatusCode::INTERNAL_SERVER_ERROR, ""));
+    let mut unavailable = ScriptedResponse::new(StatusCode::SERVICE_UNAVAILABLE, "");
+    unavailable.headers.insert(
+        "Retry-After"
+            .parse::<reqwest::header::HeaderName>()
+            .unwrap(),
+        "1".parse().unwrap(),
+    );
+    replies.push(unavailable);
+    ok_file(&mut replies, ID, PATH, OLD, "position", false);
+    let mut no_delay = rate_limited(1);
+    no_delay.headers.remove("retry-after");
+    replies.push(no_delay);
+    ok_file(&mut replies, ID, PATH, NEW, "delta", false);
+    replies.push(rate_limited(60));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(item(&page).id, ID);
+    let delta = connector
+        .list_changes(page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(item(&delta).version, NEW);
+    assert_eq!(
+        connector
+            .list_changes(delta.next_cursor.as_ref(), LIMITS)
+            .await,
+        Err(DocError::Throttled {
+            retry_after: Duration::from_secs(60)
+        })
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 12);
+    assert_eq!(body(&requests[2]), body(&requests[3]));
+    assert_eq!(body(&requests[3]), body(&requests[4]));
+    assert!(
+        requests[3]
+            .received_at
+            .duration_since(requests[2].received_at)
+            >= Duration::from_millis(250)
+    );
+    assert!(
+        requests[4]
+            .received_at
+            .duration_since(requests[3].received_at)
+            >= Duration::from_secs(1)
+    );
+    assert_eq!(body(&requests[7]), json!({"cursor": "position"}));
+    assert_eq!(body(&requests[8]), body(&requests[7]));
+    assert!(
+        requests[8]
+            .received_at
+            .duration_since(requests[7].received_at)
+            >= Duration::from_millis(250)
+    );
+    read_only(&requests, false);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn unusual_records_preserve_other_files_and_anonymous_skips_withhold_deletion_evidence() {
+    const OPAQUE: &str = "/opaque?CuRsOr=+%2f&unknown=1#tail";
+    let mut replies = auth(TOKEN);
+    let mut good = file(ID, PATH, OLD);
+    for field in ["is_downloadable", "path_display"] {
+        good.as_object_mut().unwrap().remove(field);
+    }
+    let mut malformed = file("id:malformed", "/bad.txt", OLD);
+    malformed["size"] = json!("three");
+    replies.push(list(
+        vec![
+            good,
+            malformed,
+            json!({".tag":"folder","id":"id:unmounted","name":"Unmounted"}),
+        ],
+        OPAQUE,
+        true,
+    ));
+    replies.extend(acl(&[]));
+    replies.push(list(
+        vec![Value::Null, file("id:second", "/second.txt", OLD)],
+        "middle",
+        true,
+    ));
+    replies.extend(acl(&[]));
+    replies.extend(auth(TOKEN));
+    ok_file(&mut replies, "id:last", "/last.txt", OLD, "end", false);
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let first = connector
+        .list_page(None, LIMITS, &mut NoKnownDocuments)
+        .await
+        .unwrap();
+    assert_eq!(item(&first.page).id, ID);
+    let pass = first.enumeration.unwrap();
+    assert!(pass.first && !pass.complete);
+    assert_eq!(first.page.skipped[0].id.as_deref(), Some("id:malformed"));
+    assert_eq!(first.page.skipped[0].reason, DocError::Invalid);
+    let second = connector
+        .list_page(
+            first.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item(&second.page).id, "id:second");
+    assert_eq!(second.page.skipped[0].id, None);
+    assert!(second.enumeration.is_none() && second.page.more);
+    let reopened = source(&fake, config()).unwrap();
+    let third = reopened
+        .list_page(
+            second.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item(&third.page).id, "id:last");
+    assert!(third.enumeration.is_none() && !third.page.more);
+    let continued: Vec<_> = fake
+        .requests()
+        .iter()
+        .filter(|request| request.path_and_query == "/2/files/list_folder/continue")
+        .map(body)
+        .collect();
+    assert_eq!(
+        continued,
+        [json!({"cursor": OPAQUE}), json!({"cursor": "middle"})]
+    );
+    assert_eq!(fake.remaining(), 0);
 }
 
 fn item(page: &ChangePage) -> &DocumentRef {
@@ -938,6 +1094,7 @@ fn shared_link(label: &str, visibility: Option<&str>, audience: Option<&str>) ->
 
 #[tokio::test]
 async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
+    const LINK_CURSOR: &str = "link?CuRsOr=%2B/+=#tail";
     let mut replies = auth(TOKEN);
     let mut shared = file(ID, PATH, OLD);
     shared["sharing_info"] = json!({"parent_shared_folder_id": "99887", "read_only": true});
@@ -950,6 +1107,7 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
     replies.push(members(vec![], vec![groups("g:inherited")], None));
     replies.push(members(
         vec![
+            json!({"user": {"email": "unknown@example.com"}, "access_type": {".tag":"viewer"}}),
             user("dbid:reader", false, "viewer"),
             user("dbid:traverse", false, "traverse"),
         ],
@@ -967,11 +1125,12 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
     expired["expires"] = json!("2000-01-01T00:00:00Z");
     replies.push(links(
         vec![
+            json!({".tag":"file", "name":"Unknown", "link_permissions": {}}),
             password,
             expired,
             shared_link("public", Some("public"), None),
         ],
-        Some("links-2"),
+        Some(LINK_CURSOR),
     ));
     let mut no_download = shared_link("no-download", Some("public"), None);
     no_download["link_permissions"]["allow_download"] = json!(false);
@@ -1033,7 +1192,10 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
                 "/2/sharing/list_shared_links",
                 json!({"path": PATH, "direct_only": false})
             ),
-            ("/2/sharing/list_shared_links", json!({"cursor": "links-2"})),
+            (
+                "/2/sharing/list_shared_links",
+                json!({"cursor": LINK_CURSOR})
+            ),
         ]
     );
 }
@@ -1046,7 +1208,7 @@ fn native_file(path: &str, default: &str, options: &[&str]) -> Value {
 }
 
 fn export(file: Value, name: &str, paper_rev: Option<i64>) -> ScriptedResponse {
-    let mut metadata = json!({"name": name, "size": 3});
+    let mut metadata = json!({"name": name, "size": 3, "export_hash": ABC_HASH});
     if let Some(rev) = paper_rev {
         metadata["paper_revision"] = json!(rev);
     }
@@ -1238,4 +1400,39 @@ async fn historical_download_checks_current_path_and_response_identity() {
         Err(DocError::OutOfScope)
     );
     assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn scoped_download_uses_documented_result_metadata_and_checks_optional_hashes() {
+    let mut replies = auth(TOKEN);
+    ok_file(&mut replies, ID, PATH, OLD, "position", false);
+    let mut meta = file(ID, PATH, OLD);
+    meta.as_object_mut().unwrap().remove("path_lower");
+    meta["content_hash"] = json!(ABC_HASH);
+    replies.push(ScriptedResponse::json(meta.clone()));
+    let mut download = content_response(result_file(meta.clone()), "abc");
+    download.headers.remove("content-type");
+    replies.push(download);
+    replies.push(ScriptedResponse::json(meta.clone()));
+    replies.push(ScriptedResponse::json(meta.clone()));
+    let mut response_meta = result_file(meta.clone());
+    response_meta
+        .as_object_mut()
+        .unwrap()
+        .remove("content_hash");
+    replies.push(content_response(response_meta, "bad"));
+    // A post-fetch lookup would succeed if the hash check were bypassed.
+    replies.push(ScriptedResponse::json(meta));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        connector.fetch(item(&page), LIMITS).await.unwrap().bytes,
+        b"abc"
+    );
+    assert_eq!(
+        connector.fetch(item(&page), LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    assert_eq!(fake.remaining(), 1);
 }

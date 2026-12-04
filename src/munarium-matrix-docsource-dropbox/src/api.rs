@@ -11,7 +11,25 @@ use tokio::{sync::Mutex, time::Instant};
 use crate::{DropboxConfig, DropboxRoot, DropboxSelection};
 
 const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
+const MAX_RETRIES: u32 = 2;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Decode a collection member independently of the surrounding page.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum VendorRecord<T> {
+    Item(T),
+    Unrecognized(Value),
+}
+
+impl<T> VendorRecord<T> {
+    pub fn item(self) -> Option<T> {
+        match self {
+            Self::Item(item) => Some(item),
+            Self::Unrecognized(_) => None,
+        }
+    }
+}
 
 pub(crate) struct Endpoints {
     pub rpc: Url,
@@ -316,25 +334,47 @@ impl Api {
     }
 
     async fn send(&self, request: RequestBuilder, deadline: Instant) -> Result<Response> {
-        let response = request
-            .timeout(deadline.saturating_duration_since(Instant::now()))
-            .send()
-            .await
-            .map_err(|_| DocError::Unavailable)?;
-        // Preserve the vendor delay for scheduling. Retrying a limited request
-        // also counts toward Dropbox's rate limit.
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            let seconds = response
+        let mut attempt = 0;
+        loop {
+            let response = request
+                .try_clone()
+                .ok_or(DocError::Invalid)?
+                .timeout(deadline.saturating_duration_since(Instant::now()))
+                .send()
+                .await
+                .map_err(|_| DocError::Unavailable)?;
+            let status = response.status();
+            if !matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::INTERNAL_SERVER_ERROR
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ) {
+                return Ok(response);
+            }
+            let retry_after = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1);
-            return Err(DocError::Throttled {
-                retry_after: Duration::from_secs(seconds),
-            });
+                .and_then(|value| value.trim().parse().ok())
+                .map(Duration::from_secs);
+            let delay = retry_after.unwrap_or_else(|| Duration::from_millis(250 << attempt));
+            if attempt == MAX_RETRIES || delay >= deadline.saturating_duration_since(Instant::now())
+            {
+                return Err(
+                    if status == StatusCode::TOO_MANY_REQUESTS || retry_after.is_some() {
+                        DocError::Throttled { retry_after: delay }
+                    } else {
+                        DocError::Unavailable
+                    },
+                );
+            }
+            drop(response);
+            tokio::time::sleep(delay).await;
+            attempt += 1;
         }
-        Ok(response)
     }
 }
 

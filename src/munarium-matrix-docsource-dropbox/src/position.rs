@@ -18,7 +18,11 @@ pub(crate) struct Position {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Phase {
-    Enumeration { id: String },
+    Enumeration {
+        id: String,
+        #[serde(default)]
+        incomplete: bool,
+    },
     Feed,
     Refresh,
 }
@@ -46,6 +50,7 @@ impl Position {
             },
             phase: Phase::Enumeration {
                 id: uuid::Uuid::new_v4().simple().to_string(),
+                incomplete: false,
             },
             partial: None,
         }
@@ -66,7 +71,7 @@ impl Position {
             RequestPosition::Continue { cursor } => !cursor.is_empty(),
         };
         let valid_phase = match &state.phase {
-            Phase::Enumeration { id } => uuid::Uuid::parse_str(id).is_ok(),
+            Phase::Enumeration { id, .. } => uuid::Uuid::parse_str(id).is_ok(),
             Phase::Refresh => state.partial.is_none(),
             Phase::Feed => true,
         };
@@ -84,11 +89,21 @@ impl Position {
     }
 
     pub fn enumeration(&self) -> Option<(String, bool)> {
-        let Phase::Enumeration { id } = &self.phase else {
+        let Phase::Enumeration {
+            id,
+            incomplete: false,
+        } = &self.phase
+        else {
             return None;
         };
         let first = matches!(self.request, RequestPosition::Start { .. }) && self.partial.is_none();
         Some((id.clone(), first))
+    }
+
+    pub fn mark_incomplete(&mut self) {
+        if let Phase::Enumeration { incomplete, .. } = &mut self.phase {
+            *incomplete = true;
+        }
     }
 
     /// Dropbox's item limit is approximate. Replay the same vendor request

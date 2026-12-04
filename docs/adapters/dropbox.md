@@ -58,18 +58,21 @@ subset at refresh and verifies the scopes Dropbox returns.
   tombstones by path, including folder tombstones that cover descendants.
   A tombstone or 409 `reset` starts a fresh pass. The connector reports when
   that pass completes so the worker can compare it with its document
-  inventory and retire missing IDs. An inaccessible or missing configured
-  folder fails the read. Deletion lag depends on polling and the time needed
-  to finish a pass. [Dropbox List Folder](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder), [List Folder Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder-continue)
+  inventory and retire missing IDs. Malformed entries are skipped individually.
+  If an entry has no stable ID, the pass supplies no deletion evidence.
+  An inaccessible or missing configured folder fails the read. Deletion lag
+  depends on polling and the time needed to finish a pass.
+  [Dropbox List Folder](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder), [List Folder Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder-continue)
 - **Read grants.** The connector reads file memberships, checks inherited
   grants against the containing shared folder's visible membership, and
   reads visible direct and parent-folder links. It emits users and groups by
   vendor ID. Public-with-link, signed-in and team-only links are `Link`
   principals with distinct audience prefixes and digests of the link
   identifiers. Expired, password-protected, download-disabled, member-only
-  and unknown-visibility links confer no grant in Matrix. Pending invitations
-  and traverse-only memberships confer no grant. Group expansion and implicit
-  rights that Dropbox does not report are outside coverage.
+  and unknown-visibility links confer no grant in Matrix. Pending invitations,
+  traverse-only memberships, and malformed sharing entries confer no grant.
+  Group expansion and implicit rights that Dropbox does not report are outside
+  coverage.
   [Dropbox Sharing guide](https://docs.dropboxapi.com/dropbox-api/docs/sharing)
 - **ACL lag and team folders.** Dropbox reports a different view of sharing
   for each selected identity. Links created by other users, unmounted
@@ -85,10 +88,13 @@ subset at refresh and verifies the scopes Dropbox returns.
   [Dropbox team files guide](https://docs.dropboxapi.com/dropbox-api/docs/team-files),
   [Dropbox sharing visibility](https://docs.dropboxapi.com/dropbox-api/docs/sharing#detecting-shared-links)
 - **Bytes and exports.** Downloads request `rev:<revision>` and check the
-  returned file ID, path, revision, byte count and byte ceiling. The connector
+  file ID, revision, byte count, byte ceiling, and any path returned in
+  Dropbox's documented `Dropbox-API-Result` header. The connector
   verifies the file's current location in the configured folder before
   and after downloading a revision. Old revisions remain subject to Dropbox
-  retention. Native files can be exported when Dropbox advertises DOCX, XLSX,
+  retention. It verifies any `content_hash` or `export_hash` supplied with
+  the bytes. A download can also use the scoped metadata hash for the same
+  revision. Native files can be exported when Dropbox advertises DOCX, XLSX,
   PPTX or PDF for the particular file. The exported media type is recorded
   on the document.
   For Paper files with an eligible advertised export, the connector also
@@ -102,13 +108,17 @@ Persist the complete checkpoint only after applying its entire change page.
 The checkpoint contains Dropbox's cursor, the current pass position, and the
 position within a provider page if Matrix splits the page. It binds the
 account, team selection, namespace, folder and provider origins. The cursor
-limit is 64 KiB.
+limit is 64 KiB. The connector passes provider cursors back unchanged.
 Oversize cursors produce `too_large`. Inventory size does not increase
 the cursor size.
 
-For 429 `too_many_requests`, the connector returns a throttled result with the
-`Retry-After` delay in seconds. Retry the same checkpoint after that delay.
-Transient request or ACL failures leave the checkpoint available for replay.
+The connector retries 429, 500, 502, 503, and 504 responses up to twice
+within the operation deadline. It waits for `Retry-After` in seconds when
+provided and backs off exponentially otherwise. If the delay exceeds the
+remaining time or retries are exhausted, a rate limit or explicit delay
+returns a throttled result. Retry the same checkpoint once that delay has
+passed. Unrecovered transient request or ACL failures leave the checkpoint
+available for replay.
 [Dropbox performance guide](https://docs.dropboxapi.com/dropbox-api/docs/performance), [Dropbox error handling](https://docs.dropboxapi.com/dropbox-api/docs/error-handling)
 
 ## Documentation basis
@@ -134,6 +144,8 @@ that format for a file. Dropbox's Paper guide documents text-based exports.
 
 The transport follows Dropbox's [request and response formats](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/request-response-formats)
 and [JSON header encoding](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/json-encoding).
+Download and export integrity checks use Dropbox's
+[content-hash algorithm](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/content-hash).
 Dropbox confirms that `include_deleted` controls already-deleted entries at
 the start of a listing. New deletions still appear in continuation results.
 [Dropbox developer support](https://community.dropbox.com/en/discussion/457381/help-understanding-how-files-list-folder-continue)

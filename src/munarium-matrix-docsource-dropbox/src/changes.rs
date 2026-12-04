@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
-    api::Route,
+    api::{Route, VendorRecord},
     content::File,
     position::{Phase, Position, RequestPosition},
     qualified_id, DropboxSource,
@@ -17,7 +17,7 @@ use crate::{
 
 #[derive(Deserialize)]
 pub(crate) struct Listing {
-    entries: Vec<Entry>,
+    entries: Vec<VendorRecord<Entry>>,
     cursor: String,
     has_more: bool,
 }
@@ -129,12 +129,11 @@ impl DropboxSource {
             Some(cursor) => Position::restore(cursor, &self.scope)?,
             None => Position::start(&self.scope, max_items),
         };
-        let position = if matches!(position.phase, Phase::Refresh) {
+        let mut position = if matches!(position.phase, Phase::Refresh) {
             Position::start(&self.scope, max_items)
         } else {
             position
         };
-        let pass = position.enumeration();
         let listing: Listing = match &position.request {
             RequestPosition::Start { limit } => self
                 .api
@@ -167,20 +166,32 @@ impl DropboxSource {
         };
         let end = offset.saturating_add(max_items).min(listing.entries.len());
         for entry in &listing.entries[offset..end] {
-            if let Entry::Deleted { path_lower } = entry {
-                let path = path_lower.as_deref().ok_or(DocError::Invalid)?;
-                self.logical_path(path)?;
-                return Ok(Scan::Reset);
+            if let VendorRecord::Item(Entry::Deleted {
+                path_lower: Some(path),
+            }) = entry
+            {
+                match self.logical_path(path) {
+                    Ok(_) => return Ok(Scan::Reset),
+                    Err(DocError::Invalid) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
-        let (next, more) =
-            position.advance(listing.cursor, listing.has_more, &listing.entries, end)?;
         let mut observations = Vec::new();
         for entry in &listing.entries[offset..end] {
             if let Some(observation) = self.observe(entry, deadline).await? {
+                if matches!(&observation, Observation::Skip(DocSkip { id: None, .. })) {
+                    // An unidentified record may be a previously known file.
+                    // Keep publishing the other observations, but withhold
+                    // deletion evidence for this entire traversal.
+                    position.mark_incomplete();
+                }
                 observations.push(observation);
             }
         }
+        let pass = position.enumeration();
+        let (next, more) =
+            position.advance(listing.cursor, listing.has_more, &listing.entries, end)?;
         let enumeration = pass.map(|(id, first)| EnumerationPass {
             id,
             scope: self.scope.clone(),
@@ -196,12 +207,39 @@ impl DropboxSource {
         })
     }
 
-    async fn observe(&self, entry: &Entry, deadline: Instant) -> Result<Option<Observation>> {
+    async fn observe(
+        &self,
+        entry: &VendorRecord<Entry>,
+        deadline: Instant,
+    ) -> Result<Option<Observation>> {
+        let entry = match entry {
+            VendorRecord::Item(entry) => entry,
+            VendorRecord::Unrecognized(value) => {
+                if let Some(path) = value.get("path_lower").and_then(serde_json::Value::as_str) {
+                    if self.logical_path(path) == Err(DocError::OutOfScope) {
+                        return Err(DocError::OutOfScope);
+                    }
+                }
+                let id = value
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| qualified_id(id, "id:"))
+                    .map(str::to_owned);
+                return Ok(Some(Observation::Skip(DocSkip {
+                    id,
+                    reason: DocError::Invalid,
+                })));
+            }
+        };
         let observation = match entry {
             Entry::File(file) => {
                 let mut item = match self.describe(file, deadline).await {
                     Ok(item) => item,
-                    Err(reason @ (DocError::Invalid | DocError::UnsupportedMedia)) => {
+                    Err(
+                        reason @ (DocError::Invalid
+                        | DocError::UnsupportedMedia
+                        | DocError::VersionChanged),
+                    ) => {
                         let id = qualified_id(&file.id, "id:").then(|| file.id.clone());
                         return Ok(Some(Observation::Skip(DocSkip { id, reason })));
                     }
@@ -219,13 +257,27 @@ impl DropboxSource {
                 Observation::File(item)
             }
             Entry::Folder { path_lower } => {
-                let path = path_lower.as_deref().ok_or(DocError::Invalid)?;
-                if path != self.folder_path {
-                    self.logical_path(path)?;
+                if let Some(path) = path_lower
+                    .as_deref()
+                    .filter(|path| *path != self.folder_path)
+                {
+                    match self.logical_path(path) {
+                        Ok(_) => {}
+                        Err(DocError::Invalid) => {
+                            return Ok(Some(Observation::Skip(DocSkip {
+                                id: None,
+                                reason: DocError::Invalid,
+                            })))
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 return Ok(None);
             }
-            Entry::Deleted { .. } => return Err(DocError::Invalid),
+            Entry::Deleted { .. } => Observation::Skip(DocSkip {
+                id: None,
+                reason: DocError::Invalid,
+            }),
         };
         Ok(Some(observation))
     }
