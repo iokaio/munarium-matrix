@@ -112,14 +112,39 @@ fn client() -> reqwest::Client {
         .unwrap()
 }
 
-async fn ready(client: &reqwest::Client, endpoint: &Url) {
+async fn ready(client: &reqwest::Client, endpoint: &Url, is_ready: impl Fn(StatusCode) -> bool) {
     for _ in 0..80 {
-        if client.get(endpoint.clone()).send().await.is_ok() {
+        if client
+            .get(endpoint.clone())
+            .send()
+            .await
+            .is_ok_and(|response| is_ready(response.status()))
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     panic!("emulator did not start its HTTP service");
+}
+
+fn accepts_writes(status: StatusCode) -> bool {
+    status == StatusCode::OK
+}
+
+#[tokio::test]
+async fn waits_for_a_healthy_write_probe() {
+    let fake = FakeHttp::start([
+        ScriptedResponse::new(StatusCode::SERVICE_UNAVAILABLE, ""),
+        ScriptedResponse::new(StatusCode::OK, ""),
+    ])
+    .await;
+    let probe = fake.base_url.join("minio/health/cluster").unwrap();
+    ready(&client(), &probe, accepts_writes).await;
+    let calls = fake.requests();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| {
+        call.method == Method::GET && call.path_and_query == "/minio/health/cluster"
+    }));
 }
 
 fn connector(kind: Kind, data: Url, factory: Box<OpenStore>) -> ObjectDocumentSource {
@@ -145,9 +170,11 @@ async fn verify_read(source: &ObjectDocumentSource) -> Cursor {
     first.next_cursor.unwrap()
 }
 
-async fn verify_deleted(source: &ObjectDocumentSource, checkpoint: &Cursor) {
+async fn verify_absent_from_snapshot(source: &ObjectDocumentSource, checkpoint: &Cursor) {
     let page = source.list_changes(Some(checkpoint), LIMITS).await.unwrap();
-    assert!(matches!(&page.changes[..], [DocChange::Delete { id, .. }] if id == "report.txt"));
+    assert!(page.changes.is_empty());
+    assert!(page.skipped.is_empty());
+    assert!(!page.more);
 }
 
 #[tokio::test]
@@ -172,7 +199,7 @@ async fn azurite() {
         return;
     };
     let client = client();
-    ready(&client, &endpoint).await;
+    ready(&client, &endpoint, |status| !status.is_server_error()).await;
     let account = endpoint.join(AZ_ACCOUNT).unwrap();
     let data = endpoint.join(&format!("{AZ_ACCOUNT}/{BUCKET}")).unwrap();
     let mut create = data.clone();
@@ -219,7 +246,7 @@ async fn azurite() {
     );
     let checkpoint = verify_read(&reader).await;
     writer.delete(&key).await.unwrap();
-    verify_deleted(&reader, &checkpoint).await;
+    verify_absent_from_snapshot(&reader, &checkpoint).await;
 }
 
 #[tokio::test]
@@ -244,7 +271,8 @@ async fn minio() {
         return;
     };
     let client = client();
-    ready(&client, &endpoint).await;
+    let probe = endpoint.join("minio/health/cluster").unwrap();
+    ready(&client, &probe, accepts_writes).await;
     let data = endpoint.join(BUCKET).unwrap();
     let mut create = http::Request::put(data.as_str())
         .body(object_store::client::HttpRequestBody::empty())
@@ -276,7 +304,7 @@ async fn minio() {
     );
     let checkpoint = verify_read(&reader).await;
     writer.delete(&key).await.unwrap();
-    verify_deleted(&reader, &checkpoint).await;
+    verify_absent_from_snapshot(&reader, &checkpoint).await;
 }
 
 #[tokio::test]
@@ -292,7 +320,7 @@ async fn fake_gcs_server() {
         return;
     };
     let client = client();
-    ready(&client, &endpoint).await;
+    ready(&client, &endpoint, |status| !status.is_server_error()).await;
     let create = endpoint
         .join("storage/v1/b?project=matrix-fixture")
         .unwrap();

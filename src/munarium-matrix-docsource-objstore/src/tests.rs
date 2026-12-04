@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
+use chrono::Utc;
 use munarium_matrix_docsource::testkit::{
     assert_conformance, ConnectorFixture, FakeHttp, RecordedRequest, Scenario, ScriptedResponse,
 };
@@ -282,6 +283,19 @@ async fn pages_resume_from_opaque_tokens_and_never_send_a_write() {
             assert!(page.skipped.is_empty());
             assert_eq!(page.more, index < 2);
             page.validate(cursor.as_ref(), LIMITS.max_items).unwrap();
+            let stored = serde_json::from_str::<serde_json::Value>(
+                page.next_cursor.as_ref().unwrap().as_str(),
+            )
+            .unwrap();
+            let token = [Some("token+=one"), Some("token/two"), None][index];
+            assert_eq!(
+                stored,
+                serde_json::json!({
+                    "schema": CURSOR_SCHEMA,
+                    "scope": connector.scope,
+                    "token": token,
+                })
+            );
             let calls = fake.requests();
             assert_eq!(
                 position(&calls[index * 2], kind).as_deref(),
@@ -300,7 +314,7 @@ async fn pages_resume_from_opaque_tokens_and_never_send_a_write() {
 }
 
 #[tokio::test]
-async fn failed_page_replays_and_never_supplies_evidence_for_a_deletion() {
+async fn failed_page_replays_from_the_same_position() {
     for kind in KINDS {
         let v = tag(kind, 1);
         let fake = FakeHttp::start([
@@ -318,7 +332,6 @@ async fn failed_page_replays_and_never_supplies_evidence_for_a_deletion() {
         .await;
         let connector = source(kind, &fake);
         let first = connector.list_changes(None, LIMITS).await.unwrap();
-        let old = upsert(&first);
         let next = connector
             .list_changes(first.next_cursor.as_ref(), LIMITS)
             .await
@@ -335,18 +348,12 @@ async fn failed_page_replays_and_never_supplies_evidence_for_a_deletion() {
             .list_changes(next.next_cursor.as_ref(), LIMITS)
             .await
             .unwrap();
-        assert_eq!(result.changes.len(), 3);
+        assert_eq!(result.changes.len(), 2);
+        assert!(!result.more);
         assert!(
             matches!(&result.changes[0], DocChange::Upsert { item } if item.id == "second.txt")
         );
         assert!(matches!(&result.changes[1], DocChange::Upsert { item } if item.id == "third.txt"));
-        assert_eq!(
-            result.changes[2],
-            DocChange::Delete {
-                id: old.id.clone(),
-                scope: old.scope.clone()
-            }
-        );
         let calls = fake.requests();
         assert_eq!(position(&calls[4], kind).as_deref(), Some("next"));
         assert_eq!(position(&calls[7], kind).as_deref(), Some("next"));
@@ -354,7 +361,7 @@ async fn failed_page_replays_and_never_supplies_evidence_for_a_deletion() {
 }
 
 #[tokio::test]
-async fn key_change_is_an_upsert_then_delete_and_deletion_drain_reopens() {
+async fn terminal_positions_restart_and_emit_only_current_keys() {
     for kind in KINDS {
         let v = tag(kind, 1);
         let fake = FakeHttp::start([
@@ -363,9 +370,15 @@ async fn key_change_is_an_upsert_then_delete_and_deletion_drain_reopens() {
             listing(kind, &[("new/report.txt", v, 3)], None),
             object(v, 3, ""),
             listing(kind, &[("new/report.txt", v, 3)], None),
+            object(v, 3, ""),
+            listing(kind, &[], None),
         ])
         .await;
         let connector = source(kind, &fake);
+        assert_eq!(
+            connector.capabilities().change_detection,
+            ChangeDetection::None
+        );
         let limits = DocLimits {
             max_items: 1,
             ..LIMITS
@@ -379,26 +392,25 @@ async fn key_change_is_an_upsert_then_delete_and_deletion_drain_reopens() {
         let second = upsert(&renamed);
         assert_ne!(first.id, second.id);
         assert_eq!(second.path.as_str(), "new/report.txt");
-        assert!(renamed.more);
-        let next = source(kind, &fake)
+        assert!(!renamed.more);
+        assert_eq!(renamed.changes.len(), 1);
+        assert_eq!(initial.next_cursor, renamed.next_cursor);
+        let same = source(kind, &fake)
             .list_changes(renamed.next_cursor.as_ref(), limits)
             .await
             .unwrap();
-        assert_eq!(
-            next.changes,
-            [DocChange::Delete {
-                id: first.id.clone(),
-                scope: first.scope.clone()
-            }]
-        );
-        assert!(!next.more);
-        assert_eq!(fake.requests().len(), 4);
-        let same = connector
-            .list_changes(next.next_cursor.as_ref(), limits)
+        assert_eq!(same.changes, renamed.changes);
+        assert!(!same.more);
+        let empty = connector
+            .list_changes(same.next_cursor.as_ref(), limits)
             .await
             .unwrap();
-        assert!(!same.more);
-        assert!(same.changes.is_empty());
+        assert!(empty.changes.is_empty());
+        assert!(!empty.more);
+        let calls = fake.requests();
+        for index in [0, 2, 4, 6] {
+            assert_eq!(position(&calls[index], kind), None);
+        }
     }
 }
 
@@ -905,7 +917,7 @@ async fn s3_uses_imdsv2_then_signs_only_the_data_read() {
 }
 
 #[tokio::test]
-async fn cursor_never_retires_documents_on_incomplete_or_repeating_pages() {
+async fn incomplete_or_repeated_continuation_refuses_the_page() {
     for kind in KINDS {
         let v = tag(kind, 1);
         let invalid = if kind == Kind::AzBlob {
@@ -945,10 +957,67 @@ async fn cursor_never_retires_documents_on_incomplete_or_repeating_pages() {
             .list_changes(next.next_cursor.as_ref(), LIMITS)
             .await
             .unwrap();
-        assert!(
-            matches!(&complete.changes[..], [DocChange::Delete { id, .. }] if id == "item.txt")
-        );
+        assert!(complete.changes.is_empty());
+        assert!(!complete.more);
     }
+}
+
+#[tokio::test]
+async fn incoming_and_outgoing_positions_are_capped_at_64_kib() {
+    for kind in KINDS {
+        let token = "é".repeat(32 * 1024);
+        let fake = FakeHttp::start([listing(
+            kind,
+            &[("item.txt", tag(kind, 1), 3)],
+            Some(&token),
+        )])
+        .await;
+        let connector = source(kind, &fake);
+        let overhead = connector
+            .encode_position(Some("x".into()))
+            .unwrap()
+            .as_str()
+            .len()
+            - 1;
+        let exact = "x".repeat(64 * 1024 - overhead);
+        let cursor = connector.encode_position(Some(exact.clone())).unwrap();
+        assert_eq!(cursor.as_str().len(), 64 * 1024);
+        assert_eq!(connector.decode_position(Some(&cursor)), Ok(Some(exact)));
+        let oversized = Cursor::new(format!("{} ", cursor.as_str()));
+        assert_eq!(
+            connector.list_changes(Some(&oversized), LIMITS).await,
+            Err(DocError::TooLarge)
+        );
+        assert!(fake.requests().is_empty());
+        assert_eq!(
+            connector.list_changes(None, LIMITS).await,
+            Err(DocError::TooLarge)
+        );
+        assert_eq!(fake.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn rejects_a_cursor_with_legacy_inventory() {
+    let fake = FakeHttp::start([]).await;
+    let connector = source(Kind::S3, &fake);
+    let legacy = Cursor::new(
+        serde_json::json!({
+            "schema": 1,
+            "scope": connector.scope,
+            "previous": {"removed.txt": null},
+            "current": {},
+            "next": null,
+            "seen_tokens": [],
+            "deletes": ["removed.txt"],
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        connector.list_changes(Some(&legacy), LIMITS).await,
+        Err(DocError::Invalid)
+    );
+    assert!(fake.requests().is_empty());
 }
 
 // The unmodified foundation runner is deliberately callable for integration
@@ -1027,6 +1096,7 @@ impl ConnectorFixture for Foundation {
                 listing(kind, &[("item.txt", v, 3)], None),
                 object(v, 3, ""),
                 listing(kind, &[("item.txt", v, 3)], None),
+                object(v, 3, ""),
             ],
             Scenario::WrongScope | Scenario::Oversize => {
                 vec![listing(kind, &[("item.txt", v, 3)], None), object(v, 3, "")]

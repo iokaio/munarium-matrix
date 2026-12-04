@@ -8,15 +8,9 @@ mod auth;
 mod tests;
 mod wire;
 
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    future::Future,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use munarium_matrix_docsource::{
     verify_version, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange,
@@ -41,8 +35,8 @@ use auth::{AwsIdentity, AzureToken, Credentials, GoogleToken};
 use wire::{AuthRoute, Failure, FetchLength, ListRequest, ListedNames, Wire};
 
 const MAX_PAGE_SIZE: usize = 1000;
-const MAX_CURSOR_BYTES: usize = 32 * 1024 * 1024;
-const CURSOR_SCHEMA: u8 = 1;
+const MAX_CURSOR_BYTES: usize = 64 * 1024;
+const CURSOR_SCHEMA: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -321,139 +315,110 @@ impl ObjectDocumentSource {
             return Err(DocError::Invalid);
         }
         self.wire.check_data()?;
-        let mut state = self.state(cursor)?;
+        let token = self.decode_position(cursor)?;
+        let page = self
+            .read(|store| {
+                let mut opts = PaginatedListOptions {
+                    max_keys: Some(MAX_PAGE_SIZE.min(max_items)),
+                    page_token: token.clone(),
+                    ..Default::default()
+                };
+                opts.extensions.insert(ListRequest);
+                async move { store.list_paginated(Some(&self.prefix), opts).await }
+            })
+            .await?;
+        let next = page.page_token;
+        if next
+            .as_deref()
+            .is_some_and(|next| next.is_empty() || Some(next) == token.as_deref())
+        {
+            return Err(DocError::Invalid);
+        }
+        // The terminal position restarts at the prefix. The worker will
+        // use this page boundary to finish a pass and compare durable items.
+        let more = next.is_some();
+        let next_cursor = self.encode_position(next)?;
+        let names = page
+            .result
+            .extensions
+            .get::<ListedNames>()
+            .ok_or(DocError::Invalid)?;
+        if page.result.objects.len() != names.0.len()
+            || names.0.len() > MAX_PAGE_SIZE.min(max_items)
+            || !page.result.common_prefixes.is_empty()
+        {
+            return Err(DocError::Invalid);
+        }
+        let mut page_keys = BTreeSet::new();
         let mut changes = Vec::new();
         let mut skipped = Vec::new();
-        if state.deletes.is_empty() {
-            let page = self
-                .read(|store| {
-                    let mut opts = PaginatedListOptions {
-                        max_keys: Some(MAX_PAGE_SIZE.min(max_items)),
-                        page_token: state.next.clone(),
-                        ..Default::default()
-                    };
-                    opts.extensions.insert(ListRequest);
-                    async move { store.list_paginated(Some(&self.prefix), opts).await }
-                })
-                .await?;
-            let names = page
-                .result
-                .extensions
-                .get::<ListedNames>()
-                .ok_or(DocError::Invalid)?;
-            if page.result.objects.len() != names.0.len()
-                || names.0.len() > MAX_PAGE_SIZE.min(max_items)
-                || !page.result.common_prefixes.is_empty()
-            {
+        for (raw, meta) in names.0.iter().zip(&page.result.objects) {
+            let rel = raw.strip_prefix(&self.prefix).ok_or(DocError::OutOfScope)?;
+            if !page_keys.insert(rel) {
                 return Err(DocError::Invalid);
             }
-            for (raw, meta) in names.0.iter().zip(&page.result.objects) {
-                let rel = raw.strip_prefix(&self.prefix).ok_or(DocError::OutOfScope)?;
-                let path = match logical_path(rel) {
-                    Ok(path) if raw == meta.location.as_ref() => path,
-                    _ => {
-                        skipped.push(DocSkip {
-                            id: None,
-                            reason: DocError::Invalid,
-                        });
-                        continue;
-                    }
-                };
-                let version = etag(self.kind, meta.e_tag.as_deref())?;
-                let fingerprint = Fingerprint {
-                    version,
-                    size: meta.size,
-                    modified: meta.last_modified,
-                };
-                let previous = state.previous.get(rel).and_then(Option::as_ref);
-                let accepted = if previous == Some(&fingerprint) {
-                    Some(fingerprint)
-                } else {
-                    match self.reference(meta, path, &fingerprint.version).await {
-                        Ok(item) => {
-                            changes.push(DocChange::Upsert { item });
-                            Some(fingerprint)
-                        }
-                        Err(DocError::UnsupportedMedia) => {
-                            skipped.push(DocSkip {
-                                id: Some(rel.to_owned()),
-                                reason: DocError::UnsupportedMedia,
-                            });
-                            previous.cloned()
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                if state.current.insert(rel.to_owned(), accepted).is_some() {
-                    return Err(DocError::Invalid);
+            let path = match logical_path(rel) {
+                Ok(path) if raw == meta.location.as_ref() => path,
+                _ => {
+                    skipped.push(DocSkip {
+                        id: None,
+                        reason: DocError::Invalid,
+                    });
+                    continue;
                 }
-            }
-            state.next = page.page_token;
-            if let Some(token) = &state.next {
-                if token.is_empty() || !state.seen_tokens.insert(token.clone()) {
-                    return Err(DocError::Invalid);
-                }
-            } else {
-                state.deletes = state
-                    .previous
-                    .into_iter()
-                    .filter_map(|(id, fingerprint)| {
-                        (fingerprint.is_some() && !state.current.contains_key(&id)).then_some(id)
-                    })
-                    .collect();
-                state.previous = std::mem::take(&mut state.current);
-                state.seen_tokens.clear();
-            }
-        }
-        while changes.len() + skipped.len() < max_items {
-            let Some(id) = state.deletes.pop_front() else {
-                break;
             };
-            changes.push(DocChange::Delete {
-                id,
-                scope: self.scope.clone(),
-            });
-        }
-        let more = state.next.is_some() || !state.deletes.is_empty();
-        let encoded = serde_json::to_string(&state).map_err(|_| DocError::Invalid)?;
-        if encoded.len() > MAX_CURSOR_BYTES {
-            return Err(DocError::TooLarge);
+            let version = etag(self.kind, meta.e_tag.as_deref())?;
+            match self.reference(meta, path, &version).await {
+                Ok(item) => changes.push(DocChange::Upsert { item }),
+                Err(DocError::UnsupportedMedia) => {
+                    skipped.push(DocSkip {
+                        id: Some(rel.to_owned()),
+                        reason: DocError::UnsupportedMedia,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
         }
         let page = ChangePage {
             changes,
             skipped,
-            next_cursor: Some(Cursor::new(encoded)),
+            next_cursor: Some(next_cursor),
             more,
         };
         page.validate(cursor, max_items)?;
         Ok(page)
     }
 
-    fn state(&self, cursor: Option<&Cursor>) -> Result<ScanState> {
+    fn encode_position(&self, token: Option<String>) -> Result<Cursor> {
+        let encoded = serde_json::to_string(&CursorPosition {
+            schema: CURSOR_SCHEMA,
+            scope: self.scope.clone(),
+            token,
+        })
+        .map_err(|_| DocError::Invalid)?;
+        if encoded.len() > MAX_CURSOR_BYTES {
+            return Err(DocError::TooLarge);
+        }
+        Ok(Cursor::new(encoded))
+    }
+
+    fn decode_position(&self, cursor: Option<&Cursor>) -> Result<Option<String>> {
         let Some(cursor) = cursor else {
-            return Ok(ScanState {
-                schema: CURSOR_SCHEMA,
-                scope: self.scope.clone(),
-                ..ScanState::default()
-            });
+            return Ok(None);
         };
         if cursor.as_str().len() > MAX_CURSOR_BYTES {
             return Err(DocError::TooLarge);
         }
-        let state: ScanState =
+        let position: CursorPosition =
             serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
-        if state.scope != self.scope {
+        if position.scope != self.scope {
             return Err(DocError::OutOfScope);
         }
-        if state.schema != CURSOR_SCHEMA
-            || state.next.as_ref().is_some_and(|token| {
-                !state.seen_tokens.contains(token) || !state.deletes.is_empty()
-            })
-            || state.next.is_none() && (!state.current.is_empty() || !state.seen_tokens.is_empty())
+        if position.schema != CURSOR_SCHEMA || position.token.as_deref().is_some_and(str::is_empty)
         {
             return Err(DocError::Invalid);
         }
-        Ok(state)
+        Ok(position.token)
     }
 
     async fn fetch_pinned(&self, item: &DocumentRef, max_bytes: u64) -> Result<FetchedDocument> {
@@ -519,7 +484,8 @@ impl DocumentSource for ObjectDocumentSource {
 
     fn capabilities(&self) -> DocCapabilities {
         DocCapabilities {
-            change_detection: ChangeDetection::FullEnumeration,
+            // The current worker API lacks an authoritative pass boundary.
+            change_detection: ChangeDetection::None,
             acl_support: AclSupport::None,
             native_export: false,
             version_pinning: true,
@@ -559,24 +525,12 @@ impl DocumentSource for ObjectDocumentSource {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct ScanState {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CursorPosition {
     schema: u8,
     scope: String,
-    previous: Inventory,
-    current: Inventory,
-    next: Option<String>,
-    seen_tokens: BTreeSet<String>,
-    deletes: VecDeque<String>,
-}
-
-type Inventory = BTreeMap<String, Option<Fingerprint>>;
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Fingerprint {
-    version: String,
-    size: u64,
-    modified: DateTime<Utc>,
+    token: Option<String>,
 }
 
 fn validate_name(name: &str) -> Result<()> {

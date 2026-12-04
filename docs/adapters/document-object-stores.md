@@ -39,14 +39,16 @@ also use POST, or PUT for the IMDSv2 session token.
 
 ## Coverage, deletion and access
 
-The first scan emits documents under the prefix. Later scans enumerate the
-same prefix in full and compare it with the prior inventory in the cursor.
-Matrix can observe a deletion once the final page of a successful scan is
-available. The lag includes the time until the next poll and the time to
-finish that scan. A denied, interrupted or malformed page leaves the cursor
-at its previous position. The listing is paged across independent requests.
-Concurrent changes can be observed on a later scan. A change of key appears
-as a new document and a deletion of the old key.
+Each scan enumerates the configured prefix in full and emits the current
+documents as upserts. The listing is paged across independent requests, so
+concurrent changes can appear on a later scan. A denied, interrupted or
+malformed page leaves the cursor at its previous position. A new scan starts
+at the beginning of the prefix after a terminal page.
+
+Deletion detection is unavailable with the current worker interface. A
+change of key appears as an upsert for the new key. The planned worker pass
+API will compare a completed listing with durable item state. Until that
+integration, there is no deletion propagation or lag bound.
 
 The connector uses the key as the document identity within the source. It
 checks metadata and downloads with `If-Match`; a stale ETag or missing object
@@ -54,9 +56,9 @@ refuses the read. The returned media type comes from object metadata and
 the bytes stay in their original format. Coverage excludes unrepresentable
 paths, content encodings other than identity and invalid declared media
 types. A key that the transport cannot parse, or a transient metadata
-failure, can stop a page until the operator resolves it. The inventory and
-paging state are limited to 32 MiB per cursor. Split larger inventories
-into separately configured prefixes.
+failure, can stop a page until the operator resolves it. The cursor stores
+the provider's paging position and a source-scope binding. If the serialized
+cursor exceeds 64 KiB, the connector refuses the page as too large.
 
 ACL support is **none**. Assign every object under a prefix to the same
 configured Matrix class. The connector reads neither IAM nor bucket,
@@ -83,11 +85,12 @@ Run the provider-shaped Axum tests with
 `cargo test -p munarium-matrix-docsource-objstore`. Run the optional emulator
 tiers with `cargo test -p munarium-matrix-docsource-objstore tests::emulator -- --ignored --nocapture --test-threads=1`.
 The Docker tests seed disposable loopback-only stores and remove their
-containers on exit. Azurite and MinIO exercise listing, downloads and
-deletion. The pinned fake-gcs-server omits the required XML `IsTruncated`
+containers on exit. Azurite and MinIO exercise listing, downloads, and a
+fresh snapshot after an object is removed. The pinned fake-gcs-server omits
+the required XML `IsTruncated`
 field, so its tier checks that the connector refuses the listing and
 exercises fetch and disappearance separately. The Axum fixtures exercise
-GCS pagination and deletion with the documented XML. Cloud IAM and
+GCS snapshot pagination with the documented XML. Cloud IAM and
 hosted-account behavior require separate live qualification.
 
 ## Documentation basis
@@ -103,4 +106,4 @@ The following sources were checked on **2026-12-03**.
 | AWS credential exchanges | [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html), [container credential endpoint](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html), [EKS Pod Identity Agent](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html), [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html), [instance role credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html) |
 | GCS XML listing, metadata and download | [List objects](https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-list), [HEAD object](https://docs.cloud.google.com/storage/docs/xml-api/head-object), [Download an object](https://docs.cloud.google.com/storage/docs/xml-api/get-object-download), [XML request and response headers](https://docs.cloud.google.com/storage/docs/xml-api/reference-headers), [transcoding](https://docs.cloud.google.com/storage/docs/transcoding), [retry strategy](https://docs.cloud.google.com/storage/docs/retry-strategy) |
 | GCS credentials and authorization | [Compute Engine metadata tokens](https://docs.cloud.google.com/compute/docs/access/authenticate-workloads), [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity), [STS token exchange](https://cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token), [service-account OAuth](https://developers.google.com/identity/protocols/oauth2/service-account), [Cloud Storage IAM roles](https://docs.cloud.google.com/storage/docs/access-control/iam-roles) |
-| Local S3 and GCS emulation | [MinIO](https://github.com/minio/minio), [fake-gcs-server](https://github.com/fsouza/fake-gcs-server) |
+| Local S3 and GCS emulation | [MinIO cluster write probe](https://github.com/minio/minio/blob/master/docs/metrics/healthcheck/README.md), [fake-gcs-server](https://github.com/fsouza/fake-gcs-server) |
