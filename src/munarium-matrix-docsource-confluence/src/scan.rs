@@ -798,6 +798,7 @@ impl<'a> Output<'a> {
                         return Ok(());
                     }
                 }
+                // Incremental scans retire stale uploads as soon as they verify an item is invalid.
                 if retire {
                     self.retirements.push(self.skipped.len());
                 }

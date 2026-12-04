@@ -9,7 +9,9 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 
 - Add the [Confluence Cloud document source](docs/adapters/confluence.md) for
   pages, blog posts and attachments in one space, with Markdown export,
-  visible read-grant tracking and periodic deletion reconciliation.
+  visible read-grant tracking and periodic deletion reconciliation. It retires
+  prior uploads for verified invalid items, supersedes active enumeration
+  passes, and records export provenance.
 - Moving the service into its own repository preserves the 1.0.0 REST, gRPC
   and MCP surfaces and client API. The document-source additions below extend
   the Matrix asset grammar, management API and refusal registry.
