@@ -220,6 +220,7 @@ struct Listing<'a> {
     known: &'a mut dyn KnownDocumentLookup,
     limits: DocLimits,
     pass: bool,
+    continuing_pass: bool,
     observed: BTreeSet<String>,
     changes: Vec<DocChange>,
     skips: Vec<DocSkip>,
@@ -236,7 +237,15 @@ impl Listing<'_> {
             && (self.work_count == 0 || Instant::now() < self.defer_at)
     }
 
+    async fn has_visit(&mut self, item_id: &str) -> Result<bool> {
+        Ok(self.observed.contains(item_id)
+            || (self.continuing_pass && self.known.visited_in_active_pass(item_id).await?))
+    }
+
     fn clear(&mut self) {
+        // The worker lookup still refers to the input pass until the
+        // replacement's opening page commits.
+        self.continuing_pass = false;
         self.observed.clear();
         self.changes.clear();
         self.skips.clear();
@@ -389,6 +398,7 @@ impl GraphSource {
             known,
             limits,
             pass: state.pass.is_some(),
+            continuing_pass: previous_pass.is_some(),
             observed: BTreeSet::new(),
             changes: Vec::new(),
             skips: Vec::new(),
@@ -649,13 +659,9 @@ impl GraphSource {
                     // Only a prior page could already have marked this file.
                     if moved_out && work.cycle.span != 0 {
                         let key = fingerprint(&(drive, &entry.id))?;
-                        let known = !recovery.moved_out.contains(&key)
-                            && out
-                                .known
-                                .lookup(&format!("{drive}:{}", entry.id))
-                                .await?
-                                .is_some();
-                        known.then_some(Restart::MoveOut(key))
+                        let visited = !recovery.moved_out.contains(&key)
+                            && out.has_visit(&format!("{drive}:{}", entry.id)).await?;
+                        visited.then_some(Restart::MoveOut(key))
                     } else {
                         None
                     }
@@ -778,11 +784,10 @@ impl GraphSource {
                 EntryKind::File => {
                     if let Some(root_key) = &inspecting {
                         let item_id = format!("{drive}:{}", item.id);
-                        if (out.observed.contains(&item_id)
-                            || out.known.lookup(&item_id).await?.is_some())
-                            && !recovery
-                                .moved_out
-                                .contains(&fingerprint(&(drive, &item.id))?)
+                        if !recovery
+                            .moved_out
+                            .contains(&fingerprint(&(drive, &item.id))?)
+                            && out.has_visit(&item_id).await?
                         {
                             let metadata = self
                                 .metadata(drive, &item.id, out.deadline)

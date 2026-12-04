@@ -90,9 +90,13 @@ subsequently confirms the item is live. After three consecutive restarts
 without a completed pass, the next restart returns `unavailable` and logs
 the fixed reason `msgraph_enumeration_restart_limit`.
 During folder-scoped enumeration, a verified move out can also invalidate
-earlier observations. Matrix checks descendants of an out-of-scope folder
-for known items outside the selected folder and restarts the pass when it
-confirms a move out. This check can add paged Graph reads for those folders.
+earlier observations. A confirmed move out restarts the pass when it
+invalidates a visit committed in the current pass or observed while building
+the current page. Earlier passes' visit marks do not count, so a rescan can
+finish while omitting items that were already outside the selected folder.
+Checking descendants can add paged Graph reads for folders outside the
+selected folder. If the worker cannot read the visit marks, the page
+returns `unavailable` and keeps its checkpoint.
 When a restart replaces an active pass, the connector names that pass as
 superseded on the replacement's opening page. Matrix drops the old pass and
 starts a fresh visit epoch automatically. Each sync run can replace one pass

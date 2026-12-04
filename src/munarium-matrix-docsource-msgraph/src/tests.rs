@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::PathBuf;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use munarium_matrix_docsource::{
@@ -350,10 +353,8 @@ impl ConnectorFixture for Fixture {
                 let final_page = "/v1.0/drives('drive')/root/microsoft.graph.delta(token='final')?$top=100&$select=id,file&vendorHint=opaque";
                 s.page(DELTA, vec![feed("a")], &next, true);
                 s.report("a", vec![]);
-                s.token("second");
                 s.page(&next, vec![feed("b")], final_page, true);
                 s.report("b", vec![]);
-                s.token("third");
                 s.page(final_page, vec![feed("c")], &poll, false);
                 s.report("c", vec![]);
             }
@@ -470,12 +471,17 @@ fn upsert(page: &ChangePage) -> &DocumentRef {
 struct WorkerState {
     items: BTreeMap<String, KnownDocument>,
     active_pass: Option<String>,
+    visits: BTreeSet<String>,
 }
 
 #[async_trait]
 impl KnownDocumentLookup for WorkerState {
     async fn lookup(&mut self, id: &str) -> Result<Option<KnownDocument>> {
         Ok(self.items.get(id).cloned())
+    }
+
+    async fn visited_in_active_pass(&mut self, id: &str) -> Result<bool> {
+        Ok(self.active_pass.is_some() && self.visits.contains(id) && self.items.contains_key(id))
     }
 }
 
@@ -515,6 +521,7 @@ impl WorkerState {
             Some(pass) if pass.first => {
                 assert_eq!(sync.superseded_pass_id(), self.active_pass.as_deref());
                 self.active_pass = Some(pass.id.clone());
+                self.visits.clear();
                 *opened_pass = true;
             }
             Some(pass) => {
@@ -526,14 +533,24 @@ impl WorkerState {
                 assert!(self.active_pass.is_none());
             }
         }
-        if !listing.page.more {
-            self.active_pass = None;
+        if let Some(pass) = &listing.enumeration {
+            self.visits.extend(pass.seen.iter().cloned());
+            self.visits.extend(
+                listing
+                    .page
+                    .skipped
+                    .iter()
+                    .filter_map(|skip| skip.id.clone()),
+            );
         }
         for change in &listing.page.changes {
             match change {
                 DocChange::Upsert { item }
                 | DocChange::Moved { item, .. }
                 | DocChange::AccessChanged { item } => {
+                    if listing.enumeration.is_some() {
+                        self.visits.insert(item.id.clone());
+                    }
                     self.items.insert(
                         item.id.clone(),
                         KnownDocument {
@@ -547,6 +564,10 @@ impl WorkerState {
                     self.items.remove(id);
                 }
             }
+        }
+        if !listing.page.more {
+            self.active_pass = None;
+            self.visits.clear();
         }
         Ok(sync)
     }
@@ -1801,6 +1822,256 @@ async fn verify_move_out_recovery(s: Script, initial_path: &str, deferred: bool)
     assert_eq!(complete.id, new_pass);
     assert!(complete.complete && !complete.first && !last.page.more);
     assert!(complete.seen.is_empty() && last.page.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn a_replacement_pass_omits_a_moved_folder_and_its_nested_files() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    let before = folder("parent", "Parent", Some("selected"));
+    let outside = folder("parent", "Parent", Some("root-id"));
+    let sub1 = folder("sub1", "Subfolder", Some("parent"));
+    let sub2 = folder("sub2", "Nested", Some("sub1"));
+    let files: Vec<_> = [("a", "parent"), ("b", "sub1"), ("c", "sub2"), ("d", "sub2")]
+        .into_iter()
+        .map(|(id, parent)| tagged(id, parent, "report.txt", "\"first\""))
+        .collect();
+    s.token("initial");
+    s.page(DELTA, files.clone(), &next, true);
+    for file in &files {
+        s.item(file.clone());
+        let id = file["id"].as_str().unwrap();
+        match id {
+            "a" => {
+                s.item(before.clone());
+                s.item(folder("selected", "Selected", Some("root-id")));
+                s.item(folder("root-id", "root", None));
+            }
+            "b" => s.item(sub1.clone()),
+            "c" => s.item(sub2.clone()),
+            _ => {}
+        }
+        s.acl(id, vec![]);
+    }
+    s.page(&next, vec![outside.clone()], &done, false);
+    s.item(outside.clone());
+    s.item(folder("root-id", "root", None));
+    s.json(CHILDREN, json!({"value":[feed("a"), sub1.clone()]}));
+    s.item(files[0].clone());
+    s.item(outside.clone());
+
+    s.page(DELTA, vec![], &next, true);
+    let mut replacement_items = files.clone();
+    replacement_items.extend([outside.clone(), sub1.clone(), sub2.clone()]);
+    s.page(&next, replacement_items, &done, false);
+    s.item(files[0].clone());
+    s.item(outside.clone());
+    s.item(folder("root-id", "root", None));
+    s.item(files[1].clone());
+    s.item(sub1.clone());
+    s.item(files[2].clone());
+    s.item(sub2.clone());
+    s.item(files[3].clone());
+    s.item(outside);
+    s.item(sub1.clone());
+    s.json(
+        "/v1.0/drives/drive/items/sub1/children",
+        json!({"value":[feed("b"), sub2.clone()]}),
+    );
+    s.json(
+        "/v1.0/drives/drive/items/sub2/children",
+        json!({"value":[feed("c"), feed("d")]}),
+    );
+    s.item(sub2);
+    s.item(sub1);
+    s.json(
+        "/v1.0/drives/drive/items/sub2/children",
+        json!({"value":[feed("c"), feed("d")]}),
+    );
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let original = first.enumeration.unwrap();
+    assert_eq!(known.visits.len(), files.len());
+    let moved = known
+        .sync(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(moved.superseded_pass_id(), Some(original.id.as_str()));
+    let opening = moved.listing.listing;
+    let replacement = opening.enumeration.unwrap();
+    assert!(replacement.first && !replacement.complete);
+    assert!(known.visits.is_empty());
+    assert_eq!(known.items.len(), files.len());
+    let flat = known
+        .list(&source, opening.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let done = known
+        .sync(&source, flat.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(done.superseded_pass_id(), None);
+    let done = done.listing.listing;
+    let complete = done.enumeration.unwrap();
+    assert_eq!(complete.id, replacement.id);
+    assert!(complete.complete && !done.page.more);
+    assert!(complete.seen.is_empty() && done.page.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn a_gone_rescan_completes_when_previously_known_files_are_already_outside() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    let ids = ["a", "b", "c", "d"];
+    let entries: Vec<_> = ids.iter().map(|id| feed(id)).collect();
+    s.token("initial");
+    s.page(DELTA, entries.clone(), &poll, false);
+    for id in ids {
+        s.item(tagged(id, "selected", "report.txt", "\"first\""));
+        if id == "a" {
+            s.item(folder("selected", "Selected", Some("root-id")));
+            s.item(folder("root-id", "root", None));
+        }
+        s.acl(id, vec![]);
+    }
+    s.graph(&poll, error(StatusCode::GONE, "resyncRequired"));
+    s.page(DELTA, vec![], &next, true);
+    s.page(&next, entries, &done, false);
+    for id in ids {
+        s.item(tagged(id, "root-id", "report.txt", "\"second\""));
+        if id == "a" {
+            s.item(folder("root-id", "root", None));
+        }
+    }
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    assert!(first.enumeration.unwrap().complete);
+    let opened = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let rescan = opened.enumeration.unwrap();
+    assert!(rescan.first && !rescan.complete && opened.page.more);
+    assert_eq!(known.items.len(), ids.len());
+    assert!(known.visits.is_empty());
+    let last = known
+        .sync(&source, opened.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(last.superseded_pass_id(), None);
+    let last = last.listing.listing;
+    let complete = last.enumeration.unwrap();
+    assert_eq!(complete.id, rescan.id);
+    assert!(complete.complete && !last.page.more);
+    assert!(complete.seen.is_empty() && last.page.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn a_replacement_opening_page_ignores_prior_pass_visits_before_it_commits() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    let report = tagged("a", "parent", "report.txt", "\"first\"");
+    let outside = folder("parent", "Parent", Some("root-id"));
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &next, true);
+    s.item(report.clone());
+    s.item(folder("parent", "Parent", Some("selected")));
+    s.item(folder("selected", "Selected", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.graph(&next, error(StatusCode::GONE, "resyncRequired"));
+    s.page(DELTA, vec![feed("a"), outside.clone()], &done, false);
+    s.item(report);
+    s.item(outside.clone());
+    s.item(folder("root-id", "root", None));
+    s.item(outside);
+    s.json(CHILDREN, json!({"value":[feed("a")]}));
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let previous = first.enumeration.unwrap();
+    assert!(known.visits.contains("drive:a"));
+    let last = known
+        .sync(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(last.superseded_pass_id(), Some(previous.id.as_str()));
+    let last = last.listing.listing;
+    let replacement = last.enumeration.unwrap();
+    assert!(replacement.first && replacement.complete && !last.page.more);
+    assert!(replacement.seen.is_empty() && last.page.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn unavailable_visit_lookup_refuses_the_page_and_preserves_the_checkpoint() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &next, true);
+    s.item(tagged("a", "selected", "report.txt", "\"first\""));
+    s.item(folder("selected", "Selected", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    for _ in 0..2 {
+        s.page(&next, vec![feed("a")], &done, false);
+        s.item(tagged("a", "root-id", "report.txt", "\"second\""));
+        s.item(folder("root-id", "root", None));
+    }
+    s.page(DELTA, vec![], &done, false);
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let pass = first.enumeration.unwrap();
+    let cursor = first.page.next_cursor.as_ref();
+    assert_eq!(
+        source
+            .list_sync_page(cursor, LIMITS, &mut UnknownDocuments)
+            .await,
+        Err(DocError::Unavailable)
+    );
+    let retry = known.sync(&source, cursor, LIMITS).await.unwrap();
+    assert_eq!(retry.superseded_pass_id(), Some(pass.id.as_str()));
+    let complete = retry.listing.listing.enumeration.unwrap();
+    assert!(complete.first && complete.complete && complete.seen.is_empty());
     s.verify();
 }
 
