@@ -3,10 +3,11 @@
 
 use munarium_matrix_adapter::Limits;
 use munarium_matrix_adapter_landing::LandingAdapter;
-use munarium_matrix_core::checkpoint::{Checkpoint, DriftPolicy, SyncMode};
+use munarium_matrix_core::checkpoint::{Checkpoint, DriftPolicy};
 use munarium_matrix_core::RENDER_VERSION;
 use munarium_matrix_server_client::{HttpServerClient, ServerClient, ServerError};
 use munarium_matrix_types::contract::ArtifactKind;
+use munarium_matrix_types::{parse_asset, Asset};
 use munarium_matrix_workers::{run_sync, ResolvedClass, SyncRequest};
 use std::{path::Path, time::Duration};
 
@@ -20,7 +21,15 @@ async fn landing_upload_replay_and_count_evidence_survive_a_real_peer() {
     let tenant = std::env::var("MUNARIUM_MATRIX_LIVE_TENANT").expect("test tenant");
     let peer = HttpServerClient::new_http1(&url, &token, Duration::from_secs(30)).unwrap();
     let other = HttpServerClient::new_http1(&url, &other_token, Duration::from_secs(30)).unwrap();
-    let source_id = "allotments-public";
+    let Asset::DataSource(source) = parse_asset(include_str!(
+        "../../../fixtures/clearview/landing/public.source.yaml"
+    ))
+    .unwrap() else {
+        panic!("expected the public fixture DataSource");
+    };
+    let sync = source.spec.sync.as_ref().unwrap();
+    let entity = &sync.entity.table;
+    let source_id = source.metadata.name.as_str();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/clearview/landing");
     let original = LandingAdapter::new_file(source_id, root.join("public-v1"), "manifest.json");
     let revised = LandingAdapter::new_file(source_id, root.join("public-v2"), "manifest.json");
@@ -33,14 +42,14 @@ async fn landing_upload_replay_and_count_evidence_survive_a_real_peer() {
     let mut req = SyncRequest {
         tenant: &tenant,
         source_id,
-        source_version: 1,
-        entity: "allotments",
-        projection: &["id".into(), "title".into(), "amount".into()],
-        key_columns: &["id".into()],
-        mode: SyncMode::Manifest,
-        watermark: None,
+        source_version: source.metadata.version,
+        entity,
+        projection: &sync.projection,
+        key_columns: &sync.entity.key,
+        mode: sync.mode,
+        watermark: sync.watermark.as_ref(),
         class: &class,
-        checkpoint: Checkpoint::start(source_id, "allotments", RENDER_VERSION),
+        checkpoint: Checkpoint::start(source_id, entity, RENDER_VERSION),
         limits: Limits {
             max_rows: 100,
             max_bytes: 1 << 20,
