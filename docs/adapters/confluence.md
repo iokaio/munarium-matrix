@@ -83,10 +83,11 @@ ciphertext. A missing or incorrect key prevents refresh.
 Each replica acquires a bounded PostgreSQL row lock before exchanging the
 refresh token. It advances the generation and commits the encrypted refresh
 token and short-lived access result before returning the access token.
-Set `MUNARIUM_MATRIX_DB_MAX_CONNS` to at least two for `sync` and `all` roles.
-The sync page holds one connection while OAuth refresh uses another. Budget
-two connections per concurrent document sync and leave capacity for other
-work on the replica, especially in the `all` role. Once started, a refresh
+Set `MUNARIUM_MATRIX_DB_MAX_CONNS` to at least two for the `sync` role and
+three for the `all` role. The sync page and OAuth refresh each hold a
+connection, and the `all` role needs one more for concurrent API work. Budget
+two connections per concurrent document sync and allow additional capacity
+for other work on the replica. Once started, a refresh
 can continue after the caller leaves for up to 20 seconds, including up to
 15 seconds for the exchange and up to five seconds for database work.
 Another replica can reuse the committed access result. If Atlassian rejects

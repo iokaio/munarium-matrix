@@ -281,10 +281,16 @@ impl Config {
 }
 
 fn validate_pool_size(role: Role, connections: u32) -> Result<(), String> {
-    if role.runs_sync() && connections < 2 {
-        return Err(
-            "MUNARIUM_MATRIX_DB_MAX_CONNS must be at least 2 for sync and all roles".into(),
-        );
+    let minimum = match role {
+        Role::Sync => 2,
+        Role::All => 3,
+        _ => return Ok(()),
+    };
+    if connections < minimum {
+        return Err(format!(
+            "MUNARIUM_MATRIX_DB_MAX_CONNS must be at least {minimum} for the {} role",
+            role.as_str()
+        ));
     }
     Ok(())
 }
@@ -336,10 +342,10 @@ mod tests {
     }
 
     #[test]
-    fn sync_roles_reserve_room_for_the_document_page_and_oauth_refresh() {
-        for role in [Role::Sync, Role::All] {
-            assert!(validate_pool_size(role, 1).is_err());
-            assert!(validate_pool_size(role, 2).is_ok());
+    fn pool_minimum_leaves_room_for_refresh_and_shared_api_work() {
+        for (role, minimum) in [(Role::Sync, 2), (Role::All, 3)] {
+            assert!(validate_pool_size(role, minimum - 1).is_err());
+            assert!(validate_pool_size(role, minimum).is_ok());
         }
         assert!(validate_pool_size(Role::Control, 1).is_ok());
     }

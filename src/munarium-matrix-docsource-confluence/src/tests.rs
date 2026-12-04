@@ -1189,6 +1189,34 @@ async fn cached_oauth_unauthorized_retries_accessible_resources_only_once() {
 }
 
 #[tokio::test]
+async fn oauth_does_not_retry_cached_forbidden_or_fresh_unauthorized() {
+    for (status, reused) in [
+        (StatusCode::FORBIDDEN, true),
+        (StatusCode::UNAUTHORIZED, false),
+    ] {
+        let mut script = Script::default();
+        script.refresh("refresh-a", "access-a", "refresh-b", &SCOPES.join(" "));
+        if reused {
+            script.resources("access-a", uuid::Uuid::nil());
+            script.scope();
+        }
+        script.call("/oauth/token/accessible-resources", &[], problem(status));
+        script.bearer_from(1, "access-a");
+        let site = script.start().await;
+        let tokens = Arc::new(TokenStore::new("refresh-a"));
+        if reused {
+            let first = site
+                .open(Some(tokens.clone()), true, Duration::ZERO)
+                .unwrap();
+            first.probe().await.unwrap();
+        }
+        let source = site.open(Some(tokens), true, Duration::ZERO).unwrap();
+        assert_eq!(source.probe().await, Err(DocError::Denied));
+        site.verify();
+    }
+}
+
+#[tokio::test]
 async fn oauth_accepts_documented_blog_scope_and_implied_read_scopes() {
     let required = [
         "read:space:confluence",

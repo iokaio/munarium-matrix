@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Durable, serialized exchange for a Confluence Cloud grant.
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
 use munarium_matrix_docsource::{DocError, Result};
 use munarium_matrix_docsource_confluence::{
@@ -50,6 +50,24 @@ struct TokenRow {
 struct Tokens {
     refresh: Zeroizing<String>,
     access: Option<OAuthAccess>,
+}
+
+#[derive(Default)]
+struct PlaintextSize(usize);
+
+impl io::Write for PlaintextSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .filter(|size| *size <= MAX_PLAINTEXT_BYTES)
+            .ok_or_else(|| io::Error::other("OAuth token payload exceeds its limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -296,10 +314,15 @@ impl PostgresRefreshStore {
 
     fn seal(&self, key: &LessSafeKey, generation: i64, tokens: &Tokens) -> Result<Vec<u8>> {
         check_refresh_token(&tokens.refresh)?;
-        let mut data = Zeroizing::new(serde_json::to_vec(tokens).map_err(|_| DocError::Denied)?);
-        if data.len() > MAX_PLAINTEXT_BYTES {
-            return Err(DocError::Denied);
-        }
+        // Count the escaped JSON without buffering it, then write to a fixed
+        // slice with room already allocated for the tag. This prevents freed
+        // plaintext copies from buffer growth. Ring's key schedule and
+        // reqwest's HTTP body buffers remain outside this zeroization.
+        let mut size = PlaintextSize::default();
+        serde_json::to_writer(&mut size, tokens).map_err(|_| DocError::Denied)?;
+        let mut data = Zeroizing::new(vec![0; size.0 + AES_256_GCM.tag_len()]);
+        serde_json::to_writer(&mut data[..size.0], tokens).map_err(|_| DocError::Denied)?;
+        data.truncate(size.0);
         let mut nonce = [0; NONCE_LEN];
         SystemRandom::new()
             .fill(&mut nonce)
