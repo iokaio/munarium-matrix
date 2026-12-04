@@ -491,6 +491,23 @@ fn sensitive(value: &HeaderValue) -> HeaderValue {
     value
 }
 
+async fn limited_body(mut response: Response, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| Refusal::source_unavailable("Cosmos DB response was interrupted"))?
+    {
+        if chunk.len() as u64 > limit.saturating_sub(bytes.len() as u64) {
+            return Err(Refusal::result_too_large(
+                "Cosmos DB response exceeds its byte limit",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,21 +719,4 @@ mod tests {
         )
         .is_ok());
     }
-}
-
-async fn limited_body(mut response: Response, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| Refusal::source_unavailable("Cosmos DB response was interrupted"))?
-    {
-        if chunk.len() as u64 > limit.saturating_sub(bytes.len() as u64) {
-            return Err(Refusal::result_too_large(
-                "Cosmos DB response exceeds its byte limit",
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
