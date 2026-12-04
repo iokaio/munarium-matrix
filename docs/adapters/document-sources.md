@@ -145,20 +145,20 @@ granted scopes and warns when read-only posture is unproven.
 
 ## Map source access to Server classes
 
-Set `unmapped: skip`. Under `aclMapping`, map stable `user:<id>` and
-`group:<id>` principals to a class named in `serverTargets`. Matrix uploads a
-document only when the connector proves grants and every grant maps to one
-class. Empty ACLs, link or anyone grants, unknown principals and mixed-class
-ACLs cause a skip. Connector coverage determines which ACLs Matrix can observe.
+Set `unmapped: skip`. Connectors that support per-item or inherited ACLs
+require a non-empty `aclMapping` and reject `sourceClass`. Map stable
+`user:<id>` and `group:<id>` principals to a class named in `serverTargets`.
+Matrix uploads a document only when the connector proves grants and every
+grant maps to one class. Empty ACLs, link or anyone grants, unknown principals
+and mixed-class ACLs cause a skip. Connector coverage determines which ACLs
+Matrix can observe.
 
 For a connector that declares no item ACL support, set `sourceClass` to a key
 in `serverTargets` and omit `aclMapping`. Azure Blob, S3 and Google Cloud
 Storage require this binding. Every eligible document in that asset's
 configured scope uses the same class. To bind different prefixes to different
 classes, use separate assets with separately scoped targets. The worker
-refuses to sync an ACL-free connector without a valid `sourceClass`. For
-connectors with per-item or inherited ACLs, an empty ACL still skips the item
-and `sourceClass` has no effect on that decision.
+refuses to sync an ACL-free connector without a valid `sourceClass`.
 
 To change `sourceClass`, apply a higher asset version and sync it. The first
 committed sync page queues `acl_removed` denials for older uploads of that

@@ -373,20 +373,30 @@ async fn source_class_uploads_and_class_changes_retire_only_the_tenants_old_uplo
 async fn source_class_is_required_without_acls_and_never_fills_an_empty_acl() {
     let store = store().await;
     let key = key();
-    let mut spec = spec().spec;
-    spec.acl_mapping.clear();
+    let spec = spec().spec;
+    let mut no_mapping = spec.clone();
+    no_mapping.acl_mapping.clear();
     let server = MockServer::new();
     let clients = client(&server);
     let cancel = AtomicBool::new(false);
     let mut source = setup(&[]);
     source.acl_support = AclSupport::None;
-    let missing = run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+    let missing = run_document_sync(&store, &key, &source, &no_mapping, &clients, &cancel)
         .await
         .unwrap_err();
     assert_eq!(missing.code, "invalid_asset");
     assert_eq!(cursor(&store, &key).await, None);
 
-    spec.source_class = Some("readers".into());
+    let source = setup(&[]);
+    let mut source_class = spec.clone();
+    source_class.source_class = Some("readers".into());
+    for invalid in [&no_mapping, &source_class] {
+        let refusal = run_document_sync(&store, &key, &source, invalid, &clients, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "invalid_asset");
+        assert_eq!(cursor(&store, &key).await, None);
+    }
     let mut reference = item("missing-acl", true);
     reference.read_principals.clear();
     let source = setup(&[(
