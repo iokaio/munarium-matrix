@@ -25,7 +25,12 @@ class MatrixRunnerTests(unittest.TestCase):
                 "New-ValidationRun 'matrix.fixture' $PSScriptRoot (Join-Path $PSScriptRoot 'receipt.json')\n"
                 + body + "\nexit (Invoke-ValidationRun)\n", encoding="utf-8"
             )
-            result = subprocess.run([PWSH, "-NoProfile", "-File", str(script)], capture_output=True, text=True, timeout=45)
+            caller = root / "caller.ps1"
+            caller.write_text(
+                "& (Join-Path $PSScriptRoot 'fixture.ps1')\nexit $LASTEXITCODE\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run([PWSH, "-NoProfile", "-File", str(caller)], capture_output=True, text=True, timeout=45)
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             return json.loads((root / "receipt.json").read_text())
 
@@ -63,9 +68,13 @@ Add-ValidationStep 'tests' {{ Invoke-MatrixTests @('test') }}
         self.assertEqual(receipt["steps"][0]["test_summary"], {"passed": 12, "failed": 0, "ignored": 3})
 
     @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable for prerequisite resolution")
-    def test_registered_closures_keep_filters_and_shared_database(self):
+    def test_registered_steps_keep_arguments_and_shared_database(self):
         receipt = self.run_fixture("""
-function Invoke-ValidationCommand { param($Executable,$Arguments); if (-not $Arguments.Count) { throw 'lost arguments' } }
+function Invoke-ValidationCommand {
+    param($Executable,$Arguments)
+    if (-not $Arguments.Count) { throw 'lost arguments' }
+    $script:Validation.Current['fixture_arguments'] = @($Arguments)
+}
 function Invoke-MatrixTests {
     param($Arguments)
     if ($Arguments -contains '--ignored') {
@@ -74,10 +83,22 @@ function Invoke-MatrixTests {
     }
 }
 function Start-MatrixValidationPostgres { $script:Validation.DatabaseUrl='fictional-database' }
+$contract = Join-Path $PSScriptRoot 'vendored-contract'
+[void][IO.Directory]::CreateDirectory($contract)
+[IO.File]::WriteAllText((Join-Path $contract 'contract.lock'), '{}')
+$env:MUNARIUM_SERVER_CONTRACT_DIR = $contract
 Add-MatrixValidationTiers $true $false $false $false $false
 # Stub setup has no Docker prerequisite; this fixture never calls Docker.
 ($script:Validation.Receipt.steps | Where-Object id -eq 'matrix.postgres.setup').prerequisites=@()
 """, 0)
+        steps = {step["id"]: step for step in receipt["steps"]}
+        self.assertEqual(steps["matrix.boundaries"]["fixture_arguments"], ["scripts/boundaries.py"])
+        self.assertEqual(steps["matrix.notices"]["fixture_arguments"], [
+            "scripts/third_party_notices.py", "--check", "--cargo-target", "x86_64-unknown-linux-musl",
+        ])
+        drift_args = steps["matrix.publisher-drift"]["fixture_arguments"]
+        self.assertEqual(drift_args[:2], ["contract/publish.py", "--check"])
+        self.assertEqual(Path(drift_args[2]).name, "vendored-contract")
         filters = [s["fixture_filter"] for s in receipt["steps"] if "fixture_filter" in s]
         self.assertEqual(filters, ["scenarios::postgres::", "scenarios::cdc::"])
 
