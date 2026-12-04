@@ -15,31 +15,29 @@ An interrupted or partial enumeration provides no deletion evidence. A
 connector with snapshot or watermark reads and no authoritative set comparison
 must declare no deletion detection.
 
-| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Stable rename identity | Local validation | Live validation |
-|---|---|---|---|---|---|---|---|---|
-| `sharepoint` | [SharePoint Online](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake | To be validated |
-| `onedrive` | [OneDrive](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake | To be validated |
-| `gdrive` | [Google Drive](gdrive.md) | Drive changes feed and worker-managed baseline enumeration | Per-item grants, including shared-drive inheritance | Docs, Sheets and Slides to Office | Binary revision and checksum. Native version checked before and after export | Yes | Local Drive HTTP fake and foundation conformance, including Rename | To be validated |
-| `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | None | Box version ID and SHA-1 | Yes | Local Box HTTP fake and foundation conformance, including Rename | To be validated |
-| `dropbox` | [Dropbox](dropbox.md) | Cursor feed with stable-ID file deletes and re-baselines for folder tombstones | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Local Dropbox HTTP fake and foundation conformance, including Rename | To be validated |
-| `confluence` | [Confluence Cloud](confluence.md) | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Local Confluence HTTP fake, foundation conformance and PostgreSQL OAuth store tests | To be validated |
-| `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Local Azure Blob HTTP fake, foundation conformance and Azurite | To be validated |
-| `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Local S3 HTTP fake, foundation conformance and MinIO | To be validated |
-| `gcs` | [Google Cloud Storage](document-object-stores.md) | Full prefix enumeration | None | No | Object generation | No | Local GCS HTTP fake, foundation conformance and fake-gcs-server fetch and listing refusal | To be validated |
+| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Stable rename identity | Registered in 1.5 | Local validation | Live validation |
+|---|---|---|---|---|---|---|---|---|---|
+| `sharepoint` | [SharePoint Online](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | No | Foundation conformance against a Graph HTTP fake | To be validated |
+| `onedrive` | [OneDrive](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | No | Foundation conformance against a Graph HTTP fake | To be validated |
+| `gdrive` | [Google Drive](gdrive.md) | Drive changes feed and worker-managed baseline enumeration | Per-item grants, including shared-drive inheritance | Docs, Sheets and Slides to Office | Binary revision and checksum. Native version checked before and after export | Yes | No | Drive HTTP fake and foundation conformance | To be validated |
+| `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | No | Box version ID and SHA-1 | Yes | No | Box HTTP fake and foundation conformance | To be validated |
+| `dropbox` | [Dropbox](dropbox.md) | Cursor feed with stable-ID file deletes and re-baselines for folder tombstones | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Yes | Dropbox HTTP fake and foundation conformance | To be validated |
+| `confluence` | [Confluence Cloud](confluence.md) | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Yes | Confluence HTTP fake, foundation conformance and PostgreSQL OAuth store tests | To be validated |
+| `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Yes | Azure Blob HTTP fake, foundation conformance and Azurite | To be validated |
+| `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Yes | S3 HTTP fake, foundation conformance and MinIO | To be validated |
+| `gcs` | [Google Cloud Storage](document-object-stores.md) | Full prefix enumeration | None | No | Object generation | No | Yes | GCS HTTP fake, foundation conformance and fake-gcs-server fetch and listing refusal | To be validated |
 
 ## Registration in 1.5
 
 [`DocumentConnectorRegistry::builtins()`](../../src/munarium-matrix-server/src/document_sources.rs)
 registers `dropbox`, `confluence`, `azblob`, `s3` and `gcs`.
 
-Box, Google Drive, SharePoint and OneDrive ship as reviewed libraries.
-Their built-in registration is deferred beyond 1.5 until live validation with
-dedicated test tenants.
+`box`, `gdrive`, `sharepoint` and `onedrive` ship as libraries. The stock
+service returns `adapter_not_available` for their syncs. Registration awaits
+live validation with dedicated test tenants.
 
-Core accepts the grammar for every listed connector. Scheduling a sync for a
-connector that the build lacks returns `adapter_not_available` and names the
-connector. Each connector's documentation specifies vendor calls, permission
-scopes, and tested coverage.
+Core accepts the asset grammar for all nine connectors. Each connector's
+documentation specifies vendor calls, permission scopes and tested coverage.
 
 ## Connector test requirements
 
@@ -158,26 +156,35 @@ The cursor limit is 65,536 UTF-8 bytes before JSON serialization. Use
 `Cursor::try_new` to check it during construction. Matrix checks incoming and
 returned cursors before a page publishes or advances its checkpoint. An
 oversized cursor returns `DocError::TooLarge`, mapped to `result_too_large`.
-Migration 0009 adds durable visit marks and principal digests to the existing
-PostgreSQL state. Cursor size stays independent of the number of documents.
-Unreleased migration 0009 changed in place for the path index and provenance.
-Recreate disposable developer databases that applied an earlier version of
-0009 before running migrations again. Matrix rejects the old checksum.
+Migration 0009 adds durable visit marks and principal digests to PostgreSQL.
+Cursor size stays independent of the number of documents. See the
+[1.5 upgrade notes](../ops/upgrade-1.5.md) for migration and checksum details.
 
 ## Configure an asset
 
 Give the connector a stable vendor scope identity in `scope.id` that covers the
 tenant, site or account as applicable. Scope IDs come from the connector's
 documentation. An optional `scope.pathPrefix` constrains paths by segment.
+
+Both `scope.pathPrefix` and `serverTargets.<class>.pathPrefix` use
+slash-separated relative paths. Matrix reserves `evidence` and paths starting
+with `evidence/`. It also rejects colons, backslashes, NUL bytes and empty,
+`.` or `..` segments. The scope prefix can be up to 1,024 UTF-8 bytes. A Server
+target prefix can be up to 900 UTF-8 bytes.
+
 `scope.include` and `scope.exclude` accept case-sensitive patterns with
 `*` and `?` within a segment and `**` for recursive matching. An empty
 include list admits all paths in scope. Exclusions take precedence. List concrete
 `scope.mediaTypes` for the bytes Matrix can ingest. For native exports, list the
-export media type. Set `maxBytes` from 1 through 67,108,864. Matrix also bounds
-the total content staged for a page to 64 MiB.
+export media type. Set `maxBytes` from 1 through 67,108,864. The worker
+sets a 30-second connector operation budget and derives the page item limit
+by dividing 64 MiB by `maxBytes`, clamped to 1–64. It caps the content staged
+for a page at 64 MiB. See [document sync errors](../errors.md#document-sync-and-asset-errors).
 
-Use `connection.settings` for non-secret connector values. Put environment or
-file references in `connection.credentialRefs`. Give the connector the narrowest
+Use `connection.settings` for non-secret string values. Put connector
+credential references in `connection.credentialRefs` and Server ingest
+references in `serverTargets.<class>.credentialRef`. The connector pages
+identify supported reference formats. Give the connector the narrowest
 vendor read scopes, and set `egress.allowHosts` to the exact API, token and any
 download hosts it needs. The shared REST transport checks each request, uses
 HTTPS outside numeric loopback, binds its bearer to the configured origin, and
@@ -221,8 +228,8 @@ values such as bearer tokens or PEM blocks, and control characters. Use
 opaque source IDs and plain exporter details. Validation runs before any
 upload or cursor advancement.
 
-Server v1.4.0 bulk chunks use `IngestFileRequest`, which has no free-form
-metadata field. Matrix persists provenance with the committed upload status.
+Matrix persists provenance with the committed upload status. Server bulk
+chunks use `IngestFileRequest`, which has no free-form metadata field.
 Use a Matrix management credential to read
 `GET /v1/document-sources/{name}/status?itemId=<encoded-id>`. The response has
 `assetRef`, `itemId`, `serverPath` and `provenance`. A name resolves the

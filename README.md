@@ -12,11 +12,10 @@ provider, never writes a server table, and never issues DDL or DML against a
 customer source.
 
 
-> **Status.** Unreleased Munarium Matrix **1.5.0** includes the runtime
-> and its four roles (`control`, `query`, `sync`, `reconcile`), the asset grammar, the refusal registry, the query compiler, materialization,
-> reconcile, and the adapters for the databases most applications already run. It is validated by a
-> conformance registry of scenarios that run on every push, and by a compose tier that exercises the
-> HTTP, gRPC, MCP and admin planes against a real Munarium Server.
+> **Status.** Munarium Matrix **1.5.0** is unreleased. It adds Mode A
+> data sources and a document sync worker alongside the `control`, `query`,
+> `sync` and `reconcile` roles. See the [release notes](CHANGELOG.md),
+> [1.0 to 1.5 upgrade guide](docs/ops/upgrade-1.5.md) and [documentation index](docs/README.md).
 >
 > **What is validated, and how.** Every adapter row in
 > [docs/adapters/build-matrix.md](docs/adapters/build-matrix.md) states what that adapter can do,
@@ -31,10 +30,19 @@ customer source.
 > them validates here and is refused at execution with `adapter_not_available`, naming what it
 > needs. See [NOTICE](NOTICE) and [SUPPORT.md](SUPPORT.md).
 >
-> **Known limitations at 1.0**, stated rather than implied: this release commits to the wire
-> contract, the asset grammar, the refusal registry and the adapter interface under semantic
-> versioning. It does not claim that every planned capability is finished. Each release publishes
-> its open items in the release notes: [CHANGELOG.md](CHANGELOG.md).
+
+## New in 1.5
+
+- Mode A materialization from [Azure Cosmos DB for NoSQL](docs/adapters/cosmos.md)
+  and [DynamoDB](docs/adapters/dynamodb.md), plus [filesystem landing qualification](docs/guides/mode-a-materialize.md#materializing-a-filesystem-export).
+- [Document sync and operator denials](docs/adapters/document-sources.md), with
+  built-in [Dropbox](docs/adapters/dropbox.md), [Confluence Cloud](docs/adapters/confluence.md),
+  and [Azure Blob, S3 and Google Cloud Storage](docs/adapters/document-object-stores.md)
+  connectors. [Box](docs/adapters/box.md), [Google Drive](docs/adapters/gdrive.md),
+  and [SharePoint Online and OneDrive](docs/adapters/msgraph.md) ship as unregistered libraries.
+  Vendor-service validation remains open for the new cloud integrations.
+- [Document-source and denial REST operations](docs/api/rest.md#document-sources-and-denials--control-matrix-15)
+  and [Matrix 1.0 and 1.5 client compatibility](clients/README.md#compatibility).
 
 ## About this repository
 
@@ -134,12 +142,11 @@ source; building the container does not install that command on your host.
 Contracts and mappings must be applied before verification or reconciliation.
 See [the user guide](docs/user-guide.md) for the full asset workflow.
 
-To exercise evidence sealing, also start a Server and configure Matrix's peer.
-The image in this example becomes available with the Munarium Server 1.5.0
-release. Run from the repository root.
+To exercise evidence sealing, build or supply a Munarium Server 1.5.0 image
+and configure Matrix's peer. Run from the repository root with your image tag.
 
 ```powershell
-$env:MUNARIUM_SERVER_IMAGE = 'iokaio/munarium:1.5.0'
+$env:MUNARIUM_SERVER_IMAGE = '<your-server-image>:1.5.0'
 $env:MUNARIUM_MATRIX_COMPOSE_SERVER_URL = 'http://munarium-server:8080'
 docker compose --profile server up -d --build
 ```
@@ -253,18 +260,25 @@ Live analytics tiers belong to Munarium Matrix Enterprise.
 | `MUNARIUM_MATRIX_HTTP_ADDR` / `_OPS_ADDR` | listeners; default `0.0.0.0:8180` / `0.0.0.0:9190` |
 | `MUNARIUM_MATRIX_GRPC_ADDR` | query-role listener; default `0.0.0.0:50151`; `disabled` turns it off |
 | `MUNARIUM_MATRIX_DATABASE_URL` | schema `matrix`, role `matrix_owner` |
+| `MUNARIUM_MATRIX_DB_MAX_CONNS` | Max PostgreSQL connections per process. Default 10. Minimum 2 for `sync` and 3 for `all`. |
 | `MUNARIUM_MATRIX_AUTH_MODE` | `static` (default) \| `disabled` |
 | `MUNARIUM_MATRIX_STATIC_TOKENS` | `token:tenant:role,...` where role is `rw` \| `ro` \| `mgmt` |
 | `MUNARIUM_MATRIX_SERVER_URL` | munarium-server base URL |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | reference to the server token; resolved at call time |
 | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Lockstep target (default `1.5.0`). A major mismatch refuses to start. |
-| `MUNARIUM_MATRIX_SECRET_<NAME>` | a `credentialRef` resolves here (also `env:` / `file:`) |
+| `MUNARIUM_MATRIX_SECRET_<NAME>` | Bare credential reference, uppercased with hyphens replaced by underscores. Used for source credentials, Server ingest targets and the Confluence OAuth encryption key. |
+| `MUNARIUM_MATRIX_FILE_ROOT` | Root mount for filesystem `landing` manifests and export files. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | per-role ceiling |
-| `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | default `true` |
+| `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | DataSource egress defaults to denied. Document connectors check their own `spec.egress.allowHosts`. |
 | `MUNARIUM_MATRIX_LOG` / `_LOG_FORMAT` | filter; `plain` \| `json` |
 
 Roles gate the surface **structurally**: a `sync` container answers 404 on the
 registry because it does not mount those routes at all.
+
+For supported `env:` and `file:` references, ambient identity variables,
+and required egress hosts, use the [connector and adapter guides](docs/adapters/build-matrix.md).
+For the encryption key format and grant recovery, see
+[Confluence OAuth](docs/adapters/confluence.md#oauth-bootstrap-and-recovery).
 
 ## Ports
 

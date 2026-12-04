@@ -111,6 +111,30 @@ cascades to the row under the registry's retention policy.
 
 An external secret manager may be added as a refresh-token store on request.
 
+### Example asset
+
+This classic API-token asset exports Markdown. Substitute the computed site
+hash and the numeric ID of the chosen space in `scope.id`. Add the exact
+download hosts to `allowHosts` if you also admit attachment media types.
+
+```yaml
+apiVersion: munarium.ioka.io/v1
+kind: DocumentSource
+metadata: {name: handbook, version: 1}
+spec:
+  connector: confluence
+  connection:
+    settings: {authMode: apiToken, hostname: example.atlassian.net, spaceKey: DOCS, identity: docs-reader}
+    credentialRefs: {email: confluence-email, token: confluence-token}
+  egress: {allowHosts: [example.atlassian.net]}
+  scope: {id: 'confluence:<site-hash>:42', mediaTypes: [text/markdown]}
+  maxBytes: 8388608
+  aclMapping: {'group:example-readers': readers}
+  serverTargets:
+    readers: {label: handbook, pathPrefix: ingest/handbook, principal: docs-loader, credentialRef: handbook-ingest}
+  unmapped: skip
+```
+
 ## Content and change coverage
 
 - Pages and blogs export as `text/markdown` from the versioned `atlas_doc_format`
@@ -204,6 +228,9 @@ maximum delay of 15 minutes. The connector also defers requests when a
 successful response reports zero remaining quota and a future reset, with the
 same 15-minute cap. `RateLimit-Policy` describes the quota and window. The OAuth
 refresh exchange may rotate the credential and is sent once per refresh attempt.
+The connector uses a 30-second timeout for its probe and the worker's operation
+deadline for sync. Inspect [document sync refusals](../errors.md#document-sync-and-asset-errors)
+for transport, validation and access failures.
 
 ## Live validation and registration
 

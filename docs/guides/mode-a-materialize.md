@@ -38,7 +38,7 @@ before making the export available to Matrix.
 ## Running it
 
 ```
-mmctl matrix sync <source>        # enqueues; one job per authorization class
+mxctl sync <source>        # enqueues one job per authorization class
 ```
 
 It **enqueues**. A sync takes minutes and must survive the caller hanging up,
@@ -79,6 +79,14 @@ The filesystem permissions or worker mounts must enforce that separation.
 Matrix uses the configured export for the whole run. Class labels describe
 the source and destination boundary, and the adapter provides no per-document
 ACL evaluation or synchronization.
+
+Set `MUNARIUM_MATRIX_FILE_ROOT` to the read-only export mount. With
+`connection.store: file`, specify `connection.manifest` relative to the root
+and use root-relative paths inside the manifest. For example, a manifest at
+`exports/manifest.json` can name `exports/rows.csv`. File `connection.prefix`
+does not scope data paths and a value without a trailing slash is concatenated
+directly with `manifest.json` when `manifest` is omitted. The
+[landing adapter](../adapters/build-matrix.md#landing) describes the Azure variant.
 
 After a partial upload, retry with the same checkpoint. The worker returns
 `partial_result` and seals no count for the failed run. The retry can reuse

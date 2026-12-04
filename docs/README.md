@@ -30,12 +30,13 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [guides/mode-b-query.md](guides/mode-b-query.md) | Mode B: contracts, metric views and native data views — one execution path, and what makes a result sealable. |
 | [guides/mode-c-reconcile.md](guides/mode-c-reconcile.md) | Mode C: shadow first, the two promotion gates, and why rollback is supersession. |
 | [ops/runbooks.md](ops/runbooks.md) | Resnapshot, retention and legal holds, the circuit breaker — each with the reasoning that decides whether to act. |
+| [Upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) | Migrations, pool sizing, Server lockstep, Confluence key rotation and operational changes. |
 | [guides/admin-ui.md](guides/admin-ui.md) | **The operator console** (`/admin`): every page, the configure loop, and why exporting a bundle is the default path. |
 | [security/admin-ui.md](security/admin-ui.md) | The console's threat model, its header set, and — stated plainly — what it does **not** defend against. |
 | [api/grpc.md](api/grpc.md) | The gRPC data plane: one server-streaming `Execute`, and why a refusal rides the stream as a message. |
 | [api/mcp.md](api/mcp.md) | The MCP toolset: pre-declared tools from the assets, no free SQL, an evidence id on every answer. |
 | [api/planner.md](api/planner.md) | Conversational planners (Genie): it proposes, Matrix decides — and why `genie_plan_unpinned` is a label rather than a failure. |
-| [../deploy/helm/munarium-matrix/README.md](../deploy/helm/munarium-matrix/README.md) | The Helm chart: one Deployment per role, installed beside the server's chart — **installed and probed on a real cluster (kind) 2026-08-30**: five pods Ready, role isolation structurally intact, and it found the missing health descriptor in gRPC reflection that rendering never could. |
+| [Helm chart](../deploy/helm/munarium-matrix/README.md) | Deploy the roles beside Munarium Server and configure lockstep, credential references and egress. |
 | [../scripts/doclint.py](../scripts/doclint.py) | The documentation lint: every relative link in these documents resolves, and a live run a document cites by id must have its results file committed. Runs in `test.ps1` and CI. |
 | [../ui-smoke/smoke.mjs](../ui-smoke/smoke.mjs) | The console through a real browser (`test.ps1 -BlackBox -Browser`); the source of the guide's screenshots. |
 | [../contract/README.md](../contract/README.md) | The cross-tree wire contract, its versioning rule, and how it is vendored. |

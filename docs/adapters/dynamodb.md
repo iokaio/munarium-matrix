@@ -179,6 +179,13 @@ separate two-retry limit. Retry delays respect `Retry-After` and AWS's
 `Retry-After` longer than the adapter's per-retry limit stops the current
 operation. Successful JSON responses require no checksum or request-ID header.
 
+Mode B and unsupported scan configurations return `not_covered`. A key type
+that disagrees with the table description returns `schema_drift`.
+Expect `policy_delegation_unavailable` for per-class or multi-tenant use,
+`policy_denied` for endpoints blocked by the egress policy and `credential_unresolved` when the
+selected credential provider cannot supply a usable identity. An expired
+batch deadline returns `deadline_exceeded`. See the [refusal registry](../errors.md).
+
 ## Verification
 
 **Live validation. To be validated.** Validation against Amazon DynamoDB

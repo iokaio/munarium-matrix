@@ -85,6 +85,29 @@ subset at refresh and verifies the scopes Dropbox returns.
 | `sharing.read` | Read file and folder members and sharing links. |
 | `team_data.member` | Required only for a team-linked app using Select-User or Select-Admin with the above read scopes. |
 
+### Example asset
+
+Replace the scope placeholder with the hash for the example account, namespace
+and folder, and supply a Server target for the mapped reader group.
+
+```yaml
+apiVersion: munarium.ioka.io/v1
+kind: DocumentSource
+metadata: {name: dropbox-projects, version: 1}
+spec:
+  connector: dropbox
+  connection:
+    settings: {accountId: 'dbid:reader', rootMode: home, namespaceId: '12345', folderPath: /Projects}
+    credentialRefs: {appKey: dropbox-app, appSecret: dropbox-client, refreshToken: dropbox-refresh}
+  egress: {allowHosts: [api.dropboxapi.com, content.dropboxapi.com]}
+  scope: {id: 'dropbox:<scope-hash>', mediaTypes: [application/pdf]}
+  maxBytes: 8388608
+  aclMapping: {'group:example-readers': readers}
+  serverTargets:
+    readers: {label: projects, pathPrefix: ingest/projects, principal: docs-loader, credentialRef: projects-ingest}
+  unmapped: skip
+```
+
 ## Coverage and lag
 
 - **Inventory and deletions.** One recursive `files/list_folder` scan includes
@@ -208,7 +231,9 @@ cannot retry, a rate limit or explicit delay returns a throttled result
 with a retry hint from one second to one hour. A vendor delay above one
 hour returns that capped hint immediately and causes no in-operation retry.
 Unrecovered transient request or ACL failures leave the checkpoint available
-for replay.
+for replay. Probe has a 30-second deadline. The sync worker also allows 30
+seconds per connector operation. The [refusal registry](../errors.md#document-sync-and-asset-errors)
+describes the Matrix codes and its cap on retry hints.
 [Dropbox performance guide](https://docs.dropboxapi.com/dropbox-api/docs/performance), [Dropbox error handling](https://docs.dropboxapi.com/dropbox-api/docs/error-handling), [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
 
 ## Documentation basis
