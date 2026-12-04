@@ -244,6 +244,32 @@ impl DocumentPage {
         .await?)
     }
 
+    /// Resolve a path within this checkpoint's bound scope. The asset's
+    /// scope is immutable once bound, so its item rows share that scope.
+    pub async fn present_item_by_path(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<(String, String, Option<String>)>> {
+        if self.scope_id.is_none() {
+            return Ok(None);
+        }
+        let mut matches = sqlx::query_as(
+            "SELECT item_id, version, principal_digest FROM matrix.document_source_items
+             WHERE tenant_id = $1 AND asset_ref = $2 AND path = $3 AND present LIMIT 2",
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(path)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        if matches.len() > 1 {
+            return Err(StoreError::Conflict(
+                "document path matches multiple present items".into(),
+            ));
+        }
+        Ok(matches.pop())
+    }
+
     pub async fn commit(
         self,
         cursor: Option<&str>,

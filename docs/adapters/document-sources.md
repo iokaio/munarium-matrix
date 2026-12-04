@@ -100,6 +100,14 @@ skips already count as observed, so only put additional IDs in `seen`. Every
 skip in an enumeration needs an item ID. The total of changes, skips and
 additional seen IDs must stay within `DocLimits::max_items`.
 
+For deletion notices that supply only a path, call
+`KnownDocumentLookup::lookup_path(&mut self, path: &LogicalPath)`. It returns
+the item ID and the last committed state for an exact match among present
+items in the same tenant, asset version and scope. Use the same logical path
+normalization for listing and deletion notices. Unknown and deleted paths
+return `None`. An ambiguous path returns `DocError::Invalid`. Existing lookup
+implementations can use the default `Ok(None)` response.
+
 The cursor limit is 65,536 UTF-8 bytes before JSON serialization. Use
 `Cursor::try_new` to check it during construction. Matrix checks incoming and
 returned cursors before a page publishes or advances its checkpoint. An

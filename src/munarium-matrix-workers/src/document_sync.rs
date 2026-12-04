@@ -301,6 +301,30 @@ impl KnownDocumentLookup for StoredKnownDocuments<'_> {
             })
             .transpose()
     }
+
+    async fn lookup_path(
+        &mut self,
+        path: &LogicalPath,
+    ) -> Result<Option<(String, KnownDocument)>, DocError> {
+        let found =
+            self.0
+                .present_item_by_path(path.as_str())
+                .await
+                .map_err(|error| match error {
+                    munarium_matrix_store::StoreError::Conflict(_) => DocError::Invalid,
+                    _ => DocError::Unavailable,
+                })?;
+        Ok(found.map(|(id, version, principal_digest)| {
+            (
+                id,
+                KnownDocument {
+                    path: path.clone(),
+                    version,
+                    principal_digest,
+                },
+            )
+        }))
+    }
 }
 
 impl DocumentSyncOutcome {

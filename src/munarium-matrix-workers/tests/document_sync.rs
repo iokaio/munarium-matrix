@@ -40,10 +40,13 @@ spec:
   unmapped: skip
 "#;
 
+type PathLookupResult = Result<Option<(String, KnownDocument)>>;
+
 struct Source {
     pages: BTreeMap<String, DocumentListing>,
     change_detection: ChangeDetection,
     expected_known: Vec<(&'static str, Option<KnownDocument>)>,
+    expected_paths: Vec<(&'static str, PathLookupResult)>,
     cancel_on_fetch: Option<(String, Arc<AtomicBool>)>,
 }
 
@@ -77,6 +80,12 @@ impl DocumentSource for Source {
     ) -> Result<DocumentListing> {
         for (id, expected) in &self.expected_known {
             assert_eq!(known.lookup(id).await?, *expected, "known state for {id}");
+        }
+        for (path, expected) in &self.expected_paths {
+            assert_eq!(
+                known.lookup_path(&LogicalPath::new(*path)?).await,
+                *expected
+            );
         }
         Ok(self.pages[cursor.map_or("", Cursor::as_str)].clone())
     }
@@ -145,6 +154,7 @@ fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection
             .collect(),
         change_detection,
         expected_known: Vec::new(),
+        expected_paths: Vec::new(),
         cancel_on_fetch: None,
     }
 }
@@ -218,6 +228,110 @@ async fn cursor(store: &MatrixStore, key: &DocumentSourceKey) -> Option<String> 
         .unwrap()
         .cursor()
         .map(str::to_owned)
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn path_lookup_only_resolves_present_items_in_the_bound_partition() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let mut other_scope = spec.clone();
+    other_scope.scope.id = "example-tenant/site-2".into();
+    let other_asset = DocumentSourceKey {
+        tenant: key.tenant.clone(),
+        asset_ref: "other-manuals@1".into(),
+    };
+    let other_tenant = DocumentSourceKey {
+        tenant: new_id("docsrc-test"),
+        asset_ref: key.asset_ref.clone(),
+    };
+    let clients = client(&MockServer::new());
+    let cancel = AtomicBool::new(false);
+    let path = "manuals/shared.txt";
+    for (partition, config, id) in [
+        (&key, &spec, "selected-id"),
+        (&other_asset, &other_scope, "other-scope-id"),
+        (&other_tenant, &spec, "other-tenant-id"),
+    ] {
+        let mut reference = item(id, true);
+        reference.scope.clone_from(&config.scope.id);
+        reference.path = LogicalPath::new(path).unwrap();
+        let opening = setup(&[(
+            "",
+            page(vec![DocChange::Upsert { item: reference }], "listed", false),
+        )]);
+        run_document_sync(&store, partition, &opening, config, &clients, &cancel)
+            .await
+            .unwrap();
+    }
+
+    let refused = run_document_sync(&store, &key, &setup(&[]), &other_scope, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "policy_denied");
+
+    let mut deletion = setup(&[(
+        "listed",
+        page(
+            vec![DocChange::Delete {
+                id: "selected-id".into(),
+                scope: spec.scope.id.clone(),
+            }],
+            "deleted",
+            false,
+        ),
+    )]);
+    let reference = item("selected-id", true);
+    deletion.expected_paths = vec![
+        (
+            path,
+            Ok(Some((
+                reference.id,
+                KnownDocument {
+                    path: LogicalPath::new(path).unwrap(),
+                    version: reference.version,
+                    principal_digest: Some(principal_digest(&reference.read_principals)),
+                },
+            ))),
+        ),
+        ("manuals/Shared.txt", Ok(None)),
+    ];
+    run_document_sync(&store, &key, &deletion, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+
+    let mut after = setup(&[("deleted", page(vec![], "after-delete", false))]);
+    after.expected_paths = vec![(path, Ok(None))];
+    run_document_sync(&store, &key, &after, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn path_lookup_refuses_ambiguous_present_items() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let clients = client(&MockServer::new());
+    let cancel = AtomicBool::new(false);
+    let path = "manuals/shared.txt";
+    let changes = ["first", "second"].map(|id| DocChange::Upsert {
+        item: DocumentRef {
+            path: LogicalPath::new(path).unwrap(),
+            ..item(id, true)
+        },
+    });
+    let mut source = setup(&[("", page(changes.into(), "listed", false))]);
+    run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    source = setup(&[("listed", page(vec![], "after-lookup", false))]);
+    source.expected_paths = vec![(path, Err(munarium_matrix_docsource::DocError::Invalid))];
+    run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

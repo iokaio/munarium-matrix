@@ -226,6 +226,20 @@ impl KnownDocumentLookup for KnownItems {
     async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>> {
         Ok(self.items.get(item_id).map(|(_, item)| item.clone()))
     }
+
+    async fn lookup_path(&mut self, path: &LogicalPath) -> Result<Option<(String, KnownDocument)>> {
+        let mut matches = self
+            .items
+            .iter()
+            .filter(|(_, (_, item))| &item.path == path);
+        let found = matches
+            .next()
+            .map(|(id, (_, item))| (id.clone(), item.clone()));
+        if matches.next().is_some() {
+            return Err(DocError::Invalid);
+        }
+        Ok(found)
+    }
 }
 
 impl KnownItems {
@@ -827,6 +841,13 @@ mod tests {
             let mut known = check_rename(&source).await;
             assert!(known.lookup("old/report.txt").await.unwrap().is_none());
             assert!(known.lookup("new/report.txt").await.unwrap().is_some());
+            let old = LogicalPath::new("old/report.txt").unwrap();
+            let new = LogicalPath::new("new/report.txt").unwrap();
+            assert!(known.lookup_path(&old).await.unwrap().is_none());
+            assert_eq!(
+                known.lookup_path(&new).await.unwrap().unwrap().0,
+                "new/report.txt"
+            );
         }
     }
 

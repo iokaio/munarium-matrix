@@ -354,6 +354,16 @@ pub struct KnownDocument {
 #[async_trait]
 pub trait KnownDocumentLookup: Send {
     async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>>;
+
+    /// Resolve an exact logical path to a present item in the current source
+    /// scope. Use this when a deletion notice contains a path without an ID.
+    /// Implementations without path lookup return `Ok(None)`.
+    async fn lookup_path(
+        &mut self,
+        _path: &LogicalPath,
+    ) -> Result<Option<(String, KnownDocument)>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -492,6 +502,21 @@ pub trait DocumentSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn existing_id_only_lookups_default_to_no_path_match() {
+        struct IdOnly;
+
+        #[async_trait]
+        impl KnownDocumentLookup for IdOnly {
+            async fn lookup(&mut self, _item_id: &str) -> Result<Option<KnownDocument>> {
+                Ok(None)
+            }
+        }
+
+        let path = LogicalPath::new("manuals/report.txt").unwrap();
+        assert_eq!(IdOnly.lookup_path(&path).await, Ok(None));
+    }
 
     #[test]
     fn principal_digest_compares_a_set_of_typed_identities() {
