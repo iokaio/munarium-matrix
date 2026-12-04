@@ -12,7 +12,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, RETRY_AFTER},
     Method, Request, RequestBuilder, StatusCode, Url,
@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::{sync::Mutex, time::Instant};
 
-use crate::{DocError, Result};
+use crate::{DocError, Result, MAX_RETRY_AFTER};
 
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
@@ -115,8 +115,16 @@ impl RetryPolicy {
 }
 
 fn jitter_backoff(ceiling: Duration, entropy: u64) -> Duration {
-    let floor = ceiling / 2;
-    floor + ((ceiling - floor) / 1024) * (entropy % 1024) as u32
+    jitter_within(ceiling / 2, ceiling, entropy)
+}
+
+fn jitter_server_delay(delay: Duration, budget: Duration, entropy: u64) -> Duration {
+    let window = (delay / 4).min(Duration::from_millis(250));
+    jitter_within(delay, budget.min(delay.saturating_add(window)), entropy)
+}
+
+fn jitter_within(floor: Duration, ceiling: Duration, entropy: u64) -> Duration {
+    floor + (ceiling.saturating_sub(floor) / 1024) * (entropy % 1024) as u32
 }
 
 /// A redacted HTTP failure and its status, when there was a response.
@@ -131,7 +139,7 @@ impl From<DocError> for HttpError {
     fn from(reason: DocError) -> Self {
         Self {
             status: None,
-            reason,
+            reason: reason.cap_retry_after(),
         }
     }
 }
@@ -247,7 +255,7 @@ impl HttpClient {
         })
     }
 
-    /// Supply a vendor delay for a 429 without a usable `Retry-After`.
+    /// Supply a vendor delay for a 429 without a usable retry or reset hint.
     /// Explicit delays retain the existing retry count, delay and deadline bounds.
     pub fn with_throttle_delay(
         mut self,
@@ -255,6 +263,22 @@ impl HttpClient {
     ) -> Self {
         self.throttle_delay = Some(Arc::new(delay));
         self
+    }
+
+    fn throttle_hint(&self, status: StatusCode, headers: &mut HeaderMap) -> Option<Duration> {
+        if let Some(delay) = parse_retry_after(headers) {
+            return Some(delay);
+        }
+        if status != StatusCode::TOO_MANY_REQUESTS {
+            return None;
+        }
+        parse_quota_reset(headers, Utc::now()).or_else(|| {
+            let fallback = self.throttle_delay.as_ref()?;
+            for (_, value) in headers.iter_mut() {
+                value.set_sensitive(true);
+            }
+            fallback(headers)
+        })
     }
 
     pub fn with_token_provider(
@@ -354,6 +378,7 @@ impl HttpClient {
         };
         let mut refreshed = false;
         let mut retries = 0;
+        let retry_budget = self.retry.max_backoff.min(MAX_RETRY_AFTER);
         loop {
             if let (Some(auth), Some((_, cached))) = (auth, &token) {
                 if cached.expires_at <= Utc::now() {
@@ -373,7 +398,7 @@ impl HttpClient {
                     let status = response.status();
                     let failure = |reason| HttpError {
                         status: Some(status),
-                        reason,
+                        ..HttpError::from(reason)
                     };
                     match status {
                         status if status.is_success() || status.is_redirection() => {
@@ -402,16 +427,17 @@ impl HttpClient {
                         }
                         status @ (StatusCode::TOO_MANY_REQUESTS
                         | StatusCode::SERVICE_UNAVAILABLE) => {
-                            let mut delay = parse_retry_after(response.headers());
-                            if status == StatusCode::TOO_MANY_REQUESTS && delay.is_none() {
-                                if let Some(fallback) = &self.throttle_delay {
-                                    for (_, value) in response.headers_mut() {
-                                        value.set_sensitive(true);
-                                    }
-                                    delay = fallback(response.headers());
-                                }
-                            }
-                            let retry_after = delay.unwrap_or(backoff);
+                            let hint = self.throttle_hint(status, response.headers_mut());
+                            let retry_after = hint.unwrap_or(backoff);
+                            let wait = hint.map_or(backoff, |hint| {
+                                let budget = retry_budget
+                                    .min(deadline.saturating_duration_since(Instant::now()));
+                                jitter_server_delay(
+                                    hint,
+                                    budget,
+                                    RandomState::new().hash_one(retries),
+                                )
+                            });
                             let error = if status == StatusCode::TOO_MANY_REQUESTS
                                 || response.headers().contains_key(RETRY_AFTER)
                             {
@@ -419,7 +445,7 @@ impl HttpClient {
                             } else {
                                 DocError::Unavailable
                             };
-                            (failure(error), retry_after)
+                            (failure(error), wait)
                         }
                         status if status.is_server_error() => {
                             (failure(DocError::Unavailable), backoff)
@@ -431,7 +457,7 @@ impl HttpClient {
             };
             if !read_only
                 || retries == self.retry.max_retries
-                || delay > self.retry.max_backoff
+                || delay > retry_budget
                 || delay >= deadline.saturating_duration_since(Instant::now())
             {
                 return Err(error);
@@ -449,6 +475,66 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     }
     let at = httpdate::parse_http_date(value).ok()?;
     Some(at.duration_since(SystemTime::now()).unwrap_or_default())
+}
+
+fn parse_quota_reset(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
+    let legacy = headers
+        .get_all("x-ratelimit-reset")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| parse_reset_at(value.trim(), now));
+    let structured = headers
+        .get_all("ratelimit")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(parse_ratelimit_delay);
+    legacy.chain(structured).max()
+}
+
+fn parse_reset_at(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let delay = if let Ok(epoch) = value.parse::<u64>() {
+        let seconds = epoch.checked_sub(u64::try_from(now.timestamp()).ok()?)?;
+        Duration::from_secs(seconds)
+            .checked_sub(Duration::from_nanos(now.timestamp_subsec_nanos().into()))?
+    } else {
+        let reset = value.parse::<DateTime<Utc>>().ok().or_else(|| {
+            NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%MZ")
+                .ok()
+                .map(|at| at.and_utc())
+        })?;
+        (reset - now).to_std().ok()?
+    };
+    (!delay.is_zero()).then_some(delay)
+}
+
+fn parse_ratelimit_delay(value: &str) -> Option<Duration> {
+    // Split policy entries and parameters outside quoted strings only.
+    let mut quoted = false;
+    let mut escaped = false;
+    value
+        .split(|ch| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match ch {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                ',' | ';' if !quoted => return true,
+                _ => {}
+            }
+            false
+        })
+        .filter_map(|parameter| {
+            let (key, seconds) = parameter.split_once('=')?;
+            if key.trim() == "t" {
+                let seconds = seconds.trim().parse().ok()?;
+                Some(Duration::from_secs(seconds))
+            } else {
+                None
+            }
+        })
+        .max()
 }
 
 pub struct HttpResponse(reqwest::Response);
@@ -561,6 +647,8 @@ mod tests {
         last.headers.insert(QUOTA, HeaderValue::from_static("1"));
         last.headers
             .insert(RETRY_AFTER, HeaderValue::from_static("60"));
+        last.headers
+            .insert("ratelimit", HeaderValue::from_static(r#""quota";r=0;t=42"#));
         let fake = FakeHttp::start([first, ScriptedResponse::new(StatusCode::OK, ""), last]).await;
         let invoked = Arc::new(AtomicUsize::new(0));
         let calls = invoked.clone();
@@ -592,6 +680,108 @@ mod tests {
     }
 
     #[test]
+    fn parses_absolute_and_structured_quota_resets() {
+        let now: DateTime<Utc> = "2026-12-04T12:00:00Z".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset", "2026-12-04T12:00:10Z".parse().unwrap());
+        assert_eq!(
+            parse_quota_reset(&headers, now),
+            Some(Duration::from_secs(10))
+        );
+        headers.insert("x-ratelimit-reset", "2026-12-04T12:02Z".parse().unwrap());
+        assert_eq!(
+            parse_quota_reset(&headers, now),
+            Some(Duration::from_secs(120))
+        );
+        headers.insert(
+            "x-ratelimit-reset",
+            (now.timestamp() + 20).to_string().parse().unwrap(),
+        );
+        assert_eq!(
+            parse_quota_reset(&headers, now),
+            Some(Duration::from_secs(20))
+        );
+
+        headers.append(
+            "ratelimit",
+            r#""policy;t=999;quoted";r=0;t=7, "policy2";r=0;t=30"#
+                .parse()
+                .unwrap(),
+        );
+        headers.append("ratelimit", r#""policy3";t=45"#.parse().unwrap());
+        assert_eq!(
+            parse_quota_reset(&headers, now),
+            Some(Duration::from_secs(45))
+        );
+        headers.remove("ratelimit");
+        headers.insert("x-ratelimit-reset", "2026-12-04T11:59:59Z".parse().unwrap());
+        headers.insert("ratelimit", r#""policy";t=invalid"#.parse().unwrap());
+        assert_eq!(parse_quota_reset(&headers, now), None);
+    }
+
+    #[tokio::test]
+    async fn uses_shared_quota_hints_and_caps_every_reported_throttle_delay() {
+        let mut reset = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
+        reset
+            .headers
+            .insert("ratelimit", HeaderValue::from_static(r#""quota";r=0;t=1"#));
+        let mut distant = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
+        distant.headers.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_static("2090-01-01T00:00:00Z"),
+        );
+        let mut unavailable = ScriptedResponse::new(StatusCode::SERVICE_UNAVAILABLE, MARKER);
+        unavailable
+            .headers
+            .insert(RETRY_AFTER, HeaderValue::from_static("3600"));
+        let fake = FakeHttp::start([
+            reset,
+            ScriptedResponse::new(StatusCode::OK, ""),
+            distant,
+            unavailable,
+            ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER),
+        ])
+        .await;
+        let client = client().with_throttle_delay(|_| Some(Duration::MAX));
+        let url = fake.base_url.clone();
+        client
+            .send(client.request(Method::GET, url.clone()), TIMEOUT)
+            .await
+            .unwrap();
+        let calls = fake.requests();
+        assert!(calls[1].received_at - calls[0].received_at >= Duration::from_secs(1));
+        let expected = DocError::Throttled {
+            retry_after: MAX_RETRY_AFTER,
+        };
+        assert_eq!(
+            client
+                .send(client.request(Method::GET, url.clone()), TIMEOUT)
+                .await
+                .unwrap_err(),
+            expected
+        );
+        let error = client
+            .send_with_status(client.request(Method::GET, url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            HttpError {
+                status: Some(StatusCode::SERVICE_UNAVAILABLE),
+                reason: expected
+            }
+        );
+        assert_eq!(
+            client
+                .send_without_token(client.request(Method::GET, url), TIMEOUT)
+                .await
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(fake.requests().len(), 5);
+    }
+
+    #[test]
     fn retry_jitter_varies_within_the_capped_window() {
         let ceiling = Duration::from_secs(4);
         assert_eq!(jitter_backoff(ceiling, 0), Duration::from_secs(2));
@@ -603,6 +793,13 @@ mod tests {
         };
         let delay = policy.backoff(31);
         assert!((ceiling / 2..=ceiling).contains(&delay));
+
+        let advertised = Duration::from_secs(1);
+        let budget = Duration::from_millis(1150);
+        assert_eq!(jitter_server_delay(advertised, budget, 0), advertised);
+        let delayed = jitter_server_delay(advertised, budget, 1023);
+        assert!(advertised < delayed && delayed <= budget);
+        assert_eq!(jitter_server_delay(ceiling, budget, 1023), ceiling);
     }
 
     #[tokio::test]
@@ -639,6 +836,39 @@ mod tests {
     }
 
     struct Provider(AtomicUsize);
+
+    struct ThrottledProvider;
+
+    #[async_trait]
+    impl TokenProvider for ThrottledProvider {
+        async fn refresh(&self) -> Result<AccessToken> {
+            Err(DocError::Throttled {
+                retry_after: Duration::MAX,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn caps_throttle_errors_from_custom_token_providers() {
+        let fake = FakeHttp::start([]).await;
+        let client = client()
+            .with_token_provider(fake.base_url.clone(), Arc::new(ThrottledProvider))
+            .unwrap();
+        let error = client
+            .send_with_status(client.request(Method::GET, fake.base_url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            HttpError {
+                status: None,
+                reason: DocError::Throttled {
+                    retry_after: MAX_RETRY_AFTER
+                }
+            }
+        );
+        assert!(fake.requests().is_empty());
+    }
 
     #[async_trait]
     impl TokenProvider for Provider {

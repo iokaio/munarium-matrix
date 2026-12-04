@@ -20,6 +20,9 @@ pub type Result<T> = std::result::Result<T, DocError>;
 /// Maximum size of the opaque cursor in UTF-8 bytes before serialization.
 pub const MAX_CURSOR_BYTES: usize = 64 * 1024;
 
+/// Maximum throttle delay Matrix reports to a caller or scheduler.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeDetection {
@@ -610,6 +613,15 @@ pub enum DocError {
 }
 
 impl DocError {
+    fn cap_retry_after(self) -> Self {
+        match self {
+            Self::Throttled { retry_after } => Self::Throttled {
+                retry_after: retry_after.min(MAX_RETRY_AFTER),
+            },
+            error => error,
+        }
+    }
+
     pub fn reason(self) -> &'static str {
         match self {
             Self::Denied => "denied",
@@ -625,13 +637,11 @@ impl DocError {
 
     pub fn to_refusal(self) -> Refusal {
         let message = self.to_string();
-        match self {
+        match self.cap_retry_after() {
             Self::Denied | Self::OutOfScope => Refusal::policy_denied(message),
             Self::Throttled { retry_after } => Refusal::source_unavailable(message)
                 .with_retry_after(
-                    retry_after
-                        .as_secs()
-                        .saturating_add(u64::from(retry_after.subsec_nanos() > 0)),
+                    retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0),
                 ),
             Self::Unavailable => Refusal::source_unavailable(message),
             Self::Invalid => Refusal::invalid("invalid_asset", message),
@@ -710,6 +720,15 @@ pub trait DocumentSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_refusals_cap_connector_supplied_throttle_delays() {
+        let error = DocError::Throttled {
+            retry_after: Duration::MAX,
+        }
+        .to_refusal();
+        assert_eq!(error.retry_after_seconds, Some(MAX_RETRY_AFTER.as_secs()));
+    }
 
     #[test]
     fn provenance_is_bound_to_a_listed_document_and_limits_utf8_bytes() {

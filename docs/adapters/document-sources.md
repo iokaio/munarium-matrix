@@ -167,11 +167,18 @@ granted scopes and warns when read-only posture is unproven.
 Use `HttpClient::send_with_status` or `send_without_token_with_status` to
 inspect `HttpError::status` for vendor responses such as 404 or 410.
 `HttpError::reason` is the same redacted `DocError` returned by `send` and
-`send_without_token`. For a 429 without a usable `Retry-After`, a connector
-can supply a quota delay through `HttpClient::with_throttle_delay`. The hook
-receives response headers and returns `Option<Duration>`. Standard and vendor
-delays retain the retry policy's limits. Local exponential backoff adds jitter
-between half of the capped interval and the cap.
+`send_without_token`. For a 429, a usable `Retry-After` takes precedence. The
+shared client otherwise uses the longest available `RateLimit` `t` interval
+or `X-RateLimit-Reset` timestamp. `RateLimit` intervals are seconds, and
+`X-RateLimit-Reset` timestamps can be ISO 8601 or UTC epoch seconds. Connectors
+can supply a further fallback through `HttpClient::with_throttle_delay`, which
+receives response headers and returns `Option<Duration>`.
+
+Matrix reports a throttle delay of at most `MAX_RETRY_AFTER` (15 minutes).
+The client returns a throttle refusal if the vendor wait exceeds the retry
+budget, without resending the request early. Retries within the budget add
+jitter after the server's requested minimum. Local exponential backoff adds
+jitter between half of the capped interval and the cap.
 
 ## Record derived content provenance
 
@@ -315,5 +322,9 @@ Checked 3 December 2026.
 - Conditional requests and Retry-After
   [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after),
   [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html#section-4).
+- Quota reset intervals and timestamps, checked 4 December 2026.
+  [Confluence Cloud rate limiting](https://developer.atlassian.com/cloud/confluence/rate-limiting/),
+  [RateLimit header draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/),
+  [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
 - Expired OAuth bearer credentials
   [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html#section-3.1).
