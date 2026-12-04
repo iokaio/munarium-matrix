@@ -15,7 +15,8 @@ use async_trait::async_trait;
 use munarium_matrix_docsource::{
     http::{EgressPolicy, RetryPolicy},
     AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError, DocLimits,
-    DocPosture, DocumentRef, DocumentSource, FetchedDocument, Result,
+    DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument, KnownDocument,
+    KnownDocumentLookup, Result,
 };
 use reqwest::{
     header::{AUTHORIZATION, LOCATION},
@@ -33,6 +34,15 @@ const VERSION: &str = "box@0.1.0";
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const BOX_BINARY: &str = "application/octet-stream";
 const API_ORIGIN: &str = "https://api.box.com/";
+
+struct UnknownDocuments;
+
+#[async_trait]
+impl KnownDocumentLookup for UnknownDocuments {
+    async fn lookup(&mut self, _: &str) -> Result<Option<KnownDocument>> {
+        Ok(None)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BoxSubject {
@@ -296,13 +306,30 @@ impl DocumentSource for BoxSource {
     }
 
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
+        // The legacy entry point can enumerate observations. Use list_page
+        // with a worker lookup for incremental changes and omission detection.
+        Ok(self
+            .list_page(cursor, limits, &mut UnknownDocuments)
+            .await?
+            .page)
+    }
+
+    async fn list_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
         if limits.max_items == 0 {
             return Err(DocError::Invalid);
         }
         let deadline = deadline(limits.timeout)?;
-        tokio::time::timeout_at(deadline, self.changes(cursor, limits.max_items, deadline))
-            .await
-            .map_err(|_| DocError::Unavailable)?
+        tokio::time::timeout_at(
+            deadline,
+            self.listing(cursor, limits.max_items, known, deadline),
+        )
+        .await
+        .map_err(|_| DocError::Unavailable)?
     }
 
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {

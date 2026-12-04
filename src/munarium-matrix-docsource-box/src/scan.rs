@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
-    ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentRef, LogicalPath, PrincipalKind,
-    ReadPrincipal, Result,
+    principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
+    DocumentRef, EnumerationPass, KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal,
+    Result,
 };
 use reqwest::StatusCode;
-use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::{
     acl::{normalize, Grantee, SharedLink},
@@ -22,7 +24,7 @@ use crate::{
 const FOLDER_FIELDS: &str = "id,type,shared_link,path_collection,item_status,trashed_at";
 // Box's owned_by field is a User (Mini) resource that includes login.
 const FILE_FIELDS: &str = "id,type,name,size,modified_at,file_version,sha1,owned_by,shared_link,path_collection,item_status,trashed_at,is_accessible_via_shared_link";
-pub(crate) const MAX_CURSOR_BYTES: usize = 64 * 1024;
+const MAX_LISTING_WORK: usize = 32;
 
 #[derive(Deserialize)]
 pub(crate) struct MarkerPage<T> {
@@ -48,9 +50,22 @@ impl<T> MarkerPage<T> {
 
 #[derive(Deserialize)]
 struct Events {
-    entries: Option<Vec<IgnoredAny>>,
+    entries: Option<Vec<Value>>,
     chunk_size: Option<usize>,
     next_stream_position: Option<StreamPosition>,
+}
+
+#[derive(Deserialize)]
+struct Event {
+    event_type: Option<String>,
+    source: Option<EventSource>,
+}
+
+#[derive(Deserialize)]
+struct EventSource {
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -148,7 +163,6 @@ struct State {
     scope: String,
     position: Option<String>,
     reconciled_at: Option<DateTime<Utc>>,
-    prior: BTreeMap<String, Fingerprint>,
     scan: Option<Scan>,
 }
 
@@ -159,11 +173,10 @@ impl State {
                 scope: scope.to_owned(),
                 position: None,
                 reconciled_at: None,
-                prior: BTreeMap::new(),
                 scan: None,
             });
         };
-        check_cursor_size(cursor.as_str())?;
+        cursor.validate()?;
         let state: Self = serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
         if state.scope != scope {
             return Err(DocError::OutOfScope);
@@ -173,49 +186,42 @@ impl State {
 
     fn cursor(&self) -> Result<Cursor> {
         let encoded = serde_json::to_string(self).map_err(|_| DocError::Invalid)?;
-        check_cursor_size(&encoded)?;
-        Ok(Cursor::new(encoded))
+        Cursor::try_new(encoded)
     }
-}
-
-fn check_cursor_size(encoded: &str) -> Result<()> {
-    if encoded.len() > MAX_CURSOR_BYTES {
-        return Err(DocError::TooLarge);
-    }
-    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
 struct Scan {
-    // Keep the existing wire shape until the worker owns the inventory.
-    #[serde(flatten)]
+    pass_id: Uuid,
+    first: bool,
     traversal: Traversal,
-    #[serde(flatten)]
-    items: ScanItems,
+    incomplete: bool,
 }
 
-#[derive(Default)]
-pub(crate) struct FolderCache {
-    pass: Option<(Option<String>, Option<DateTime<Utc>>)>,
-    ancestors: Vec<(String, Vec<ReadPrincipal>)>,
-}
-
-impl FolderCache {
-    fn select_pass(&mut self, state: &State, starting: bool) {
-        let pass = (state.position.clone(), state.reconciled_at);
-        if starting || self.pass.as_ref() != Some(&pass) {
-            self.ancestors.clear();
-            self.pass = Some(pass);
+impl Scan {
+    fn start(roots: &[String]) -> Self {
+        Self {
+            pass_id: Uuid::new_v4(),
+            first: true,
+            traversal: Traversal::start(roots),
+            incomplete: false,
         }
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct ScanItems {
-    current: BTreeMap<String, Option<Fingerprint>>,
-    pending: VecDeque<DocChange>,
-    #[serde(default)]
-    incomplete: bool,
+#[derive(Default)]
+pub(crate) struct FolderCache {
+    pass: Option<Uuid>,
+    ancestors: Vec<(String, Vec<ReadPrincipal>)>,
+}
+
+impl FolderCache {
+    fn select_pass(&mut self, pass: Uuid) {
+        if self.pass != Some(pass) {
+            self.ancestors.clear();
+            self.pass = Some(pass);
+        }
+    }
 }
 
 enum Observation {
@@ -225,67 +231,6 @@ enum Observation {
     },
     Skipped(DocSkip),
     FolderRestarted,
-}
-
-impl ScanItems {
-    fn observe(
-        &mut self,
-        observation: Observation,
-        prior: &mut BTreeMap<String, Fingerprint>,
-        skipped: &mut Vec<DocSkip>,
-    ) -> Result<()> {
-        let (id, item) = match observation {
-            Observation::File { id, item } => (id, item),
-            Observation::Skipped(skip) => {
-                self.incomplete |= skip.reason != DocError::UnsupportedMedia;
-                skipped.push(skip);
-                return Ok(());
-            }
-            Observation::FolderRestarted => {
-                self.incomplete = true;
-                return Ok(());
-            }
-        };
-        if self.current.contains_key(&id) {
-            self.incomplete = true;
-            skipped.push(DocSkip {
-                id: Some(id),
-                reason: DocError::Invalid,
-            });
-            return Ok(());
-        }
-        let summary = match item {
-            Ok(item) => Some(record_changes(&mut self.pending, item, prior.remove(&id))?),
-            Err(reason) => {
-                self.incomplete |= reason != DocError::UnsupportedMedia;
-                skipped.push(DocSkip {
-                    id: Some(id.clone()),
-                    reason,
-                });
-                // A formerly supported file leaves coverage at pass completion.
-                None
-            }
-        };
-        self.current.insert(id, summary);
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Fingerprint {
-    path: LogicalPath,
-    content: String,
-    acl: String,
-}
-
-impl Fingerprint {
-    fn of(item: &DocumentRef) -> Result<Self> {
-        Ok(Self {
-            path: item.path.clone(),
-            content: fingerprint(&(&item.version, item.size, &item.media_type, item.modified_at))?,
-            acl: fingerprint(&item.read_principals)?,
-        })
-    }
 }
 
 fn fingerprint(value: &impl Serialize) -> Result<String> {
@@ -326,125 +271,233 @@ impl BoxSource {
         Ok(())
     }
 
-    pub(crate) async fn changes(
+    pub(crate) async fn listing(
         &self,
         cursor: Option<&Cursor>,
         max_items: usize,
+        known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
-    ) -> Result<ChangePage> {
+    ) -> Result<DocumentListing> {
         let mut state = State::from_cursor(&self.scope, cursor)?;
         let mut changes = Vec::new();
         let mut skipped = Vec::new();
-        let starting = state.scan.is_none() && self.reconcile(&mut state, deadline).await?;
-        if starting {
-            state.scan = Some(Scan {
-                traversal: Traversal::start(&self.config.folder_ids),
-                items: ScanItems::default(),
-            });
+        let mut enumeration = None;
+        if state.scan.is_none() {
+            changes = self
+                .poll_events(&mut state, max_items, known, deadline)
+                .await?;
         }
-        if state.scan.is_some() {
-            let mut cache = self.folder_cache.lock().await;
-            cache.select_pass(&state, starting);
-            let scan = state.scan.as_mut().ok_or(DocError::Invalid)?;
-            // A folder-only response may open a new frame without producing
-            // a document. Bound that traversal work for an individual call.
-            for _ in 0..8 {
-                if !scan.items.pending.is_empty()
-                    || !skipped.is_empty()
-                    || scan.traversal.is_empty()
-                {
-                    break;
+        // A feed page with confirmed removals commits before the pass opens.
+        if changes.is_empty() {
+            if let Some(scan) = &mut state.scan {
+                let (pass, observed, skips) = self
+                    .scan_pass_page(scan, max_items, known, deadline)
+                    .await?;
+                changes = observed;
+                skipped = skips;
+                if scan.traversal.is_empty() {
+                    // After an incomplete pass, open a new pass on the next
+                    // poll instead of returning feed pages while Matrix still
+                    // holds the interrupted pass ID.
+                    state.reconciled_at = pass.complete.then(Utc::now);
+                    state.scan = None;
                 }
-                for observation in self
-                    .scan_page(&mut scan.traversal, &mut cache, max_items, deadline)
-                    .await?
-                {
-                    scan.items
-                        .observe(observation, &mut state.prior, &mut skipped)?;
-                }
+                enumeration = Some(pass);
             }
-            let available = max_items - skipped.len();
-            changes.extend(
-                scan.items
-                    .pending
-                    .drain(..available.min(scan.items.pending.len())),
-            );
-            if scan.traversal.is_empty() && scan.items.pending.is_empty() {
-                if !scan.items.incomplete {
-                    while changes.len() < available {
-                        let Some((id, _)) = state.prior.pop_first() else {
-                            break;
-                        };
-                        changes.push(DocChange::Delete {
-                            id,
-                            scope: self.scope.clone(),
+        }
+        let listing = DocumentListing {
+            page: ChangePage {
+                changes,
+                skipped,
+                next_cursor: Some(state.cursor()?),
+                more: state.scan.is_some(),
+            },
+            enumeration,
+        };
+        listing.validate(cursor, max_items)?;
+        Ok(listing)
+    }
+
+    async fn scan_pass_page(
+        &self,
+        scan: &mut Scan,
+        max_items: usize,
+        known: &mut dyn KnownDocumentLookup,
+        deadline: Instant,
+    ) -> Result<(EnumerationPass, Vec<DocChange>, Vec<DocSkip>)> {
+        let mut changes = Vec::new();
+        let mut skipped = Vec::new();
+        let mut seen = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut cache = self.folder_cache.lock().await;
+        cache.select_pass(scan.pass_id);
+        // Folder-only pages can advance the stack without producing an item.
+        for _ in 0..8 {
+            if scan.traversal.is_empty() || !ids.is_empty() {
+                break;
+            }
+            let observations = self
+                .scan_page(&mut scan.traversal, &mut cache, max_items, deadline)
+                .await?;
+            for observation in observations {
+                let (id, item) = match observation {
+                    Observation::File { id, item } => (Some(id), item),
+                    Observation::Skipped(skip) => (skip.id, Err(skip.reason)),
+                    Observation::FolderRestarted => {
+                        scan.incomplete = true;
+                        continue;
+                    }
+                };
+                let Some(id) = id else {
+                    // There is no trustworthy item ID for a skip. Keep other
+                    // observations, but prevent this pass from inferring omissions.
+                    scan.incomplete = true;
+                    continue;
+                };
+                if !ids.insert(id.clone()) {
+                    scan.incomplete = true;
+                    continue;
+                }
+                match item {
+                    Ok(item) => match change_for(known, item).await? {
+                        Some(change) => changes.push(change),
+                        None => seen.push(id),
+                    },
+                    Err(reason) => {
+                        scan.incomplete |= reason != DocError::UnsupportedMedia;
+                        skipped.push(DocSkip {
+                            id: Some(id),
+                            reason,
                         });
                     }
                 }
-                if scan.items.incomplete || state.prior.is_empty() {
-                    state.prior.extend(
-                        std::mem::take(&mut scan.items.current)
-                            .into_iter()
-                            .filter_map(|(id, item)| item.map(|item| (id, item))),
-                    );
-                    state.scan = None;
-                    state.reconciled_at = Some(Utc::now());
-                }
             }
         }
-        let page = ChangePage {
-            changes,
-            skipped,
-            next_cursor: Some(state.cursor()?),
-            more: state.scan.is_some(),
+        let pass = EnumerationPass {
+            id: scan.pass_id.to_string(),
+            scope: self.scope.clone(),
+            first: std::mem::replace(&mut scan.first, false),
+            complete: scan.traversal.is_empty() && !scan.incomplete,
+            seen,
         };
-        page.validate(cursor, max_items)?;
-        Ok(page)
+        Ok((pass, changes, skipped))
     }
 
-    async fn reconcile(&self, state: &mut State, deadline: Instant) -> Result<bool> {
-        let Some(position) = state.position.as_deref() else {
-            state.position = self.events_tip(deadline).await?;
-            return Ok(true);
-        };
-        let Some(events) = self.events(position, deadline).await? else {
-            state.position = self.events_tip(deadline).await?;
-            return Ok(true);
-        };
-        let activity = events.entries.is_some_and(|entries| !entries.is_empty())
-            || events.chunk_size.is_some_and(|size| size > 0);
-        if activity {
-            // Enumeration covers the backlog, so catch up to the tip before
-            // reading the tree instead of revisiting a chunk on every pass.
-            let tip = self.events_tip(deadline).await?;
-            state.position = tip.or_else(|| events.next_stream_position.map(Into::into));
-            return Ok(true);
+    async fn poll_events(
+        &self,
+        state: &mut State,
+        max_items: usize,
+        known: &mut dyn KnownDocumentLookup,
+        deadline: Instant,
+    ) -> Result<Vec<DocChange>> {
+        let mut changes = Vec::new();
+        if let (Some(position), Some(last)) = (&state.position, state.reconciled_at) {
+            let limit = max_items.min(100);
+            if let Some(events) = self.events(position, limit, deadline).await? {
+                let entries = events.entries.unwrap_or_default();
+                if entries.len() > limit {
+                    return Err(DocError::Invalid);
+                }
+                let activity =
+                    !entries.is_empty() || events.chunk_size.is_some_and(|size| size > 0);
+                let due =
+                    (Utc::now() - last).to_std().unwrap_or_default() >= self.reconcile_interval;
+                if !activity {
+                    if let Some(position) = events.next_stream_position {
+                        state.position = Some(position.into());
+                    }
+                    if due {
+                        state.scan = Some(Scan::start(&self.config.folder_ids));
+                    }
+                    return Ok(changes);
+                }
+                changes = self
+                    .confirmed_trash_events(entries, known, deadline)
+                    .await?;
+            }
         }
-        let due = state.reconciled_at.is_none_or(|last| {
-            (Utc::now() - last).to_std().unwrap_or_default() >= self.reconcile_interval
-        });
-        if let Some(position) = events.next_stream_position.map(Into::into) {
-            state.position = Some(position);
+        // Start a new baseline after activity or a rejected stream position.
+        // The baseline covers the backlog beyond the sampled event chunk.
+        state.position = self.events_tip(deadline).await?;
+        state.scan = Some(Scan::start(&self.config.folder_ids));
+        Ok(changes)
+    }
+
+    async fn confirmed_trash_events(
+        &self,
+        entries: Vec<Value>,
+        known: &mut dyn KnownDocumentLookup,
+        deadline: Instant,
+    ) -> Result<Vec<DocChange>> {
+        let mut changes = Vec::new();
+        let mut ids = BTreeSet::new();
+        for entry in entries {
+            let Ok(Event {
+                event_type: Some(kind),
+                source: Some(source),
+            }) = serde_json::from_value(entry)
+            else {
+                continue;
+            };
+            let Some(id) = source.id else { continue };
+            if kind != "ITEM_TRASH"
+                || source.kind.as_deref() != Some("file")
+                || !valid_id(&id)
+                || !ids.insert(id.clone())
+                || known.lookup(&id).await?.is_none()
+            {
+                continue;
+            }
+            let response = self
+                .get(
+                    &format!("files/{id}/trash"),
+                    &[("fields", "id,type,item_status")],
+                    deadline,
+                )
+                .await?;
+            // User events can arrive after a restore, and the identity may
+            // lack trash access. A completed scan can resolve those cases.
+            if matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+            ) {
+                continue;
+            }
+            let file: FileScope = transport::json(response, METADATA_LIMIT).await?;
+            if file.id == id
+                && file.kind == "file"
+                && file.item_status.as_deref() == Some("trashed")
+            {
+                changes.push(DocChange::Delete {
+                    id,
+                    scope: self.scope.clone(),
+                });
+            }
         }
-        Ok(due)
+        Ok(changes)
     }
 
     async fn events_tip(&self, deadline: Instant) -> Result<Option<String>> {
         let event_page = self
-            .events("now", deadline)
+            .events("now", 100, deadline)
             .await?
             .ok_or(DocError::Invalid)?;
         Ok(event_page.next_stream_position.map(Into::into))
     }
 
-    async fn events(&self, position: &str, deadline: Instant) -> Result<Option<Events>> {
+    async fn events(
+        &self,
+        position: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Option<Events>> {
         let response = self
             .get(
                 "events",
                 &[
                     ("stream_type", "changes"),
                     ("stream_position", position),
-                    ("limit", "100"),
+                    ("limit", &limit.to_string()),
                 ],
                 deadline,
             )
@@ -501,7 +554,11 @@ impl BoxSource {
         let count = entries.len();
         let mut visited = offset;
         let mut child = None;
-        for raw in entries.iter().skip(offset).take(max_items) {
+        for raw in entries
+            .iter()
+            .skip(offset)
+            .take(max_items.min(MAX_LISTING_WORK))
+        {
             visited += 1;
             let id = raw
                 .get("id")
@@ -750,27 +807,24 @@ impl BoxSource {
     }
 }
 
-fn record_changes(
-    pending: &mut VecDeque<DocChange>,
+async fn change_for(
+    known: &mut dyn KnownDocumentLookup,
     item: DocumentRef,
-    previous: Option<Fingerprint>,
-) -> Result<Fingerprint> {
-    let summary = Fingerprint::of(&item)?;
-    if let Some(previous) = previous {
-        if previous.acl != summary.acl {
-            pending.push_back(DocChange::AccessChanged { item: item.clone() });
-        }
-        if previous.path != summary.path {
-            pending.push_back(DocChange::Moved {
-                item: item.clone(),
-                old_path: previous.path,
-            });
-        }
-        if previous.content != summary.content {
-            pending.push_back(DocChange::Upsert { item });
-        }
-    } else {
-        pending.push_back(DocChange::Upsert { item });
+) -> Result<Option<DocChange>> {
+    let Some(previous) = known.lookup(&item.id).await? else {
+        return Ok(Some(DocChange::Upsert { item }));
+    };
+    if previous.path != item.path {
+        return Ok(Some(DocChange::Moved {
+            item,
+            old_path: previous.path,
+        }));
     }
-    Ok(summary)
+    match previous.principal_digest {
+        Some(digest) if digest != principal_digest(&item.read_principals) => {
+            Ok(Some(DocChange::AccessChanged { item }))
+        }
+        Some(_) if previous.version == item.version => Ok(None),
+        _ => Ok(Some(DocChange::Upsert { item })),
+    }
 }

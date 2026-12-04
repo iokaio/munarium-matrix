@@ -1660,6 +1660,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-stream",
+ "uuid",
 ]
 
 [[package]]

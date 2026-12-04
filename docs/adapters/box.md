@@ -50,21 +50,23 @@ Full enumeration is authoritative for the configured folder trees. Box's
 user `changes` stream is an advisory trigger. Matrix captures the stream tip
 before the first enumeration or when a signal starts a new pass, then reads
 current metadata and ACLs. User events may be duplicated or reordered. Box
-retains them for between two weeks and two months. Matrix passes Box markers
-and stream positions back intact. A Box error identifying a rejected stream
-position triggers a fresh baseline. A Box error identifying a rejected
-folder marker restarts that folder's listing and suppresses deletes for the
-interrupted pass.
+retains them for between two weeks and two months. For a file already known in
+the configured scope, an `ITEM_TRASH` event can produce a `Delete` on a feed
+page if Box confirms the file is still trashed. The following scan resolves
+unconfirmed events, trashed folders and any older activity beyond the sampled
+event page. Matrix passes Box markers and stream positions back intact. A Box
+error identifying a rejected stream position triggers a fresh baseline. A
+rejected folder marker restarts that folder's listing and prevents omission
+deletions for the interrupted pass.
 
 The connector also reconciles at the first poll at least 15 minutes after a
-completed scan, even when the event stream is idle. It detects that a file
-left coverage by set difference after reading all pages in the configured
-roots. Trash, moves out of scope and files that become unsupported leave the
-covered set. An unusable record is reported as a skip. The connector can
-still return valid siblings from that page, and an incomplete pass cannot
-establish deletions. A denied or failed request leaves the page
-uncommitted. A root that becomes
-unreadable requires operator attention. Box exposes no atomic tree snapshot.
+completed scan, even when the event stream is idle. Matrix records omissions
+as pending deletion denials after a complete pass over the configured roots.
+A seen file that becomes unsupported is reported as a skip. That skip records
+the item's presence. The connector can return valid siblings when another
+record is unusable, and an incomplete pass cannot establish deletions by
+omission. A denied or failed request leaves the page uncommitted. A root that
+becomes unreadable requires operator attention. Box exposes no atomic tree snapshot.
 Concurrent changes can affect observations across API pages and are revisited
 on a later scan. The `changes` stream excludes shared-link revocations.
 When no scan is in progress, the next scheduled reconciliation detects a
@@ -73,13 +75,13 @@ complete a successful pass. If a pass already read the affected item, add
 the remainder of that pass. Failed or incomplete passes extend the lag.
 
 Persist the cursor after applying its whole page. Continue while `more` is
-true, including pages that contain no document changes. A cursor binds the
-events position and folder paging state to the configured source. Box
-traversal keeps a depth-first stack of up to 100 active folder frames.
-An interrupted page resumes at its saved position in the same Box page. The
-connector returns `TooLarge` without a page or a new cursor if a cursor
-exceeds 64 KiB. Worker-side inventory and full-pass reconciliation are
-pending.
+true, including pages that contain no changes. A cursor binds the events
+position, reconciliation time and active pass to the configured source. The
+pass keeps a depth-first stack of up to 100 folder frames and resumes at the
+saved position. Matrix keeps prior paths, versions and grant digests in its
+worker inventory. Renames within scope retain the Box file ID and surface as
+`Moved`. The connector returns `TooLarge` if a cursor exceeds 64 KiB.
+[How Matrix commits enumeration passes](document-sources.md#full-enumeration-and-cursor-state)
 
 The connector pins `GET /files/{id}/content` to the listed
 `file_version.id` and verifies Box's SHA-1 checksum and the listed length
@@ -113,7 +115,8 @@ effective download permission. Box's `is_accessible_via_shared_link` is a
 single flag for a direct file link or an ancestor folder link. Matrix uses
 it to decide whether to carry in-scope folder links. The flag cannot identify
 which ancestor link gives access. A changed grant set, including removal,
-produces `AccessChanged` with the newly observed set.
+produces `AccessChanged`. When the same observation changes the path, `Moved`
+carries the new version and grants together.
 
 Coverage is limited to the grants the service account or managed user can see.
 Box policies such as hidden collaborators, group membership, external sharing
@@ -146,6 +149,7 @@ Box references checked **2026-12-03**.
 | `POST /oauth2/token` with CCG subject and secret | [CCG setup and grant examples](https://developer.box.com/guides/authentication/client-credentials/client-credentials-setup), [request access token](https://developer.box.com/reference/post-oauth2-token), [token lifetime](https://developer.box.com/guides/security) |
 | `GET /2.0/users/me` with `fields=id,enterprise` | [Get current user](https://developer.box.com/reference/get-users-me) |
 | `GET /2.0/events` with `stream_type=changes` and `stream_position` | [List events](https://developer.box.com/reference/get-events), [get user events](https://developer.box.com/guides/events/user-events/for-user) |
+| `GET /2.0/files/{id}/trash` to confirm `ITEM_TRASH` for a known file ID | [Get trashed file](https://developer.box.com/reference/get-files-id-trash) |
 | `GET /2.0/folders/{id}`, `GET /2.0/folders/{id}/items` | [Get folder information](https://developer.box.com/reference/get-folders-id), [list folder items](https://developer.box.com/reference/get-folders-id-items), [marker pagination](https://developer.box.com/guides/api-calls/pagination/marker-based) |
 | `GET /2.0/files/{id}` and file fields used in list responses | [Get file information](https://developer.box.com/reference/get-files-id), [file resources](https://developer.box.com/reference/files-resources), [web link resources](https://developer.box.com/reference/web-links-resources) |
 | `GET /2.0/files/{id}/collaborations`, `GET /2.0/folders/{id}/collaborations` | [File collaborations](https://developer.box.com/reference/get-files-id-collaborations), [folder collaborations](https://developer.box.com/reference/get-folders-id-collaborations), [collaboration resources](https://developer.box.com/reference/user-collaborations-resources), [collaborator roles](https://support.box.com/hc/en-us/articles/360044196413-Understanding-Collaborator-Permission-Levels) |

@@ -119,7 +119,7 @@ impl Traversal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::MAX_CURSOR_BYTES;
+    use munarium_matrix_docsource::MAX_CURSOR_BYTES;
 
     #[test]
     fn depth_first_paging_fits_over_five_thousand_files_and_one_thousand_siblings() {

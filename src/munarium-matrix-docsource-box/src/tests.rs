@@ -9,8 +9,9 @@ use std::{
 
 use axum::body::{Body, Bytes};
 use munarium_matrix_docsource::{
+    principal_digest,
     testkit::{assert_conformance, ConnectorFixture, FakeHttp, Scenario, ScriptedResponse},
-    DocChange, PrincipalKind, ReadPrincipal,
+    DocChange, PrincipalKind, ReadPrincipal, MAX_CURSOR_BYTES,
 };
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{json, Value};
@@ -153,13 +154,17 @@ impl Script {
     }
 
     fn event_request(&mut self, from: &str, response: ScriptedResponse) {
+        self.event_request_with_limit(from, if from == "now" { "100" } else { "32" }, response);
+    }
+
+    fn event_request_with_limit(&mut self, from: &str, limit: &str, response: ScriptedResponse) {
         self.cached_folders.clear();
         self.request(
             "/2.0/events",
             &[
                 ("stream_type", "changes"),
                 ("stream_position", from),
-                ("limit", "100"),
+                ("limit", limit),
             ],
             response,
             true,
@@ -167,6 +172,10 @@ impl Script {
     }
 
     fn events(&mut self, from: &str, next: &str, types: &[&str]) {
+        self.events_with_limit(from, if from == "now" { "100" } else { "32" }, next, types);
+    }
+
+    fn events_with_limit(&mut self, from: &str, limit: &str, next: &str, types: &[&str]) {
         let entries: Vec<_> = types
             .iter()
             .map(|event| {
@@ -176,8 +185,9 @@ impl Script {
                 })
             })
             .collect();
-        self.event_request(
+        self.event_request_with_limit(
             from,
+            limit,
             ScriptedResponse::json(json!({
                 "chunk_size":entries.len(), "entries":entries, "next_stream_position":next
             })),
@@ -472,6 +482,47 @@ fn listed(page: &ChangePage) -> &DocumentRef {
         panic!("expected Box upsert")
     };
     item
+}
+
+#[derive(Default)]
+struct KnownBoxItems(BTreeMap<String, KnownDocument>);
+
+#[async_trait]
+impl KnownDocumentLookup for KnownBoxItems {
+    async fn lookup(&mut self, id: &str) -> Result<Option<KnownDocument>> {
+        Ok(self.0.get(id).cloned())
+    }
+}
+
+impl KnownBoxItems {
+    async fn list(
+        &mut self,
+        source: &BoxSource,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+    ) -> Result<DocumentListing> {
+        let listing = source.list_page(cursor, limits, self).await?;
+        for change in &listing.page.changes {
+            match change {
+                DocChange::Upsert { item }
+                | DocChange::Moved { item, .. }
+                | DocChange::AccessChanged { item } => {
+                    self.0.insert(
+                        item.id.clone(),
+                        KnownDocument {
+                            path: item.path.clone(),
+                            version: item.version.clone(),
+                            principal_digest: Some(principal_digest(&item.read_principals)),
+                        },
+                    );
+                }
+                DocChange::Delete { id, .. } => {
+                    self.0.remove(id);
+                }
+            }
+        }
+        Ok(listing)
+    }
 }
 
 fn nested(script: &mut Script, name: &str) {
@@ -789,14 +840,19 @@ async fn restarts_the_affected_folder_after_box_rejects_its_marker() {
     );
     script.collabs("file", "202", Vec::new());
     let source = script.open();
-    let first = source.list_changes(None, LIMITS).await.unwrap();
-    let recovered = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let recovered = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert_eq!(listed(&recovered).id, "202");
-    assert_eq!(recovered.changes.len(), 1);
-    assert!(!recovered.more);
+    assert_eq!(listed(&recovered.page).id, "202");
+    assert_eq!(recovered.page.changes.len(), 1);
+    assert!(!recovered.page.more);
+    let original = first.enumeration.unwrap();
+    let interrupted = recovered.enumeration.unwrap();
+    assert_eq!(interrupted.id, original.id);
+    assert!(!interrupted.first && !interrupted.complete);
     script.verify();
 }
 
@@ -1038,7 +1094,8 @@ async fn paginates_effective_acls_and_removes_inherited_collaborations_and_links
     );
 
     let source = script.open();
-    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap().page;
     let grants = &listed(&first).read_principals;
     assert_eq!(grants.len(), 6);
     for (kind, id) in [
@@ -1062,10 +1119,11 @@ async fn paginates_effective_acls_and_removes_inherited_collaborations_and_links
         .as_str()
         .contains(MARKER));
     assert!(!format!("{first:?}").contains(MARKER));
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let second = known
+        .list(&source, first.next_cursor.as_ref(), LIMITS)
         .await
-        .unwrap();
+        .unwrap()
+        .page;
     let [DocChange::AccessChanged { item }] = second.changes.as_slice() else {
         panic!("expected ACL removal")
     };
@@ -1095,17 +1153,15 @@ async fn missing_or_rejected_events_are_reconciled_without_admin_scopes() {
         source.list_changes(idle.next_cursor.as_ref(), LIMITS).await,
         Err(DocError::Invalid)
     );
-    let recovery = source
-        .list_changes(idle.next_cursor.as_ref(), LIMITS)
+    let recovery = KnownBoxItems::default()
+        .list(&source, idle.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert_eq!(
-        recovery.changes,
-        vec![DocChange::Delete {
-            id: "201".into(),
-            scope: listed(&first).scope.clone()
-        }]
-    );
+    assert!(recovery.page.changes.is_empty());
+    let pass = recovery.enumeration.unwrap();
+    assert!(pass.first && pass.complete);
+    assert_eq!(pass.scope, listed(&first).scope);
+    assert!(pass.seen.is_empty());
     script.verify();
 }
 
@@ -1142,11 +1198,12 @@ async fn incomplete_scans_do_not_emit_deletes_or_advance_a_failed_page() {
             .await,
         Err(DocError::Denied)
     );
-    let recovered = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let recovered = KnownBoxItems::default()
+        .list(&source, first.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert!(matches!(recovered.changes.as_slice(), [DocChange::Delete { id, .. }] if id == "201"));
+    assert!(recovered.page.changes.is_empty());
+    assert!(recovered.enumeration.unwrap().complete);
     script.verify();
 }
 
@@ -1255,7 +1312,7 @@ async fn honours_retry_after_and_reports_an_unready_download() {
 }
 
 #[tokio::test]
-async fn waits_for_the_terminal_marker_before_paging_deletions() {
+async fn leaves_omission_deletions_to_the_worker_after_the_terminal_marker() {
     let mut script = Script::new().await;
     let limits = DocLimits {
         max_items: 1,
@@ -1277,7 +1334,7 @@ async fn waits_for_the_terminal_marker_before_paging_deletions() {
         vec![file("202", "602", CONTENT, "second.txt", ROOT_PATH)],
     );
     script.collabs("file", "202", Vec::new());
-    script.events("10", "10", &[]);
+    script.events_with_limit("10", "1", "10", &[]);
     script.folder_page(
         page(None, Some("later-next")),
         vec![file("203", "603", CONTENT, "third.txt", ROOT_PATH)],
@@ -1285,37 +1342,187 @@ async fn waits_for_the_terminal_marker_before_paging_deletions() {
     script.collabs("file", "203", Vec::new());
     script.folder_page(page(Some("later-next"), None), Vec::new());
     let source = script.open();
-    let first = source.list_changes(None, limits).await.unwrap();
-    assert!(first.more);
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), limits)
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, limits).await.unwrap();
+    assert!(first.page.more);
+    let second = known
+        .list(&source, first.page.next_cursor.as_ref(), limits)
         .await
         .unwrap();
-    assert!(!second.more);
-    let third = source
-        .list_changes(second.next_cursor.as_ref(), limits)
+    assert!(!second.page.more);
+    let initial = first.enumeration.unwrap();
+    let baseline = second.enumeration.unwrap();
+    assert!(initial.first && !initial.complete && !baseline.first && baseline.complete);
+    assert_eq!(initial.id, baseline.id);
+    let third = known
+        .list(&source, second.page.next_cursor.as_ref(), limits)
         .await
         .unwrap();
-    assert_eq!(third.changes.len(), 1);
-    assert_eq!(listed(&third).id, "203");
-    assert!(third.more);
-    let fourth = source
-        .list_changes(third.next_cursor.as_ref(), limits)
+    assert_eq!(third.page.changes.len(), 1);
+    assert_eq!(listed(&third.page).id, "203");
+    assert!(third.page.more);
+    let fourth = known
+        .list(&source, third.page.next_cursor.as_ref(), limits)
         .await
         .unwrap();
-    assert!(matches!(fourth.changes.as_slice(), [DocChange::Delete { id, .. }] if id == "201"));
-    assert!(fourth.more);
-    let fifth = source
-        .list_changes(fourth.next_cursor.as_ref(), limits)
-        .await
-        .unwrap();
-    assert!(matches!(fifth.changes.as_slice(), [DocChange::Delete { id, .. }] if id == "202"));
-    assert!(!fifth.more);
+    assert!(!fourth.page.more);
+    assert!(fourth.page.changes.is_empty());
+    assert!(third.page.skipped.is_empty() && fourth.page.skipped.is_empty());
+    let opening = third.enumeration.unwrap();
+    let final_pass = fourth.enumeration.unwrap();
+    assert_ne!(opening.id, initial.id);
+    assert_eq!(opening.id, final_pass.id);
+    assert!(opening.first && !opening.complete && !final_pass.first && final_pass.complete);
+    assert!(opening.seen.is_empty() && final_pass.seen.is_empty());
     script.verify();
 }
 
 #[tokio::test]
-async fn resumes_a_combined_acl_change_move_and_replacement_under_the_page_limit() {
+async fn confirms_known_trash_events_before_opening_the_next_pass() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    let file_ids = ["201", "202", "203"];
+    let files = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| file(id, "601", CONTENT, &format!("report-{id}.txt"), ROOT_PATH))
+            .collect()
+    };
+    script.folder_page(root(None, None), files(&file_ids));
+    for id in file_ids {
+        script.collabs("file", id, Vec::new());
+    }
+    let events: Vec<_> = [
+        ("201", "file"),
+        ("201", "file"),
+        ("202", "file"),
+        ("203", "file"),
+        ("999", "file"),
+        ("100", "folder"),
+    ]
+    .into_iter()
+    .map(|(id, kind)| {
+        json!({"type":"event", "event_id":format!("trash-{id}"),
+            "event_type":"ITEM_TRASH", "source":{"id":id,"type":kind}})
+    })
+    .collect();
+    script.event_request(
+        "10",
+        ScriptedResponse::json(json!({
+            "chunk_size":events.len(), "entries":events, "next_stream_position":11
+        })),
+    );
+    let fields = &[("fields", "id,type,item_status")];
+    script.get(
+        "/2.0/files/201/trash",
+        fields,
+        json!({"id":"201", "type":"file", "item_status":"trashed"}),
+    );
+    script.request(
+        "/2.0/files/202/trash",
+        fields,
+        failure(StatusCode::NOT_FOUND, "not_found"),
+        true,
+    );
+    script.request(
+        "/2.0/files/203/trash",
+        fields,
+        failure(
+            StatusCode::FORBIDDEN,
+            "access_denied_insufficient_permissions",
+        ),
+        true,
+    );
+    script.events("now", "12", &[]);
+    script.folder_page(root(None, None), files(&file_ids[1..]));
+    for id in &file_ids[1..] {
+        script.collabs("file", id, Vec::new());
+    }
+
+    let source = script.open();
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    known.0.get_mut("202").unwrap().principal_digest = None;
+    let events = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(events.enumeration.is_none() && events.page.more);
+    assert!(
+        matches!(events.page.changes.as_slice(), [DocChange::Delete { id, scope }]
+        if id == "201" && scope == &first.enumeration.as_ref().unwrap().scope)
+    );
+    let scan = known
+        .list(&source, events.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let pass = scan.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !scan.page.more);
+    assert_eq!(pass.seen, ["203"]);
+    assert_eq!(scan.page.changes.len(), 1);
+    assert_eq!(listed(&scan.page).id, "202");
+    script.verify();
+}
+
+#[tokio::test]
+async fn enumerates_a_wide_tree_without_growing_the_cursor_with_inventory() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    let mut marker = None;
+    for sibling in 0..1100 {
+        let folder_id = (1000 + sibling).to_string();
+        let name = format!("folder-{sibling}");
+        let next = (sibling < 1099).then(|| format!("next+{sibling}="));
+        script.folder_page(
+            root(marker.as_deref(), next.as_deref()),
+            vec![folder(&folder_id, &name, ROOT_PATH)],
+        );
+        marker = next;
+        let chain = &[ROOT_PATH[0], ROOT_PATH[1], (&folder_id, &name)];
+        let ids: Vec<_> = (0..5)
+            .map(|index| (10000 + sibling * 5 + index).to_string())
+            .collect();
+        script.folder_page(
+            FolderFixture {
+                chain,
+                marker: None,
+                next: None,
+                limit: "32",
+            },
+            ids.iter()
+                .map(|id| file(id, "601", CONTENT, &format!("report-{id}.txt"), chain))
+                .collect(),
+        );
+        for id in ids {
+            script.collabs("file", &id, Vec::new());
+        }
+    }
+
+    let source = script.open();
+    let mut known = KnownBoxItems::default();
+    let mut cursor = None;
+    let mut pass_id = None;
+    for page_index in 0..1100 {
+        let listing = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
+        let pass = listing.enumeration.unwrap();
+        assert_eq!(pass.first, page_index == 0);
+        assert_eq!(&pass.id, pass_id.get_or_insert(pass.id.clone()));
+        assert_eq!(pass.complete, page_index == 1099);
+        assert_eq!(listing.page.more, !pass.complete);
+        assert_eq!(listing.page.changes.len(), 5);
+        assert!(listing.page.skipped.is_empty() && pass.seen.is_empty());
+        let next = listing.page.next_cursor.unwrap();
+        assert!(next.as_str().len() <= MAX_CURSOR_BYTES);
+        let persisted = serde_json::to_string(&next).unwrap();
+        cursor = Some(serde_json::from_str(&persisted).unwrap());
+    }
+    assert_eq!(known.0.len(), 5500);
+    script.verify();
+}
+
+#[tokio::test]
+async fn reports_a_combined_move_replacement_and_acl_change_in_one_observation() {
     let mut script = Script::new().await;
     let limits = DocLimits {
         max_items: 1,
@@ -1336,43 +1543,34 @@ async fn resumes_a_combined_acl_change_move_and_replacement_under_the_page_limit
         "201",
         vec![collab("file", "201", ("user", "401"), "viewer", "accepted")],
     );
-    script.events("10", "11", &["ITEM_UPLOAD", "ITEM_RENAME"]);
+    script.events_with_limit("10", "1", "11", &["ITEM_RENAME"]);
     script.folder_page(
         page(),
         vec![file("201", "602", "replacement", "after.txt", ROOT_PATH)],
     );
     script.collabs("file", "201", Vec::new());
     let source = script.open();
-    let first = source.list_changes(None, limits).await.unwrap();
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), limits)
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, limits).await.unwrap().page;
+    let second = known
+        .list(&source, first.next_cursor.as_ref(), limits)
         .await
-        .unwrap();
-    assert!(
-        matches!(second.changes.as_slice(), [DocChange::AccessChanged { item }] if item.read_principals.len() == 1)
-    );
-    assert!(second.more);
-    let resumed = script.open();
-    let third = resumed
-        .list_changes(second.next_cursor.as_ref(), limits)
-        .await
-        .unwrap();
-    assert!(
-        matches!(third.changes.as_slice(), [DocChange::Moved { old_path, .. }] if old_path.as_str() == "before.txt")
-    );
-    let fourth = resumed
-        .list_changes(third.next_cursor.as_ref(), limits)
-        .await
-        .unwrap();
-    assert_eq!(listed(&fourth).path.as_str(), "after.txt");
-    assert!(listed(&fourth).version.starts_with("602:"));
-    assert!(!fourth.more);
+        .unwrap()
+        .page;
+    let [DocChange::Moved { item, old_path }] = second.changes.as_slice() else {
+        panic!("expected a single move observation");
+    };
+    assert_eq!(old_path.as_str(), "before.txt");
+    assert_eq!(item.path.as_str(), "after.txt");
+    assert!(item.version.starts_with("602:"));
+    assert!(item.read_principals.len() < listed(&first).read_principals.len());
+    assert!(!second.more);
     let mut other = script.config();
     other.folder_ids = vec!["999".into()];
     let other = script.open_with(other, Duration::ZERO, 0);
     assert_eq!(
         other
-            .list_changes(fourth.next_cursor.as_ref(), limits)
+            .list_changes(second.next_cursor.as_ref(), limits)
             .await,
         Err(DocError::OutOfScope)
     );
@@ -1380,7 +1578,7 @@ async fn resumes_a_combined_acl_change_move_and_replacement_under_the_page_limit
 }
 
 #[tokio::test]
-async fn removes_coverage_when_a_file_becomes_unsupported_and_refuses_a_missing_version() {
+async fn reports_unsupported_items_as_seen_skips_and_refuses_a_missing_version() {
     let mut script = Script::new().await;
     script.login();
     script.events("now", "10", &[]);
@@ -1398,13 +1596,16 @@ async fn removes_coverage_when_a_file_becomes_unsupported_and_refuses_a_missing_
         source.fetch(listed(&first), LIMITS).await,
         Err(DocError::VersionChanged)
     );
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let second = KnownBoxItems::default()
+        .list(&source, first.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert!(matches!(second.changes.as_slice(), [DocChange::Delete { id, .. }] if id == "201"));
-    assert_eq!(second.skipped[0].reason, DocError::UnsupportedMedia);
-    assert!(!second.more);
+    assert!(second.page.changes.is_empty());
+    assert_eq!(second.page.skipped[0].id.as_deref(), Some("201"));
+    assert_eq!(second.page.skipped[0].reason, DocError::UnsupportedMedia);
+    assert!(!second.page.more);
+    let pass = second.enumeration.unwrap();
+    assert!(pass.complete && pass.seen.is_empty());
     script.verify();
 }
 
@@ -1790,7 +1991,7 @@ async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incom
         ],
     );
 
-    script.events(stream, "20", &[]);
+    script.events("now", "20", &[]);
     script.folder_page(root(None, None), vec![optional]);
     script.collabs(
         "file",
@@ -1798,42 +1999,42 @@ async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incom
         vec![collab("file", "203", ("user", "401"), "viewer", "accepted")],
     );
     let source = script.open();
-    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap().page;
     assert!(first.more);
-    let second = source
-        .list_changes(first.next_cursor.as_ref(), LIMITS)
+    let second = known
+        .list(&source, first.next_cursor.as_ref(), LIMITS)
         .await
-        .unwrap();
+        .unwrap()
+        .page;
     assert!(!second.more);
-    let incomplete = source
-        .list_changes(second.next_cursor.as_ref(), LIMITS)
+    let incomplete = known
+        .list(&source, second.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert_eq!(incomplete.changes.len(), 1);
-    assert_eq!(listed(&incomplete).id, "203");
-    assert_eq!(listed(&incomplete).size, None);
+    assert_eq!(incomplete.page.changes.len(), 1);
+    assert_eq!(listed(&incomplete.page).id, "203");
+    assert_eq!(listed(&incomplete.page).size, None);
     assert_eq!(
-        listed(&incomplete).read_principals,
+        listed(&incomplete.page).read_principals,
         vec![ReadPrincipal {
             kind: PrincipalKind::User,
             id: "user-401@example.com".into()
         }]
     );
-    assert_eq!(incomplete.skipped[0].id.as_deref(), Some("201"));
-    assert!(!incomplete.more);
-    let complete = source
-        .list_changes(incomplete.next_cursor.as_ref(), LIMITS)
+    assert_eq!(incomplete.page.skipped[0].id.as_deref(), Some("201"));
+    assert!(!incomplete.page.more);
+    let abandoned = incomplete.enumeration.unwrap();
+    assert!(abandoned.first && !abandoned.complete);
+    let complete = known
+        .list(&source, incomplete.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    let deletes: Vec<_> = complete
-        .changes
-        .iter()
-        .map(|change| match change {
-            DocChange::Delete { id, .. } => id.as_str(),
-            other => panic!("expected deletion, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(deletes, ["201", "202"]);
+    assert!(complete.page.changes.is_empty() && complete.page.skipped.is_empty());
+    let pass = complete.enumeration.unwrap();
+    assert_ne!(pass.id, abandoned.id);
+    assert!(pass.first && pass.complete);
+    assert_eq!(pass.seen, ["203"]);
     script.verify();
 }
 
@@ -1841,8 +2042,8 @@ async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incom
 async fn checks_the_incoming_cursor_limit_in_bytes_before_authentication() {
     let script = Script::new().await;
     let source = script.open();
-    let boundary = " ".repeat(crate::scan::MAX_CURSOR_BYTES);
-    let over_limit = "é".repeat(crate::scan::MAX_CURSOR_BYTES / 2 + 1);
+    let boundary = " ".repeat(MAX_CURSOR_BYTES);
+    let over_limit = "é".repeat(MAX_CURSOR_BYTES / 2 + 1);
     assert_eq!(
         source
             .list_changes(Some(&Cursor::new(boundary)), LIMITS)
@@ -1862,7 +2063,7 @@ async fn checks_the_incoming_cursor_limit_in_bytes_before_authentication() {
 async fn refuses_an_oversized_outgoing_cursor_without_returning_a_partial_page() {
     let mut script = Script::new().await;
     script.login();
-    script.events("now", &"1".repeat(crate::scan::MAX_CURSOR_BYTES), &[]);
+    script.events("now", &"1".repeat(MAX_CURSOR_BYTES), &[]);
     script.root_file("201", "601", CONTENT, Vec::new());
     script.events("now", "10", &[]);
     script.root_file("201", "601", CONTENT, Vec::new());
@@ -1874,6 +2075,6 @@ async fn refuses_an_oversized_outgoing_cursor_without_returning_a_partial_page()
     );
     let replayed = source.list_changes(None, LIMITS).await.unwrap();
     assert_eq!(listed(&replayed).id, "201");
-    assert!(replayed.next_cursor.unwrap().as_str().len() <= crate::scan::MAX_CURSOR_BYTES);
+    assert!(replayed.next_cursor.unwrap().as_str().len() <= MAX_CURSOR_BYTES);
     script.verify();
 }
