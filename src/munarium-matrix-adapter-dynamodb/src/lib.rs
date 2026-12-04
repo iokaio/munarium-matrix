@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A read-only DynamoDB table adapter for the public SourceAdapter seam.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::result_large_err)]
+
+mod scan;
+mod transport;
+mod value;
+
+pub use value::{Attribute, AttributeKind};
+
+use async_trait::async_trait;
+use munarium_matrix_adapter::{
+    BoundParameters, Capabilities, ColumnShape, EffectiveIdentity, ExecutedResult, Limits,
+    PostureCheck, ProbeResult, ReadMode, RecordBatch, Result, RolePosture, SchemaFingerprint,
+    SourceAdapter, TableShape,
+};
+use munarium_matrix_core::{
+    checkpoint::{Checkpoint, SyncMode},
+    Refusal,
+};
+use munarium_matrix_types::assets::{EgressSpec, RoleRequirements};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::OnceCell;
+use transport::{Operation, Transport};
+
+/// One declared table, read by one IAM identity. The host owns asset validation
+/// and must bind the same key/projection to the Mode A renderer.
+#[derive(Clone, Debug)]
+pub struct DynamoConfig {
+    pub source_id: String,
+    pub region: String,
+    pub table: String,
+    pub key: Vec<String>,
+    pub projection: Vec<Attribute>,
+    pub consistent_read: bool,
+    /// 1 for a sequential scan, 2 through 16 for parallel segments.
+    pub segments: u8,
+    pub egress: EgressSpec,
+    pub role: RoleRequirements,
+}
+
+pub struct DynamoAdapter {
+    config: DynamoConfig,
+    transport: Arc<Transport>,
+    fingerprint: SchemaFingerprint,
+    table: OnceCell<Table>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Description {
+    table: Table,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct Table {
+    table_name: String,
+    table_id: Option<String>,
+    creation_date_time: Option<serde_json::Number>,
+    key_schema: Vec<KeyAttribute>,
+    attribute_definitions: Vec<AttributeDefinition>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct KeyAttribute {
+    attribute_name: String,
+    key_type: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AttributeDefinition {
+    attribute_name: String,
+    attribute_type: String,
+}
+
+impl DynamoAdapter {
+    pub fn new(config: DynamoConfig) -> Result<Self> {
+        let transport = Transport::aws(&config.region, &config.egress)?;
+        Self::with_transport(config, transport)
+    }
+
+    fn with_transport(mut config: DynamoConfig, transport: Transport) -> Result<Self> {
+        if config.source_id.is_empty()
+            || !(3..=255).contains(&config.table.len())
+            || !config
+                .table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || !(1..=16).contains(&config.segments)
+            || config.projection.is_empty()
+            || !(1..=2).contains(&config.key.len())
+        {
+            return Err(Refusal::not_covered(
+                "invalid DynamoDB table, projection, key, or segment declaration",
+            ));
+        }
+        let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for attr in &config.projection {
+            if !attr.valid() || !names.insert(&attr.column.name) || !ids.insert(&attr.column.id) {
+                return Err(Refusal::not_covered(format!(
+                    "invalid or repeated DynamoDB projection attribute '{}'",
+                    attr.column.name
+                )));
+            }
+        }
+        if config.key.iter().collect::<BTreeSet<_>>().len() != config.key.len()
+            || config.key.iter().any(|key| {
+                !config.projection.iter().any(|attr| {
+                    attr.column.name == *key
+                        && !attr.column.nullable
+                        && matches!(
+                            attr.kind,
+                            AttributeKind::S | AttributeKind::N | AttributeKind::B
+                        )
+                })
+            })
+        {
+            return Err(Refusal::result_not_identifiable(
+                "declare every DynamoDB key attribute as a distinct, non-null S, N, or B projection",
+            ));
+        }
+        for attribute in &mut config.projection {
+            attribute.column.key = config.key.contains(&attribute.column.name);
+        }
+        let shape = TableShape {
+            name: config.table.clone(),
+            row_security_enabled: false,
+            columns: config
+                .projection
+                .iter()
+                .map(|attr| ColumnShape {
+                    name: attr.column.name.clone(),
+                    source_type: attr.kind.tag().into(),
+                    logical_type: Some(attr.column.ty),
+                    nullable: attr.column.nullable,
+                })
+                .collect(),
+        };
+        // Include all the declared types, scale, key order and projection
+        // order, including properties that ColumnShape alone cannot express.
+        let declaration = serde_json::to_vec(&(&config.table, &config.key, &config.projection))
+            .map_err(|_| Refusal::not_covered("cannot encode the declared DynamoDB projection"))?;
+        let fingerprint = SchemaFingerprint {
+            fingerprint: format!("sha256:{}", hex::encode(Sha256::digest(declaration))),
+            tables: vec![shape],
+        };
+        Ok(Self {
+            config,
+            transport: Arc::new(transport),
+            fingerprint,
+            table: OnceCell::new(),
+        })
+    }
+
+    fn posture(&self) -> RolePosture {
+        let role = &self.config.role;
+        let iam_detail = "DescribeTable cannot verify the effective IAM permissions. Provision a table-scoped Scan and DescribeTable role.";
+        RolePosture {
+            principal: self.transport.principal().into(),
+            checks: vec![
+                PostureCheck::new("read_only", role.read_only, false).with_detail(iam_detail),
+                PostureCheck::new("not_owner", role.not_owner, false).with_detail(iam_detail),
+                PostureCheck::new(
+                    "subject_to_row_security",
+                    role.subject_to_row_security,
+                    false,
+                )
+                .with_detail("DynamoDB Scan cannot prove row-level authorization."),
+            ],
+        }
+    }
+
+    fn require_posture(&self) -> Result<RolePosture> {
+        let posture = self.posture();
+        if posture.ok() {
+            Ok(posture)
+        } else {
+            Err(Refusal::policy_denied(
+                "DynamoDB Scan cannot prove the required IAM or row-security posture",
+            ))
+        }
+    }
+
+    async fn describe(&self) -> Result<&Table> {
+        self.table
+            .get_or_try_init(|| async {
+                let credentials = self.transport.credentials().await?;
+                let (description, _) = self
+                    .transport
+                    .call::<Description>(
+                        Operation::Describe,
+                        &serde_json::json!({"TableName": self.config.table}),
+                        &credentials,
+                        512 * 1024,
+                    )
+                    .await?;
+                let table = description.table;
+                let mut keys = table.key_schema.iter().collect::<Vec<_>>();
+                keys.sort_by_key(|item| item.key_type.as_str());
+                if table.table_name != self.config.table
+                    || keys.len() != self.config.key.len()
+                    || !keys
+                        .iter()
+                        .zip(&self.config.key)
+                        .zip(["HASH", "RANGE"])
+                        .all(|((actual, expected), kind)| {
+                            actual.attribute_name == *expected && actual.key_type == kind
+                        })
+                {
+                    return Err(Refusal::result_not_identifiable(
+                    "the declared DynamoDB key must match DescribeTable in partition/sort order",
+                ));
+                }
+                for key in &self.config.key {
+                    let attribute = self
+                        .config
+                        .projection
+                        .iter()
+                        .find(|attr| attr.column.name == *key)
+                        .expect("validated key projection");
+                    if !table.attribute_definitions.iter().any(|definition| {
+                        definition.attribute_name == *key
+                            && definition.attribute_type == attribute.kind.tag()
+                    }) {
+                        return Err(Refusal::schema_drift(format!(
+                            "DynamoDB key attribute '{key}' differs from the declared type"
+                        )));
+                    }
+                }
+                Ok(table)
+            })
+            .await
+    }
+}
+
+#[async_trait]
+impl SourceAdapter for DynamoAdapter {
+    fn kind(&self) -> &'static str {
+        "dynamodb"
+    }
+
+    fn adapter_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            sync_modes: vec![SyncMode::Snapshot, SyncMode::Watermark],
+            policy_strategies: vec![],
+            ..Capabilities::minimal("sealed_result")
+        }
+    }
+
+    async fn probe(&self) -> Result<ProbeResult> {
+        let started = Instant::now();
+        self.introspect().await?;
+        Ok(ProbeResult {
+            reachable: true,
+            latency_ms: Some(started.elapsed().as_millis() as u64),
+            detail: None,
+        })
+    }
+
+    async fn introspect(&self) -> Result<(RolePosture, SchemaFingerprint)> {
+        let posture = self.require_posture()?;
+        tokio::time::timeout(Duration::from_secs(15), self.describe())
+            .await
+            .map_err(|_| Refusal::deadline_exceeded("DynamoDB DescribeTable timed out"))??;
+        Ok((posture, self.fingerprint.clone()))
+    }
+
+    async fn read_batch(
+        &self,
+        entity: &str,
+        projection: &[String],
+        checkpoint: &Checkpoint,
+        read: ReadMode<'_>,
+        identity: &EffectiveIdentity,
+        limits: Limits,
+    ) -> Result<RecordBatch> {
+        self.require_posture()?;
+        if identity.credential_ref.is_some() {
+            return Err(Refusal::policy_delegation_unavailable(
+                "DynamoDB uses one ambient IAM identity and cannot assume a per-class credential",
+            ));
+        }
+        if entity != self.config.table
+            || projection.iter().map(String::as_str).ne(self
+                .config
+                .projection
+                .iter()
+                .map(|attr| attr.column.name.as_str()))
+        {
+            return Err(Refusal::not_covered(
+                "DynamoDB Scan requires the configured table and its exact declared projection",
+            ));
+        }
+        if limits.max_rows == 0 || limits.max_bytes == 0 || limits.timeout_ms == 0 {
+            return Err(Refusal::not_covered(
+                "DynamoDB Scan needs positive batch limits",
+            ));
+        }
+        tokio::time::timeout(
+            Duration::from_millis(limits.timeout_ms),
+            self.scan(checkpoint, read, limits),
+        )
+        .await
+        .map_err(|_| Refusal::deadline_exceeded("DynamoDB Scan exceeded the batch deadline"))?
+    }
+
+    async fn execute(
+        &self,
+        _: &str,
+        _: &BoundParameters,
+        _: &EffectiveIdentity,
+        _: Limits,
+    ) -> Result<ExecutedResult> {
+        Err(Refusal::not_covered(
+            "DynamoDB serves Mode A through Scan. Mode B requires a separate PartiQL decision.",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;
