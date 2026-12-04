@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use base64::Engine;
 use munarium_matrix_docsource::testkit::{
@@ -13,6 +17,7 @@ use reqwest::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tracing::instrument::WithSubscriber;
 
 use super::*;
 use crate::http::TOKEN_PATH;
@@ -160,6 +165,7 @@ impl Script {
             ("corpora", if self.shared { "drive" } else { "user" }),
             ("spaces", "drive"),
             ("pageSize", "32"),
+            ("orderBy", "name"),
             ("q", &filter),
             ("fields", &fields),
         ];
@@ -691,7 +697,6 @@ async fn shared_drive_uses_drive_corpus_and_preserves_effective_permission_kinds
     ]);
     s.permission_page(DOC, Some(ACL_NEXT), None, vec![
         json!({"id":"org.link","type":"domain","domain":"example.com","role":"reader"}),
-        json!({"id":"domain-grant","type":"domain","domain":"example.com","role":"reader","allowFileDiscovery":true}),
         json!({"id":"public-link","type":"anyone","role":"reader","allowFileDiscovery":false}),
         json!({"id":"old-account","type":"user","role":"reader","deleted":true}),
         json!({"id":"old-grant","type":"user","role":"reader","expirationTime":"2000-01-01T00:00:00Z"}),
@@ -976,6 +981,168 @@ async fn unchanged_items_count_against_the_enumeration_page_budget() {
 }
 
 #[tokio::test]
+async fn reordered_parent_page_restarts_without_missing_the_live_sibling() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let first = report(ROOT, "1", FIRST);
+    let child = folder("subfolder", "subfolder", &[ROOT]);
+    let mut sibling = file("live-sibling", "zulu.txt", ROOT, "1", FIRST);
+    s.root();
+    s.snapshot(
+        ROOT,
+        None,
+        None,
+        vec![first.clone(), child.clone(), sibling.clone()],
+    );
+    s.root();
+    s.permissions(DOC, vec![]);
+    s.metadata("subfolder", child.clone());
+    s.root();
+    s.snapshot("subfolder", None, None, vec![]);
+    sibling["name"] = json!("alpha.txt");
+    let reordered = vec![sibling, first, child.clone()];
+    for _ in 0..2 {
+        s.root();
+        s.snapshot(ROOT, None, None, reordered.clone());
+    }
+    s.root();
+    s.permissions("live-sibling", vec![]);
+    s.root();
+    s.permissions(DOC, vec![]);
+    s.metadata("subfolder", child);
+    s.root();
+    s.snapshot("subfolder", None, None, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let mut inventory = AppliedItems::default();
+    let opening = drive.list_page(None, LIMITS, &mut inventory).await.unwrap();
+    let pass = opening.enumeration.unwrap();
+    assert!(pass.first && !pass.complete && opening.page.more);
+    inventory.apply(&opening.page);
+    let restarted = drive
+        .list_page(opening.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    let replacement = restarted.enumeration.unwrap();
+    assert!(replacement.first && !replacement.complete && restarted.page.more);
+    assert_ne!(replacement.id, pass.id);
+    assert_eq!(replacement.seen, [DOC]);
+    assert_eq!(first_item(&restarted.page).id, "live-sibling");
+    inventory.apply(&restarted.page);
+    let terminal = drive
+        .list_page(restarted.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    let terminal_pass = terminal.enumeration.unwrap();
+    assert_eq!(terminal_pass.id, replacement.id);
+    assert!(!terminal_pass.first && terminal_pass.complete && !terminal.page.more);
+    assert!(terminal.page.changes.is_empty());
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn rejected_folder_page_token_starts_a_fresh_pass() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(ROOT, None, Some(FILE_NEXT), vec![report(ROOT, "1", FIRST)]);
+    s.root();
+    s.permissions(DOC, vec![]);
+    s.root();
+    s.snapshot(ROOT, Some(FILE_NEXT), None, vec![]);
+    *s.responses.last_mut().unwrap() = error(StatusCode::BAD_REQUEST, "invalidPageToken");
+    s.direct_document(report(ROOT, "1", FIRST), vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let mut inventory = AppliedItems::default();
+    let first = drive.list_page(None, LIMITS, &mut inventory).await.unwrap();
+    inventory.apply(&first.page);
+    let restarted = drive
+        .list_page(first.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    let pass = restarted.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !restarted.page.more);
+    assert_ne!(pass.id, first.enumeration.unwrap().id);
+    assert_eq!(pass.seen, [DOC]);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn old_scan_cursors_restart_while_preserving_the_feed_token() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.root();
+    s.snapshot(ROOT, None, None, vec![]);
+    s.change(FEED_NEXT, "new-feed-position", false, vec![]);
+    s.change(FEED_NEXT, "new-feed-position", false, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let old_cursor = |phase: Value| {
+        Cursor::try_new(
+            json!({
+                "format": 4, "scope": drive.scope, "feed": FEED_NEXT, "phase": phase,
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let old_scan = old_cursor(json!({"Scan":{
+        "pass_id":"old-pass", "page_size":32, "stack":[{"id":ROOT,"depth":1,
+        "page":FILE_NEXT,"offset":1,"after_id":DOC}]
+    }}));
+    let mut inventory = AppliedItems::default();
+    let fresh = drive
+        .list_page(Some(&old_scan), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    let pass = fresh.enumeration.unwrap();
+    assert!(pass.first && pass.complete);
+    assert_ne!(pass.id, "old-pass");
+    let resumed = drive
+        .list_page(fresh.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    assert!(resumed.enumeration.is_none());
+    let directly_from_feed = drive
+        .list_page(Some(&old_cursor(json!("Feed"))), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    assert_eq!(resumed, directly_from_feed);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn rejects_inconsistent_scan_positions_before_contacts() {
+    let fake = FakeHttp::start(vec![]).await;
+    let drive = source(&fake, false, true);
+    let root = json!({"id":ROOT,"depth":1,"page":null,"offset":0,"page_digest":null});
+    let mut dangling = root.clone();
+    dangling["page_digest"] = json!("unpaired-offset");
+    let mut out_of_order = root.clone();
+    out_of_order["id"] = json!("another-folder");
+    for stack in [vec![dangling], vec![root, out_of_order]] {
+        let cursor = Cursor::try_new(
+            json!({
+                "format": 5, "scope": drive.scope, "feed":"start",
+                "phase":{"Scan":{"pass_id":"invalid-position","stack":stack,"page_size":32}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            drive
+                .list_page(Some(&cursor), LIMITS, &mut AppliedItems::default())
+                .await,
+            Err(DocError::Invalid)
+        );
+    }
+    assert_requests(&fake, &[]);
+}
+
+#[tokio::test]
 async fn anonymous_records_cannot_complete_an_authoritative_pass() {
     let mut s = Script::default();
     s.token(MARKER);
@@ -1059,6 +1226,42 @@ async fn shared_drive_feed_rescans_its_drive_and_reports_lost_membership() {
 }
 
 #[tokio::test]
+async fn shared_drive_folder_corpus_removal_rebaselines_even_with_new_ancestry() {
+    let mut s = Script {
+        shared: true,
+        ..Script::default()
+    };
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(SHARED, None, None, vec![]);
+    let mut moved = folder("moved-folder", "Moved", &["outside-root"]);
+    moved["driveId"] = json!("other-drive");
+    let mut removed = entry(moved);
+    removed["removed"] = json!(true);
+    s.change("change-1", "change-2", false, vec![removed]);
+    s.root();
+    s.snapshot(SHARED, None, None, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, true, true);
+    let mut inventory = AppliedItems::default();
+    let first = drive.list_page(None, LIMITS, &mut inventory).await.unwrap();
+    let feed = drive
+        .list_page(first.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    assert!(feed.page.more && feed.page.changes.is_empty() && feed.enumeration.is_none());
+    let baseline = drive
+        .list_page(feed.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    let pass = baseline.enumeration.unwrap();
+    assert!(pass.first && pass.complete);
+    assert_ne!(pass.id, first.enumeration.unwrap().id);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
 async fn limited_access_folders_and_denied_permissions_report_coverage_gaps() {
     let mut s = Script::default();
     s.token(MARKER);
@@ -1081,11 +1284,76 @@ async fn limited_access_folders_and_denied_permissions_report_coverage_gaps() {
     assert!(pass.first && !pass.complete);
     let page = listing.page;
     assert!(page.changes.is_empty());
+    assert!(!page.more && page.next_cursor.is_none());
     for (skip, id) in page.skipped.iter().zip(["locked-folder", DOC]) {
         assert_eq!(skip.id.as_deref(), Some(id));
         assert_eq!(skip.reason, DocError::Denied);
     }
     assert_eq!(page.skipped.len(), 2);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn denied_middle_page_keeps_the_checkpoint_until_coverage_is_restored() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(ROOT, None, Some(FILE_NEXT), vec![report(ROOT, "1", FIRST)]);
+    s.root();
+    s.permissions(DOC, vec![]);
+    let mut locked = folder("locked-folder", "Limited", &[ROOT]);
+    locked["capabilities"] = json!({"canListChildren":false});
+    s.root();
+    s.snapshot(ROOT, Some(FILE_NEXT), Some(FILE_LAST), vec![locked.clone()]);
+    locked["capabilities"] = json!({"canListChildren":true});
+    s.root();
+    s.snapshot(ROOT, Some(FILE_NEXT), Some(FILE_LAST), vec![locked.clone()]);
+    s.metadata("locked-folder", locked);
+    s.root();
+    s.snapshot("locked-folder", None, None, vec![]);
+    s.root();
+    s.snapshot(ROOT, Some(FILE_LAST), None, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let mut inventory = AppliedItems::default();
+    let first = drive.list_page(None, LIMITS, &mut inventory).await.unwrap();
+    let pass_id = first.enumeration.unwrap().id;
+    let checkpoint = first.page.next_cursor;
+    let blocked = drive
+        .list_page(checkpoint.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    assert_eq!(blocked.enumeration.unwrap().id, pass_id);
+    assert_eq!(blocked.page.next_cursor, checkpoint);
+    assert!(!blocked.page.more);
+    assert_eq!(
+        blocked.page.skipped,
+        [munarium_matrix_docsource::DocSkip {
+            id: Some("locked-folder".into()),
+            reason: DocError::Denied,
+        }]
+    );
+    let retry = drive
+        .list_page(checkpoint.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    let pass = retry.enumeration.unwrap();
+    assert_eq!(pass.id, pass_id);
+    assert!(pass.complete && !pass.first && !retry.page.more);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn probe_refuses_a_visible_root_with_denied_listing() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    let mut root = folder(ROOT, "Limited", &[]);
+    root["capabilities"] = json!({"canListChildren":false});
+    s.metadata(ROOT, root);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    assert_eq!(drive.probe().await, Err(DocError::Denied));
     assert_requests(&fake, &s.requests);
 }
 
@@ -1100,9 +1368,6 @@ async fn lists_usable_permission_identities_only() {
         json!({"type":"user","role":"reader","emailAddress":"Reader@Example.com"}),
         json!({"id":"fallback:/id.1","type":"group","role":"reader"}),
         json!({"id":"viewer-pending","type":"user","role":"writer","pendingOwner":true}),
-        json!({"id":"bad-pending","type":"user","role":"owner","pendingOwner":true}),
-        json!({"id":"unsafe-blank id","type":"user","role":"reader"}),
-        json!({"id":"unrecognized-principal","type":"unexpected","role":"reader"}),
         json!({"id":"link-grant","type":"domain","role":"reader","domain":"Example.com"}),
     ]);
     let fake = FakeHttp::start(s.responses).await;
@@ -1123,6 +1388,96 @@ async fn lists_usable_permission_identities_only() {
             "viewer-pending"
         ]
     );
+    assert_requests(&fake, &s.requests);
+}
+
+#[derive(Clone, Default)]
+struct TraceOutput(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for TraceOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl TraceOutput {
+    fn subscriber(&self) -> impl tracing::Subscriber {
+        let output = self.clone();
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || output.clone())
+            .finish()
+    }
+
+    fn fields(&self) -> Vec<Value> {
+        let buffer = self.0.lock().unwrap();
+        std::str::from_utf8(&buffer)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn incomplete_grants_cannot_authorize_an_item_and_each_gap_is_counted() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let item = report(ROOT, "1", FIRST);
+    s.direct_document(item.clone(), vec![grant("valid-user", "user")]);
+    s.change("change-1", "change-2", false, vec![entry(item)]);
+    s.root();
+    s.permission_page(DOC, None, Some(ACL_NEXT), vec![grant("valid-user", "user")]);
+    s.permission_page(DOC, Some(ACL_NEXT), None, vec![
+        json!({"id":"domain-grant","type":"domain","domain":"example.com","role":"reader","allowFileDiscovery":true}),
+        json!({"id":"bad-pending","type":"user","role":"owner","pendingOwner":true}),
+        json!({"id":"unsafe-blank id","type":"user","role":"reader"}),
+        json!({"id":"unrecognized-principal","type":"unexpected","role":"reader"}),
+        json!({"type":"user","role":"reader"}),
+        json!({"id":"unknown-role","type":"user"}),
+        json!({"id":"bad-expiry","type":"user","role":"reader","expirationTime":"invalid time"}),
+    ]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let mut inventory = AppliedItems::default();
+    let baseline = drive
+        .list_page(None, LIMITS, &mut inventory)
+        .await
+        .unwrap()
+        .page;
+    assert_eq!(first_item(&baseline).read_principals[0].id, "valid-user");
+    inventory.apply(&baseline);
+    let trace = TraceOutput::default();
+    let page = drive
+        .list_page(baseline.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .with_subscriber(trace.subscriber())
+        .await
+        .unwrap()
+        .page;
+    let [DocChange::AccessChanged { item }] = page.changes.as_slice() else {
+        panic!("incomplete grant evidence must retire the former grant set");
+    };
+    assert!(item.read_principals.is_empty());
+    let events: Vec<_> = trace
+        .fields()
+        .into_iter()
+        .filter(|event| event["message"] == "Unusable Drive permission row")
+        .collect();
+    let count = |reason: &str| {
+        events
+            .iter()
+            .filter(|event| event["reason"] == reason && event["skipped_permission_rows"] == 1)
+            .count()
+    };
+    assert_eq!(count(DocError::UnsupportedMedia.reason()), 1);
+    assert_eq!(count(DocError::Invalid.reason()), 6);
+    assert_eq!(events.len(), 7);
     assert_requests(&fake, &s.requests);
 }
 
@@ -1157,20 +1512,85 @@ async fn multi_parent_feed_record_is_a_coverage_gap_without_an_inferred_delete()
 }
 
 #[tokio::test]
+async fn multi_parent_document_is_a_named_skip_in_a_complete_baseline() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut legacy = file("multi-parent-file", "shared.txt", ROOT, "1", FIRST);
+    legacy["parents"] = json!([ROOT, "other-parent"]);
+    s.root();
+    s.snapshot(ROOT, None, None, vec![legacy, report(ROOT, "1", FIRST)]);
+    s.root();
+    s.permissions(DOC, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let listing = drive
+        .list_page(None, LIMITS, &mut AppliedItems::default())
+        .await
+        .unwrap();
+    let pass = listing.enumeration.unwrap();
+    assert!(pass.first && pass.complete);
+    assert_eq!(first_item(&listing.page).id, DOC);
+    assert_eq!(
+        listing.page.skipped,
+        [munarium_matrix_docsource::DocSkip {
+            id: Some("multi-parent-file".into()),
+            reason: DocError::Invalid,
+        }]
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
 async fn tree_depth_limit_refuses_an_incomplete_enumeration() {
     let mut s = Script::default();
     s.token(MARKER);
+    s.start_position();
     s.root();
-    s.snapshot(ROOT, None, None, vec![folder("too-deep", "Deep", &[ROOT])]);
+    s.snapshot(ROOT, None, Some(FILE_NEXT), vec![]);
+    let id = |depth| {
+        if depth == 1 {
+            ROOT.into()
+        } else {
+            format!("folder-{depth}")
+        }
+    };
+    for depth in 1..=32 {
+        for ancestor in (2..=depth).rev() {
+            s.metadata(
+                &id(ancestor),
+                folder(&id(ancestor), "Child", &[&id(ancestor - 1)]),
+            );
+        }
+        s.root();
+        s.snapshot(
+            &id(depth),
+            (depth == 1).then_some(FILE_NEXT),
+            None,
+            vec![
+                folder(&id(depth + 1), "Child", &[&id(depth)]),
+                folder(&format!("sibling-{depth}"), "Sibling", &[&id(depth)]),
+            ],
+        );
+    }
     let fake = FakeHttp::start(s.responses).await;
     let drive = source(&fake, false, true);
-    let position = Cursor::try_new(json!({
-        "format":4,"scope":drive.scope,"feed":"start",
-        "phase":{"Scan":{"pass_id":"depth-test","stack":[{"id":ROOT,"page":null,"depth":32,"offset":0,"after_id":null}],"page_size":32}}
-    }).to_string()).unwrap();
+    let mut inventory = AppliedItems::default();
+    let first = drive.list_page(None, LIMITS, &mut inventory).await.unwrap();
+    let next = drive
+        .list_page(first.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    let position = next.page.next_cursor.unwrap();
+    let value: Value = serde_json::from_str(position.as_str()).unwrap();
+    assert_eq!(
+        value["phase"]["Scan"]["stack"].as_array().unwrap().len(),
+        32
+    );
+    assert!(position.as_str().len() <= MAX_CURSOR_BYTES);
     assert_eq!(
         drive
-            .list_page(Some(&position), LIMITS, &mut AppliedItems::default())
+            .list_page(Some(&position), LIMITS, &mut inventory)
             .await,
         Err(DocError::TooLarge)
     );
@@ -1186,7 +1606,12 @@ async fn five_thousand_siblings_fit_in_a_depth_first_cursor() {
     use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
     const WIDTH: usize = 5_000;
-    type Seen = StdArc<StdMutex<BTreeSet<String>>>;
+    #[derive(Default)]
+    struct Observed {
+        children: BTreeSet<String>,
+        root_page_reads: usize,
+    }
+    type Seen = StdArc<StdMutex<Observed>>;
 
     async fn route(State(seen): State<Seen>, OriginalUri(uri): OriginalUri) -> Json<Value> {
         let path = uri.path();
@@ -1211,12 +1636,14 @@ async fn five_thousand_siblings_fit_in_a_depth_first_cursor() {
         let mut url = Url::parse("https://example.com/").unwrap();
         url.set_query(uri.query());
         let query: BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["orderBy"], "name");
         let parent = query["q"].split('\'').nth(1).unwrap();
         if parent != ROOT {
             assert!(parent.starts_with("wide-"));
-            assert!(seen.lock().unwrap().insert(parent.to_owned()));
+            assert!(seen.lock().unwrap().children.insert(parent.to_owned()));
             return Json(json!({"files":[]}));
         }
+        seen.lock().unwrap().root_page_reads += 1;
         let offset = query
             .get("pageToken")
             .map_or(0, |token| token.parse().unwrap());
@@ -1261,8 +1688,20 @@ async fn five_thousand_siblings_fit_in_a_depth_first_cursor() {
     let mut cursor = None;
     let mut max_cursor = 0;
     let mut completed = false;
+    let mut pass_id = None;
+    let mut inventory = AppliedItems::default();
     for _ in 0..1000 {
-        let page = drive.list_changes(cursor.as_ref(), limits).await.unwrap();
+        let listing = drive
+            .list_page(cursor.as_ref(), limits, &mut inventory)
+            .await
+            .unwrap();
+        let pass = listing.enumeration.unwrap();
+        let page = listing.page;
+        assert_eq!(pass.scope, drive.scope);
+        assert_eq!(pass.complete, !page.more);
+        assert_eq!(pass.first, pass_id.is_none());
+        assert_eq!(&pass.id, pass_id.get_or_insert_with(|| pass.id.clone()));
+        assert!(pass.seen.is_empty());
         assert!(page.changes.is_empty() && page.skipped.is_empty());
         cursor = page.next_cursor;
         let encoded = cursor.as_ref().unwrap().as_str();
@@ -1276,7 +1715,9 @@ async fn five_thousand_siblings_fit_in_a_depth_first_cursor() {
     }
     server.abort();
     assert!(completed);
-    assert_eq!(seen.lock().unwrap().len(), WIDTH);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.children.len(), WIDTH);
+    assert!(seen.root_page_reads < WIDTH / 2);
     assert!(max_cursor < MAX_CURSOR_BYTES);
 }
 
@@ -1477,12 +1918,54 @@ async fn native_exports_record_the_office_format_and_enforce_the_vendor_limit() 
             DriveExportProvenance {
                 file_id: DOC.into(),
                 version: "1".into(),
+                source_media_type: format!("application/vnd.google-apps.{native}"),
                 media_type: target,
             }
         );
         assert!(drive.capabilities().native_export);
         assert_requests(&fake, &s.requests);
     }
+}
+
+#[tokio::test]
+async fn trait_fetch_records_verified_native_export_provenance() {
+    const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let file = native_file("document", "4");
+    s.direct_document(file.clone(), vec![]);
+    s.metadata(DOC, file.clone());
+    s.root();
+    s.export(
+        DOCX,
+        ScriptedResponse::new(StatusCode::OK, FIRST.as_bytes()),
+    );
+    s.metadata(DOC, file);
+    s.root();
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let page = drive.list_changes(None, LIMITS).await.unwrap();
+    let trace = TraceOutput::default();
+    let fetched = (&drive as &dyn DocumentSource)
+        .fetch(first_item(&page), LIMITS)
+        .with_subscriber(trace.subscriber())
+        .await
+        .unwrap();
+    assert_eq!(fetched.bytes, FIRST.as_bytes());
+    let events = trace.fields();
+    let event = events
+        .iter()
+        .find(|event| event["message"] == "Verified Drive native export")
+        .unwrap();
+    assert_eq!(event["source_item_id"], DOC);
+    assert_eq!(event["source_version"], "4");
+    assert_eq!(
+        event["source_media_type"],
+        "application/vnd.google-apps.document"
+    );
+    assert_eq!(event["export_media_type"], DOCX);
+    assert_requests(&fake, &s.requests);
 }
 
 #[tokio::test]
@@ -2030,7 +2513,7 @@ async fn rejected_or_ambiguous_positions_do_not_advance_the_cursor() {
     );
     for cursor in [
         json!({"format":1,"scope":drive.scope,"feed":"change-1","phase":"Feed"}),
-        json!({"format":4,"scope":drive.scope,"feed":"change-1","phase":"Feed","items":{}}),
+        json!({"format":5,"scope":drive.scope,"feed":"change-1","phase":"Feed","items":{}}),
     ] {
         assert_eq!(
             drive
@@ -2119,12 +2602,7 @@ async fn sparse_or_malformed_records_keep_other_files_changes_and_permissions() 
         ],
     );
     s.root();
-    s.permissions(DOC, vec![
-        json!({"type":"user","role":"reader"}),
-        json!({"id":"unknown-role","type":"user"}),
-        json!({"id":"bad-expiry","type":"user","role":"reader","expirationTime":"invalid time"}),
-        grant("valid-user", "user"),
-    ]);
+    s.permissions(DOC, vec![grant("valid-user", "user")]);
     first.as_object_mut().unwrap().remove("parents");
     let valid = file("next-file", "next.txt", ROOT, "2", SECOND);
     s.change("change-1", "change-2", false, vec![

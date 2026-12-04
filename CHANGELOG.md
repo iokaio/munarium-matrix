@@ -1,12 +1,5 @@
 # Munarium Matrix — release notes
 
-## Unreleased
-
-- Add the document-source interface, asset and sync worker for binary
-  documents. Document sync uses class-specific Server ingest targets and
-  records source deletions and ACL removals for operator denial in Server.
-  See [document sources](docs/adapters/document-sources.md).
-
 ## 1.2.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
@@ -18,6 +11,10 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   `contract/` (VERSION unchanged), the asset grammar and the refusal registry
   are the 1.0.0 ones. The clients' API is unchanged.
 - Update rustls to 0.23.45 and refresh third-party notices.
+- Add the document-source interface, asset and sync worker for binary
+  documents. Document sync uses class-specific Server ingest targets and
+  records source deletions and ACL removals for operator denial in Server.
+  See [document sources](docs/adapters/document-sources.md).
 - Add the Google Drive document-source crate for My Drive folder trees and
   shared drives. It reads per-file grants, reports removals from the Drive
   change feed, verifies binary downloads and exports Google Docs, Sheets and

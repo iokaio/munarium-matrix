@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
+
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
     DocumentRef, EnumerationPass, KnownDocument, KnownDocumentLookup, Result,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::{
@@ -16,7 +20,7 @@ use crate::{
     segment, GoogleDrive, ScopePath,
 };
 
-const CURSOR_FORMAT: u8 = 4;
+const CURSOR_FORMAT: u8 = 5;
 const MAX_SCAN_DEPTH: u8 = 32;
 
 #[derive(Deserialize, Serialize)]
@@ -45,10 +49,42 @@ struct Folder {
     page: Option<String>,
     depth: u8,
     offset: usize,
-    after_id: Option<String>,
+    page_digest: Option<String>,
+}
+
+type FolderPages = HashMap<(String, Option<String>), FilePage>;
+
+struct ScanLimits {
+    page_size: usize,
+    count: usize,
+    deadline: Instant,
 }
 
 impl Position {
+    fn resume(cursor: &Cursor, scope: &str, root: &str, count: usize) -> Result<Self> {
+        cursor.validate()?;
+        let mut wire: Value =
+            serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
+        // Format 4 used an unchecked row anchor. Keep its feed checkpoint,
+        // but replace any unfinished pass before accepting more visits.
+        let restart = wire["format"] == 4 && wire["phase"].get("Scan").is_some();
+        if restart {
+            wire["phase"] = Value::String("Feed".into());
+        }
+        let mut position: Self = serde_json::from_value(wire).map_err(|_| DocError::Invalid)?;
+        if !matches!(position.format, 4 | CURSOR_FORMAT) {
+            return Err(DocError::Invalid);
+        }
+        if position.scope != scope {
+            return Err(DocError::OutOfScope);
+        }
+        position.format = CURSOR_FORMAT;
+        if restart {
+            position.begin_scan(root, count)?;
+        }
+        Ok(position)
+    }
+
     fn begin_scan(&mut self, root: &str, page_size: usize) -> Result<()> {
         let mut pass_id = [0u8; 16];
         SystemRandom::new()
@@ -70,7 +106,7 @@ impl Folder {
             page: None,
             depth,
             offset: 0,
-            after_id: None,
+            page_digest: None,
         }
     }
 }
@@ -108,18 +144,7 @@ impl GoogleDrive {
         }
         let count = max_items.min(100);
         let mut position = match previous {
-            Some(cursor) => {
-                cursor.validate()?;
-                let position: Position =
-                    serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
-                if position.format != CURSOR_FORMAT {
-                    return Err(DocError::Invalid);
-                }
-                if position.scope != self.scope {
-                    return Err(DocError::OutOfScope);
-                }
-                position
-            }
+            Some(cursor) => Position::resume(cursor, &self.scope, self.config.root.id(), count)?,
             None => {
                 let mut position = Position {
                     format: CURSOR_FORMAT,
@@ -131,79 +156,108 @@ impl GoogleDrive {
                 position
             }
         };
-        let mut result = DocumentListing::from(ChangePage {
-            changes: Vec::new(),
-            skipped: Vec::new(),
-            next_cursor: None,
-            more: false,
-        });
-        let phase = std::mem::replace(&mut position.phase, Phase::Feed);
-        match phase {
-            Phase::Scan {
-                pass_id,
-                mut stack,
-                page_size,
-            } => {
-                if stack.is_empty()
-                    || stack.len() > usize::from(MAX_SCAN_DEPTH)
-                    || !(1..=100).contains(&page_size)
-                {
-                    return Err(DocError::Invalid);
-                }
-                if !(1..=256).contains(&pass_id.len()) {
-                    return Err(DocError::Invalid);
-                }
-                if known.is_some() {
-                    let first = matches!(stack.as_slice(), [root]
+        // At most one restart per call. Neither the old pass's visits nor
+        // observations from its replay can complete the replacement pass.
+        for _ in 0..2 {
+            let mut result = DocumentListing::from(ChangePage {
+                changes: Vec::new(),
+                skipped: Vec::new(),
+                next_cursor: None,
+                more: false,
+            });
+            let phase = std::mem::replace(&mut position.phase, Phase::Feed);
+            match phase {
+                Phase::Scan {
+                    pass_id,
+                    mut stack,
+                    page_size,
+                } => {
+                    if stack.is_empty()
+                        || stack.len() > usize::from(MAX_SCAN_DEPTH)
+                        || !(1..=100).contains(&page_size)
+                        || stack.windows(2).any(|pair| pair[0].depth >= pair[1].depth)
+                        || stack.iter().any(|frame| {
+                            !(1..=MAX_SCAN_DEPTH).contains(&frame.depth)
+                                || frame.offset > page_size
+                                || (frame.offset == 0) != frame.page_digest.is_none()
+                        })
+                    {
+                        return Err(DocError::Invalid);
+                    }
+                    if !(1..=256).contains(&pass_id.len()) {
+                        return Err(DocError::Invalid);
+                    }
+                    if known.is_some() {
+                        let first = matches!(stack.as_slice(), [root]
                         if root.id == self.config.root.id()
                             && root.depth == 1 && root.page.is_none() && root.offset == 0);
-                    result.enumeration = Some(EnumerationPass {
-                        id: pass_id.clone(),
-                        scope: self.scope.clone(),
-                        first,
-                        complete: false,
-                        seen: Vec::new(),
-                    });
-                }
-                // A folder-only page can lead straight to a document page.
-                // Bound the work even when the tree contains no documents.
-                for _ in 0..16 {
-                    self.scan(
-                        &mut stack,
-                        &mut result,
+                        result.enumeration = Some(EnumerationPass {
+                            id: pass_id.clone(),
+                            scope: self.scope.clone(),
+                            first,
+                            complete: false,
+                            seen: Vec::new(),
+                        });
+                    }
+                    // A folder-only page can lead straight to a document page.
+                    // Bound the work even when the tree contains no documents.
+                    let scan_limits = ScanLimits {
                         page_size,
                         count,
                         deadline,
-                        &mut known,
-                    )
-                    .await?;
-                    if observations(&result) > 0 || stack.is_empty() {
-                        break;
+                    };
+                    let mut pages = FolderPages::new();
+                    let mut restart = false;
+                    for _ in 0..16 {
+                        restart = self
+                            .scan(
+                                &mut stack,
+                                &mut result,
+                                &scan_limits,
+                                &mut pages,
+                                &mut known,
+                            )
+                            .await?;
+                        if restart || observations(&result) > 0 || stack.is_empty() {
+                            break;
+                        }
+                    }
+                    if restart {
+                        position.begin_scan(self.config.root.id(), count)?;
+                        continue;
+                    }
+                    if result.enumeration.is_some()
+                        && result
+                            .page
+                            .skipped
+                            .iter()
+                            .any(|skip| skip.reason == DocError::Denied)
+                    {
+                        // Keep the last checkpoint so even a caller that inspects
+                        // a refused page cannot advance past the missing coverage.
+                        result.page.next_cursor = previous.cloned();
+                        result.validate(previous, max_items)?;
+                        return Ok(result);
+                    }
+                    result.page.more = !stack.is_empty();
+                    if result.page.more {
+                        position.phase = Phase::Scan {
+                            pass_id,
+                            stack,
+                            page_size,
+                        };
+                    } else if let Some(pass) = &mut result.enumeration {
+                        pass.complete = true;
                     }
                 }
-                result.page.more = !stack.is_empty();
-                if result.page.more {
-                    position.phase = Phase::Scan {
-                        pass_id,
-                        stack,
-                        page_size,
-                    };
-                } else if let Some(pass) = &mut result.enumeration {
-                    // The worker refuses denied coverage. Never offer a
-                    // terminal pass that could infer absence from denial.
-                    pass.complete = !result
-                        .page
-                        .skipped
-                        .iter()
-                        .any(|skip| skip.reason == DocError::Denied);
+                Phase::Feed => {
+                    self.feed(&mut position, &mut result, count, deadline, &mut known)
+                        .await?
                 }
             }
-            Phase::Feed => {
-                self.feed(&mut position, &mut result, count, deadline, &mut known)
-                    .await?
-            }
+            return finish(position, result, previous, max_items);
         }
-        finish(position, result, previous, max_items)
+        Err(DocError::Unavailable)
     }
 
     fn add_drive<'a>(&'a self, query: &mut Vec<(&'a str, &'a str)>) {
@@ -216,17 +270,18 @@ impl GoogleDrive {
         &self,
         stack: &mut Vec<Folder>,
         result: &mut DocumentListing,
-        page_size: usize,
-        count: usize,
-        deadline: Instant,
+        limits: &ScanLimits,
+        pages: &mut FolderPages,
         known: &mut Option<&mut dyn KnownDocumentLookup>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let ScanLimits {
+            page_size,
+            count,
+            deadline,
+        } = *limits;
         let mut folder = stack.pop().ok_or(DocError::Invalid)?;
         let root = folder.id == self.config.root.id();
         check_id(&folder.id)?;
-        if !(1..=MAX_SCAN_DEPTH).contains(&folder.depth) || folder.offset > page_size {
-            return Err(DocError::Invalid);
-        }
         let verified = if root {
             let file = self
                 .root_file(deadline)
@@ -237,7 +292,7 @@ impl GoogleDrive {
                     id: Some(folder.id),
                     reason: DocError::Denied,
                 });
-                return Ok(());
+                return Ok(false);
             }
             Ok(true)
         } else {
@@ -279,6 +334,7 @@ impl GoogleDrive {
                 ("fields", fields.as_str()),
                 ("pageSize", size.as_str()),
                 ("spaces", "drive"),
+                ("orderBy", "name"),
                 ("supportsAllDrives", "true"),
                 (
                     "includeItemsFromAllDrives",
@@ -290,8 +346,20 @@ impl GoogleDrive {
             if let Some(cursor) = folder.page.as_deref() {
                 query.push(("pageToken", cursor));
             }
-            let response = self.get(&["files"], &query, deadline).await?;
-            let page: FilePage = json(response, META_LIMIT).await?;
+            let key = (folder.id.clone(), folder.page.clone());
+            let page = match pages.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let response = match self.get(&["files"], &query, deadline).await {
+                        Ok(response) => response,
+                        Err(
+                            Failure::Missing | Failure::Gone | Failure::Source(DocError::Invalid),
+                        ) if folder.page.is_some() => return Ok(true),
+                        Err(error) => return Err(error.into()),
+                    };
+                    entry.insert(json(response, META_LIMIT).await?)
+                }
+            };
             if page.incomplete_search {
                 return Err(DocError::Unavailable);
             }
@@ -299,35 +367,24 @@ impl GoogleDrive {
                 return Err(DocError::Invalid);
             }
             let length = page.files.len();
-            let offset = match &folder.after_id {
-                Some(id) => page
-                    .files
-                    .iter()
-                    .position(|row| row.get("id").and_then(serde_json::Value::as_str) == Some(id))
-                    .map_or(0, |index| index + 1),
-                None => {
-                    if folder.offset <= length {
-                        folder.offset
-                    } else {
-                        0
-                    }
-                }
-            };
-            folder.offset = offset;
+            let digest = page_digest(page)?;
+            if folder
+                .page_digest
+                .as_ref()
+                .is_some_and(|prior| prior != &digest)
+                || folder.offset > length
+            {
+                return Ok(true);
+            }
             let mut child = None;
-            for (index, row) in page.files.into_iter().enumerate().skip(offset) {
+            for (index, row) in page.files.iter().enumerate().skip(folder.offset) {
                 if observations(result) >= count {
                     break;
                 }
                 folder.offset = index + 1;
-                folder.after_id = row
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|id| check_id(id).is_ok())
-                    .map(str::to_owned);
                 let mime = row.get("mimeType").and_then(serde_json::Value::as_str);
                 let could_be_folder = mime.is_none_or(|mime| mime == FOLDER);
-                let file = match decode_row::<File>(row, "id") {
+                let file = match decode_row::<File>(row.clone(), "id") {
                     Ok(file) => file,
                     Err(skip) => {
                         if result.enumeration.is_some() && (skip.id.is_none() || could_be_folder) {
@@ -347,7 +404,21 @@ impl GoogleDrive {
                     });
                     continue;
                 }
-                if file.parents.as_deref() != Some(std::slice::from_ref(&folder.id))
+                let parents = file.parents.as_deref().unwrap_or_default();
+                if parents.len() > 1
+                    && parents.contains(&folder.id)
+                    && !file.mime_type.is_empty()
+                    && file.mime_type != FOLDER
+                    && self.config.root.contains(&file)
+                    && !file.trashed
+                {
+                    result.page.skipped.push(DocSkip {
+                        id: Some(file.id),
+                        reason: DocError::Invalid,
+                    });
+                    continue;
+                }
+                if parents != std::slice::from_ref(&folder.id)
                     || !self.config.root.contains(&file)
                     || file.trashed
                 {
@@ -398,21 +469,29 @@ impl GoogleDrive {
                 }
             }
             if folder.offset < length {
+                folder.page_digest = Some(digest);
                 stack.push(folder);
-            } else if let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) {
-                if Some(&next) == folder.page.as_ref() {
-                    return Err(DocError::Invalid);
+            } else {
+                if let Some(next) = page
+                    .next_page_token
+                    .as_ref()
+                    .filter(|token| !token.is_empty())
+                {
+                    if Some(next) == folder.page.as_ref() {
+                        return Err(DocError::Invalid);
+                    }
+                    folder.page = Some(next.clone());
+                    folder.offset = 0;
+                    folder.page_digest = None;
+                    stack.push(folder);
                 }
-                folder.page = Some(next);
-                folder.offset = 0;
-                folder.after_id = None;
-                stack.push(folder);
+                pages.remove(&key);
             }
             if let Some(child) = child {
                 stack.push(child);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn feed(
@@ -505,7 +584,8 @@ impl GoogleDrive {
                         if id == self.config.root.id() {
                             rescan = true;
                         } else if let Some(folder) = file.filter(|file| file.mime_type == FOLDER) {
-                            rescan |= self.folder_in_scope(folder, deadline).await?;
+                            rescan |= self.config.root.drive_id().is_some()
+                                || self.folder_in_scope(folder, deadline).await?;
                         }
                         continue;
                     }
@@ -612,6 +692,25 @@ async fn lookup(
         Some(known) => known.lookup(id).await,
         None => Ok(None),
     }
+}
+
+fn page_digest(page: &FilePage) -> Result<String> {
+    // The offset is meaningful only for the same sequence of entries. Hash
+    // traversal fields, so ordinary content edits do not force a restart.
+    let mut hash = Sha256::new();
+    for row in &page.files {
+        let entry = [
+            &row["id"],
+            &row["mimeType"],
+            &row["parents"],
+            &row["driveId"],
+            &row["trashed"],
+        ];
+        let encoded = serde_json::to_vec(&entry).map_err(|_| DocError::Invalid)?;
+        hash.update(encoded);
+        hash.update(b"\n");
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn compare_item(old: Option<KnownDocument>, item: DocumentRef, result: &mut DocumentListing) {

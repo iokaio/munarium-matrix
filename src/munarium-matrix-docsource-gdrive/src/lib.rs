@@ -83,6 +83,7 @@ pub struct GoogleDrive {
 pub struct DriveExportProvenance {
     pub file_id: String,
     pub version: String,
+    pub source_media_type: String,
     pub media_type: String,
 }
 
@@ -305,6 +306,7 @@ impl GoogleDrive {
         let mut cursor = None;
         let mut seen = BTreeSet::new();
         let mut principals = Vec::new();
+        let mut complete = true;
         let now = Utc::now();
         loop {
             let mut query = vec![
@@ -326,11 +328,14 @@ impl GoogleDrive {
                         permission.principal(now, self.config.root.drive_id().is_some())
                     }) {
                     Ok(principal) => principals.extend(principal),
-                    Err(reason) => tracing::warn!(
-                        reason = reason.reason(),
-                        skipped_permission_rows = 1_u64,
-                        "Unusable Drive permission row"
-                    ),
+                    Err(reason) => {
+                        complete = false;
+                        tracing::warn!(
+                            reason = reason.reason(),
+                            skipped_permission_rows = 1_u64,
+                            "Unusable Drive permission row"
+                        );
+                    }
                 }
             }
             let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) else {
@@ -340,6 +345,11 @@ impl GoogleDrive {
                 return Err(DocError::Invalid);
             }
             cursor = Some(next);
+        }
+        if !complete {
+            // A subset could unexpectedly qualify for a Server class. An
+            // empty grant set also lets Matrix retire any former mapping.
+            return Ok(Vec::new());
         }
         principals.sort_unstable_by(|left, right| {
             left.id
@@ -461,6 +471,7 @@ impl GoogleDrive {
             .map(|media_type| DriveExportProvenance {
                 file_id: item.id.clone(),
                 version: fetched.version.clone(),
+                source_media_type: item.media_type.clone(),
                 media_type: media_type.clone(),
             });
         Ok((fetched, provenance))
@@ -516,11 +527,12 @@ impl DocumentSource for GoogleDrive {
 
     async fn probe(&self) -> Result<DocPosture> {
         let deadline = Instant::now() + std::time::Duration::from_secs(15);
-        let visible = tokio::time::timeout_at(deadline, self.root_visible(deadline))
+        let root = tokio::time::timeout_at(deadline, self.root_file(deadline))
             .await
-            .map_err(|_| DocError::Unavailable)??;
-        if !visible {
-            return Err(DocError::OutOfScope);
+            .map_err(|_| DocError::Unavailable)??
+            .ok_or(DocError::OutOfScope)?;
+        if root.listing_denied() {
+            return Err(DocError::Denied);
         }
         Ok(DocPosture {
             identity: self.config.expected_permission_id.clone(),
@@ -557,9 +569,17 @@ impl DocumentSource for GoogleDrive {
     }
 
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
-        self.fetch_with_provenance(item, limits)
-            .await
-            .map(|(fetched, _)| fetched)
+        let (fetched, provenance) = self.fetch_with_provenance(item, limits).await?;
+        if let Some(provenance) = provenance {
+            tracing::info!(
+                source_item_id = %provenance.file_id,
+                source_version = %provenance.version,
+                source_media_type = %provenance.source_media_type,
+                export_media_type = %provenance.media_type,
+                "Verified Drive native export"
+            );
+        }
+        Ok(fetched)
     }
 }
 

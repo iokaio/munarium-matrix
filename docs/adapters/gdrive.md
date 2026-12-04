@@ -52,18 +52,24 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   positions. Drive page tokens are passed back intact as parameter values.
   Matrix commits the cursor with each applied page and supplies the prior
   path, version and grant digest through its known-document lookup. A pass
-  resumes with the same ID after interruption. If Drive rejects a change
-  token with HTTP 404 or 410, the connector gets a new start token and begins
-  a new pass. Polling resumes from the saved feed position on the next sync
-  after a pass completes.
+  resumes with the same ID after interruption. The connector requests folder
+  listings by name and checks the ordered page before resuming an offset.
+  It starts a new pass if the page changes or Drive rejects a folder page
+  token. If Drive rejects a change token with HTTP 404 or 410, the connector
+  gets a new start token before starting a new pass. Polling resumes from
+  the saved feed position on the next sync after a pass completes.
+  Format-4 checkpoints preserve their feed token. An unfinished format-4
+  scan restarts with the page checks used by format 5.
 - **Deletion and moves.** Removed, trashed and out-of-scope items previously
   applied to the inventory produce deletions. A removal can mean loss of access
-  for the reader. Scoped folder changes can trigger a fresh enumeration.
+  for the reader. Scoped folder changes trigger a fresh enumeration,
+  including populated folder removals from the configured shared-drive
+  feed.
   During a pass the connector reports changed items, skips with stable IDs
   and the IDs of unchanged items. Matrix queues deletion denials for omitted
   items only after completing the pass. A rename retains the Drive file ID.
-  Folder listings reflect the live tree, and the feed catches changes from
-  the token captured before the baseline. Polling, vendor delay and page
+  Folder listings reflect the live tree, and the feed starts at the token
+  captured before the baseline. Polling, vendor delay and page
   backlog determine when changes arrive. If the reader loses feed access,
   restoring access or operator reconciliation is needed to confirm removals.
   See [full enumeration and cursor state](document-sources.md#full-enumeration-and-cursor-state).
@@ -73,9 +79,10 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   public links and domain links. User and group IDs use the email address
   when Drive supplies it and the opaque permission ID otherwise. Domain
   links use the domain name and include grants where Drive omits
-  `allowFileDiscovery`. Link IDs carry no sharing URL. Discoverable domain
-  grants are omitted pending a domain
-  principal kind in the document-source interface. Group membership and changes
+  `allowFileDiscovery`. Link IDs carry no sharing URL. A discoverable domain
+  grant or an unusable permission row leaves the item's ACL unproved. The
+  connector counts each such row by reason and supplies an empty grant set
+  so Matrix can retire any previous mapped class. Group membership and changes
   in external identity directories are outside this feed. Expired, deleted
   and view-only grants are omitted on observation. A changed grant digest
   produces an access change on the feed. When the path also changes, the
@@ -83,21 +90,23 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   carries the current grants for worker reconciliation. ACL
   observations depend on the reader's visibility, Drive's propagation, and the
   same polling and backlog as deletions. There is no measured bound for
-  denial or ACL lag. Unusable permission rows are omitted and counted by
-  reason. A pending owner contributes only a confirmed read-capable
+  denial or ACL lag. A pending owner contributes only a confirmed read-capable
   non-owner grant. A denied permission request records a `denied` coverage
-  gap and supplies no document to authorize. The worker refuses that page.
+  gap and supplies no document to authorize. The worker refuses that page
+  and retains the preceding checkpoint.
   Transient permission failures fail the page for replay.
 - **Sparse records.** A sparse feed record or an unusable document with
-  a verified ID can be skipped. A row that cannot identify the observed
-  item or establish whether there is a subtree prevents the worker's
-  enumeration from completing.
+  a verified ID can be skipped. During a pass, an in-corpus document with
+  several parents including the listed folder is a named skip. A row that
+  cannot identify the observed item or establish whether there is a subtree
+  prevents the worker's enumeration from completing.
 - **Folders and shortcuts.** Folders establish the relative path. Shortcut
   targets are never traversed. Other unsupported native media and invalid
   document path components are reported as coverage gaps. The scan supports
   32 folder levels including the root. A deeper tree returns `too_large`
   before Matrix can infer any deletion. A folder the reader cannot list,
   including a limited-access folder, reports `denied` and prevents completion.
+  Probing a visible root with denied listing returns `denied`.
   Drive allows siblings with the same name, so the file ID is the stable key
   when display paths collide.
 - **Content and version.** For binary files, `files.get?alt=media` returns
@@ -109,11 +118,13 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   and refuses a changed version. This is a check around the export because
   Drive supplies no revision selector in `files.export`.
   `fetch_with_provenance` returns the native file ID, observed version,
-  and export media type together with the bytes. The connector skips native
-  files whose reported source size exceeds 10 MiB before making an export
-  request. The final export length can differ from the source size. The
-  response remains subject to the 10 MiB connector ceiling and caller's byte
-  limit.
+  source media type and export media type together with the bytes. The
+  worker's fetch path logs these fields after a successful verified export.
+  Persisting them with the Server item requires worker ingest metadata support.
+  The connector skips native files whose reported source size exceeds 10 MiB
+  before making an export request. The final export length can differ from
+  the source size. The response remains subject to the 10 MiB connector
+  ceiling and caller's byte limit.
 - **Retries.** The connector retries HTTP 429, Drive's HTTP 403
   `rateLimitExceeded` and `userRateLimitExceeded`, and HTTP 500, 502, 503
   and 504. It uses bounded exponential backoff with jitter, respects longer
@@ -124,9 +135,26 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
 The connector is tested against a local Axum fake. Google has no documented
 official Drive API emulator and these tests use no live Drive accounts.
 
+## Open live qualification
+
+Qualify folder moves within My Drive and across shared drives, especially
+whether a move produces entries for descendants and whether a removal
+includes the current file resource. On a My Drive folder feed, the current
+parents alone cannot identify a folder that used to be in scope. If the feed
+only reports that folder and its new parents, its descendants can remain
+published until a new enumeration or operator reconciliation. Selective
+recovery needs the worker to retain prior folder membership. The connector
+does not enumerate the destination folder.
+
+Qualify listing and recovery while folders are renamed, added, or removed
+across Drive page boundaries. Drive's pagination describes a live listing.
+A replayed page is checked before resuming, and the feed provides subsequent
+changes from its checkpoint.
+
 ## Documentation basis
 
-Google's official sources were checked on 3 December 2026.
+Google's official sources were checked on 3 December 2026. The file-list,
+file, permissions and changes references were rechecked on 4 December 2026.
 
 | API or behavior | Official source |
 | --- | --- |
