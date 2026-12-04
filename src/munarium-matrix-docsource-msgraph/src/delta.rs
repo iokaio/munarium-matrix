@@ -40,6 +40,8 @@ struct State {
 struct Recovery {
     restarts: usize,
     confirmed_gone: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    moved_out: BTreeSet<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -55,6 +57,8 @@ struct DriveWork {
     position: PageOffset,
     folders: Vec<FolderPosition>,
     cycle: LinkCycle,
+    #[serde(default)]
+    inspecting_move: bool,
 }
 
 impl DriveWork {
@@ -64,6 +68,15 @@ impl DriveWork {
             position: PageOffset::default(),
             folders: Vec::new(),
             cycle: LinkCycle::default(),
+            inspecting_move: false,
+        }
+    }
+
+    fn valid_traversal(&self, active_pass: bool, folder_scoped: bool) -> bool {
+        if self.inspecting_move {
+            active_pass && folder_scoped && !self.folders.is_empty()
+        } else {
+            !active_pass || self.folders.is_empty()
         }
     }
 }
@@ -232,6 +245,7 @@ enum Progress {
 enum Restart {
     Scan(Option<String>),
     Tombstone(String),
+    MoveOut(String),
 }
 
 impl State {
@@ -252,13 +266,10 @@ impl State {
     }
 
     fn valid_recovery(&self) -> bool {
-        let Recovery {
-            restarts,
-            confirmed_gone,
-        } = &self.recovery;
-        *restarts <= MAX_RESTARTS
-            && confirmed_gone.len() <= MAX_RESTARTS
-            && (self.pass.is_some() || (*restarts == 0 && confirmed_gone.is_empty()))
+        let recovery = &self.recovery;
+        recovery.restarts <= MAX_RESTARTS
+            && recovery.confirmed_gone.len() + recovery.moved_out.len() <= recovery.restarts
+            && (self.pass.is_some() || recovery.restarts == 0)
     }
 
     fn set_drives(&mut self, drives: BTreeSet<String>) {
@@ -288,6 +299,10 @@ impl State {
             Restart::Scan(link) => link,
             Restart::Tombstone(key) => {
                 self.recovery.confirmed_gone.insert(key);
+                None
+            }
+            Restart::MoveOut(key) => {
+                self.recovery.moved_out.insert(key);
                 None
             }
         };
@@ -354,11 +369,9 @@ impl GraphSource {
         if !state.valid_recovery()
             || state.inventory.is_some()
                 && (state.work.is_some() || !matches!(self.scope, Scope::Site { .. }))
-            || state.pass.is_some()
-                && state
-                    .work
-                    .as_ref()
-                    .is_some_and(|work| !work.folders.is_empty())
+            || state.work.as_ref().is_some_and(|work| {
+                !work.valid_traversal(state.pass.is_some(), self.folder_id().is_some())
+            })
         {
             return Err(DocError::Invalid);
         }
@@ -443,7 +456,7 @@ impl GraphSource {
             let link = state.links.get_mut(&drive).ok_or(DocError::Invalid)?;
             out.pass = state.pass.is_some();
             match self
-                .read_drive(link, &mut work, &mut state.recovery.confirmed_gone, out)
+                .read_drive(link, &mut work, &mut state.recovery, out)
                 .await?
             {
                 Progress::More => {
@@ -496,7 +509,7 @@ impl GraphSource {
         &self,
         link: &mut Option<String>,
         work: &mut DriveWork,
-        confirmed_gone: &mut BTreeSet<String>,
+        recovery: &mut Recovery,
         out: &mut Listing<'_>,
     ) -> Result<Progress> {
         let drive = &work.drive;
@@ -535,10 +548,10 @@ impl GraphSource {
         while out.can_read() {
             if !work.folders.is_empty() {
                 match self
-                    .read_children(drive, &mut work.folders, &mut folders, out)
+                    .read_children(drive, &mut work.folders, &mut folders, recovery, out)
                     .await?
                 {
-                    Progress::Done => (),
+                    Progress::Done => work.inspecting_move = false,
                     progress => return Ok(progress),
                 }
                 continue;
@@ -551,46 +564,97 @@ impl GraphSource {
             let earlier_pages = work.cycle.span != 0 || work.position.index != 0;
             let mut still_gone = false;
             let mut restored_metadata = None;
-            if !confirmed_gone.is_empty() {
+            if !recovery.confirmed_gone.is_empty() {
                 let key = fingerprint(&(drive, &entry.id))?;
-                if confirmed_gone.contains(&key) {
+                if recovery.confirmed_gone.contains(&key) {
                     if !matches!(entry.kind, EntryKind::Deleted { .. }) {
                         restored_metadata = self.metadata(drive, &entry.id, out.deadline).await?;
                     }
                     still_gone = restored_metadata.is_none();
                     if !still_gone {
-                        confirmed_gone.remove(&key);
+                        recovery.confirmed_gone.remove(&key);
                     }
                 }
             }
             let restart = match entry.kind {
-                _ if still_gone => false,
+                _ if still_gone => None,
                 EntryKind::Folder if !out.pass => {
                     work.folders.push(FolderPosition::new(entry.id.clone()));
-                    false
+                    None
+                }
+                EntryKind::Folder
+                    if earlier_pages
+                        && self
+                            .folder_id()
+                            .is_some_and(|selected| selected != entry.id) =>
+                {
+                    let metadata = match restored_metadata {
+                        Some(metadata) => metadata,
+                        None => self
+                            .metadata(drive, &entry.id, out.deadline)
+                            .await?
+                            .ok_or(DocError::Unavailable)?,
+                    };
+                    if metadata.root.is_none() {
+                        let location = self
+                            .locate(drive, &metadata, &mut folders, out.deadline)
+                            .await?;
+                        let key = fingerprint(&(drive, &entry.id))?;
+                        if location.path.is_some() {
+                            recovery.moved_out.remove(&key);
+                        } else if !recovery.moved_out.contains(&key) {
+                            work.folders.push(FolderPosition::new(entry.id.clone()));
+                            work.inspecting_move = true;
+                        }
+                    }
+                    None
                 }
                 EntryKind::File => {
-                    self.refresh_item(drive, &entry.id, restored_metadata, &mut folders, out)
+                    let moved_out = self
+                        .refresh_item(
+                            drive,
+                            &entry.id,
+                            restored_metadata,
+                            &mut folders,
+                            &mut recovery.moved_out,
+                            out,
+                        )
                         .await?;
                     // A descendant can prove a folder live before Graph
                     // emits the folder itself in delta.
                     for ancestor in folders.keys() {
-                        if confirmed_gone.is_empty() {
+                        if recovery.confirmed_gone.is_empty() {
                             break;
                         }
-                        confirmed_gone.remove(&fingerprint(&(drive, ancestor))?);
+                        recovery
+                            .confirmed_gone
+                            .remove(&fingerprint(&(drive, ancestor))?);
                     }
-                    false
+                    // Delta entries are deduplicated within a vendor page.
+                    // Only a prior page could already have marked this file.
+                    if moved_out && work.cycle.span != 0 {
+                        let key = fingerprint(&(drive, &entry.id))?;
+                        let known = !recovery.moved_out.contains(&key)
+                            && out
+                                .known
+                                .lookup(&format!("{drive}:{}", entry.id))
+                                .await?
+                                .is_some();
+                        known.then_some(Restart::MoveOut(key))
+                    } else {
+                        None
+                    }
                 }
-                EntryKind::Deleted { .. } if !out.pass || earlier_pages => {
-                    self.tombstone(drive, entry, out).await?
+                EntryKind::Deleted { .. }
+                    if (!out.pass || earlier_pages)
+                        && self.tombstone(drive, entry, out).await? =>
+                {
+                    Some(Restart::Tombstone(fingerprint(&(drive, &entry.id))?))
                 }
-                _ => false,
+                _ => None,
             };
-            if restart {
-                return Ok(Progress::Restart(Restart::Tombstone(fingerprint(&(
-                    drive, &entry.id,
-                ))?)));
+            if let Some(restart) = restart {
+                return Ok(Progress::Restart(restart));
             }
             work.position.index += 1;
             out.work_count += 1;
@@ -628,8 +692,15 @@ impl GraphSource {
         drive: &str,
         stack: &mut Vec<FolderPosition>,
         folders: &mut BTreeMap<String, Folder>,
+        recovery: &mut Recovery,
         out: &mut Listing<'_>,
     ) -> Result<Progress> {
+        let inspecting = if out.pass {
+            let root = stack.first().ok_or(DocError::Invalid)?;
+            Some(fingerprint(&(drive, &root.id))?)
+        } else {
+            None
+        };
         let mut pages = BTreeMap::new();
         while let Some(frame) = stack.last_mut() {
             if !valid_component(&frame.id) {
@@ -694,8 +765,37 @@ impl GraphSource {
             frame.offset.index += 1;
             match item.kind {
                 EntryKind::File => {
-                    self.refresh_item(drive, &item.id, None, folders, out)
-                        .await?
+                    if let Some(root_key) = &inspecting {
+                        let item_id = format!("{drive}:{}", item.id);
+                        if out.known.lookup(&item_id).await?.is_some()
+                            && !recovery
+                                .moved_out
+                                .contains(&fingerprint(&(drive, &item.id))?)
+                        {
+                            let metadata = self
+                                .metadata(drive, &item.id, out.deadline)
+                                .await?
+                                .ok_or(DocError::Unavailable)?;
+                            if self
+                                .locate(drive, &metadata, folders, out.deadline)
+                                .await?
+                                .path
+                                .is_none()
+                            {
+                                return Ok(Progress::Restart(Restart::MoveOut(root_key.clone())));
+                            }
+                        }
+                    } else {
+                        self.refresh_item(
+                            drive,
+                            &item.id,
+                            None,
+                            folders,
+                            &mut recovery.moved_out,
+                            out,
+                        )
+                        .await?;
+                    }
                 }
                 EntryKind::Folder => {
                     if stack.iter().any(|frame| frame.id == item.id) {
@@ -751,11 +851,12 @@ impl GraphSource {
         id: &str,
         restored_metadata: Option<DriveItem>,
         folders: &mut BTreeMap<String, Folder>,
+        moved_out: &mut BTreeSet<String>,
         out: &mut Listing<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let item_id = format!("{drive}:{id}");
         if !out.observed.insert(item_id.clone()) {
-            return Ok(());
+            return Ok(false);
         }
         // A 404 alone is insufficient to distinguish a visibility race
         // from deletion. Refuse the page without advancing the checkpoint.
@@ -768,14 +869,23 @@ impl GraphSource {
         };
         let location = self.locate(drive, &metadata, folders, out.deadline).await?;
         let Some(path) = location.path else {
-            if !out.pass && out.known.lookup(&item_id).await?.is_some() {
+            if out.pass {
+                return Ok(true);
+            }
+            if out.known.lookup(&item_id).await?.is_some() {
                 out.changes.push(DocChange::Delete {
                     id: item_id,
                     scope: self.scope_id.clone(),
                 });
             }
-            return Ok(());
+            return Ok(false);
         };
+        for observed in std::iter::once(id).chain(location.ancestors.iter().map(String::as_str)) {
+            if moved_out.is_empty() {
+                break;
+            }
+            moved_out.remove(&fingerprint(&(drive, observed))?);
+        }
         let (path, version, media_type) = match document_fields(&metadata, path) {
             Ok(fields) => fields,
             Err(reason) => {
@@ -783,7 +893,7 @@ impl GraphSource {
                     id: Some(item_id),
                     reason,
                 });
-                return Ok(());
+                return Ok(false);
             }
         };
         let item = DocumentRef {
@@ -799,7 +909,7 @@ impl GraphSource {
         };
         let known = out.known.lookup(&item.id).await?;
         record(known, item, out);
-        Ok(())
+        Ok(false)
     }
 }
 

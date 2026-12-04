@@ -467,22 +467,15 @@ fn upsert(page: &ChangePage) -> &DocumentRef {
 }
 
 #[derive(Default)]
-struct WorkerState(BTreeMap<String, KnownDocument>);
+struct WorkerState {
+    items: BTreeMap<String, KnownDocument>,
+    active_pass: Option<String>,
+}
 
 #[async_trait]
 impl KnownDocumentLookup for WorkerState {
     async fn lookup(&mut self, id: &str) -> Result<Option<KnownDocument>> {
-        Ok(self.0.get(id).cloned())
-    }
-
-    async fn has_present_descendants(&mut self, prefix: &LogicalPath) -> Result<bool> {
-        Ok(self.0.values().any(|known| {
-            known
-                .path
-                .as_str()
-                .strip_prefix(prefix.as_str())
-                .is_some_and(|tail| tail.starts_with('/'))
-        }))
+        Ok(self.items.get(id).cloned())
     }
 }
 
@@ -504,12 +497,30 @@ impl WorkerState {
     ) -> Result<DocumentSyncPage> {
         let sync = source.list_sync_page(cursor, limits, self).await?;
         sync.validate(cursor, limits.max_items)?;
-        for change in &sync.listing.listing.page.changes {
+        let listing = &sync.listing.listing;
+        match &listing.enumeration {
+            Some(pass) if pass.first => {
+                assert_eq!(sync.superseded_pass_id(), self.active_pass.as_deref());
+                self.active_pass = Some(pass.id.clone());
+            }
+            Some(pass) => {
+                assert_eq!(sync.superseded_pass_id(), None);
+                assert_eq!(self.active_pass.as_deref(), Some(pass.id.as_str()));
+            }
+            None => {
+                assert_eq!(sync.superseded_pass_id(), None);
+                assert!(self.active_pass.is_none());
+            }
+        }
+        if !listing.page.more {
+            self.active_pass = None;
+        }
+        for change in &listing.page.changes {
             match change {
                 DocChange::Upsert { item }
                 | DocChange::Moved { item, .. }
                 | DocChange::AccessChanged { item } => {
-                    self.0.insert(
+                    self.items.insert(
                         item.id.clone(),
                         KnownDocument {
                             path: item.path.clone(),
@@ -519,7 +530,7 @@ impl WorkerState {
                     );
                 }
                 DocChange::Delete { id, .. } => {
-                    self.0.remove(id);
+                    self.items.remove(id);
                 }
             }
         }
@@ -582,7 +593,7 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     let mut known = WorkerState::default();
     let initial = known.list(&source, None, LIMITS).await.unwrap();
     assert!(initial.enumeration.unwrap().complete);
-    known.0.get_mut("drive:d").unwrap().principal_digest = None;
+    known.items.get_mut("drive:d").unwrap().principal_digest = None;
     let first = known
         .list(&source, initial.page.next_cursor.as_ref(), LIMITS)
         .await
@@ -611,7 +622,7 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
     // tombstone for 0 and omission of c never produce an explicit pass delete.
     assert_eq!(
         known
-            .0
+            .items
             .keys()
             .filter(|id| !pass.seen.contains(id) && **id != "drive:d")
             .collect::<Vec<_>>(),
@@ -689,7 +700,7 @@ async fn late_file_and_folder_tombstones_replace_incomplete_passes() {
         let first = first.listing.listing;
         let pass = first.enumeration.unwrap();
         assert!(pass.first && !pass.complete && first.page.more);
-        assert_eq!(known.0.keys().collect::<Vec<_>>(), ["drive:a"]);
+        assert_eq!(known.items.keys().collect::<Vec<_>>(), ["drive:a"]);
         let replacement = known
             .sync(&source, first.page.next_cursor.as_ref(), LIMITS)
             .await
@@ -750,7 +761,7 @@ async fn a_tombstone_after_opening_page_observations_restarts_the_pass() {
     let pass = last.enumeration.unwrap();
     assert!(!pass.first && pass.complete && !last.page.more);
     assert_eq!(pass.id, replacement.id);
-    assert!(known.0.is_empty());
+    assert!(known.items.is_empty());
     s.verify();
 }
 
@@ -975,7 +986,7 @@ async fn known_files_with_unusable_metadata_are_skipped_on_feed_pages() {
         assert!(
             matches!(&listed.page.skipped[..], [skip] if skip.id.as_deref() == Some("drive:a") && skip.reason == reason)
         );
-        assert!(known.0.contains_key("drive:a"));
+        assert!(known.items.contains_key("drive:a"));
         cursor = listed.page.next_cursor;
     }
     s.verify();
@@ -1268,6 +1279,10 @@ async fn inconsistent_restart_recovery_is_refused_before_a_graph_request() {
             json!({"restarts":0,"confirmed_gone":[markers[0]]}),
         ),
         (active.clone(), json!({"restarts":4,"confirmed_gone":[]})),
+        (
+            active.clone(),
+            json!({"restarts":1,"confirmed_gone":[markers[0],markers[1]]}),
+        ),
         (active, json!({"restarts":3,"confirmed_gone":markers})),
     ];
     for (pass, recovery) in cases {
@@ -1280,6 +1295,157 @@ async fn inconsistent_restart_recovery_is_refused_before_a_graph_request() {
             Err(DocError::Invalid)
         );
     }
+    s.verify();
+}
+
+#[tokio::test]
+async fn an_enumeration_restarts_when_a_known_file_moves_out() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &next, true);
+    s.item(tagged("a", "selected", "report.txt", "\"first\""));
+    s.item(folder("selected", "Selected", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.page(&next, vec![feed("a")], &done, false);
+    s.item(tagged("a", "root-id", "report.txt", "\"second\""));
+    s.item(folder("root-id", "root", None));
+    s.page(DELTA, vec![], &next, true);
+    s.page(&next, vec![feed("a")], &done, false);
+    s.item(tagged("a", "root-id", "report.txt", "\"second\""));
+    s.item(folder("root-id", "root", None));
+
+    verify_move_out_recovery(s, "report.txt", false).await;
+}
+
+#[tokio::test]
+async fn an_enumeration_restarts_when_a_folder_moves_out() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    let children = "/v1.0/drives/drive/items/branch/children";
+    let more_children = format!("{children}?$skipToken=children-2");
+    let moved = folder("branch", "Branch", Some("root-id"));
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &next, true);
+    s.item(tagged("a", "branch", "report.txt", "\"first\""));
+    s.item(folder("branch", "Branch", Some("selected")));
+    s.item(folder("selected", "Selected", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.page(&next, vec![moved.clone()], &done, false);
+    s.item(moved.clone());
+    s.item(folder("root-id", "root", None));
+    let unknown: Vec<_> = (0..31)
+        .map(|index| feed(&format!("unknown-{index}")))
+        .collect();
+    s.page(children, unknown, &more_children, true);
+    s.page(&next, vec![moved.clone()], &done, false);
+    s.json(&more_children, json!({"value":[feed("a")]}));
+    s.item(tagged("a", "branch", "report.txt", "\"first\""));
+    s.item(moved.clone());
+    s.item(folder("root-id", "root", None));
+    s.page(DELTA, vec![], &next, true);
+    s.page(&next, vec![moved.clone()], &done, false);
+    s.item(moved);
+    s.item(folder("root-id", "root", None));
+
+    verify_move_out_recovery(s, "Branch/report.txt", true).await;
+}
+
+#[tokio::test]
+async fn an_unrelated_outside_folder_does_not_restart_the_pass() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    let outside = folder("outside", "Outside", Some("root-id"));
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &next, true);
+    s.item(tagged("a", "selected", "report.txt", "\"first\""));
+    s.item(folder("selected", "Selected", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.page(&next, vec![outside.clone()], &done, false);
+    s.item(outside);
+    s.item(folder("root-id", "root", None));
+    s.json(
+        "/v1.0/drives/drive/items/outside/children",
+        json!({"value":[feed("unknown")]}),
+    );
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let previous = first.enumeration.unwrap();
+    let last = known
+        .sync(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(last.superseded_pass_id(), None);
+    let listed = last.listing.listing;
+    let pass = listed.enumeration.unwrap();
+    assert_eq!(pass.id, previous.id);
+    assert!(!pass.first && pass.complete && !listed.page.more);
+    assert!(listed.page.changes.is_empty());
+    s.verify();
+}
+
+async fn verify_move_out_recovery(s: Script, initial_path: &str, deferred: bool) {
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    assert_eq!(upsert(&first.page).path.as_str(), initial_path);
+    let old = first.enumeration.unwrap();
+    assert!(old.first && !old.complete);
+    let mut cursor = first.page.next_cursor;
+    if deferred {
+        let inspecting = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
+        let pass = inspecting.enumeration.unwrap();
+        assert_eq!(pass.id, old.id);
+        assert!(!pass.first && !pass.complete && inspecting.page.more);
+        assert!(pass.seen.is_empty() && inspecting.page.changes.is_empty());
+        cursor = inspecting.page.next_cursor;
+    }
+    let restarted = known.sync(&source, cursor.as_ref(), LIMITS).await.unwrap();
+    assert_eq!(restarted.superseded_pass_id(), Some(old.id.as_str()));
+    let mut replacement = restarted.listing.listing;
+    let new = replacement.enumeration.as_ref().unwrap();
+    assert_ne!(new.id, old.id);
+    assert!(new.first && !new.complete && replacement.page.more);
+    assert!(new.seen.is_empty() && replacement.page.changes.is_empty());
+    let new_pass = new.id.clone();
+    if deferred {
+        replacement = known
+            .list(&source, replacement.page.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        let continued = replacement.enumeration.as_ref().unwrap();
+        assert_eq!(continued.id, new_pass);
+        assert!(!continued.first && !continued.complete && replacement.page.more);
+        assert!(continued.seen.is_empty() && replacement.page.changes.is_empty());
+    }
+    let last = known
+        .list(&source, replacement.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let complete = last.enumeration.unwrap();
+    assert_eq!(complete.id, new_pass);
+    assert!(complete.complete && !complete.first && !last.page.more);
+    assert!(complete.seen.is_empty() && last.page.changes.is_empty());
     s.verify();
 }
 
@@ -1522,7 +1688,7 @@ async fn a_folder_tombstone_enumerates_omitted_descendants() {
     let pass = removed.enumeration.unwrap();
     assert!(pass.first && pass.complete && !removed.page.more);
     assert!(removed.page.changes.is_empty() && pass.seen.is_empty());
-    assert_eq!(known.0.keys().collect::<Vec<_>>(), ["drive:a"]);
+    assert_eq!(known.items.keys().collect::<Vec<_>>(), ["drive:a"]);
     s.verify();
 }
 
@@ -1650,7 +1816,7 @@ async fn an_oversized_vendor_position_cannot_be_returned_as_a_cursor() {
         known.list(&source, None, LIMITS).await,
         Err(DocError::TooLarge)
     );
-    assert!(known.0.is_empty());
+    assert!(known.items.is_empty());
     s.verify();
 }
 
@@ -2875,7 +3041,7 @@ async fn large_inventory_completes_without_growing_the_cursor_and_rejects_oversi
         listed += listing.page.changes.len();
     }
     assert_eq!(listed, 512);
-    assert_eq!(known.0.len(), 512);
+    assert_eq!(known.items.len(), 512);
     s.verify();
 }
 

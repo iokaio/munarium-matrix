@@ -324,7 +324,7 @@ impl GraphSource {
             names.reverse();
             LogicalPath::new(names.join("/"))
         });
-        Ok(Location { path })
+        Ok(Location { path, ancestors })
     }
 
     async fn permissions(
@@ -492,6 +492,7 @@ struct Folder {
 
 struct Location {
     path: Option<Result<LogicalPath>>,
+    ancestors: Vec<String>,
 }
 
 struct LibraryPage {

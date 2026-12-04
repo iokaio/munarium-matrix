@@ -89,6 +89,10 @@ ignore repeated tombstones that already triggered recovery unless Graph
 subsequently confirms the item is live. After three consecutive restarts
 without a completed pass, the next restart returns `unavailable` and logs
 the fixed reason `msgraph_enumeration_restart_limit`.
+During folder-scoped enumeration, a verified move out can also invalidate
+earlier observations. Matrix checks descendants of an out-of-scope folder
+for known items outside the selected folder and restarts the pass when it
+confirms a move out. This check can add paged Graph reads for those folders.
 When a restart replaces an active pass, the connector names that pass as
 superseded on the replacement's opening page. Matrix drops the old pass and
 starts a fresh visit epoch automatically.
