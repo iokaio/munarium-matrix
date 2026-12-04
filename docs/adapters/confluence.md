@@ -142,7 +142,7 @@ may still allow ingestion if the connector credential retains access. The next
 successful ACL observation gives the worker and Server the new read set.
 [Confluence permission model](https://support.atlassian.com/confluence-cloud/docs/what-are-confluence-cloud-permissions-and-restrictions/) · [Public links](https://support.atlassian.com/confluence-cloud/docs/share-content-externally-with-public-links/)
 
-## Throttling and validation
+## Throttling
 
 The shared HTTP transport gives `Retry-After` precedence on 429 and 503
 responses. On 429 it falls back to the longest usable reset hint from `RateLimit`
@@ -152,10 +152,17 @@ successful response reports zero remaining quota and a future reset, with the
 same 15-minute cap. `RateLimit-Policy` describes the quota and window. The OAuth
 refresh exchange may rotate the credential and is sent once per refresh attempt.
 
-The local axum fake checks pagination, request methods and scopes, retries and
-auth failures, version and tenant checks, Markdown, attachment downloads, ACL
-withdrawals and deletion reconciliation. No Confluence Cloud tenant was used.
-An official local Confluence Cloud emulator was not identified.
+## Live validation and registration
+
+**To be validated.** Confluence is currently unregistered. Foundation
+conformance and protocol tests ran against a local Confluence HTTP fake.
+They cover pagination, request methods and scopes, retries and auth failures,
+version and tenant checks, Markdown, attachment downloads, ACL withdrawals
+and deletion reconciliation.
+
+Use a dedicated Confluence Cloud test site and the read grants in
+[Authentication](#authentication). Check first sync, incremental changes,
+rename and move, permission changes, deletion and throttling.
 
 Live qualification remains open for OAuth scope expansion and resource grants,
 gateway and tenant continuation headers, masked ACL denials for non-admins,

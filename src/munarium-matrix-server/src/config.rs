@@ -321,6 +321,21 @@ mod tests {
     }
 
     #[test]
+    fn default_server_target_reports_server_1_4_as_minor_behind() {
+        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("1.4.7"));
+        assert_eq!(verdict, crate::compat::Compatibility::MinorBehind);
+        assert_eq!(verdict.as_str(), "minor_behind");
+        assert!(!verdict.is_fatal());
+    }
+
+    #[test]
+    fn default_server_target_refuses_server_2() {
+        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("2.0.0"));
+        assert_eq!(verdict, crate::compat::Compatibility::MajorMismatch);
+        assert!(verdict.is_fatal());
+    }
+
+    #[test]
     fn roles_parse_and_gate_the_right_planes() {
         assert_eq!("sync".parse::<Role>().unwrap(), Role::Sync);
         assert!("gateway".parse::<Role>().is_err());

@@ -135,10 +135,11 @@ Contracts and mappings must be applied before verification or reconciliation.
 See [the user guide](docs/user-guide.md) for the full asset workflow.
 
 To exercise evidence sealing, also start a Server and configure Matrix's peer.
-From the repository root:
+The image in this example becomes available with the Munarium Server 1.5.0
+release. Run from the repository root.
 
 ```powershell
-$env:MUNARIUM_SERVER_IMAGE = 'iokaio/munarium:1.1.1'
+$env:MUNARIUM_SERVER_IMAGE = 'iokaio/munarium:1.5.0'
 $env:MUNARIUM_MATRIX_COMPOSE_SERVER_URL = 'http://munarium-server:8080'
 docker compose --profile server up -d --build
 ```
@@ -148,8 +149,7 @@ evidence fail without that peer. The optional Server publishes port 18080. To bu
 instead, clone [iokaio/munarium](https://github.com/iokaio/munarium) beside this
 repository and use the `server-source` profile (`MUNARIUM_SERVER_SOURCE` names
 another `server/` directory).
-This example uses the older Server 1.1.1 image. Matrix 1.5.0 reports
-`minor_behind` for that peer and `exact` for a Server 1.5.x peer.
+Matrix 1.5.0 reports `exact` for a Server 1.5.x peer.
 
 ## The five ideas worth knowing
 

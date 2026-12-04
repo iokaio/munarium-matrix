@@ -30,8 +30,7 @@ must declare no deletion detection.
 ## Registration in 1.5
 
 [`DocumentConnectorRegistry::builtins()`](../../src/munarium-matrix-server/src/document_sources.rs)
-registers `dropbox`, `azblob`, `s3` and `gcs` in this checkout. A parallel
-change is adding `confluence` to the 1.5 built-ins.
+registers `dropbox`, `azblob`, `s3` and `gcs`.
 
 Box, Google Drive, SharePoint and OneDrive ship as reviewed libraries.
 Their built-in registration is deferred beyond 1.5 until live validation with

@@ -56,13 +56,14 @@ split, not an operator's environment.
 
 The two charts are installed side by side, not nested — ground rule 1 keeps
 the trees apart, and a sub-chart would put Matrix's values under the server's
-key. Wire them with two values:
+key. The Server image in this example becomes available with the Munarium
+Server 1.5.0 release.
 
 ```
 # server release: where the turn path reaches Matrix, and where a browser
 # reaches its console (the /admin/matrix reciprocal link).
 helm upgrade --install munarium server/deploy/helm/munarium \
-  --set image.repository=iokaio/munarium --set image.tag=1.1.1 \
+  --set image.repository=iokaio/munarium --set image.tag=1.5.0 \
   --set matrix.baseUrl=http://munarium-matrix-query:8180 \
   --set matrix.adminUrl=https://matrix.example.com/admin
 
@@ -78,8 +79,7 @@ helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
 and nothing else, and a server that could reach the registry would be a server
 that could rewrite its own contracts.
 
-The example's Server 1.1.1 image reports `minor_behind` in Matrix's `/version`.
-Use a Server 1.5.x image for `exact` lockstep with the default target.
+With the default target, Matrix reports `exact` in `/version` for Server 1.5.x.
 
 ## Values
 

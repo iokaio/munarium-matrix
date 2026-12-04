@@ -174,14 +174,21 @@ exercises fetch and disappearance separately. The Axum fixtures exercise
 GCS snapshot pagination and generation checks with the documented XML.
 MinIO Community Edition distributes source builds. The disposable MinIO
 tier uses the pinned legacy image while the official repositories deny
-anonymous manifest access. Cloud IAM and
-hosted-account behavior remain open for live qualification.
+anonymous manifest access.
 
 The PostgreSQL tier verifies the configured class for all three connectors
 using their local HTTP fixtures and two fake Server targets. Point
 `MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL` at a disposable Matrix-owned
 database and run
 `cargo test -p munarium-matrix-docsource-objstore all_object_stores_upload_only_to_the_configured_source_class -- --ignored`.
+
+## Live validation and registration
+
+**To be validated.** Azure Blob Storage, S3 and GCS are registered in 1.5.
+Local coverage uses HTTP fakes, foundation conformance and the emulators above.
+Use dedicated cloud test accounts with the read grants in
+[Set up access](#set-up-access). Verify IAM, initial and repeat listings,
+version-pinned downloads, key removal and throttling against each service.
 
 ## Documentation basis
 
