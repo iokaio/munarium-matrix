@@ -218,10 +218,12 @@ immutable version or Confluence grant key change returns `409` with the
 | Validation finding | Field or correction |
 |---|---|
 | `document-source.max-bytes` | Set `spec.maxBytes` to 1–67,108,864. |
-| `document-source.scope`, `document-source.path-prefix`, `document-source.glob`, `document-source.media-types` | Declare the vendor scope ID, a safe relative prefix, supported path patterns and concrete media types. |
+| `document-source.scope`, `document-source.glob`, `document-source.media-types` | Declare the vendor scope ID, supported path patterns and concrete media types. |
+| `document-source.path-prefix` | Use a relative `scope.pathPrefix` of at most 1,024 UTF-8 bytes. Exclude `evidence`, paths starting with `evidence/`, colons, backslashes, NUL bytes and empty, `.` or `..` segments. |
 | `document-source.egress` | List exact hosts or IP addresses without ports. |
 | `document-source.connection`, `document-source.credential-ref` | Use non-secret settings and name credentials by reference. |
-| `document-source.acl-mapping`, `document-source.source-class`, `document-source.targets` | Declare one source class or map proven grants as required by the connector. Give each target a distinct credential, principal and disjoint path prefix. |
+| `document-source.acl-mapping`, `document-source.source-class` | Declare one source class or map proven grants as required by the connector. |
+| `document-source.targets` | Give each Server target a distinct credential, principal and disjoint relative `pathPrefix` of at most 900 UTF-8 bytes. The same reserved paths and character rules apply as for `scope.pathPrefix`. |
 | `document-source.confluence` | Check the Confluence site, space, identity, auth mode, credential references and required hosts. |
 | `datasource.cosmos-no-database`, `datasource.cosmos-no-origin` | Declare the database and the account or emulator origin for the selected auth mode. |
 | `datasource.dynamodb-scan` | Check the region and supported scan declaration, including the typed attributes, sync mode and watermark options. |

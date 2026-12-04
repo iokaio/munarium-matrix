@@ -24,12 +24,18 @@ clients support the operations they expose on Matrix 1.0 and 1.5.
    The default is 10 per process. Sync page publication and Confluence OAuth
    refresh can hold separate connections. Allow capacity for both per
    concurrent document sync and for other work in the process.
-3. Set `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` or Helm
-   `server.lockstepVersion` to `1.5.0` if you previously overrode it. With
-   the new default, `/version` reports `exact` for Server 1.5.x and
-   `minor_behind` for an older 1.x peer. A known major mismatch prevents
-   startup. Use Server 1.5 for the integration and verify the reported peer
-   and target after restarting.
+3. Set the Server lockstep target to `1.5.0`. For Helm upgrades with
+   `--reuse-values`, pass `--set-string server.lockstepVersion=1.5.0`
+   explicitly. Reusing the old chart values can retain its `1.0.0` target.
+   To pick up the new chart default, omit `--reuse-values` and supply your
+   deployment values without an old `server.lockstepVersion` override.
+   Outside Helm, update any existing `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`
+   override to `1.5.0`.
+
+   After restarting, verify the peer and target in `/version`. Server 1.5.x
+   reports `exact` with target `1.5.0` and `minor_drift` with target `1.0.0`.
+   With target `1.5.0`, an older 1.x peer reports `minor_behind`. A known
+   major mismatch prevents startup.
 4. For newly enabled sources, configure the credential references and exact
    egress hosts on the relevant [adapter or connector page](../adapters/build-matrix.md).
    For Kubernetes, use the [Helm credential and egress settings](../../deploy/helm/munarium-matrix/README.md#values).

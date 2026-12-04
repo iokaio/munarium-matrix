@@ -13,7 +13,7 @@ use support::{fictional_key, identity, limits, source, start, CONTAINER, DATABAS
 
 const MCR: &str = "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator";
 const AMD64: &str = "sha256:56ceb8385f33c873fddecb36a2ed6a9b13b44b083c68f2cc5629c96934035cd6";
-const ARM64: &str = "sha256:33cbb11869b805a0a7d8af16680ae5f57602268b6291ac86ff4c5d36975cb";
+const ARM64: &str = "sha256:33e45798d0e7a6cfbeeb9585e63f91245f227f800b4edf725f811ff4ffa2d2ab";
 
 struct Container(String);
 

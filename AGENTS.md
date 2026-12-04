@@ -222,7 +222,7 @@ checks are:
 | All contributions | From root: `py check_license.py`, `py scripts/private_material_scan.py`, `py scripts/doclint.py`, `py scripts/boundaries.py`, `gitleaks dir . --config .gitleaks.toml`, and `git diff --check` |
 | The service | `./test.ps1` (offline: unit tests, boundaries, contract checks, doclint); `-Gates` for fmt and clippy; `-Postgres`, `-BlackBox`, `-MySql`, `-Browser`, `-All` for the tiers that need Docker |
 | Formatter, lints, tests | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; `cargo deny check` |
-| The contract | `python3 contract/publish.py --check` |
+| The contract | `python3 contract/publish.py --check <dir>` against the existing vendored contract directory |
 | Clients | `py clients/check_compatibility.py` and `py clients/check_license.py`; then the language's gates: `ruff check`, `ruff format --check`, `mypy`, `pytest` for Python; `dotnet build` (warnings are errors) and `dotnet test` for .NET; `./gradlew build` for Java |
 
 Use `python` or `python3` where `py` is unavailable. Run live tiers only against

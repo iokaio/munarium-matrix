@@ -1360,7 +1360,8 @@ from a secret provider; this table names references and nonsecret controls.
 | `MUNARIUM_MATRIX_DATABASE_URL` | Required | Matrix PostgreSQL connection. |
 | `MUNARIUM_MATRIX_DB_MAX_CONNS` | `10` | Store pool ceiling per process. Matrix 1.5 requires at least 2 for `sync` and 3 for `all`. |
 | `MUNARIUM_MATRIX_AUTH_MODE` | `static` | `static` or development-only `disabled`. |
-| `MUNARIUM_MATRIX_STATIC_TOKENS` / `_FILE` | Required in static mode | Comma-separated `token:tenant:ro|rw|mgmt`. |
+| `MUNARIUM_MATRIX_STATIC_TOKENS` | Required in static mode unless a token file is set | Comma-separated `token:tenant:role` entries. Roles are `ro`, `rw` and `mgmt`. |
+| `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` | Used when `MUNARIUM_MATRIX_STATIC_TOKENS` is unset or blank | Path to a file with the same comma-separated entries. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | Optional reference | Server bearer secret reference. |
 | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.0` | Lockstep target. |

@@ -165,6 +165,13 @@ Cursor size stays independent of the number of documents. See the
 Give the connector a stable vendor scope identity in `scope.id` that covers the
 tenant, site or account as applicable. Scope IDs come from the connector's
 documentation. An optional `scope.pathPrefix` constrains paths by segment.
+
+Both `scope.pathPrefix` and `serverTargets.<class>.pathPrefix` use
+slash-separated relative paths. Matrix reserves `evidence` and paths starting
+with `evidence/`. It also rejects colons, backslashes, NUL bytes and empty,
+`.` or `..` segments. The scope prefix can be up to 1,024 UTF-8 bytes. A Server
+target prefix can be up to 900 UTF-8 bytes.
+
 `scope.include` and `scope.exclude` accept case-sensitive patterns with
 `*` and `?` within a segment and `**` for recursive matching. An empty
 include list admits all paths in scope. Exclusions take precedence. List concrete
