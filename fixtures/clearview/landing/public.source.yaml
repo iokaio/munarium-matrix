@@ -5,7 +5,7 @@ metadata:
   version: 1
 spec:
   adapter: landing
-  connection: { store: file, prefix: public-v1/ }
+  connection: { store: file }
   egress: { allowHosts: [localhost] }
   authorization:
     strategy: per_class_principals

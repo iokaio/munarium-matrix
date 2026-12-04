@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use munarium_matrix_adapter::{EffectiveIdentity, Limits, PolicyStrategy, SourceAdapter};
 use munarium_matrix_adapter_landing::LandingAdapter;
 use munarium_matrix_core::checkpoint::{Checkpoint, DriftPolicy, SyncMode};
+use munarium_matrix_core::RENDER_VERSION;
 use munarium_matrix_server_client::{
     FindingRequest, LedgerFact, MockServer, ProposeClaimRequest, ProposeOutcome, Result,
     ServerClient, ServerError, UploadDocument, UploadOutcome,
@@ -13,11 +14,10 @@ use munarium_matrix_types::contract::{ArtifactKind, EvidenceManifest};
 use munarium_matrix_types::{parse_asset, Asset, DataSourceDoc};
 use munarium_matrix_workers::{resolve_classes, run_sync, ResolvedClass, SyncOutcome, SyncRequest};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const TENANT: &str = "evaluation-orchard";
-const ENTITY: &str = "allotments";
 
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/clearview/landing")
@@ -33,11 +33,14 @@ fn source(name: &str) -> DataSourceDoc {
     *source
 }
 
-fn export(source: &DataSourceDoc) -> LandingAdapter {
-    let prefix = source.spec.connection["prefix"].as_str().unwrap();
+fn export(source: &DataSourceDoc, directory: &str) -> LandingAdapter {
+    assert!(
+        !source.spec.connection.contains_key("prefix"),
+        "the filesystem fixture uses a per-export root"
+    );
     LandingAdapter::new_file(
         &source.metadata.name,
-        fixture_root().join(prefix),
+        fixture_root().join(directory),
         "manifest.json",
     )
 }
@@ -54,7 +57,7 @@ fn request<'a>(source: &'a DataSourceDoc, class: &'a ResolvedClass) -> SyncReque
         mode: sync.mode,
         watermark: sync.watermark.as_ref(),
         class,
-        checkpoint: Checkpoint::start(&source.metadata.name, ENTITY, "1"),
+        checkpoint: Checkpoint::start(&source.metadata.name, &sync.entity.table, RENDER_VERSION),
         limits: Limits {
             max_rows: 100,
             max_bytes: 1 << 20,
@@ -161,7 +164,7 @@ async fn replay_keeps_documents_and_sealed_count() {
     let source = source("public");
     let class = only_class(&source);
     let mut req = request(&source, &class);
-    let adapter = export(&source);
+    let adapter = export(&source, "public-v1");
     let server = RecordingServer::default();
 
     let first = run_sync(&adapter, &server, &req).await.unwrap();
@@ -196,7 +199,7 @@ async fn partial_upload_retries_without_sealing_early() {
     let source = source("public");
     let class = only_class(&source);
     let req = request(&source, &class);
-    let adapter = export(&source);
+    let adapter = export(&source, "public-v1");
     let server = RecordingServer::default();
     server.fail_one_document.store(true, Ordering::SeqCst);
 
@@ -228,17 +231,15 @@ async fn checkpoint_tracks_the_next_manifest() {
     let class = only_class(&source);
     let mut req = request(&source, &class);
     let server = RecordingServer::default();
-    let prior = run_sync(&export(&source), &server, &req).await.unwrap();
+    let prior = run_sync(&export(&source, "public-v1"), &server, &req)
+        .await
+        .unwrap();
     req.checkpoint = prior.next_checkpoint.clone().unwrap();
     req.known_fingerprint = req.checkpoint.schema_fingerprint.clone();
     assert_eq!(req.checkpoint.event_position.as_deref(), Some("public-v1"));
     assert!(req.known_fingerprint.is_some());
 
-    let next_export = LandingAdapter::new_file(
-        req.source_id,
-        fixture_root().join("public-v2"),
-        "manifest.json",
-    );
+    let next_export = export(&source, "public-v2");
     let next = run_sync(&next_export, &server, &req).await.unwrap();
     assert_eq!((next.documents_uploaded, next.documents_skipped), (2, 1));
     assert_eq!(next.documents_deleted, 0);
@@ -269,13 +270,21 @@ async fn renamed_source_has_a_new_document_namespace() {
     let mut source = source("public");
     let class = only_class(&source);
     let server = RecordingServer::default();
-    let original = run_sync(&export(&source), &server, &request(&source, &class))
-        .await
-        .unwrap();
+    let original = run_sync(
+        &export(&source, "public-v1"),
+        &server,
+        &request(&source, &class),
+    )
+    .await
+    .unwrap();
     source.metadata.name = "renamed-public".into();
-    let renamed = run_sync(&export(&source), &server, &request(&source, &class))
-        .await
-        .unwrap();
+    let renamed = run_sync(
+        &export(&source, "public-v1"),
+        &server,
+        &request(&source, &class),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         original.next_checkpoint.unwrap().source_id,
@@ -301,10 +310,11 @@ struct StagedExport(PathBuf);
 
 impl StagedExport {
     fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "matrix-clearview-landing-{}-{}",
+            "matrix-clearview-landing-{}-{id}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap(),
         ));
         std::fs::create_dir(&path).unwrap();
         let export = Self(path);
@@ -383,7 +393,9 @@ async fn row_limit_is_disclosed_in_sealed_coverage() {
     let mut req = request(&source, &class);
     req.limits.max_rows = 1;
     let server = RecordingServer::default();
-    let limited = run_sync(&export(&source), &server, &req).await.unwrap();
+    let limited = run_sync(&export(&source, "public-v1"), &server, &req)
+        .await
+        .unwrap();
     assert_eq!((limited.records_rendered, limited.records_excluded), (1, 1));
     assert_eq!(server.peer.document_count(), 1);
     let coverage = server.count(&limited, 1).await.completeness;
@@ -398,9 +410,13 @@ async fn declared_projection_bounds_rendered_records() {
     let source = source("public");
     let class = only_class(&source);
     let server = RecordingServer::default();
-    run_sync(&export(&source), &server, &request(&source, &class))
-        .await
-        .unwrap();
+    run_sync(
+        &export(&source, "public-v1"),
+        &server,
+        &request(&source, &class),
+    )
+    .await
+    .unwrap();
 
     let uploads = server.uploads.lock().unwrap();
     let docs = &uploads[0].1;
@@ -421,7 +437,7 @@ async fn unavailable_capabilities_refuse() {
     let source = source("public");
     let class = only_class(&source);
     let mut req = request(&source, &class);
-    let adapter = export(&source);
+    let adapter = export(&source, "public-v1");
     let server = RecordingServer::default();
     let capabilities = adapter.capabilities();
     assert!(!capabilities.query_contracts);
@@ -470,11 +486,15 @@ async fn separate_exports_bind_separate_class_principals() {
         "policy_delegation_unavailable"
     );
     let server = RecordingServer::default();
-    let a = run_sync(&export(&public), &server, &request(&public, &public_class))
-        .await
-        .unwrap();
+    let a = run_sync(
+        &export(&public, "public-v1"),
+        &server,
+        &request(&public, &public_class),
+    )
+    .await
+    .unwrap();
     let b = run_sync(
-        &export(&restricted),
+        &export(&restricted, "restricted-v1"),
         &server,
         &request(&restricted, &restricted_class),
     )
@@ -499,10 +519,21 @@ async fn separate_exports_bind_separate_class_principals() {
         .await
         .unwrap();
     let restricted_id = b.count_evidence_id.as_deref().unwrap();
-    for reader in [public_reader, server.peer.as_reader(2, &[])] {
+    for reader in [
+        public_reader,
+        server.peer.as_reader(1, &["reserve"]),
+        server.peer.as_reader(2, &[]),
+    ] {
         let denied = reader.get_evidence(restricted_id).await.unwrap_err();
         assert!(matches!(denied, ServerError::Problem { status: 403, .. }));
     }
+    let authorized = server
+        .peer
+        .as_reader(2, &["reserve"])
+        .get_evidence(restricted_id)
+        .await
+        .unwrap();
+    assert_eq!(authorized, b_manifest);
 
     let uploads = server.uploads.lock().unwrap();
     assert_eq!(uploads[0].0, "allotments-public-allotments-public");
@@ -582,11 +613,7 @@ async fn mode_c_shadows_then_rolls_back_a_promoted_claim() {
         limits: req.limits,
         identity: &identity,
     };
-    let adapter = LandingAdapter::new_file(
-        req.source_id,
-        fixture_root().join("public-v2"),
-        "manifest.json",
-    );
+    let adapter = export(&source, "public-v2");
     let (batch, stats, _) = observe(&adapter, &mapping, &req.checkpoint, &ctx)
         .await
         .unwrap();

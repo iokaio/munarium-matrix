@@ -4,6 +4,7 @@
 use munarium_matrix_adapter::Limits;
 use munarium_matrix_adapter_landing::LandingAdapter;
 use munarium_matrix_core::checkpoint::{Checkpoint, DriftPolicy, SyncMode};
+use munarium_matrix_core::RENDER_VERSION;
 use munarium_matrix_server_client::{HttpServerClient, ServerClient, ServerError};
 use munarium_matrix_types::contract::ArtifactKind;
 use munarium_matrix_workers::{run_sync, ResolvedClass, SyncRequest};
@@ -39,7 +40,7 @@ async fn landing_upload_replay_and_count_evidence_survive_a_real_peer() {
         mode: SyncMode::Manifest,
         watermark: None,
         class: &class,
-        checkpoint: Checkpoint::start(source_id, "allotments", "1"),
+        checkpoint: Checkpoint::start(source_id, "allotments", RENDER_VERSION),
         limits: Limits {
             max_rows: 100,
             max_bytes: 1 << 20,
@@ -81,6 +82,10 @@ async fn landing_upload_replay_and_count_evidence_survive_a_real_peer() {
     req.checkpoint = first.next_checkpoint.unwrap();
     req.known_fingerprint = req.checkpoint.schema_fingerprint.clone();
     let advanced = run_sync(&revised, &peer, &req).await.unwrap();
+    assert_eq!(
+        (advanced.documents_uploaded, advanced.documents_skipped),
+        (2, 1)
+    );
     assert_eq!(
         advanced.next_checkpoint.unwrap().event_position.as_deref(),
         Some("public-v2")

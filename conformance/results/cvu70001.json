@@ -22,7 +22,7 @@
         "landing.row_limit_is_disclosed_in_sealed_coverage": "The count artifact records one covered row and one excluded row with the row-limit reason.",
         "landing.declared_projection_bounds_rendered_records": "The rendered Markdown carried the key, title and exact decimal. No producer-only field name or value appeared.",
         "landing.unavailable_capabilities_refuse": "Watermark, CDF, CDC and direct queries returned not_covered. Source-native policy returned policy_delegation_unavailable.",
-        "landing.separate_exports_bind_separate_class_principals": "The two configured exports used distinct class labels and principal references. The restricted evidence refused insufficient clearance and a missing compartment. A class with no principal was refused.",
+        "landing.separate_exports_bind_separate_class_principals": "The two configured exports used distinct class labels and principal references. The restricted evidence refused level 1 with the reserve compartment and level 2 without it. Level 2 with the compartment could read the evidence. A class with no principal was refused.",
         "evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim": "Shadow comparison sealed observations and filed two findings. An unpromoted authoritative mapping left canon intact. After promotion, one in-scope claim superseded its prior and one out-of-scope discrepancy stayed a finding. Rollback appended a superseding correction and retained the prior history."
       }
     },
@@ -45,7 +45,7 @@
       "passed": 1,
       "failed": 0,
       "scenarios": {
-        "landing_upload_replay_and_count_evidence_survive_a_real_peer": "The live peer accepted two initial uploads. Replay stored none and returned the same evidence ID. The next manifest advanced the checkpoint and sealed a distinct count. The earlier manifest remained readable by its tenant and another tenant was refused."
+        "landing_upload_replay_and_count_evidence_survive_a_real_peer": "The live peer accepted two initial uploads. Replay stored none and returned the same evidence ID. The next manifest stored two documents, skipped one, advanced the checkpoint and sealed a distinct count. The earlier manifest remained readable by its tenant and another tenant was refused."
       }
     }
   ],

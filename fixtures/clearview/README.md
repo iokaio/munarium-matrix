@@ -11,10 +11,13 @@ principal or mount. The credential references in the YAML are logical fixture
 names. The producer-side columns in the CSV are input to Matrix. Only the
 published projection belongs in the Mode A destination.
 
-The fixture directory contains source inputs and ledger seed facts. Point
-Matrix at the specific export directory, and keep evaluation answer keys
-outside any directory that is mounted, uploaded or searched by the system
-being graded.
+Set `MUNARIUM_MATRIX_FILE_ROOT` to the export directory containing both
+`manifest.json` and `rows.csv`. Use [public-v1](landing/public-v1) with
+`public.source.yaml`, then use [public-v2](landing/public-v2) with the same
+source and its saved checkpoint. Use [restricted-v1](landing/restricted-v1)
+with `restricted.source.yaml` in a process with its own filesystem root.
+Keep evaluation answer keys outside any directory the system being graded
+mounts, uploads or searches.
 
 ## Reproducing the producer checks
 
