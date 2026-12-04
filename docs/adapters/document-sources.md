@@ -48,6 +48,11 @@ The harness checks cursor recovery, version integrity, scope and access
 changes. Fixture assertions also check the outbound requests against the
 vendor documentation.
 
+Pagination reads at least three pages from the same connector instance in
+one sync run. The run retains its enumeration state across page boundaries.
+MidPageFailure covers restarting with a new connector instance from the
+last serialized cursor after a page fails.
+
 The mandatory Rename scenario follows
 `DocumentSource::stable_identity_across_renames()`. The default is `true` and
 requires `DocChange::Moved` with the original item ID. Key-based connectors

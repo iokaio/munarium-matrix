@@ -146,9 +146,9 @@ async fn handle(State(state): State<Arc<Mutex<Script>>>, request: Request<Body>)
 /// alive in the fixture while the runner holds (or reopens) a connector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scenario {
-    /// Three or more pages. Each has at least one distinct upsert.
+    /// Three or more pages in one sync run. Each has at least one distinct upsert.
     Pagination,
-    /// A page fails after some metadata was seen. Reopen from the same
+    /// A page fails after some metadata was seen. Reopen from the persisted
     /// cursor and return the full, ordered page on the next attempt.
     MidPageFailure,
     /// Final 429 with a documented Retry-After of three seconds.
@@ -506,7 +506,7 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
         WrongHost,
         Redaction,
     ] {
-        let mut source = fixture.start(scenario).await;
+        let source = fixture.start(scenario).await;
         let mut known = KnownItems::default();
         match scenario {
             Pagination => {
@@ -517,7 +517,9 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                     let page = known
                         .list(source.as_ref(), cursor.as_ref(), limits)
                         .await
-                        .unwrap()
+                        .unwrap_or_else(|error| {
+                            panic!("pagination page {} was refused: {error:?}", pages + 1)
+                        })
                         .page;
                     assert!(!page.changes.is_empty());
                     for change in &page.changes {
@@ -528,13 +530,7 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                     if !page.more {
                         break;
                     }
-                    // Persist and reopen across page boundaries. Fakes must
-                    // check each requested position, not just serve a queue.
-                    let persisted = serde_json::to_vec(&page.next_cursor).unwrap();
-                    cursor = serde_json::from_slice(&persisted).unwrap();
-                    drop(source);
-                    known.opened_pass = false;
-                    source = fixture.reopen().await;
+                    cursor = page.next_cursor;
                 }
                 assert!(pages >= 3);
             }
@@ -547,12 +543,14 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                 let cursor = first
                     .next_cursor
                     .expect("first page must have a resume cursor");
+                let persisted = serde_json::to_vec(&cursor).unwrap();
                 assert!(matches!(
                     known.list(source.as_ref(), Some(&cursor), limits).await,
                     Err(DocError::Unavailable)
                 ));
                 drop(source);
                 let source = fixture.reopen().await;
+                let cursor = serde_json::from_slice(&persisted).unwrap();
                 let second = known
                     .list(source.as_ref(), Some(&cursor), limits)
                     .await
@@ -716,6 +714,7 @@ mod tests {
     use super::*;
     use crate::{DocCapabilities, DocPosture, EnumerationPass, FetchedDocument};
 
+    #[derive(Clone)]
     struct RenameSource {
         stable: bool,
         pages: Vec<DocumentListing>,
@@ -881,6 +880,57 @@ mod tests {
     #[tokio::test]
     async fn key_rename_removes_and_adds_across_pages() {
         check_rename(&feed_rename()).await;
+    }
+
+    struct PaginationFixture(RenameSource);
+
+    #[async_trait]
+    impl ConnectorFixture for PaginationFixture {
+        async fn start(&mut self, scenario: Scenario) -> Box<dyn DocumentSource> {
+            assert_eq!(
+                scenario,
+                Scenario::Pagination,
+                "only Pagination is scripted"
+            );
+            self.reopen().await
+        }
+
+        async fn reopen(&mut self) -> Box<dyn DocumentSource> {
+            Box::new(self.0.clone())
+        }
+
+        fn verify_requests(&self, _: Scenario) {}
+
+        fn redaction_marker(&self) -> &str {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "pagination page 2 was refused: Invalid")]
+    async fn pagination_conformance_refuses_supersession_on_page_two() {
+        let mut source = feed_rename();
+        source.pages = ["original", "replacement", "replacement"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, pass)| {
+                let path = format!("report-{index}.txt");
+                let changes = vec![DocChange::Upsert {
+                    item: reference(&path, &path),
+                }];
+                let mut page = rename_page(changes, index + 1, index < 2);
+                page.enumeration = Some(EnumerationPass {
+                    id: pass.into(),
+                    scope: "fixture-scope".into(),
+                    first: index < 2,
+                    complete: index == 2,
+                    seen: vec![],
+                });
+                page
+            })
+            .collect();
+        source.supersedes.insert(1, "original");
+        assert_conformance(&mut PaginationFixture(source)).await;
     }
 
     #[tokio::test]
