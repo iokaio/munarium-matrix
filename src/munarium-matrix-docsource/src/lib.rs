@@ -9,12 +9,16 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use munarium_matrix_core::Refusal;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub mod http;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 
 pub type Result<T> = std::result::Result<T, DocError>;
+
+/// Maximum size of the opaque cursor in UTF-8 bytes before serialization.
+pub const MAX_CURSOR_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,10 +122,39 @@ pub struct ReadPrincipal {
     pub id: String,
 }
 
+/// A SHA-256 digest of a set of typed read principals. Ordering and duplicate
+/// grants do not affect it. Use this helper when comparing a source ACL
+/// with a digest supplied by the worker.
+pub fn principal_digest(principals: &[ReadPrincipal]) -> String {
+    let mut identities: Vec<_> = principals
+        .iter()
+        .map(|principal| {
+            let kind = match principal.kind {
+                PrincipalKind::User => 0,
+                PrincipalKind::Group => 1,
+                PrincipalKind::Link => 2,
+                PrincipalKind::Anyone => 3,
+            };
+            (kind, principal.id.as_bytes())
+        })
+        .collect();
+    identities.sort_unstable();
+    identities.dedup();
+    let mut digest = Sha256::new();
+    digest.update(b"matrix-document-principals@1\0");
+    for (kind, id) in identities {
+        digest.update([kind]);
+        digest.update((id.len() as u64).to_be_bytes());
+        digest.update(id);
+    }
+    format!("sha256:{}", hex::encode(digest.finalize()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentRef {
-    /// Stable within the configured source, including after moves.
+    /// Stable within the configured source. Key-based sources use a new ID
+    /// when an item is stored under a different key.
     pub id: String,
     /// Canonical vendor scope ID that the connector independently verified.
     /// Bind identifiers and cursors to the tenant/site/account as applicable.
@@ -167,14 +200,30 @@ pub enum DocChange {
 
 /// Connector-owned position. Persist it intact and bind it to the source
 /// configuration. It may contain opaque vendor pagination state, never a
-/// bearer token, signed download URL or other credential.
+/// bearer token, signed download URL or other credential. Keep it at or
+/// below [`MAX_CURSOR_BYTES`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Cursor(String);
 
 impl Cursor {
+    /// Existing infallible constructor. Matrix validates the cursor at the
+    /// listing boundary. Use [`Self::try_new`] to refuse oversized values early.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
+    }
+
+    pub fn try_new(value: impl Into<String>) -> Result<Self> {
+        let cursor = Self::new(value);
+        cursor.validate()?;
+        Ok(cursor)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.0.len() > MAX_CURSOR_BYTES {
+            return Err(DocError::TooLarge);
+        }
+        Ok(())
     }
 
     pub fn as_str(&self) -> &str {
@@ -207,6 +256,9 @@ pub struct ChangePage {
 
 impl ChangePage {
     pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
+        for cursor in previous.into_iter().chain(self.next_cursor.as_ref()) {
+            cursor.validate()?;
+        }
         if self.changes.len().saturating_add(self.skipped.len()) > max_items
             || (self.more && (self.next_cursor.is_none() || self.next_cursor.as_ref() == previous))
         {
@@ -214,6 +266,92 @@ impl ChangePage {
         }
         Ok(())
     }
+}
+
+/// A page with optional metadata for worker-managed full enumeration.
+/// Legacy connector pages convert with no enumeration metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentListing {
+    pub page: ChangePage,
+    pub enumeration: Option<EnumerationPass>,
+}
+
+impl From<ChangePage> for DocumentListing {
+    fn from(page: ChangePage) -> Self {
+        Self {
+            page,
+            enumeration: None,
+        }
+    }
+}
+
+impl DocumentListing {
+    pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
+        self.page.validate(previous, max_items)?;
+        if let Some(pass) = &self.enumeration {
+            let total = self
+                .page
+                .changes
+                .len()
+                .saturating_add(self.page.skipped.len())
+                .saturating_add(pass.seen.len());
+            if pass.id.is_empty()
+                || pass.id.len() > 256
+                || pass.scope.is_empty()
+                || (pass.complete && self.page.more)
+                || total > max_items
+                || pass.seen.iter().any(String::is_empty)
+                || self
+                    .page
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.id.as_deref().is_none_or(str::is_empty))
+                || self
+                    .page
+                    .changes
+                    .iter()
+                    .any(|change| matches!(change, DocChange::Delete { .. }))
+            {
+                return Err(DocError::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumerationPass {
+    /// Opaque pass identifier (1–256 UTF-8 bytes), repeated across its pages.
+    /// Keep it in connector paging state if needed on resume.
+    pub id: String,
+    /// Independently verified scope ID, matching the asset and its documents.
+    pub scope: String,
+    /// True only on the first page. Starting another pass abandons any prior
+    /// incomplete pass.
+    pub first: bool,
+    /// True only on the terminal page of an authoritative traversal, for
+    /// which `ChangePage::more` must be false.
+    pub complete: bool,
+    /// Additional IDs observed on this page whose known state is unchanged.
+    /// Changes and skips already count as observations. Every skip in an
+    /// enumeration needs a stable ID, so it cannot be inferred as deleted.
+    pub seen: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownDocument {
+    pub path: LogicalPath,
+    pub version: String,
+    /// Older checkpoints may have no digest. Emit the observed item in that
+    /// case to let Matrix learn its grants before attempting to skip it.
+    pub principal_digest: Option<String>,
+}
+
+/// Read-only lookup within the tenant, source asset version, and scope of
+/// the current sync. Deleted and unknown items return `None`.
+#[async_trait]
+pub trait KnownDocumentLookup: Send {
+    async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>>;
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -295,7 +433,9 @@ impl DocError {
             Self::Denied | Self::OutOfScope => Refusal::policy_denied(message),
             Self::Throttled { retry_after } => Refusal::source_unavailable(message)
                 .with_retry_after(
-                    retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0),
+                    retry_after
+                        .as_secs()
+                        .saturating_add(u64::from(retry_after.subsec_nanos() > 0)),
                 ),
             Self::Unavailable => Refusal::source_unavailable(message),
             Self::Invalid => Refusal::invalid("invalid_asset", message),
@@ -312,11 +452,35 @@ pub trait DocumentSource: Send + Sync {
     fn connector_version(&self) -> &'static str;
     fn capabilities(&self) -> DocCapabilities;
 
+    /// Whether the same source item ID survives a rename. Defaults to true.
+    /// A key-based connector overrides this to return false and reports the new key as
+    /// an upsert, with removal of the old key coming from its feed or a
+    /// completed enumeration.
+    fn stable_identity_across_renames(&self) -> bool {
+        true
+    }
+
     async fn probe(&self) -> Result<DocPosture>;
 
     /// Fail a partial page as a unit. Emit a deletion by set difference only
     /// after completing a full, authoritative scan of the same scope.
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage>;
+
+    /// Worker entry point. Override it to report full enumeration or consult
+    /// prior item state. The default calls the existing method.
+    async fn list_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        _known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
+        if let Some(cursor) = cursor {
+            cursor.validate()?;
+        }
+        let page = self.list_changes(cursor, limits).await?;
+        page.validate(cursor, limits.max_items)?;
+        Ok(page.into())
+    }
 
     /// Enforce scope, version, media and byte ceilings before returning bytes.
     /// Check the complete stream, including when Content-Length is absent.
@@ -326,6 +490,50 @@ pub trait DocumentSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn principal_digest_compares_a_set_of_typed_identities() {
+        let user = ReadPrincipal {
+            kind: PrincipalKind::User,
+            id: "shared-id".into(),
+        };
+        let group = ReadPrincipal {
+            kind: PrincipalKind::Group,
+            id: user.id.clone(),
+        };
+        assert_eq!(
+            principal_digest(&[user.clone(), group.clone()]),
+            principal_digest(&[group.clone(), user.clone(), group.clone()])
+        );
+        assert_ne!(principal_digest(&[user]), principal_digest(&[group]));
+    }
+
+    #[test]
+    fn fetched_bytes_must_match_the_pinned_version_and_export_type() {
+        let item = DocumentRef {
+            id: "fictional-report".into(),
+            scope: "test-site".into(),
+            path: LogicalPath::new("report.doc").unwrap(),
+            version: "v1".into(),
+            size: None,
+            media_type: "application/x-native".into(),
+            modified_at: Utc::now(),
+            read_principals: Vec::new(),
+            export_media_type: Some("application/pdf".into()),
+        };
+        let mut fetched = FetchedDocument {
+            bytes: vec![1, 2],
+            media_type: "application/pdf".into(),
+            version: "v2".into(),
+        };
+        assert_eq!(fetched.validate(&item, 2), Err(DocError::VersionChanged));
+        fetched.version = item.version.clone();
+        assert_eq!(fetched.validate(&item, 1), Err(DocError::TooLarge));
+        fetched.media_type.clone_from(&item.media_type);
+        assert_eq!(fetched.validate(&item, 2), Err(DocError::UnsupportedMedia));
+        fetched.media_type = "application/pdf".into();
+        assert!(fetched.validate(&item, 2).is_ok());
+    }
 
     #[test]
     fn path_validation_also_runs_on_deserialization() {

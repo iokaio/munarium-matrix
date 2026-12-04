@@ -1,7 +1,11 @@
 # Munarium Matrix — release notes
 
-## 1.5 — planned
+## Unreleased
 
+- Add the document-source interface, asset and sync worker for binary
+  documents. Document sync uses class-specific Server ingest targets and
+  records source deletions and ACL removals for operator denial in Server.
+  See [document sources](docs/adapters/document-sources.md).
 - Add the [Confluence Cloud document source](docs/adapters/confluence.md) for
   pages, blog posts and attachments in one space, with Markdown export,
   visible read-grant tracking and periodic deletion reconciliation.

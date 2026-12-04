@@ -15,6 +15,7 @@
 
 pub mod authority;
 pub mod classes;
+pub mod document_sync;
 pub mod evidence;
 pub mod genie;
 pub mod observe;

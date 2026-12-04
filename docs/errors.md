@@ -72,6 +72,7 @@ scenario, because **an unreachable code is dead vocabulary**.
 | `egress_denied` | denied | The host is not in the source's allowlist. Default-deny is working. |
 | `credential_unresolved` | invalid | `credentialRef` names a secret the deployment does not provide. |
 | `asset_invalid` | invalid | The asset does not satisfy its own grammar. Validation says which rule. |
+| `invalid_asset` | invalid | A document-source request or response failed validation. Check the connector configuration, pagination state and documented response shape. |
 | `invalid_config` | invalid | The adapter's connection block is unusable — a missing host, a scheme where a bare name belongs. |
 | `decision_required` | invalid | A promotion, demotion or rollback needs the operator's decision id. |
 
@@ -84,7 +85,7 @@ scenario, because **an unreachable code is dead vocabulary**.
 | `deadline_exceeded` | exhausted | The intent's deadline passed. Raise it, or narrow the question. |
 | `budget_exceeded` | exhausted | `budgetPerHour` is spent for this source. `retry_after_seconds` says when. |
 | `rate_limited` | exhausted | The engine pushed back. |
-| `result_too_large` | exhausted | Over `maxRows`/`maxBytes` before rendering. |
+| `result_too_large` | exhausted | A result exceeds `maxRows` or `maxBytes`, or a document-source cursor exceeds 65,536 UTF-8 bytes. |
 | `result_truncated` | incomplete | Rows came back, and they are not all of them. **Never equal to a complete result** — the logical hash differs by construction. |
 | `partial_result` | incomplete | Some part of a multi-part read did not complete. |
 | `statement_refused` | invalid | The compiler's allowlist walk refused the statement. |

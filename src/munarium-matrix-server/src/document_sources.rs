@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Registration and control-plane operations for the document connector seam.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use munarium_matrix_core::Refusal;
+use munarium_matrix_docsource::{DocError, DocumentSource};
+use munarium_matrix_server_client::{HttpServerClient, ServerClient};
+use munarium_matrix_store::{
+    document_sources::DocumentSourceKey, journal::JournalRecord, queue::ClaimedJob,
+};
+use munarium_matrix_types::{
+    document_sources::DocumentConnector,
+    dto::{JobAccepted, PendingDocumentDenials, Problem},
+    Asset, DocumentSourceDoc,
+};
+
+use crate::{
+    rest::{auth, ApiError},
+    state::AppState,
+};
+use munarium_matrix_workers::document_sync::run_document_sync;
+
+#[async_trait::async_trait]
+pub trait DocumentConnectorFactory: Send + Sync {
+    async fn open(&self, asset: &DocumentSourceDoc) -> Result<Box<dyn DocumentSource>, DocError>;
+}
+
+/// Resolve a source credential by key with the same environment and file
+/// conventions as the rest of Matrix and a redacted error.
+pub fn resolve_credential(asset: &DocumentSourceDoc, key: &str) -> Result<String, DocError> {
+    let reference = asset
+        .spec
+        .connection
+        .credential_refs
+        .get(key)
+        .ok_or(DocError::Denied)?;
+    crate::config::resolve_secret(reference).map_err(|_| DocError::Denied)
+}
+
+#[derive(Default)]
+pub struct DocumentConnectorRegistry {
+    factories: HashMap<DocumentConnector, Arc<dyn DocumentConnectorFactory>>,
+}
+
+impl DocumentConnectorRegistry {
+    pub fn builtins() -> Self {
+        let registry = Self::default();
+        // When adding the first factory, make registry mutable. Replace each
+        // slot with one call, e.g. registry.register(DocumentConnector::Sharepoint, Arc::new(factory)).
+        // DocumentConnector::Sharepoint — SharePoint Online (Microsoft Graph)
+        // DocumentConnector::Onedrive — OneDrive (Microsoft Graph)
+        // DocumentConnector::Gdrive — Google Drive
+        // DocumentConnector::Box — Box
+        // DocumentConnector::Dropbox — Dropbox
+        // DocumentConnector::Confluence — Confluence Cloud
+        // DocumentConnector::Azblob — Azure Blob Storage
+        // DocumentConnector::S3 — Amazon S3
+        // DocumentConnector::Gcs — Google Cloud Storage
+        registry
+    }
+
+    pub fn register(
+        &mut self,
+        kind: DocumentConnector,
+        factory: Arc<dyn DocumentConnectorFactory>,
+    ) -> Option<Arc<dyn DocumentConnectorFactory>> {
+        self.factories.insert(kind, factory)
+    }
+
+    fn factory(&self, kind: DocumentConnector) -> Result<&dyn DocumentConnectorFactory, Refusal> {
+        self.factories.get(&kind).map(Arc::as_ref).ok_or_else(|| {
+            Refusal::new(
+                munarium_matrix_core::RefusalClass::NotCovered,
+                "adapter_not_available",
+                format!(
+                    "this build carries no '{}' document connector",
+                    kind.as_str()
+                ),
+            )
+        })
+    }
+}
+
+async fn load_asset(
+    state: &AppState,
+    tenant: &str,
+    name: &str,
+) -> Result<DocumentSourceDoc, ApiError> {
+    let asset = state
+        .store
+        .get_asset(tenant, "DocumentSource", name)
+        .await?;
+    match asset.parse() {
+        Ok(Asset::DocumentSource(doc)) => Ok(*doc),
+        _ => Err(DocError::Invalid.to_refusal().into()),
+    }
+}
+
+pub(crate) async fn enqueue(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<JobAccepted>), ApiError> {
+    let caller = auth(&state, &headers)?;
+    caller.require_rw()?;
+    let asset = load_asset(&state, &caller.tenant, &name).await?;
+    state.document_connectors.factory(asset.spec.connector)?;
+    let asset_ref = asset.metadata.asset_ref();
+    let job = state
+        .store
+        .enqueue_document_sync(&caller.tenant, &asset_ref)
+        .await?;
+    state
+        .store
+        .journal(
+            &caller.tenant,
+            JournalRecord::new("enqueue_document_sync", "ok")
+                .source(&asset_ref)
+                .via("api"),
+        )
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(JobAccepted {
+            accepted: 1,
+            jobs: vec![job],
+            detail: format!("queued document source {asset_ref}"),
+        }),
+    ))
+}
+
+pub(crate) async fn run_job(state: &AppState, job: &ClaimedJob) -> Result<(), Refusal> {
+    let asset = load_asset(state, &job.tenant_id, &job.target)
+        .await
+        .map_err(|_| Refusal::source_unavailable("could not read the document source asset"))?;
+    let current = load_asset(state, &job.tenant_id, &asset.metadata.name)
+        .await
+        .map_err(|_| {
+            Refusal::source_unavailable("could not read the current document source asset")
+        })?;
+    if current.metadata != asset.metadata {
+        return Err(Refusal::source_stale(
+            "the queued document source asset was superseded",
+        ));
+    }
+    let source = state
+        .document_connectors
+        .factory(asset.spec.connector)?
+        .open(&asset)
+        .await
+        .map_err(DocError::to_refusal)?;
+    let mut clients = BTreeMap::<String, Box<dyn ServerClient>>::new();
+    if !asset.spec.server_targets.is_empty() {
+        let url = state
+            .config
+            .server_url
+            .as_deref()
+            .ok_or_else(|| Refusal::source_unavailable("the Server URL is unset"))?;
+        for (class, target) in &asset.spec.server_targets {
+            let token = crate::config::resolve_secret(&target.credential_ref).map_err(|_| {
+                Refusal::policy_denied("the Server ingest credential could not be resolved")
+            })?;
+            let client = HttpServerClient::new_http1(url, &token, Duration::from_secs(30))
+                .map_err(|_| {
+                    Refusal::source_unavailable("could not build the Server ingest client")
+                })?
+                .with_uid(&target.principal);
+            clients.insert(class.clone(), Box::new(client));
+        }
+    }
+    let key = DocumentSourceKey {
+        tenant: job.tenant_id.clone(),
+        asset_ref: asset.metadata.asset_ref(),
+    };
+    let outcome = run_document_sync(
+        &state.store,
+        &key,
+        source.as_ref(),
+        &asset.spec,
+        &clients,
+        &state.draining,
+    )
+    .await?;
+    let status = if outcome.cancelled { "cancelled" } else { "ok" };
+    let mut record = JournalRecord::new("document_sync", status)
+        .source(&key.asset_ref)
+        .via("scheduler")
+        .rows(outcome.meter.items as usize)
+        .bytes(outcome.meter.bytes as usize);
+    record.payload = Some(serde_json::to_value(&outcome).expect("meter serializes"));
+    state
+        .store
+        .journal(&job.tenant_id, record)
+        .await
+        .map_err(|_| Refusal::source_unavailable("could not record document sync outcome"))?;
+    // Preserve the queue's established terminal state vocabulary. The
+    // document_sync journal outcome records when shutdown stopped a run.
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct DenialQuery {
+    after: Option<String>,
+    limit: Option<u16>,
+}
+
+pub(crate) async fn list_denials(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DenialQuery>,
+    headers: HeaderMap,
+) -> Result<Json<PendingDocumentDenials>, ApiError> {
+    let caller = auth(&state, &headers)?;
+    caller.require_mgmt()?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 100) as usize;
+    let mut events = state
+        .store
+        .list_document_denials(
+            &caller.tenant,
+            query.after.as_deref().unwrap_or_default(),
+            (limit + 1) as i64,
+        )
+        .await?;
+    let next = if events.len() > limit {
+        events.truncate(limit);
+        events.last().map(|event| event.id.clone())
+    } else {
+        None
+    };
+    Ok(Json(PendingDocumentDenials { events, next }))
+}
+
+pub(crate) async fn acknowledge_denial(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = auth(&state, &headers)?;
+    caller.require_mgmt()?;
+    if !id
+        .strip_prefix("ddn-")
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    {
+        return Err(
+            Problem::new("not-found", 404, "not found", "document denial not found").into(),
+        );
+    }
+    state
+        .store
+        .acknowledge_document_denial(&caller.tenant, &id)
+        .await?;
+    state
+        .store
+        .journal(
+            &caller.tenant,
+            JournalRecord::new("ack_document_denial", "ok")
+                .request(Some(id.clone()))
+                .via("api"),
+        )
+        .await?;
+    Ok(Json(serde_json::json!({ "id": id, "acknowledged": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stock_build_refuses_every_unregistered_connector_by_name() {
+        let registry = DocumentConnectorRegistry::default();
+        for kind in [
+            DocumentConnector::Sharepoint,
+            DocumentConnector::Onedrive,
+            DocumentConnector::Gdrive,
+            DocumentConnector::Box,
+            DocumentConnector::Dropbox,
+            DocumentConnector::Confluence,
+            DocumentConnector::Azblob,
+            DocumentConnector::S3,
+            DocumentConnector::Gcs,
+        ] {
+            let refusal = registry
+                .factory(kind)
+                .err()
+                .expect("test needs an unregistered connector");
+            assert_eq!(refusal.code, "adapter_not_available");
+            assert!(refusal.message.contains(kind.as_str()));
+        }
+    }
+}
