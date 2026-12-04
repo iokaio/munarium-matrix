@@ -1,0 +1,1289 @@
+// SPDX-License-Identifier: Apache-2.0
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use munarium_matrix_docsource::{
+    testkit::{assert_conformance, ConnectorFixture, FakeHttp, Scenario, ScriptedResponse},
+    DocChange, PrincipalKind,
+};
+use reqwest::{header, Method, StatusCode};
+use serde_json::{json, Value};
+
+use super::*;
+
+const MARKER: &str = "fictional-confluence-redaction-marker";
+const DATE: &str = "2026-12-01T05:06:07Z";
+const LIMITS: DocLimits = DocLimits {
+    max_items: 32,
+    max_bytes: 1_048_576,
+    timeout: Duration::from_secs(10),
+};
+
+fn space() -> Value {
+    json!({"id":"42", "key":"DOC", "status":"current"})
+}
+fn version(number: u64) -> Value {
+    json!({"number":number,"createdAt":DATE})
+}
+fn content(id: &str, title: &str, number: u64) -> Value {
+    json!({"id":id,"spaceId":"42","title":title,"status":"current","parentId":null,"version":version(number)})
+}
+fn attachment(title: &str, number: u64) -> Value {
+    json!({"id":"att81","pageId":"51","title":title,"status":"current","mediaType":"text/plain","fileSize":3,"version":version(number)})
+}
+fn grant(kind: &str, id: &str) -> Value {
+    json!({"id":format!("permission-{id}"),"principal":{"type":kind,"id":id},"operation":{"key":"use","targetType":"page"}})
+}
+fn direct(operation: &str, kind: &str, id: &str) -> Value {
+    json!({"operation":operation,"principal":{"principalType":kind,"principalId":id},"createdAt":DATE})
+}
+fn envelope(rows: Vec<Value>) -> Value {
+    json!({"results":rows,"_links":{}})
+}
+fn problem(status: StatusCode) -> ScriptedResponse {
+    let mut response = ScriptedResponse::new(
+        status,
+        json!({"statusCode":status.as_u16(),"message":MARKER}).to_string(),
+    );
+    response
+        .headers
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    response
+}
+
+#[derive(Default)]
+struct Script {
+    calls: Vec<Call>,
+    replies: Vec<ScriptedResponse>,
+}
+
+struct Call {
+    path: String,
+    query: BTreeMap<String, String>,
+    auth: ExpectedAuth,
+}
+
+enum ExpectedAuth {
+    Basic,
+    Bearer(&'static str),
+    Token(&'static str),
+    None,
+}
+
+impl Script {
+    fn call(&mut self, path: &str, query: &[(&str, &str)], reply: ScriptedResponse) {
+        self.calls.push(Call {
+            path: path.into(),
+            query: query
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            auth: ExpectedAuth::Basic,
+        });
+        self.replies.push(reply);
+    }
+    fn json(&mut self, path: &str, query: &[(&str, &str)], body: Value) {
+        self.call(path, query, ScriptedResponse::json(body));
+    }
+    fn scope(&mut self) {
+        self.json("/wiki/api/v2/spaces/42", &[], space());
+    }
+    fn grants(&mut self, rows: Vec<Value>) {
+        self.json(
+            "/wiki/api/v2/spaces/42/permissions",
+            &[("limit", "100")],
+            envelope(rows),
+        );
+    }
+    fn begin(&mut self, rows: Vec<Value>) {
+        self.scope();
+        self.grants(rows);
+    }
+    fn parents(&mut self, kind: &str, cursor: Option<&str>, rows: Vec<Value>, next: Option<&str>) {
+        let path = format!("/wiki/api/v2/{kind}");
+        let status = if kind == "pages" {
+            "current,archived,trashed,deleted"
+        } else {
+            "current,trashed,deleted"
+        };
+        let initial = [
+            ("space-id", "42"),
+            ("status", status),
+            ("sort", "modified-date"),
+            ("limit", "10"),
+        ];
+        let continuation = cursor.map(|cursor| [("cursor", cursor)]);
+        let query = continuation
+            .as_ref()
+            .map_or(&initial[..], |query| &query[..]);
+        let mut body = envelope(rows);
+        if let Some(next) = next {
+            body["_links"]["next"] = json!(format!("{path}?cursor={next}"));
+        }
+        self.json(&path, query, body);
+    }
+    fn blogs(&mut self) {
+        self.parents("blogposts", None, vec![], None);
+    }
+    fn restriction(&mut self, kind: &str, id: &str, state: &str) {
+        self.json(
+            &format!("/wiki/api/v2/{kind}/{id}/restriction-state"),
+            &[],
+            json!({"state":state}),
+        );
+    }
+    fn children(&mut self, kind: &str, id: &str, rows: Vec<Value>) {
+        self.json(
+            &format!("/wiki/api/v2/{kind}/{id}/attachments"),
+            &[
+                ("status", "current,archived,trashed"),
+                ("sort", "modified-date"),
+                ("limit", "100"),
+            ],
+            envelope(rows),
+        );
+    }
+    fn parent(
+        &mut self,
+        id: &str,
+        title: &str,
+        rows: Vec<Value>,
+        seen: Option<&str>,
+        next: Option<&str>,
+    ) {
+        self.parents("pages", seen, vec![content(id, title, 1)], next);
+        self.restriction("pages", id, "OPEN");
+        self.children("pages", id, rows);
+        if next.is_none() {
+            self.blogs();
+        }
+    }
+    fn fetch_attachment(&mut self, number: &str, bytes: &'static str, redirect: &str) {
+        self.scope();
+        self.json(
+            "/wiki/api/v2/attachments/81",
+            &[],
+            attachment("report.txt", number.parse().unwrap()),
+        );
+        self.json("/wiki/api/v2/pages/51", &[], content("51", "old", 1));
+        self.json(
+            "/wiki/api/v2/attachments/81",
+            &[("version", number)],
+            attachment("report.txt", number.parse().unwrap()),
+        );
+        let mut response = ScriptedResponse::new(StatusCode::FOUND, "");
+        response
+            .headers
+            .insert(header::LOCATION, redirect.parse().unwrap());
+        self.call(
+            "/wiki/rest/api/content/51/child/attachment/att81/download",
+            &[("version", number)],
+            response,
+        );
+        if redirect == "/binary" {
+            let mut response = ScriptedResponse::new(StatusCode::OK, bytes);
+            response.headers.insert(
+                header::CONTENT_TYPE,
+                "text/plain; charset=UTF-8".parse().unwrap(),
+            );
+            self.call("/binary", &[], response);
+            self.calls.last_mut().unwrap().auth = ExpectedAuth::None;
+        }
+    }
+    fn refresh(&mut self, previous: &'static str, access: &str, refresh: &str, scopes: &str) {
+        self.json(
+            "/oauth/token",
+            &[],
+            json!({"access_token":access,"refresh_token":refresh,"expires_in":3600,"scope":scopes}),
+        );
+        self.calls.last_mut().unwrap().auth = ExpectedAuth::Token(previous);
+    }
+    fn resources(&mut self, access: &'static str, cloud_id: uuid::Uuid) {
+        self.json(
+            "/oauth/token/accessible-resources",
+            &[],
+            json!([{"id":cloud_id,"scopes":SCOPES,"url":"https://example.com"}]),
+        );
+        self.calls.last_mut().unwrap().auth = ExpectedAuth::Bearer(access);
+    }
+    fn bearer_from(&mut self, start: usize, token: &'static str) {
+        for call in &mut self.calls[start..] {
+            call.auth = ExpectedAuth::Bearer(token);
+        }
+    }
+
+    async fn start(self) -> TestSite {
+        TestSite {
+            fake: FakeHttp::start(self.replies).await,
+            calls: self.calls,
+            history: Arc::new(MemoryHistory::default()),
+        }
+    }
+}
+
+struct TestSite {
+    fake: FakeHttp,
+    calls: Vec<Call>,
+    history: Arc<MemoryHistory>,
+}
+
+impl TestSite {
+    fn open(
+        &self,
+        oauth: Option<Arc<TokenStore>>,
+        allow: bool,
+        full: Duration,
+    ) -> Result<Confluence> {
+        self.open_config(
+            oauth,
+            allow,
+            full,
+            SpaceSelector::Id(42),
+            "fictional-identity",
+        )
+    }
+
+    fn open_config(
+        &self,
+        oauth: Option<Arc<TokenStore>>,
+        allow: bool,
+        full: Duration,
+        space: SpaceSelector,
+        identity: &str,
+    ) -> Result<Confluence> {
+        // These variables exist only in this test process and contain fictional values.
+        static SET_ENV: std::sync::Once = std::sync::Once::new();
+        SET_ENV.call_once(|| {
+            std::env::set_var("MATRIX_TEST_CONFLUENCE_EMAIL", "reader@example.com");
+            std::env::set_var("MATRIX_TEST_CONFLUENCE_TOKEN", MARKER);
+        });
+        let token = SecretRef::Env("MATRIX_TEST_CONFLUENCE_TOKEN".into());
+        let auth = match oauth {
+            Some(refresh_tokens) => Authentication::OAuth {
+                client_id: "fictional-client".into(),
+                client_secret: token,
+                refresh_tokens,
+            },
+            None => Authentication::ApiToken {
+                email: SecretRef::Env("MATRIX_TEST_CONFLUENCE_EMAIL".into()),
+                token,
+            },
+        };
+        Confluence::open(
+            Config {
+                site: Site::Cloud(uuid::Uuid::nil()),
+                space,
+                credential_identity: identity.into(),
+                allow_hosts: vec![if allow {
+                    "127.0.0.1".into()
+                } else {
+                    "example.com".into()
+                }],
+                auth,
+                history: self.history.clone(),
+                full_scan_interval: full,
+                retry: RetryPolicy {
+                    max_retries: 0,
+                    ..RetryPolicy::default()
+                },
+            },
+            self.fake.base_url.join("wiki/").unwrap(),
+            self.fake.base_url.join("oauth/token").unwrap(),
+        )
+    }
+
+    fn verify(&self) {
+        let actual = self.fake.requests();
+        assert_eq!(
+            actual.len(),
+            self.calls.len(),
+            "routes: {:?}",
+            actual
+                .iter()
+                .map(|call| &call.path_and_query)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(self.fake.remaining(), 0);
+        for (actual, expected) in actual.iter().zip(&self.calls) {
+            let url = self.fake.base_url.join(&actual.path_and_query).unwrap();
+            assert_eq!(url.path(), expected.path);
+            let mut query = BTreeMap::<String, String>::new();
+            for (k, v) in url.query_pairs().into_owned() {
+                query
+                    .entry(k)
+                    .and_modify(|previous| {
+                        previous.push(',');
+                        previous.push_str(&v);
+                    })
+                    .or_insert(v);
+            }
+            let mut expected_query = expected.query.clone();
+            if expected_query
+                .get("cql")
+                .is_some_and(|value| value == "watermark")
+            {
+                let cql = query.remove("cql").expect("CQL query");
+                expected_query.remove("cql");
+                let date = cql.strip_prefix("space = \"DOC\" AND type IN (page, blogpost, attachment) AND lastmodified >= \"")
+                    .and_then(|rest| rest.strip_suffix("\" ORDER BY lastmodified ASC")).expect("documented CQL filter and sort");
+                let date = chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M")
+                    .unwrap()
+                    .and_utc();
+                assert!((14..=17).contains(&(Utc::now() - date).num_minutes()));
+            }
+            assert_eq!(query, expected_query, "query for {}", expected.path);
+            let authorization = actual
+                .headers
+                .get(header::AUTHORIZATION)
+                .map(|value| value.to_str().unwrap());
+            let expected_method = match expected.auth {
+                ExpectedAuth::Basic => {
+                    use base64::{engine::general_purpose::STANDARD, Engine};
+                    assert!(
+                        authorization
+                            == Some(&format!(
+                                "Basic {}",
+                                STANDARD.encode(format!("reader@example.com:{MARKER}"))
+                            ))
+                    );
+                    Method::GET
+                }
+                ExpectedAuth::Bearer(token) => {
+                    assert!(authorization == Some(&format!("Bearer {token}")));
+                    Method::GET
+                }
+                ExpectedAuth::None => {
+                    assert!(authorization.is_none());
+                    Method::GET
+                }
+                ExpectedAuth::Token(previous) => {
+                    assert!(authorization.is_none());
+                    assert_eq!(actual.headers[header::CONTENT_TYPE], "application/json");
+                    let body: Value = serde_json::from_slice(&actual.body).unwrap();
+                    assert!(
+                        body == json!({"grant_type":"refresh_token","client_id":"fictional-client","client_secret":MARKER,"refresh_token":previous})
+                    );
+                    Method::POST
+                }
+            };
+            assert_eq!(actual.method, expected_method);
+            if actual.method == Method::GET {
+                assert!(actual.body.is_empty());
+            }
+        }
+    }
+}
+
+struct TokenStore(Mutex<String>);
+
+#[derive(Default)]
+struct MemoryHistory(Mutex<BTreeMap<(String, String), DocumentRef>>);
+
+#[async_trait]
+impl DocumentHistory for MemoryHistory {
+    async fn get(&self, scope: &str, id: &str) -> Result<Option<AppliedDocument>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(&(scope.to_owned(), id.to_owned()))
+            .map(|item| AppliedDocument {
+                path: item.path.clone(),
+                read_principals: item.read_principals.clone(),
+            }))
+    }
+}
+
+struct FixtureSource {
+    source: Confluence,
+    history: Arc<MemoryHistory>,
+}
+
+#[async_trait]
+impl DocumentSource for FixtureSource {
+    fn kind(&self) -> &'static str {
+        self.source.kind()
+    }
+    fn connector_version(&self) -> &'static str {
+        self.source.connector_version()
+    }
+    fn capabilities(&self) -> DocCapabilities {
+        self.source.capabilities()
+    }
+    async fn probe(&self) -> Result<DocPosture> {
+        self.source.probe().await
+    }
+    async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
+        self.source.fetch(item, limits).await
+    }
+    async fn list_changes(
+        &self,
+        previous: Option<&Cursor>,
+        limits: DocLimits,
+    ) -> Result<ChangePage> {
+        let page = self.source.list_changes(previous, limits).await?;
+        let mut applied = self.history.0.lock().unwrap();
+        for change in &page.changes {
+            match change {
+                DocChange::Upsert { item }
+                | DocChange::Moved { item, .. }
+                | DocChange::AccessChanged { item } => {
+                    applied.insert((item.scope.clone(), item.id.clone()), item.clone());
+                }
+                DocChange::Delete { id, scope } => {
+                    applied.remove(&(scope.clone(), id.clone()));
+                }
+            }
+        }
+        Ok(page)
+    }
+}
+
+#[async_trait]
+impl OAuthRefreshStore for TokenStore {
+    async fn load(&self) -> Result<String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    async fn replace(&self, value: &str) -> Result<()> {
+        *self.0.lock().unwrap() = value.to_owned();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Fixture {
+    site: Option<TestSite>,
+    oauth: Option<Arc<TokenStore>>,
+    wrong_host: bool,
+}
+
+#[async_trait]
+impl ConnectorFixture for Fixture {
+    async fn start(&mut self, scenario: Scenario) -> Box<dyn DocumentSource> {
+        use Scenario::*;
+        let mut s = Script::default();
+        self.oauth = None;
+        self.wrong_host = scenario == WrongHost;
+        match scenario {
+            Pagination => {
+                for (id, current, next) in [
+                    ("51", None, Some("page-2")),
+                    ("52", Some("page-2"), Some("page-3")),
+                    ("53", Some("page-3"), None),
+                ] {
+                    s.begin(vec![]);
+                    s.parent(id, id, vec![], current, next);
+                }
+            }
+            MidPageFailure => {
+                s.begin(vec![]);
+                s.parent("51", "First", vec![], None, Some("page-2"));
+                s.begin(vec![]);
+                s.parents(
+                    "pages",
+                    Some("page-2"),
+                    vec![content("52", "Second", 1)],
+                    None,
+                );
+                s.restriction("pages", "52", "OPEN");
+                s.call(
+                    "/wiki/api/v2/pages/52/attachments",
+                    &[
+                        ("status", "current,archived,trashed"),
+                        ("sort", "modified-date"),
+                        ("limit", "100"),
+                    ],
+                    problem(StatusCode::SERVICE_UNAVAILABLE),
+                );
+                s.begin(vec![]);
+                s.parent("52", "Second", vec![], Some("page-2"), None);
+            }
+            Throttled => {
+                let mut response = problem(StatusCode::TOO_MANY_REQUESTS);
+                for (name, value) in [
+                    ("retry-after", "3"),
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-nearlimit", "true"),
+                    ("ratelimit-reason", "conf-tenant-based"),
+                ] {
+                    response.headers.insert(name, value.parse().unwrap());
+                }
+                s.call("/wiki/api/v2/spaces/42", &[], response);
+            }
+            TokenRefresh => {
+                self.oauth = Some(Arc::new(TokenStore(Mutex::new("refresh-a".into()))));
+                let scopes = SCOPES.join(" ");
+                s.refresh("refresh-a", "access-a", "refresh-b", &scopes);
+                s.resources("access-a", uuid::Uuid::nil());
+                s.call(
+                    "/wiki/api/v2/spaces/42",
+                    &[],
+                    problem(StatusCode::UNAUTHORIZED),
+                );
+                s.bearer_from(2, "access-a");
+                s.refresh("refresh-b", "access-b", "refresh-c", &scopes);
+                s.resources("access-b", uuid::Uuid::nil());
+                s.begin(vec![]);
+                s.parent("51", "First", vec![], None, None);
+                s.call(
+                    "/wiki/api/v2/spaces/42",
+                    &[],
+                    problem(StatusCode::UNAUTHORIZED),
+                );
+                s.bearer_from(5, "access-b");
+                let start = s.calls.len();
+                s.refresh("refresh-c", "access-c", "refresh-d", &scopes);
+                s.resources("access-c", uuid::Uuid::nil());
+                s.call(
+                    "/wiki/api/v2/spaces/42",
+                    &[],
+                    problem(StatusCode::UNAUTHORIZED),
+                );
+                s.bearer_from(start + 2, "access-c");
+            }
+            Rename | Replacement => {
+                s.begin(vec![]);
+                s.parent("51", "old", vec![attachment("report.txt", 1)], None, None);
+                if scenario == Replacement {
+                    s.fetch_attachment("1", "old", "/binary");
+                }
+                s.begin(vec![]);
+                if scenario == Rename {
+                    s.parent("51", "new", vec![attachment("report.txt", 1)], None, None);
+                } else {
+                    s.parent("51", "old", vec![attachment("report.txt", 2)], None, None);
+                    s.fetch_attachment("2", "new", "/binary");
+                }
+            }
+            Deletion => {
+                s.begin(vec![]);
+                s.parent("51", "First", vec![], None, None);
+                s.begin(vec![]);
+                let mut gone = content("51", "First", 1);
+                gone["status"] = json!("trashed");
+                s.parents("pages", None, vec![gone], None);
+                s.blogs();
+            }
+            AclRemoval => {
+                s.begin(vec![grant("user", "reader"), grant("group", "readers")]);
+                s.parent("51", "First", vec![], None, None);
+                s.begin(vec![grant("user", "reader"), grant("group", "readers")]);
+                s.parents("pages", None, vec![content("51", "First", 1)], None);
+                s.restriction("pages", "51", "VIEW_RESTRICTED");
+                s.json(
+                    "/wiki/api/v2/pages/51/permissions",
+                    &[("limit", "100")],
+                    envelope(vec![direct("update", "user", "reader")]),
+                );
+                s.children("pages", "51", vec![]);
+                s.blogs();
+            }
+            WrongScope | VersionRace | Oversize => {
+                s.begin(vec![]);
+                let children = if scenario == Oversize {
+                    vec![attachment("report.txt", 1)]
+                } else {
+                    vec![]
+                };
+                s.parent("51", "First", children, None, None);
+                if scenario != WrongScope {
+                    s.scope();
+                }
+                if scenario == VersionRace {
+                    s.json("/wiki/api/v2/pages/51", &[], content("51", "First", 2));
+                    s.json(
+                        "/wiki/api/v2/pages/51",
+                        &[("body-format", "atlas_doc_format"), ("version", "1")],
+                        content("51", "First", 2),
+                    );
+                }
+            }
+            UnsupportedMedia | InvalidPath => {
+                s.begin(vec![]);
+                let mut unrecognized = attachment("report.txt", 1);
+                unrecognized["mediaType"] = json!("inode/directory");
+                let attachments = if scenario == UnsupportedMedia {
+                    vec![unrecognized]
+                } else {
+                    vec![]
+                };
+                s.parent("51", "..", attachments, None, None);
+            }
+            WrongHost => {}
+            Redaction => s.call(
+                "/wiki/api/v2/spaces/42",
+                &[],
+                problem(StatusCode::FORBIDDEN),
+            ),
+        }
+        self.site = Some(s.start().await);
+        self.reopen().await
+    }
+
+    async fn reopen(&mut self) -> Box<dyn DocumentSource> {
+        if self.wrong_host {
+            // The constructor refuses an unsafe configured host before a trait object can be opened.
+            let result = self
+                .site
+                .as_ref()
+                .unwrap()
+                .open(None, false, Duration::ZERO);
+            return Box::new(Refused(result.unwrap_err()));
+        }
+        let site = self.site.as_ref().unwrap();
+        Box::new(FixtureSource {
+            source: site.open(self.oauth.clone(), true, Duration::ZERO).unwrap(),
+            history: site.history.clone(),
+        })
+    }
+
+    fn verify_requests(&self, scenario: Scenario) {
+        self.site.as_ref().unwrap().verify();
+        if scenario == Scenario::TokenRefresh {
+            assert!(self.oauth.as_ref().unwrap().0.lock().unwrap().as_str() == "refresh-d");
+        }
+    }
+
+    fn redaction_marker(&self) -> &str {
+        MARKER
+    }
+}
+
+struct Refused(DocError);
+
+#[async_trait]
+impl DocumentSource for Refused {
+    fn kind(&self) -> &'static str {
+        "confluence"
+    }
+    fn connector_version(&self) -> &'static str {
+        "confluence@1"
+    }
+    fn capabilities(&self) -> DocCapabilities {
+        unreachable!()
+    }
+    async fn probe(&self) -> Result<DocPosture> {
+        Err(self.0)
+    }
+    async fn list_changes(&self, _: Option<&Cursor>, _: DocLimits) -> Result<ChangePage> {
+        Err(self.0)
+    }
+    async fn fetch(&self, _: &DocumentRef, _: DocLimits) -> Result<FetchedDocument> {
+        Err(self.0)
+    }
+}
+
+#[tokio::test]
+async fn foundation_conformance() {
+    assert_conformance(&mut Fixture::default()).await;
+}
+
+fn upsert(page: &ChangePage) -> &DocumentRef {
+    let DocChange::Upsert { item } = &page.changes[0] else {
+        panic!("expected upsert");
+    };
+    item
+}
+
+#[tokio::test]
+async fn incremental_search_pins_space_and_follows_cursor_for_blog_and_attachment() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parent("51", "First", vec![], None, None);
+    s.begin(vec![]);
+    s.json("/wiki/rest/api/search", &[("cql","watermark"),("limit","10")],
+        json!({"results":[{"content":{"id":"61","type":"blogpost","status":"current"}}],"_links":{"next":"/rest/api/search?cursor=search-2"}}));
+    s.json(
+        "/wiki/api/v2/blogposts/61",
+        &[("status", "current")],
+        content("61", "News", 1),
+    );
+    s.restriction("blogposts", "61", "OPEN");
+    let mut child = attachment("release.txt", 1);
+    child.as_object_mut().unwrap().remove("pageId");
+    child["blogPostId"] = json!("61");
+    s.children("blogposts", "61", vec![child.clone()]);
+    s.begin(vec![]);
+    s.json(
+        "/wiki/rest/api/search",
+        &[("cursor", "search-2")],
+        envelope(vec![
+            json!({"content":{"id":"att81","type":"attachment","status":"current"}}),
+        ]),
+    );
+    child["version"] = version(2);
+    s.json("/wiki/api/v2/attachments/81", &[], child);
+    s.json("/wiki/api/v2/blogposts/61", &[], content("61", "News", 1));
+    s.restriction("blogposts", "61", "OPEN");
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::from_secs(3600)).unwrap();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    assert!(!first.more);
+    assert!(source
+        .is_full_enumeration(first.next_cursor.as_ref().unwrap())
+        .unwrap());
+    let second = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(second.changes.len(), 2);
+    assert_eq!(upsert(&second).path.as_str(), "News/release.txt");
+    assert!(second.more);
+    assert!(!source
+        .is_full_enumeration(second.next_cursor.as_ref().unwrap())
+        .unwrap());
+    let third = source
+        .list_changes(second.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(third.changes.len(), 1);
+    assert_eq!(upsert(&third).version, "2");
+    assert!(!third.more);
+    assert!(!source
+        .is_full_enumeration(third.next_cursor.as_ref().unwrap())
+        .unwrap());
+    site.verify();
+}
+
+#[tokio::test]
+async fn full_scan_replays_failed_page_and_leaves_purge_comparison_to_worker() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parent("51", "First", vec![attachment("report.txt", 1)], None, None);
+    s.begin(vec![]);
+    s.parents("pages", None, vec![], None);
+    s.call(
+        "/wiki/api/v2/blogposts",
+        &[
+            ("space-id", "42"),
+            ("status", "current,trashed,deleted"),
+            ("sort", "modified-date"),
+            ("limit", "10"),
+        ],
+        problem(StatusCode::SERVICE_UNAVAILABLE),
+    );
+    s.begin(vec![]);
+    s.parents("pages", None, vec![], None);
+    s.blogs();
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let initial = source.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(initial.changes.len(), 2);
+    assert_eq!(
+        source
+            .list_changes(initial.next_cursor.as_ref(), LIMITS)
+            .await,
+        Err(DocError::Unavailable)
+    );
+    let completed = source
+        .list_changes(initial.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(completed.changes.is_empty() && !completed.more);
+    assert!(!initial.next_cursor.unwrap().as_str().contains("report.txt"));
+    site.verify();
+}
+
+#[tokio::test]
+async fn archived_parent_is_deleted_and_attachment_permissions_inherit() {
+    let mut s = Script::default();
+    let grants = vec![
+        grant("user", "survives"),
+        grant("group", "readers"),
+        grant("user", "removed"),
+    ];
+    s.begin(grants.clone());
+    let mut page = content("51", "First", 1);
+    page["parentId"] = json!("50");
+    s.parents("pages", None, vec![page.clone()], None);
+    s.restriction("pages", "51", "VIEW_RESTRICTED");
+    s.json(
+        "/wiki/api/v2/pages/51/permissions",
+        &[("limit", "100")],
+        envelope(vec![
+            direct("read", "user", "survives"),
+            direct("read", "group", "readers"),
+        ]),
+    );
+    s.json(
+        "/wiki/api/v2/pages/51/ancestors",
+        &[("limit", "100")],
+        envelope(vec![json!({"type":"folder","id":"50"})]),
+    );
+    s.restriction("folders", "50", "VIEW_RESTRICTED");
+    let mut cursor = envelope(vec![direct("read", "user", "removed")]);
+    cursor["_links"]["next"] = json!("/wiki/api/v2/folders/50/permissions?cursor=acl-next");
+    s.json(
+        "/wiki/api/v2/folders/50/permissions",
+        &[("limit", "100")],
+        cursor,
+    );
+    s.json(
+        "/wiki/api/v2/folders/50/permissions",
+        &[("cursor", "acl-next")],
+        envelope(vec![direct("update", "user", "survives")]),
+    );
+    s.children("pages", "51", vec![attachment("report.txt", 1)]);
+    s.blogs();
+    s.begin(grants);
+    s.json(
+        "/wiki/rest/api/search",
+        &[("cql", "watermark"), ("limit", "10")],
+        envelope(vec![
+            json!({"content":{"id":"51","type":"page","status":"archived"}}),
+        ]),
+    );
+    page["status"] = json!("archived");
+    s.json(
+        "/wiki/api/v2/pages/51",
+        &[("status", "current,archived")],
+        page,
+    );
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::from_secs(3600)).unwrap();
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(page.changes.len(), 2);
+    for event in &page.changes {
+        let DocChange::Upsert { item } = event else {
+            panic!("expected upsert");
+        };
+        assert_eq!(item.read_principals.len(), 1);
+        assert_eq!(item.read_principals[0].kind, PrincipalKind::User);
+        assert_eq!(item.read_principals[0].id, "survives");
+    }
+    let archived = source
+        .list_changes(page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(
+        archived.changes,
+        vec![DocChange::Delete {
+            id: "pages:51".into(),
+            scope: upsert(&page).scope.clone(),
+        }]
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn pinned_page_preserves_heading_paragraph_and_table() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parent("51", "First", vec![], None, None);
+    s.scope();
+    s.json("/wiki/api/v2/pages/51", &[], content("51", "First", 2));
+    let mut pinned = content("51", "First", 1);
+    pinned["status"] = json!("historical");
+    fn paragraph(text: &str) -> Value {
+        json!({"type":"paragraph","content":[{"type":"text","text":text}]})
+    }
+    fn cell(kind: &str, text: &str, columns: usize) -> Value {
+        json!({"type":kind,"attrs":{"colspan":columns},"content":[paragraph(text)]})
+    }
+    let adf = json!({"type":"doc","version":1,"content":[
+        {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Heading"}]},
+        paragraph("First paragraph"), paragraph("Second paragraph"),
+        {"type":"table","content":[
+            {"type":"tableRow","content":[cell("tableHeader","Name",1),cell("tableHeader","Value",1)]},
+            {"type":"tableRow","content":[cell("tableCell","One | two",2)]}
+        ]}
+    ]});
+    pinned["body"] =
+        json!({"atlas_doc_format":{"representation":"atlas_doc_format","value":adf.to_string()}});
+    s.json(
+        "/wiki/api/v2/pages/51",
+        &[("body-format", "atlas_doc_format"), ("version", "1")],
+        pinned,
+    );
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    let exported = source.fetch(upsert(&page), LIMITS).await.unwrap();
+    assert_eq!(exported.media_type, "text/markdown");
+    assert_eq!(exported.version, "1");
+    assert_eq!(exported.bytes,b"## Heading\n\nFirst paragraph\n\nSecond paragraph\n\n| Name | Value |\n| --- | --- |\n| One \\| two |  |\n");
+    assert_eq!(
+        markdown::render(&adf.to_string(), 16),
+        Err(DocError::TooLarge)
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn wrong_space_and_foreign_tenant_pagination_are_refused() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    let mut outside = content("51", "Outside", 1);
+    outside["spaceId"] = json!("52");
+    s.parents("pages", None, vec![outside], None);
+    s.begin(vec![]);
+    let mut reply = ScriptedResponse::json(envelope(vec![]));
+    reply.headers.insert(
+        header::LINK,
+        "<https://example.com/wiki/api/v2/pages?cursor=evil>; rel=\"next\""
+            .parse()
+            .unwrap(),
+    );
+    s.call(
+        "/wiki/api/v2/pages",
+        &[
+            ("space-id", "42"),
+            ("status", "current,archived,trashed,deleted"),
+            ("sort", "modified-date"),
+            ("limit", "10"),
+        ],
+        reply,
+    );
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            source.list_changes(None, LIMITS).await,
+            Err(DocError::OutOfScope)
+        );
+    }
+    site.verify();
+}
+
+#[tokio::test]
+async fn key_resolution_and_cursor_credential_binding() {
+    let mut s = Script::default();
+    s.json(
+        "/wiki/api/v2/spaces",
+        &[("keys", "DOC"), ("limit", "2")],
+        envelope(vec![space()]),
+    );
+    s.grants(vec![]);
+    s.parent("51", "First", vec![], None, None);
+    let site = s.start().await;
+    let old = site
+        .open_config(
+            None,
+            true,
+            Duration::ZERO,
+            SpaceSelector::Key("DOC".into()),
+            "reader-one",
+        )
+        .unwrap();
+    let page = old.list_changes(None, LIMITS).await.unwrap();
+    let new = site
+        .open_config(
+            None,
+            true,
+            Duration::ZERO,
+            SpaceSelector::Key("DOC".into()),
+            "reader-two",
+        )
+        .unwrap();
+    assert_eq!(
+        new.list_changes(page.next_cursor.as_ref(), LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn quota_reset_delays_next_read_and_retry_after_is_authoritative() {
+    let mut s = Script::default();
+    let mut response = ScriptedResponse::json(space());
+    response
+        .headers
+        .insert("x-ratelimit-remaining", "0".parse().unwrap());
+    response.headers.insert(
+        "x-ratelimit-reset",
+        (Utc::now() + chrono::TimeDelta::seconds(15))
+            .to_rfc3339()
+            .parse()
+            .unwrap(),
+    );
+    s.call("/wiki/api/v2/spaces/42", &[], response);
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    assert!(
+        matches!(source.list_changes(None,LIMITS).await,Err(DocError::Throttled { retry_after }) if retry_after > Duration::ZERO && retry_after <= Duration::from_secs(15))
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn unlisted_download_and_credentials_are_never_forwarded() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parent("51", "old", vec![attachment("report.txt", 1)], None, None);
+    s.fetch_attachment(
+        "1",
+        "old",
+        &format!("https://example.com/bytes?token={MARKER}"),
+    );
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let list = source.list_changes(None, LIMITS).await.unwrap();
+    let error = source.fetch(upsert(&list), LIMITS).await.unwrap_err();
+    assert_eq!(error, DocError::OutOfScope);
+    assert!(!format!("{source:?} {error:?} {error}").contains(MARKER));
+    site.verify();
+}
+
+#[tokio::test]
+async fn rejects_oauth_write_scope_and_a_different_cloud() {
+    let mut s = Script::default();
+    s.refresh(
+        "refresh-a",
+        "access-a",
+        "refresh-b",
+        &format!("{} write:page:confluence", SCOPES.join(" ")),
+    );
+    s.refresh("refresh-b", "access-b", "refresh-c", &SCOPES.join(" "));
+    s.resources("access-b", uuid::Uuid::from_u128(1));
+    let site = s.start().await;
+    let tokens = Arc::new(TokenStore(Mutex::new("refresh-a".into())));
+    let source = site.open(Some(tokens), true, Duration::ZERO).unwrap();
+    assert_eq!(source.probe().await, Err(DocError::Denied));
+    assert_eq!(source.probe().await, Err(DocError::OutOfScope));
+    site.verify();
+}
+
+#[tokio::test]
+async fn attachment_pages_resume_at_item_limit_and_keep_vendor_query_intact() {
+    let mut s = Script::default();
+    let mut next_child = attachment("Second.txt", 1);
+    next_child["id"] = json!("att82");
+    let mut last_child = attachment("Third.txt", 1);
+    last_child["id"] = json!("att83");
+    let query = "position=a%2Fb+%7E&flags=red&flags=blue";
+    for step in 0..4 {
+        s.begin(vec![]);
+        s.parents("pages", None, vec![content("51", "Parent", 1)], None);
+        s.restriction("pages", "51", "OPEN");
+        if step < 2 {
+            let mut body = envelope(vec![attachment("First.txt", 1), next_child.clone()]);
+            body["_links"]["next"] = json!(format!("/wiki/api/v2/pages/51/attachments?{query}"));
+            s.json(
+                "/wiki/api/v2/pages/51/attachments",
+                &[
+                    ("status", "current,archived,trashed"),
+                    ("sort", "modified-date"),
+                    ("limit", "100"),
+                ],
+                body,
+            );
+        } else if step == 2 {
+            s.json(
+                "/wiki/api/v2/pages/51/attachments",
+                &[("position", "a/b ~"), ("flags", "red,blue")],
+                envelope(vec![last_child.clone()]),
+            );
+        }
+    }
+    s.begin(vec![]);
+    s.blogs();
+    let site = s.start().await;
+    let mut previous = None;
+    for id in [
+        "attachments:81",
+        "attachments:82",
+        "attachments:83",
+        "pages:51",
+    ] {
+        let source = site.open(None, true, Duration::ZERO).unwrap();
+        let page = source
+            .list_changes(
+                previous.as_ref(),
+                DocLimits {
+                    max_items: 1,
+                    ..LIMITS
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.changes.len(), 1);
+        assert_eq!(upsert(&page).id, id);
+        assert!(page.more);
+        let cursor = page.next_cursor.unwrap();
+        assert!(cursor.as_str().len() < 1024 && !cursor.as_str().contains("First.txt"));
+        previous = Some(cursor);
+    }
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let final_page = source
+        .list_changes(previous.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(final_page.changes.is_empty() && !final_page.more);
+    assert!(site
+        .fake
+        .requests()
+        .iter()
+        .any(|request| request.path_and_query.ends_with(query)));
+    site.verify();
+}
+
+#[tokio::test]
+async fn malformed_items_are_skipped_and_missing_ancestry_never_widens_access() {
+    let mut s = Script::default();
+    s.begin(vec![
+        json!({"id":"unresolved","principal":null}),
+        grant("user", "reader"),
+    ]);
+    let mut malformed = content("50", "Invalid", 1);
+    malformed["version"]["createdAt"] = json!("invalid-timestamp");
+    let mut unknown_parent = content("51", "First", 1);
+    unknown_parent.as_object_mut().unwrap().remove("parentId");
+    s.parents(
+        "pages",
+        None,
+        vec![malformed, unknown_parent, content("52", "Second", 1)],
+        None,
+    );
+    for id in ["51", "52"] {
+        s.restriction("pages", id, "OPEN");
+        s.children("pages", id, vec![]);
+    }
+    s.blogs();
+    let site = s.start().await;
+    let page = site
+        .open(None, true, Duration::ZERO)
+        .unwrap()
+        .list_changes(None, LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.skipped,
+        vec![munarium_matrix_docsource::DocSkip {
+            id: Some("pages:50".into()),
+            reason: DocError::Invalid
+        }]
+    );
+    assert!(upsert(&page).read_principals.is_empty());
+    assert!(
+        matches!(&page.changes[1], DocChange::Upsert { item } if item.read_principals.len() == 1)
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn retries_429_and_503_and_preserves_retry_after_when_out_of_time() {
+    let mut s = Script::default();
+    for (status, delay) in [
+        (StatusCode::SERVICE_UNAVAILABLE, "0"),
+        (StatusCode::TOO_MANY_REQUESTS, "0"),
+    ] {
+        let mut response = problem(status);
+        response
+            .headers
+            .insert(header::RETRY_AFTER, delay.parse().unwrap());
+        s.call("/wiki/api/v2/spaces/42", &[], response);
+    }
+    s.scope();
+    let mut response = problem(StatusCode::TOO_MANY_REQUESTS);
+    response
+        .headers
+        .insert(header::RETRY_AFTER, "3".parse().unwrap());
+    s.call("/wiki/api/v2/spaces/42", &[], response);
+    let site = s.start().await;
+    let mut source = site.open(None, true, Duration::ZERO).unwrap();
+    source.http = HttpClient::new(
+        EgressPolicy::new(vec!["127.0.0.1".into()]),
+        RetryPolicy::default(),
+    )
+    .unwrap();
+    assert!(!source.probe().await.unwrap().read_only_proven);
+    assert_eq!(
+        source
+            .list_changes(
+                None,
+                DocLimits {
+                    timeout: Duration::from_secs(1),
+                    ..LIMITS
+                }
+            )
+            .await,
+        Err(DocError::Throttled {
+            retry_after: Duration::from_secs(3)
+        })
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn refuses_an_oversized_or_malformed_checkpoint_without_network() {
+    let site = Script::default().start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    assert_eq!(
+        source
+            .list_changes(Some(&Cursor::new("x".repeat(64 * 1024 + 1))), LIMITS)
+            .await,
+        Err(DocError::TooLarge)
+    );
+    assert_eq!(
+        source
+            .list_changes(Some(&Cursor::new("not-a-valid-cursor")), LIMITS)
+            .await,
+        Err(DocError::Invalid)
+    );
+    assert_eq!(
+        source
+            .list_changes(
+                None,
+                DocLimits {
+                    max_items: 0,
+                    ..LIMITS
+                }
+            )
+            .await,
+        Err(DocError::Invalid)
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn rejects_a_truncated_attachment_and_an_unexpected_response_media_type() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parent("51", "old", vec![attachment("report.txt", 1)], None, None);
+    s.fetch_attachment("1", "no", "/binary");
+    s.fetch_attachment("1", "old", "/binary");
+    s.replies
+        .last_mut()
+        .unwrap()
+        .headers
+        .insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        source.fetch(upsert(&page), LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    assert_eq!(
+        source.fetch(upsert(&page), LIMITS).await,
+        Err(DocError::UnsupportedMedia)
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn revoking_refresh_grant_is_denied_without_replaying_the_token_request() {
+    let mut s = Script::default();
+    let mut response = ScriptedResponse::new(
+        StatusCode::BAD_REQUEST,
+        json!({"error":"invalid_grant","error_description":MARKER}).to_string(),
+    );
+    response
+        .headers
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    s.call("/oauth/token", &[], response);
+    s.calls.last_mut().unwrap().auth = ExpectedAuth::Token("refresh-a");
+    let site = s.start().await;
+    let tokens = Arc::new(TokenStore(Mutex::new("refresh-a".into())));
+    let source = site
+        .open(Some(tokens.clone()), true, Duration::ZERO)
+        .unwrap();
+    let error = source.probe().await.unwrap_err();
+    assert_eq!(error, DocError::Denied);
+    assert!(!format!("{source:?} {error:?} {error}").contains(MARKER));
+    assert!(tokens.0.lock().unwrap().as_str() == "refresh-a");
+    site.verify();
+}

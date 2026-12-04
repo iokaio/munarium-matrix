@@ -1,5 +1,11 @@
 # Munarium Matrix — release notes
 
+## 1.5 — planned
+
+- Add the [Confluence Cloud document source](docs/adapters/confluence.md) for
+  pages, blog posts and attachments in one space, with Markdown export,
+  visible read-grant tracking and periodic deletion reconciliation.
+
 ## 1.2.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
