@@ -1,12 +1,5 @@
 # Munarium Matrix — release notes
 
-## Unreleased
-
-- Add the document-source interface, asset and sync worker for binary
-  documents. Document sync uses class-specific Server ingest targets and
-  records source deletions and ACL removals for operator denial in Server.
-  See [document sources](docs/adapters/document-sources.md).
-
 ## 1.2.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
@@ -17,9 +10,16 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - Add a read-only [Dropbox document source](docs/adapters/dropbox.md) for
   personal and Business namespaces, with cursor-based changes, revision-checked
   content and visible sharing grants.
-- **No wire change.** The REST, gRPC and MCP surfaces, the contract under
+- **No wire change from the repository move.** The REST, gRPC and MCP surfaces, the contract under
   `contract/` (VERSION unchanged), the asset grammar and the refusal registry
   are the 1.0.0 ones. The clients' API is unchanged.
+- Add the document-source interface, asset and sync worker for binary
+  documents, with Matrix REST and CLI operations for sync, pass reset and
+  operator denials. Document sync uses class-specific Server ingest targets
+  and records source deletions and ACL removals for operator denial in Server.
+  See [document sources](docs/adapters/document-sources.md).
+- Add the `invalid_asset` refusal code. The published cross-repository
+  contract under `contract/` keeps its existing version.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,

@@ -231,6 +231,14 @@ impl MatrixClient {
         Self::send(request).await
     }
 
+    pub async fn reset_document_pass(&self, source: &str) -> Result<serde_json::Value> {
+        Self::send(self.req(
+            reqwest::Method::POST,
+            &format!("/v1/document-sources/{source}/reset-pass"),
+        ))
+        .await
+    }
+
     pub async fn acknowledge_document_denial(&self, id: &str) -> Result<serde_json::Value> {
         Self::send(self.req(
             reqwest::Method::POST,

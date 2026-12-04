@@ -15,3 +15,7 @@ ALTER TABLE matrix.document_source_items
     ADD COLUMN principal_digest TEXT,
     ADD COLUMN seen_epoch BIGINT,
     ADD COLUMN present BOOLEAN NOT NULL DEFAULT true;
+
+-- Use byte order for exact paths and ranges of slash-separated descendants.
+CREATE INDEX document_source_present_path
+    ON matrix.document_source_items (tenant_id, asset_ref, path COLLATE "C") WHERE present;

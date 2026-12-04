@@ -23,6 +23,8 @@ pub const MAX_CURSOR_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeDetection {
+    /// Incremental feed with deletions. An authoritative enumeration can
+    /// establish the baseline or replace an expired feed position.
     FeedWithDeletions,
     /// Only compare sets after an authoritative, uninterrupted enumeration.
     FullEnumeration,
@@ -352,6 +354,23 @@ pub struct KnownDocument {
 #[async_trait]
 pub trait KnownDocumentLookup: Send {
     async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>>;
+
+    /// Resolve an exact logical path to a present item in the current source
+    /// scope. Use this when a deletion notice contains a path without an ID.
+    /// Implementations without path lookup return `Ok(None)`.
+    async fn lookup_path(
+        &mut self,
+        _path: &LogicalPath,
+    ) -> Result<Option<(String, KnownDocument)>> {
+        Ok(None)
+    }
+
+    /// Check for a present item below the prefix in this source scope. An
+    /// item at the prefix itself is not a descendant. The default is
+    /// conservative so a path-only folder tombstone can trigger a re-baseline.
+    async fn has_present_descendants(&mut self, _prefix: &LogicalPath) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -491,6 +510,22 @@ pub trait DocumentSource: Send + Sync {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn existing_id_only_lookups_use_conservative_path_defaults() {
+        struct IdOnly;
+
+        #[async_trait]
+        impl KnownDocumentLookup for IdOnly {
+            async fn lookup(&mut self, _item_id: &str) -> Result<Option<KnownDocument>> {
+                Ok(None)
+            }
+        }
+
+        let path = LogicalPath::new("manuals/report.txt").unwrap();
+        assert_eq!(IdOnly.lookup_path(&path).await, Ok(None));
+        assert_eq!(IdOnly.has_present_descendants(&path).await, Ok(true));
+    }
+
     #[test]
     fn principal_digest_compares_a_set_of_typed_identities() {
         let user = ReadPrincipal {
@@ -501,6 +536,10 @@ mod tests {
             kind: PrincipalKind::Group,
             id: user.id.clone(),
         };
+        assert_eq!(
+            principal_digest(&[user.clone(), group.clone()]),
+            "sha256:6e08702cab7aea465a1d6105c0f14810ebae05c6198f89e698b343de5bea4c76"
+        );
         assert_eq!(
             principal_digest(&[user.clone(), group.clone()]),
             principal_digest(&[group.clone(), user.clone(), group.clone()])
