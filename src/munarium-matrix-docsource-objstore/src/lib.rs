@@ -18,6 +18,7 @@ use munarium_matrix_docsource::{
     DocumentRef, DocumentSource, EnumerationPass, FetchedDocument, KnownDocumentLookup,
     LogicalPath, Result,
 };
+use munarium_matrix_types::{document_sources::DocumentConnector, DocumentSourceDoc};
 use object_store::{
     aws::AmazonS3Builder,
     azure::MicrosoftAzureBuilder,
@@ -76,6 +77,87 @@ pub struct Config {
     pub authorization_class: String,
 }
 
+impl Config {
+    /// Read the object-store settings and bind them to the selected upload class.
+    pub fn from_asset(asset: &DocumentSourceDoc) -> Result<Self> {
+        let spec = &asset.spec;
+        let class = spec
+            .source_class
+            .as_ref()
+            .filter(|class| spec.server_targets.contains_key(*class) && spec.acl_mapping.is_empty())
+            .ok_or(DocError::Invalid)?;
+        let settings = &spec.connection.settings;
+        let credentials = &spec.connection.credential_refs;
+        if credentials.keys().any(|key| {
+            spec.connector != DocumentConnector::Gcs
+                || !matches!(key.as_str(), "serviceAccount" | "subjectToken")
+        }) {
+            return Err(DocError::Invalid);
+        }
+        let required = |key| settings.get(key).cloned().ok_or(DocError::Invalid);
+        let store = match spec.connector {
+            DocumentConnector::Azblob => Store::Azure {
+                account: required("account")?,
+                container: required("container")?,
+            },
+            DocumentConnector::S3 => Store::S3 {
+                bucket: required("bucket")?,
+                region: required("region")?,
+            },
+            DocumentConnector::Gcs => {
+                let auth = match (
+                    credentials.get("serviceAccount"),
+                    settings.get("audience"),
+                    credentials.get("subjectToken"),
+                ) {
+                    (Some(key), None, None) => GcsAuth::ServiceAccount {
+                        credential_ref: key.clone(),
+                    },
+                    (None, Some(audience), Some(token)) => GcsAuth::WorkloadIdentity {
+                        audience: audience.clone(),
+                        subject_token_file: token
+                            .strip_prefix("file:")
+                            .ok_or(DocError::Invalid)?
+                            .into(),
+                    },
+                    (None, None, None) => GcsAuth::Metadata,
+                    _ => return Err(DocError::Invalid),
+                };
+                Store::Gcs {
+                    bucket: required("bucket")?,
+                    auth,
+                }
+            }
+            _ => return Err(DocError::Invalid),
+        };
+        Ok(Self {
+            store,
+            source_namespace: format!("asset:{}", asset.metadata.name),
+            prefix: spec.scope.path_prefix.clone().unwrap_or_default(),
+            allow_hosts: spec.egress.allow_hosts.clone(),
+            authorization_class: class.clone(),
+        })
+    }
+
+    /// Derive a scope ID from the checked endpoint, namespace, prefix and class.
+    pub fn scope_id(&self) -> Result<String> {
+        let (kind, data) = match &self.store {
+            Store::Azure { account, container } => {
+                (Kind::AzBlob, azure_endpoint(account, container)?.1)
+            }
+            Store::S3 { bucket, region } => (Kind::S3, s3_endpoint(bucket, region)?.1),
+            Store::Gcs { bucket, .. } => (Kind::Gcs, gcs_endpoint(bucket)?),
+        };
+        scope_id(
+            kind,
+            &data,
+            &self.source_namespace,
+            &normalize_prefix(&self.prefix)?,
+            &self.authorization_class,
+        )
+    }
+}
+
 trait CloudStore: ObjectStore + PaginatedListStore {}
 impl<T: ObjectStore + PaginatedListStore> CloudStore for T {}
 type OpenStore = dyn Fn(Wire) -> object_store::Result<Arc<dyn CloudStore>> + Send + Sync;
@@ -84,6 +166,7 @@ pub struct ObjectDocumentSource {
     kind: Kind,
     scope: String,
     prefix: String,
+    path_base: String,
     authorization_class: String,
     wire: Wire,
     open_store: Box<OpenStore>,
@@ -99,6 +182,25 @@ impl std::fmt::Debug for ObjectDocumentSource {
 }
 
 impl ObjectDocumentSource {
+    pub fn from_asset(asset: &DocumentSourceDoc) -> Result<Self> {
+        let config = Config::from_asset(asset)?;
+        if config.scope_id()? != asset.spec.scope.id {
+            return Err(DocError::OutOfScope);
+        }
+        Self::new(config)?.bind_asset(asset)
+    }
+
+    fn bind_asset(mut self, asset: &DocumentSourceDoc) -> Result<Self> {
+        if self.scope != asset.spec.scope.id
+            || Some(self.authorization_class()) != asset.spec.source_class.as_deref()
+        {
+            return Err(DocError::OutOfScope);
+        }
+        // Asset path filters and worker checks are relative to the bucket.
+        self.path_base.clear();
+        Ok(self)
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         let Config {
             store,
@@ -113,12 +215,7 @@ impl ObjectDocumentSource {
         };
         let (kind, data, auth, open_store): (_, _, _, Box<OpenStore>) = match store {
             Store::Azure { account, container } => {
-                if !(3..=24).contains(&account.len()) || !account.bytes().all(name_byte) {
-                    return Err(DocError::Invalid);
-                }
-                validate_name(Kind::AzBlob, &container)?;
-                let endpoint = format!("https://{account}.blob.core.windows.net");
-                let data = auth::url(&format!("{endpoint}/{container}"))?;
+                let (endpoint, data) = azure_endpoint(&account, &container)?;
                 let builder = MicrosoftAzureBuilder::new()
                     .with_account(account)
                     .with_container_name(container)
@@ -142,25 +239,7 @@ impl ObjectDocumentSource {
                 )
             }
             Store::S3 { bucket, region } => {
-                validate_name(Kind::S3, &bucket)?;
-                if !ordinary_name(&region, 63, b"-")
-                    || ["cn-", "us-gov-", "eusc-"]
-                        .iter()
-                        .any(|prefix| region.starts_with(prefix))
-                {
-                    return Err(DocError::Invalid);
-                }
-                // The AWS wildcard certificate covers one bucket label.
-                let virtual_hosted = !bucket.contains('.');
-                let (endpoint, data) = if virtual_hosted {
-                    let endpoint = format!("https://{bucket}.s3.{region}.amazonaws.com");
-                    let data = auth::url(&endpoint)?;
-                    (endpoint, data)
-                } else {
-                    let endpoint = format!("https://s3.{region}.amazonaws.com");
-                    let data = auth::url(&format!("{endpoint}/{bucket}"))?;
-                    (endpoint, data)
-                };
+                let (endpoint, data, virtual_hosted) = s3_endpoint(&bucket, &region)?;
                 let builder = AmazonS3Builder::new()
                     .with_bucket_name(bucket)
                     .with_region(&region)
@@ -178,9 +257,8 @@ impl ObjectDocumentSource {
                 )
             }
             Store::Gcs { bucket, auth } => {
-                validate_name(Kind::Gcs, &bucket)?;
                 let endpoint = "https://storage.googleapis.com";
-                let data = auth::url(&format!("{endpoint}/{bucket}"))?;
+                let data = gcs_endpoint(&bucket)?;
                 let tokens = GoogleToken::new(auth)?;
                 let builder = GoogleCloudStorageBuilder::new()
                     .with_bucket_name(bucket)
@@ -226,30 +304,20 @@ impl ObjectDocumentSource {
         authorization_class: String,
         open_store: Box<OpenStore>,
     ) -> Result<Self> {
-        if source_namespace.trim().is_empty() || authorization_class.trim().is_empty() {
-            return Err(DocError::Invalid);
-        }
-        let prefix = if prefix.is_empty() {
-            prefix
-        } else {
-            let raw = prefix.strip_suffix('/').unwrap_or(&prefix);
-            logical_path(raw)?;
-            format!("{raw}/")
-        };
-        let identity = serde_json::to_vec(&(
-            kind.name(),
-            data.as_str(),
+        let prefix = normalize_prefix(&prefix)?;
+        let scope = scope_id(
+            kind,
+            &data,
             &source_namespace,
             &prefix,
             &authorization_class,
-        ))
-        .map_err(|_| DocError::Invalid)?;
-        let scope = format!("{}:{}", kind.name(), hex::encode(Sha256::digest(identity)));
+        )?;
         let wire = Wire::new(kind, data, auth, allow_hosts)?;
         let store = open_store(wire.clone()).map_err(|_| DocError::Invalid)?;
         Ok(Self {
             kind,
             scope,
+            path_base: prefix.clone(),
             prefix,
             authorization_class,
             wire,
@@ -263,13 +331,16 @@ impl ObjectDocumentSource {
         &self.authorization_class
     }
 
-    async fn read<T, F>(&self, operation: impl Fn(Arc<dyn CloudStore>) -> F) -> Result<T>
+    async fn read<T, F>(
+        &self,
+        operation: impl Fn(Arc<dyn CloudStore>) -> F,
+    ) -> std::result::Result<T, Failure>
     where
         F: Future<Output = object_store::Result<T>>,
     {
         self.wire.check_data()?;
         let store = self.store.lock().await.clone();
-        let result = match operation(store.clone()).await.map_err(Failure::from_store) {
+        match operation(store.clone()).await.map_err(Failure::from_store) {
             Err(Failure::Unauthorized | Failure::RefreshThenInvalid) => {
                 let refreshed = {
                     let mut current = self.store.lock().await;
@@ -282,20 +353,6 @@ impl ObjectDocumentSource {
                 operation(refreshed).await.map_err(Failure::from_store)
             }
             result => result,
-        };
-        match result {
-            Ok(value) => Ok(value),
-            Err(Failure::Missing) => {
-                // HEAD has no error body. Use a scoped list to distinguish a
-                // missing object from an unavailable container.
-                let store = self.store.lock().await.clone();
-                store
-                    .list_paginated(Some(&self.prefix), self.list_options(None, 1))
-                    .await
-                    .map_err(|error| Failure::from_store(error).document())?;
-                Err(DocError::VersionChanged)
-            }
-            Err(error) => Err(error.document()),
         }
     }
 
@@ -306,16 +363,30 @@ impl ObjectDocumentSource {
         meta: PinnedMeta,
         head: bool,
     ) -> Result<GetResult> {
-        self.read(|store| async move {
-            let mut opts = GetOptions {
-                if_match: etag.map(str::to_owned),
-                head,
-                ..Default::default()
-            };
-            opts.extensions.insert(meta);
-            store.get_opts(key, opts).await
-        })
-        .await
+        let result = self
+            .read(|store| async move {
+                let mut opts = GetOptions {
+                    if_match: etag.map(str::to_owned),
+                    head,
+                    ..Default::default()
+                };
+                opts.extensions.insert(meta);
+                store.get_opts(key, opts).await
+            })
+            .await;
+        if matches!(result, Err(Failure::Missing)) {
+            // HEAD has no error body. Check the store using the same scoped
+            // listing and credential refresh as an ordinary pass.
+            self.read(|store| async move {
+                store
+                    .list_paginated(Some(&self.prefix), self.list_options(None, 1))
+                    .await
+            })
+            .await
+            .map_err(Failure::document)?;
+            return Err(DocError::VersionChanged);
+        }
+        result.map_err(Failure::document)
     }
 
     async fn reference(&self, listed: &ListedObject, path: LogicalPath) -> Result<DocumentRef> {
@@ -417,7 +488,8 @@ impl ObjectDocumentSource {
                 let opts = self.list_options(position.token.clone(), MAX_PAGE_SIZE.min(max_items));
                 async move { store.list_paginated(Some(&self.prefix), opts).await }
             })
-            .await?;
+            .await
+            .map_err(Failure::document)?;
         let next = page.page_token;
         if next
             .as_deref()
@@ -443,26 +515,33 @@ impl ObjectDocumentSource {
         {
             return Err(DocError::Invalid);
         }
+        let logical_prefix = self
+            .prefix
+            .strip_prefix(&self.path_base)
+            .ok_or(DocError::Invalid)?;
         let mut page_keys = BTreeSet::new();
         let mut changes = Vec::new();
         let mut skipped = listed.skipped.clone();
-        for id in listed.skipped.iter().filter_map(|skip| skip.id.as_deref()) {
-            if !page_keys.insert(id) {
-                return Err(DocError::Invalid);
+        for skip in &mut skipped {
+            if let Some(id) = &mut skip.id {
+                id.insert_str(0, logical_prefix);
+                if !page_keys.insert(id.clone()) {
+                    return Err(DocError::Invalid);
+                }
             }
         }
         for item in &listed.items {
             let rel = item
                 .key
-                .strip_prefix(&self.prefix)
+                .strip_prefix(&self.path_base)
                 .ok_or(DocError::OutOfScope)?;
-            if !page_keys.insert(rel) {
+            if !page_keys.insert(rel.to_owned()) {
                 return Err(DocError::Invalid);
             }
             let path = logical_path(rel)?;
             match self.reference(item, path).await {
                 Ok(item) => changes.push(DocChange::Upsert { item }),
-                Err(reason @ (DocError::UnsupportedMedia | DocError::VersionChanged)) => {
+                Err(reason @ DocError::UnsupportedMedia) => {
                     skipped.push(DocSkip {
                         id: Some(rel.to_owned()),
                         reason,
@@ -577,8 +656,11 @@ impl ObjectDocumentSource {
             return Err(DocError::TooLarge);
         }
         logical_path(item.path.as_str())?;
-        let key = Path::parse(format!("{}{}", self.prefix, item.path.as_str()))
-            .map_err(|_| DocError::Invalid)?;
+        let key = format!("{}{}", self.path_base, item.path.as_str());
+        if !key.starts_with(&self.prefix) || key == self.prefix {
+            return Err(DocError::OutOfScope);
+        }
+        let key = Path::parse(key).map_err(|_| DocError::Invalid)?;
         let result = self
             .get(
                 &key,
@@ -654,13 +736,14 @@ impl DocumentSource for ObjectDocumentSource {
 
     async fn probe(&self) -> Result<DocPosture> {
         let timeout = if self.kind == Kind::AzBlob { 70 } else { 10 };
-        within_timeout(
-            Duration::from_secs(timeout),
+        within_timeout(Duration::from_secs(timeout), async {
             self.read(|store| async move {
                 let opts = self.list_options(None, 1);
                 store.list_paginated(Some(&self.prefix), opts).await
-            }),
-        )
+            })
+            .await
+            .map_err(Failure::document)
+        })
         .await?;
         Ok(DocPosture {
             identity: self.scope.clone(), granted_scopes: Vec::new(), read_only_proven: false,
@@ -711,6 +794,64 @@ impl CursorPosition {
 
 fn name_byte(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
+}
+
+fn normalize_prefix(prefix: &str) -> Result<String> {
+    if prefix.is_empty() {
+        return Ok(String::new());
+    }
+    let raw = prefix.strip_suffix('/').unwrap_or(prefix);
+    logical_path(raw)?;
+    Ok(format!("{raw}/"))
+}
+
+fn scope_id(kind: Kind, data: &Url, namespace: &str, prefix: &str, class: &str) -> Result<String> {
+    if namespace.trim().is_empty() || class.trim().is_empty() {
+        return Err(DocError::Invalid);
+    }
+    let identity = serde_json::to_vec(&(kind.name(), data.as_str(), namespace, prefix, class))
+        .map_err(|_| DocError::Invalid)?;
+    Ok(format!(
+        "{}:{}",
+        kind.name(),
+        hex::encode(Sha256::digest(identity))
+    ))
+}
+
+fn azure_endpoint(account: &str, container: &str) -> Result<(String, Url)> {
+    if !(3..=24).contains(&account.len()) || !account.bytes().all(name_byte) {
+        return Err(DocError::Invalid);
+    }
+    validate_name(Kind::AzBlob, container)?;
+    let endpoint = format!("https://{account}.blob.core.windows.net");
+    let data = auth::url(&format!("{endpoint}/{container}"))?;
+    Ok((endpoint, data))
+}
+
+fn gcs_endpoint(bucket: &str) -> Result<Url> {
+    validate_name(Kind::Gcs, bucket)?;
+    auth::url(&format!("https://storage.googleapis.com/{bucket}"))
+}
+
+fn s3_endpoint(bucket: &str, region: &str) -> Result<(String, Url, bool)> {
+    validate_name(Kind::S3, bucket)?;
+    if !ordinary_name(region, 63, b"-")
+        || ["cn-", "us-gov-", "eusc-"]
+            .iter()
+            .any(|prefix| region.starts_with(prefix))
+    {
+        return Err(DocError::Invalid);
+    }
+    // The AWS wildcard certificate covers one bucket label.
+    if bucket.contains('.') {
+        let endpoint = format!("https://s3.{region}.amazonaws.com");
+        let data = auth::url(&format!("{endpoint}/{bucket}"))?;
+        Ok((endpoint, data, false))
+    } else {
+        let endpoint = format!("https://{bucket}.s3.{region}.amazonaws.com");
+        let data = auth::url(&endpoint)?;
+        Ok((endpoint, data, true))
+    }
 }
 
 fn ordinary_name(name: &str, max_len: usize, punctuation: &[u8]) -> bool {

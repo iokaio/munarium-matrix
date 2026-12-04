@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 munarium-matrix-docsource = { workspace = true }
+munarium-matrix-docsource-objstore = { workspace = true }
 munarium-matrix-core = { workspace = true }
 munarium-matrix-types = { workspace = true }
 munarium-matrix-adapter = { workspace = true }

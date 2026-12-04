@@ -677,6 +677,62 @@ async fn empty_s3_head_400_refreshes_once_then_reports_invalid() {
     assert_eq!(calls[4].headers["x-amz-security-token"], "fictional-second");
 }
 
+#[tokio::test]
+async fn empty_s3_head_400_recovers_after_refresh() {
+    let kind = Kind::S3;
+    let v = tag(kind, 1);
+    let fake = FakeHttp::start([
+        foundation_token(kind, "fictional-first"),
+        sparse_listing(kind, &[("report.txt", v, 3)], None),
+        head_error(kind, StatusCode::BAD_REQUEST, "ExpiredToken"),
+        foundation_token(kind, "fictional-second"),
+        object(kind, v, 3, ""),
+    ])
+    .await;
+    let auth = AwsIdentity::Container {
+        endpoint: fake.base_url.join("v2/credentials/fixture").unwrap(),
+        authorization: None,
+    };
+    let page = aws_source(&fake, auth)
+        .list_changes(None, LIMITS)
+        .await
+        .unwrap();
+    let calls = fake.requests();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[2].headers["x-amz-security-token"], "fictional-first");
+    assert_eq!(calls[4].headers["x-amz-security-token"], "fictional-second");
+    assert_pinned(&calls[2], Method::HEAD, upsert(&page));
+    assert_pinned(&calls[4], Method::HEAD, upsert(&page));
+}
+
+#[tokio::test]
+async fn s3_missing_head_disambiguation_refreshes_expired_list_credentials() {
+    let kind = Kind::S3;
+    let v = tag(kind, 1);
+    let fake = FakeHttp::start([
+        foundation_token(kind, "fictional-first"),
+        sparse_listing(kind, &[("report.txt", v, 3)], None),
+        head_error(kind, StatusCode::NOT_FOUND, "NoSuchKey"),
+        foundation_auth_error(kind),
+        foundation_token(kind, "fictional-second"),
+        listing(kind, &[], None),
+    ])
+    .await;
+    let auth = AwsIdentity::Container {
+        endpoint: fake.base_url.join("v2/credentials/fixture").unwrap(),
+        authorization: None,
+    };
+    assert_eq!(
+        aws_source(&fake, auth).list_changes(None, LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    let calls = fake.requests();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[3].path_and_query, calls[5].path_and_query);
+    assert_eq!(calls[3].headers["x-amz-security-token"], "fictional-first");
+    assert_eq!(calls[5].headers["x-amz-security-token"], "fictional-second");
+}
+
 pub(super) fn aws_source(fake: &FakeHttp, auth: AwsIdentity) -> ObjectDocumentSource {
     let retry = RetryConfig {
         max_retries: 0,

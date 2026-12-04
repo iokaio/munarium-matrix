@@ -9,6 +9,7 @@ description = "Read-only document sources over Azure Blob Storage, Amazon S3 and
 
 [dependencies]
 munarium-matrix-docsource = { workspace = true }
+munarium-matrix-types = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
@@ -34,3 +35,6 @@ rustls = { workspace = true }
 axum = { workspace = true }
 munarium-matrix-docsource = { workspace = true, features = ["testkit"] }
 rsa = { version = "=0.9.10", default-features = false, features = ["std", "getrandom"] }
+munarium-matrix-server-client = { workspace = true }
+munarium-matrix-store = { workspace = true }
+munarium-matrix-workers = { workspace = true }

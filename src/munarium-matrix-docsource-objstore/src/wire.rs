@@ -855,6 +855,7 @@ fn read_entry(
             etag: etag(kind, item.e_tag.as_deref()).ok(),
             generation: item
                 .generation
+                .filter(|_| kind == Kind::Gcs)
                 .and_then(|value| crate::generation(&value).ok()),
             media: None,
             encoding: None,

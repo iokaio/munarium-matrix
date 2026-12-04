@@ -2,11 +2,8 @@
 
 The `munarium-matrix-docsource-objstore` crate reads documents from one Azure
 Blob container (`azblob`), Amazon S3 bucket (`s3`) or Google Cloud Storage
-bucket (`gcs`). The constructor takes a Matrix tenant and source namespace,
-the cloud location, one directory prefix, the egress `allowHosts` and one
-Matrix authorization class. The library implements the worker's enumeration
-interface. Built-in registry entries for these three connectors are reserved.
-The worker's current principal mapping requires source ACLs for uploads.
+bucket (`gcs`). Each built-in connector reads one configured prefix and sends
+documents through the Server target selected by `spec.sourceClass`.
 
 ## Set up access
 
@@ -15,6 +12,40 @@ container or bucket scope that lets it enumerate and read the configured
 prefix. A prefix such as `exports/` covers descendants of that directory.
 An empty prefix covers the whole container or bucket. Preserve the namespace
 and persisted cursor between syncs.
+
+### Configure the Matrix asset
+
+Set `spec.connection.settings` to `account` and `container` for Azure,
+`bucket` and `region` for S3, or `bucket` for GCS. Set
+`spec.scope.pathPrefix` to the container- or bucket-relative directory,
+such as `exports`. Paths emitted by the built-in connectors retain this
+prefix. Use those paths in `scope.include` and `scope.exclude`. Azure
+supplies the object's media type. Include `application/octet-stream` for
+complete S3 and GCS listing entries.
+
+Set `spec.sourceClass` to one key in `spec.serverTargets` and omit
+`aclMapping`. Give that target a dedicated Server credential and upload
+path prefix. To change classes, apply a higher asset version with the
+recomputed scope ID. See [document source class mapping](document-sources.md#map-source-access-to-server-classes).
+
+The asset's `scope.id` is the connector name, a colon, and the lowercase
+SHA-256 of a compact UTF-8 JSON array containing the connector name, data
+endpoint URL, `asset:<metadata.name>`, directory prefix with its trailing
+slash (or the empty string), and `sourceClass`. Use the actual data
+endpoint URL, including the container or bucket path for Azure, GCS, and
+dotted S3 bucket names. A virtual-hosted S3 endpoint ends with `/`.
+The connector derives this value independently and checks it before any
+source request. To compute the ID for an S3 asset named `reports` with
+`scope.pathPrefix: exports` and `sourceClass: readers`, for example:
+
+```python
+import hashlib, json
+
+parts = ["s3", "https://reports-bucket.s3.us-east-1.amazonaws.com/",
+         "asset:reports", "exports/", "readers"]
+encoded = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+print("s3:" + hashlib.sha256(encoded).hexdigest())
+```
 
 | Source | Identity and grant | Data host for `allowHosts` |
 |---|---|---|
@@ -29,7 +60,9 @@ identity. S3 uses `sts.<region>.amazonaws.com`, the configured container
 credential endpoint, `169.254.170.2` for ECS relative URIs or
 `169.254.169.254` for EC2. For EKS Pod Identity, use `169.254.170.23`
 or `[fd00:ec2::23]` for the corresponding address family. A full container
-URI is limited to those container addresses and loopback. Set
+URI is limited to those container addresses and loopback, including AWS's
+documented `localhost` form. Each identity host still requires an exact
+`allowHosts` entry. Set
 `AWS_EC2_METADATA_DISABLED=true` to disable the IMDS fallback or
 `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE=IPv6` to use `[fd00:ec2::254]`.
 GCS uses `metadata.google.internal`,
@@ -44,6 +77,12 @@ The probe confirms that a listing succeeds. Effective cloud permissions are
 verified by the operator through the grants above. The connector issues
 only GET and HEAD requests to data endpoints. Identity token requests can
 also use POST, or PUT for the IMDSv2 session token.
+
+GCS uses metadata identity by default. For a service-account key, set
+`connection.credentialRefs.serviceAccount` to an `env:` or `file:`
+reference. For direct federation, set `connection.settings.audience` and
+point `connection.credentialRefs.subjectToken` to the projected token with a
+`file:` reference.
 
 ## Coverage, deletion and access
 
@@ -132,7 +171,13 @@ GCS snapshot pagination and generation checks with the documented XML.
 MinIO Community Edition distributes source builds. The disposable MinIO
 tier uses the pinned legacy image while the official repositories deny
 anonymous manifest access. Cloud IAM and
-hosted-account behavior require separate live qualification.
+hosted-account behavior remain open for live qualification.
+
+The PostgreSQL tier verifies the configured class for all three connectors
+using their local HTTP fixtures and two fake Server targets. Point
+`MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL` at a disposable Matrix-owned
+database and run
+`cargo test -p munarium-matrix-docsource-objstore all_object_stores_upload_only_to_the_configured_source_class -- --ignored`.
 
 ## Documentation basis
 

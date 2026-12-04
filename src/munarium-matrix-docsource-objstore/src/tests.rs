@@ -11,6 +11,7 @@ use reqwest::{header, Method, StatusCode};
 
 use super::*;
 
+mod class_upload;
 mod emulator;
 mod identities;
 
@@ -1008,8 +1009,93 @@ async fn missing_store_and_missing_object_have_distinct_outcomes() {
         connector.list_changes(None, LIMITS).await,
         Err(DocError::Unavailable)
     );
-    let page = connector.list_changes(None, LIMITS).await.unwrap();
-    assert_eq!(page.skipped[0].reason, DocError::VersionChanged);
+    assert_eq!(
+        connector.list_changes(None, LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+}
+
+#[test]
+fn constructor_validates_provider_addresses() {
+    for account in ["ab", "Aaa", "has-hyphen", "abcdefghijklmnopqrstuvwxyz"] {
+        let result = ObjectDocumentSource::new(Config {
+            store: Store::Azure {
+                account: account.into(),
+                container: BUCKET.into(),
+            },
+            source_namespace: "fixture".into(),
+            prefix: PREFIX.into(),
+            allow_hosts: Vec::new(),
+            authorization_class: "curated".into(),
+        });
+        assert_eq!(result.err(), Some(DocError::Invalid), "{account}");
+    }
+    for region in ["cn-north-1", "us-gov-west-1", "eusc-de-east-1"] {
+        let result = ObjectDocumentSource::new(Config {
+            store: Store::S3 {
+                bucket: BUCKET.into(),
+                region: region.into(),
+            },
+            source_namespace: "fixture".into(),
+            prefix: PREFIX.into(),
+            allow_hosts: Vec::new(),
+            authorization_class: "curated".into(),
+        });
+        assert_eq!(result.err(), Some(DocError::Invalid), "{region}");
+    }
+    let (endpoint, data, virtual_hosted) = s3_endpoint(BUCKET, "us-east-1").unwrap();
+    assert_eq!(
+        endpoint,
+        "https://matrix-documents.s3.us-east-1.amazonaws.com"
+    );
+    assert_eq!(
+        data.as_str(),
+        "https://matrix-documents.s3.us-east-1.amazonaws.com/"
+    );
+    assert!(virtual_hosted);
+    let (endpoint, data, virtual_hosted) = s3_endpoint("bucket.example.com", "us-east-1").unwrap();
+    assert_eq!(endpoint, "https://s3.us-east-1.amazonaws.com");
+    assert_eq!(
+        data.as_str(),
+        "https://s3.us-east-1.amazonaws.com/bucket.example.com"
+    );
+    assert!(!virtual_hosted);
+}
+
+#[tokio::test]
+async fn sparse_s3_metadata_ignores_unknown_generation_and_keeps_etag_pin() {
+    let kind = Kind::S3;
+    let v = tag(kind, 1);
+    let fake = FakeHttp::start([
+        xml(StatusCode::OK, format!("<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents><Key>{PREFIX}report.txt</Key><ETag>\"{v}\"</ETag><Size>3</Size><Generation>1234</Generation></Contents></ListBucketResult>")),
+        object(kind, v, 3, ""),
+    ]).await;
+    let source = source(kind, &fake);
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    let calls = fake.requests();
+    assert_pinned(&calls[1], Method::HEAD, upsert(&page));
+    assert!(!calls[1].headers.contains_key(wire::GCS_GENERATION_MATCH));
+}
+
+#[tokio::test]
+async fn stale_head_fails_the_pass_before_reading_more_objects() {
+    let kind = Kind::S3;
+    let v = tag(kind, 1);
+    let fake = FakeHttp::start([
+        sparse_listing(kind, &[("stale.txt", v, 3), ("later.txt", v, 3)], None),
+        head_error(kind, StatusCode::PRECONDITION_FAILED, "PreconditionFailed"),
+        object(kind, v, 3, ""),
+    ])
+    .await;
+    let source = source(kind, &fake);
+    assert_eq!(
+        source
+            .list_page(None, LIMITS, &mut KnownItems::default())
+            .await,
+        Err(DocError::VersionChanged)
+    );
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(fake.remaining(), 1);
 }
 
 #[tokio::test]
