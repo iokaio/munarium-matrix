@@ -80,10 +80,11 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   See [full enumeration and cursor state](document-sources.md#full-enumeration-and-cursor-state).
 - **Periodic reconciliation.** The next full pass catches descendants of a
   folder moved outside the configured My Drive tree or removed from a shared
-  drive when the feed supplies only its ID. The default interval for both
-  scope types is 24 hours.
-  Override it with `GoogleDrive::with_reconciliation_interval` using a positive
-  `Duration`. Matrix measures the interval from the start of the last full
+  drive when the feed supplies only its ID. The default connector
+  configuration uses a fixed 24-hour interval for both scope types. An
+  embedding Rust application can override the interval through
+  `GoogleDrive::with_reconciliation_interval`.
+  Matrix measures the interval from the start of the last full
   pass and starts a due pass after reading a feed page. Existing feed
   checkpoints without a schedule start the timer on their first poll after
   upgrade. The interval bounds the scheduled detection delay. Actual deletion
