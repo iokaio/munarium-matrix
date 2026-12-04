@@ -1485,6 +1485,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "munarium-matrix-adapter-cosmos"
+version = "1.2.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64",
+ "chrono",
+ "munarium-matrix-adapter",
+ "munarium-matrix-core",
+ "munarium-matrix-types",
+ "reqwest 0.12.28",
+ "ring",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "munarium-matrix-adapter-landing"
 version = "1.2.0"
 dependencies = [

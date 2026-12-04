@@ -1,5 +1,9 @@
 # Munarium Matrix — release notes
 
+## 1.5 — unreleased
+
+- Add an [Azure Cosmos DB for NoSQL source adapter](docs/adapters/cosmos.md) for snapshot and watermark materialization. The adapter reports its read coverage and cannot detect deletions or execute Matrix query contracts.
+
 ## 1.2.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and

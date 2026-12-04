@@ -9,6 +9,7 @@ members = [
     "src/munarium-matrix-adapter-postgres",
     "src/munarium-matrix-adapter-mysql",
     "src/munarium-matrix-adapter-sqlserver",
+    "src/munarium-matrix-adapter-cosmos",
     "src/munarium-matrix-server-client",
     "src/munarium-matrix-store",
     "src/munarium-matrix-workers",
@@ -39,6 +40,7 @@ munarium-matrix-adapter-landing = { path = "src/munarium-matrix-adapter-landing"
 munarium-matrix-adapter-postgres = { path = "src/munarium-matrix-adapter-postgres" }
 munarium-matrix-adapter-mysql = { path = "src/munarium-matrix-adapter-mysql" }
 munarium-matrix-adapter-sqlserver = { path = "src/munarium-matrix-adapter-sqlserver" }
+munarium-matrix-adapter-cosmos = { path = "src/munarium-matrix-adapter-cosmos" }
 munarium-matrix-server-client = { path = "src/munarium-matrix-server-client" }
 munarium-matrix-store = { path = "src/munarium-matrix-store" }
 munarium-matrix-workers = { path = "src/munarium-matrix-workers" }
