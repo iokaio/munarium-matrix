@@ -21,6 +21,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [adapters/document-sources.md](adapters/document-sources.md) | Configure binary document sync, class-specific ingest and operator denials. |
 | [Confluence Cloud document source](adapters/confluence.md) | Configure a space, choose read-only credentials, and assess content, ACL and deletion coverage. |
 | [adapters/gdrive.md](adapters/gdrive.md) | Configure the Google Drive document source and understand its content, permission and deletion coverage. |
+| [adapters/dropbox.md](adapters/dropbox.md) | Dropbox document-source setup, revision and ACL coverage, and change lag. |
 | [architecture.md](architecture.md) | The shape in one sitting: three modes, seven guarantees, the runtime roles, the four ground rules, and how a query actually flows. |
 | [errors.md](errors.md) | **The refusal registry** — the six closed classes, every code, and which refusals spend budget. Kept honest by a test. |
 | [api/rest.md](api/rest.md) | The REST surface, beside the generated [openapi.json](api/openapi.json). |

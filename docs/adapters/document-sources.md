@@ -21,7 +21,7 @@ must declare no deletion detection.
 | `onedrive` | OneDrive | — | — | — | — | — | Not run |
 | `gdrive` | [Google Drive](gdrive.md) | Drive changes feed and worker-managed baseline enumeration | Per-item grants, including shared-drive inheritance | Docs, Sheets and Slides to Office | Binary revision and checksum. Native version checked before and after export | Yes | Local Drive HTTP fake and foundation conformance, including Rename |
 | `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | None | Box version ID and SHA-1 | Yes | Axum fixture and foundation conformance, including Rename. Live Box qualification pending. |
-| `dropbox` | Dropbox | — | — | — | — | — | Not run |
+| `dropbox` | [Dropbox](dropbox.md) | Cursor feed with stable-ID file deletes and re-baselines for folder tombstones | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Axum fake and document-source conformance, including Rename |
 | [`confluence`](confluence.md) | Confluence Cloud | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Local axum fake and foundation conformance |
 | `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, Azurite |
 | `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, MinIO |
