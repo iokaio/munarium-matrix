@@ -28,8 +28,10 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   contract under `contract/` keeps its existing version.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - Add the Box document source crate for v1.5 with version-pinned reads and
-  folder, ACL and deletion reconciliation. Live read-only download
-  qualification is pending. See [Box setup and coverage](docs/adapters/box.md).
+  folder, ACL and deletion reconciliation. It requests retirement of prior
+  uploads for verified files rejected as invalid and limits each folder to
+  one restart per reconciliation pass. Live read-only download qualification
+  is pending. See [Box setup and coverage](docs/adapters/box.md).
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future
