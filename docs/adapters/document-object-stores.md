@@ -16,7 +16,8 @@ and persisted cursor between syncs.
 ### Configure the Matrix asset
 
 Set `spec.connection.settings` to `account` and `container` for Azure,
-`bucket` and `region` for S3, or `bucket` for GCS. Set
+`bucket` and `region` for S3, or `bucket` for GCS. GCS direct federation also
+uses `audience`. The connector rejects unrecognized setting keys. Set
 `spec.scope.pathPrefix` to the container- or bucket-relative directory,
 such as `exports`. Paths emitted by the built-in connectors retain this
 prefix. Use those paths in `scope.include` and `scope.exclude`. Azure
@@ -60,9 +61,10 @@ identity. S3 uses `sts.<region>.amazonaws.com`, the configured container
 credential endpoint, `169.254.170.2` for ECS relative URIs or
 `169.254.169.254` for EC2. For EKS Pod Identity, use `169.254.170.23`
 or `[fd00:ec2::23]` for the corresponding address family. A full container
-URI is limited to those container addresses and loopback, including AWS's
-documented `localhost` form. Each identity host still requires an exact
-`allowHosts` entry. Set
+URI is limited to those container addresses and loopback. For a loopback
+URI in a Matrix asset, use a numeric address such as `127.0.0.1` or `::1`
+(`[::1]` in the URI). Each identity host requires an exact `allowHosts`
+entry. Set
 `AWS_EC2_METADATA_DISABLED=true` to disable the IMDS fallback or
 `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE=IPv6` to use `[fd00:ec2::254]`.
 GCS uses `metadata.google.internal`,
@@ -143,8 +145,10 @@ invalid request if repeated. An S3 HEAD 503 uses the throttling backoff.
 Azure VM IMDS uses a separate budget of five retries, starting at two
 seconds with a 32-second backoff ceiling. It retries 404 and 410 along with
 transient failures. Microsoft documents a recovery window of up to 70
-seconds for a 410. Allow up to 70 seconds in the operation timeout for that
-window. The connector's probe uses a 70-second deadline.
+seconds for a 410. The built-in sync worker allows 30 seconds per
+`list_page` or `fetch` call. If the 410 window outlasts that deadline, the
+operation returns `Unavailable` and the next sync cycle retries from the
+saved cursor. The connector's probe uses a 70-second deadline.
 
 The connector uses Azure public Blob endpoints and general-purpose S3
 buckets in the standard AWS partition. S3 uses the regional endpoint even

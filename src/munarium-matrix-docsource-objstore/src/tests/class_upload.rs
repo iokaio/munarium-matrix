@@ -80,6 +80,41 @@ fn asset_constructor_checks_the_class_and_scope() {
     );
 }
 
+#[test]
+fn asset_constructor_rejects_unknown_connector_settings() {
+    for (kind, key) in [
+        (Kind::AzBlob, "region"),
+        (Kind::S3, "endpoint"),
+        (Kind::Gcs, "audince"),
+    ] {
+        let mut asset = asset(kind);
+        assert!(Config::from_asset(&asset).is_ok());
+        asset
+            .spec
+            .connection
+            .settings
+            .insert(key.into(), "example.com".into());
+        assert_eq!(
+            Config::from_asset(&asset).err(),
+            Some(DocError::Invalid),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn direct_constructor_rejects_the_reserved_evidence_prefix() {
+    for prefix in ["evidence", "evidence/"] {
+        let mut config = Config::from_asset(&asset(Kind::Gcs)).unwrap();
+        config.prefix = prefix.into();
+        assert_eq!(
+            ObjectDocumentSource::new(config).err(),
+            Some(DocError::Invalid),
+            "{prefix}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn asset_path_prefix_is_preserved_and_fetch_refuses_its_sibling() {
     let kind = Kind::S3;
@@ -109,6 +144,36 @@ async fn asset_path_prefix_is_preserved_and_fetch_refuses_its_sibling() {
     );
     assert_eq!(fake.requests().len(), 1);
     assert_eq!(source.fetch(item, LIMITS).await.unwrap().bytes, b"abc");
+}
+
+#[tokio::test]
+async fn asset_listing_skips_overlong_paths_with_their_full_key() {
+    let at_limit = "a".repeat(1024 - PREFIX.len());
+    let too_long = format!("{at_limit}a");
+    for kind in KINDS {
+        let v = tag(kind, 1);
+        let fake =
+            FakeHttp::start([listing(kind, &[(&too_long, v, 3), (&at_limit, v, 3)], None)]).await;
+        let source = source(kind, &fake);
+        let mut asset = asset(kind);
+        asset.spec.scope.id = source.scope.clone();
+        let listing = source
+            .bind_asset(&asset)
+            .unwrap()
+            .list_page(None, LIMITS, &mut KnownItems::default())
+            .await
+            .unwrap();
+        assert!(listing.enumeration.unwrap().complete);
+        assert_eq!(upsert(&listing.page).id, format!("{PREFIX}{at_limit}"));
+        assert_eq!(
+            listing.page.skipped,
+            [DocSkip {
+                id: Some(format!("{PREFIX}{too_long}")),
+                reason: DocError::Invalid,
+            }]
+        );
+        assert_eq!(fake.requests().len(), 1);
+    }
 }
 
 #[tokio::test]

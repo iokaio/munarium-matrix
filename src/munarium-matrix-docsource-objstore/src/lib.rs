@@ -87,6 +87,18 @@ impl Config {
             .filter(|class| spec.server_targets.contains_key(*class) && spec.acl_mapping.is_empty())
             .ok_or(DocError::Invalid)?;
         let settings = &spec.connection.settings;
+        let allowed_settings: &[&str] = match spec.connector {
+            DocumentConnector::Azblob => &["account", "container"],
+            DocumentConnector::S3 => &["bucket", "region"],
+            DocumentConnector::Gcs => &["bucket", "audience"],
+            _ => return Err(DocError::Invalid),
+        };
+        if settings
+            .keys()
+            .any(|key| !allowed_settings.contains(&key.as_str()))
+        {
+            return Err(DocError::Invalid);
+        }
         let credentials = &spec.connection.credential_refs;
         if credentials.keys().any(|key| {
             spec.connector != DocumentConnector::Gcs
@@ -538,7 +550,13 @@ impl ObjectDocumentSource {
             if !page_keys.insert(rel.to_owned()) {
                 return Err(DocError::Invalid);
             }
-            let path = logical_path(rel)?;
+            let Ok(path) = logical_path(rel) else {
+                skipped.push(DocSkip {
+                    id: Some(rel.to_owned()),
+                    reason: DocError::Invalid,
+                });
+                continue;
+            };
             match self.reference(item, path).await {
                 Ok(item) => changes.push(DocChange::Upsert { item }),
                 Err(reason @ DocError::UnsupportedMedia) => {
@@ -801,6 +819,9 @@ fn normalize_prefix(prefix: &str) -> Result<String> {
         return Ok(String::new());
     }
     let raw = prefix.strip_suffix('/').unwrap_or(prefix);
+    if raw == "evidence" {
+        return Err(DocError::Invalid);
+    }
     logical_path(raw)?;
     Ok(format!("{raw}/"))
 }

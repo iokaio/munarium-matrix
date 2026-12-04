@@ -465,6 +465,34 @@ async fn local_identity_routes_still_require_allow_hosts_and_one_imds_role_segme
     }
 }
 
+#[test]
+fn aws_local_ipv6_identity_routes_accept_bracketed_and_unbracketed_allow_hosts() {
+    let data = auth::url("https://example.com/fixture").unwrap();
+    for (address, route) in [
+        (
+            "fd00:ec2::23",
+            AuthRoute::AwsContainer as fn(Url) -> AuthRoute,
+        ),
+        ("fd00:ec2::254", AuthRoute::AwsImds),
+    ] {
+        let endpoint = auth::url(&format!("http://[{address}]/")).unwrap();
+        for allowed in [
+            address.into(),
+            format!("[{address}]"),
+            address.to_uppercase(),
+        ] {
+            let wire = Wire::new(
+                Kind::S3,
+                data.clone(),
+                route(endpoint.clone()),
+                vec![allowed],
+            )
+            .unwrap();
+            assert_eq!(wire.check_auth(&endpoint), Ok(()), "{address}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn gcs_service_account_resolves_and_signs_a_read_only_assertion() {
     use base64::{

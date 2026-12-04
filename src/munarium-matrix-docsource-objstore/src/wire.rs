@@ -205,10 +205,10 @@ impl Wire {
     }
 
     fn permits_local_auth(&self, url: &Url) -> bool {
-        let host = url.host_str().unwrap_or_default();
+        let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
         let local_identity = match &self.auth {
             AuthRoute::AwsContainer(_) => aws_container_host(url),
-            AuthRoute::AwsImds(_) => matches!(host, "169.254.169.254" | "[fd00:ec2::254]"),
+            AuthRoute::AwsImds(_) => matches!(host, "169.254.169.254" | "fd00:ec2::254"),
             _ => {
                 host.parse::<Ipv4Addr>()
                     .is_ok_and(|address| address.is_link_local())
@@ -220,7 +220,7 @@ impl Wire {
             && self
                 .allow_hosts
                 .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(host))
+                .any(|allowed| allowed.trim_matches(['[', ']']).eq_ignore_ascii_case(host))
     }
 }
 
