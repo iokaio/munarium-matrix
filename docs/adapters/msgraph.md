@@ -95,8 +95,11 @@ invalidates a visit committed in the current pass or observed while building
 the current page. Earlier passes' visit marks do not count, so a rescan can
 finish while omitting items that were already outside the selected folder.
 Checking descendants can add paged Graph reads for folders outside the
-selected folder. If the worker cannot read the visit marks, the page
-returns `unavailable` and keeps its checkpoint.
+selected folder. If visit tracking is unavailable, Matrix can continue when
+the item lookup confirms there is no present item that could carry a visit
+mark. An unresolved visit returns `unavailable` at the saved checkpoint
+without consuming the restart budget. A later run can retry that page
+once visit tracking is available.
 When a restart replaces an active pass, the connector names that pass as
 superseded on the replacement's opening page. Matrix drops the old pass and
 starts a fresh visit epoch automatically. Each sync run can replace one pass

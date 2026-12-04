@@ -238,8 +238,18 @@ impl Listing<'_> {
     }
 
     async fn has_visit(&mut self, item_id: &str) -> Result<bool> {
-        Ok(self.observed.contains(item_id)
-            || (self.continuing_pass && self.known.visited_in_active_pass(item_id).await?))
+        if self.observed.contains(item_id) {
+            return Ok(true);
+        }
+        if !self.continuing_pass {
+            return Ok(false);
+        }
+        match self.known.visited_in_active_pass(item_id).await {
+            // Only present items can carry a committed visit mark. Presence
+            // alone cannot establish whether an item was visited in this pass.
+            Err(DocError::Unavailable) if self.known.lookup(item_id).await?.is_none() => Ok(false),
+            result => result,
+        }
     }
 
     fn clear(&mut self) {

@@ -2035,6 +2035,15 @@ async fn a_replacement_opening_page_ignores_prior_pass_visits_before_it_commits(
 
 #[tokio::test]
 async fn unavailable_visit_lookup_refuses_the_page_and_preserves_the_checkpoint() {
+    struct ItemLookup(KnownDocument);
+
+    #[async_trait]
+    impl KnownDocumentLookup for ItemLookup {
+        async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>> {
+            Ok((item_id == "drive:a").then(|| self.0.clone()))
+        }
+    }
+
     let mut s = Script::start().await;
     let next = format!("{DELTA}?$skipToken=next");
     let done = format!("{DELTA}?token=done");
@@ -2044,7 +2053,9 @@ async fn unavailable_visit_lookup_refuses_the_page_and_preserves_the_checkpoint(
     s.item(folder("selected", "Selected", Some("root-id")));
     s.item(folder("root-id", "root", None));
     s.acl("a", vec![]);
-    for _ in 0..2 {
+    // More consecutive lookup failures than the enumeration restart budget.
+    let failed_attempts = 4;
+    for _ in 0..=failed_attempts {
         s.page(&next, vec![feed("a")], &done, false);
         s.item(tagged("a", "root-id", "report.txt", "\"second\""));
         s.item(folder("root-id", "root", None));
@@ -2062,16 +2073,62 @@ async fn unavailable_visit_lookup_refuses_the_page_and_preserves_the_checkpoint(
     let first = known.list(&source, None, LIMITS).await.unwrap();
     let pass = first.enumeration.unwrap();
     let cursor = first.page.next_cursor.as_ref();
-    assert_eq!(
-        source
-            .list_sync_page(cursor, LIMITS, &mut UnknownDocuments)
-            .await,
-        Err(DocError::Unavailable)
-    );
+    let mut without_visits = ItemLookup(known.items["drive:a"].clone());
+    for _ in 0..failed_attempts {
+        assert_eq!(
+            source
+                .list_sync_page(cursor, LIMITS, &mut without_visits)
+                .await,
+            Err(DocError::Unavailable)
+        );
+    }
     let retry = known.sync(&source, cursor, LIMITS).await.unwrap();
     assert_eq!(retry.superseded_pass_id(), Some(pass.id.as_str()));
     let complete = retry.listing.listing.enumeration.unwrap();
     assert!(complete.first && complete.complete && complete.seen.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn unavailable_visit_lookup_does_not_wedge_a_pass_for_absent_items() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.page(DELTA, vec![], &next, true);
+    s.page(&next, vec![feed("outside")], &done, false);
+    s.item(tagged("outside", "root-id", "report.txt", "\"first\""));
+    s.item(folder("root-id", "root", None));
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let first = source
+        .list_sync_page(None, LIMITS, &mut UnknownDocuments)
+        .await
+        .unwrap()
+        .listing
+        .listing;
+    let pass = first.enumeration.unwrap();
+    assert!(pass.first && !pass.complete);
+    let last = source
+        .list_sync_page(
+            first.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut UnknownDocuments,
+        )
+        .await
+        .unwrap();
+    assert_eq!(last.superseded_pass_id(), None);
+    let last = last.listing.listing;
+    let completed = last.enumeration.unwrap();
+    assert_eq!(completed.id, pass.id);
+    assert!(completed.complete && !last.page.more);
+    assert!(completed.seen.is_empty() && last.page.changes.is_empty());
     s.verify();
 }
 
