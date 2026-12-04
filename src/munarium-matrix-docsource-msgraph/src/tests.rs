@@ -1964,6 +1964,99 @@ async fn oversized_folder_stack_falls_back_without_publishing_partial_moves() {
 }
 
 #[tokio::test]
+async fn oversized_outside_folder_inspection_skips_the_same_folder_on_replacement() {
+    verify_outside_folder_fallback(false).await;
+}
+
+#[tokio::test]
+async fn deep_outside_folder_inspection_skips_the_same_folder_on_replacement() {
+    verify_outside_folder_fallback(true).await;
+}
+
+async fn verify_outside_folder_fallback(at_depth_limit: bool) {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    let outside = folder("outside-0", "Outside", Some("root-id"));
+    s.token("initial");
+    s.page(DELTA, vec![], &next, true);
+    s.page(&next, vec![outside.clone()], &done, false);
+    s.item(outside.clone());
+    s.item(folder("root-id", "root", None));
+    if at_depth_limit {
+        for depth in 0..128 {
+            if (depth + 1) % 32 == 0 {
+                s.page(&next, vec![outside.clone()], &done, false);
+            }
+            let child = format!("outside-{}", depth + 1);
+            s.json(
+                &format!("/v1.0/drives/drive/items/outside-{depth}/children"),
+                json!({"value":[{"id":child,"folder":{}}]}),
+            );
+        }
+    } else {
+        let children = "/v1.0/drives/drive/items/outside-0/children";
+        let huge = format!("{children}?$skipToken={}", "x".repeat(MAX_CURSOR_BYTES));
+        let unknown: Vec<_> = (0..31)
+            .map(|index| feed(&format!("unknown-{index}")))
+            .collect();
+        s.page(children, unknown, &huge, true);
+    }
+    s.page(DELTA, vec![], &next, true);
+    s.page(&next, vec![outside.clone()], &done, false);
+    s.item(outside);
+    s.item(folder("root-id", "root", None));
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let opening = known.list(&source, None, LIMITS).await.unwrap();
+    let original = opening.enumeration.unwrap();
+    let mut cursor = opening.page.next_cursor;
+    if at_depth_limit {
+        for _ in 0..4 {
+            let page = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
+            let pass = page.enumeration.unwrap();
+            assert_eq!(pass.id, original.id);
+            assert!(!pass.first && !pass.complete && page.page.more);
+            cursor = page.page.next_cursor;
+        }
+    }
+    let fallback = known.sync(&source, cursor.as_ref(), LIMITS).await.unwrap();
+    assert_eq!(fallback.superseded_pass_id(), Some(original.id.as_str()));
+    let opening = fallback.listing.listing;
+    let replacement = opening.enumeration.unwrap();
+    assert!(replacement.first && !replacement.complete && opening.page.more);
+    let cursor = opening.page.next_cursor.as_ref().unwrap();
+    let state: Value = serde_json::from_str(cursor.as_str()).unwrap();
+    assert_eq!(
+        state["recovery"],
+        json!({
+            "restarts":1,
+            "confirmed_gone":[],
+            "moved_out":[fingerprint(&("drive", "outside-0")).unwrap()],
+        }),
+        "depth limit: {at_depth_limit}"
+    );
+    assert_eq!(state["work"]["folders"], json!([]));
+    let flat = known.list(&source, Some(cursor), LIMITS).await.unwrap();
+    let last = known
+        .list(&source, flat.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let complete = last.enumeration.unwrap();
+    assert_eq!(complete.id, replacement.id);
+    assert!(complete.complete && !last.page.more);
+    assert!(complete.seen.is_empty() && last.page.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
 async fn an_oversized_vendor_position_cannot_be_returned_as_a_cursor() {
     let mut s = Script::start().await;
     s.token("initial");

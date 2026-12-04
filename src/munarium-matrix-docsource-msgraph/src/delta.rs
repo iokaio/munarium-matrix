@@ -79,6 +79,15 @@ impl DriveWork {
             !active_pass || self.folders.is_empty()
         }
     }
+
+    fn inspecting_root_key(&self) -> Result<Option<String>> {
+        if self.inspecting_move {
+            let root = self.folders.first().ok_or(DocError::Invalid)?;
+            Ok(Some(fingerprint(&(&self.drive, &root.id))?))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 // A bounded cycle check over pagination positions.
@@ -402,7 +411,10 @@ impl GraphSource {
                     .is_some_and(|work| !work.folders.is_empty()) =>
             {
                 let work = state.work.take().ok_or(DocError::Invalid)?;
-                state.restart(work.drive, Restart::Scan(None))?;
+                let restart = work
+                    .inspecting_root_key()?
+                    .map_or(Restart::Scan(None), Restart::MoveOut);
+                state.restart(work.drive, restart)?;
                 listing.clear();
                 pass = state.pass;
                 state.cursor()?
@@ -512,11 +524,10 @@ impl GraphSource {
         recovery: &mut Recovery,
         out: &mut Listing<'_>,
     ) -> Result<Progress> {
-        let drive = &work.drive;
-        let scope = Continuation::DriveDelta(drive);
+        let scope = Continuation::DriveDelta(&work.drive);
         let url = match link {
             Some(link) => self.continuation(link, scope)?,
-            None => self.collection_route(&["drives", drive, "root", "delta"])?,
+            None => self.collection_route(&["drives", &work.drive, "root", "delta"])?,
         };
         let response = self.http.get(url.clone(), out.deadline).await?;
         if response.status() == StatusCode::GONE {
@@ -539,7 +550,7 @@ impl GraphSource {
         if !terminal && next == url {
             return Err(DocError::Invalid);
         }
-        let entries = entries(drive, page.value)?;
+        let entries = entries(&work.drive, page.value)?;
         if !work.position.resume(&entries)? {
             return Ok(Progress::Restart(Restart::Scan(None)));
         }
@@ -548,7 +559,7 @@ impl GraphSource {
         while out.can_read() {
             if !work.folders.is_empty() {
                 match self
-                    .read_children(drive, &mut work.folders, &mut folders, recovery, out)
+                    .read_children(work, &mut folders, recovery, out)
                     .await?
                 {
                     Progress::Done => work.inspecting_move = false,
@@ -559,6 +570,7 @@ impl GraphSource {
             let Some(entry) = entries.get(work.position.index) else {
                 break;
             };
+            let drive = &work.drive;
             // A tombstone can invalidate observations from any earlier
             // entry in this drive, including entries processed on this page.
             let earlier_pages = work.cycle.span != 0 || work.position.index != 0;
@@ -692,18 +704,14 @@ impl GraphSource {
 
     async fn read_children(
         &self,
-        drive: &str,
-        stack: &mut Vec<FolderPosition>,
+        work: &mut DriveWork,
         folders: &mut BTreeMap<String, Folder>,
         recovery: &mut Recovery,
         out: &mut Listing<'_>,
     ) -> Result<Progress> {
-        let inspecting = if out.pass {
-            let root = stack.first().ok_or(DocError::Invalid)?;
-            Some(fingerprint(&(drive, &root.id))?)
-        } else {
-            None
-        };
+        let inspecting = work.inspecting_root_key()?;
+        let drive = work.drive.as_str();
+        let stack = &mut work.folders;
         let mut pages = BTreeMap::new();
         while let Some(frame) = stack.last_mut() {
             if !valid_component(&frame.id) {
@@ -806,7 +814,9 @@ impl GraphSource {
                         return Err(DocError::Invalid);
                     }
                     if stack.len() >= MAX_FOLDER_DEPTH {
-                        return Ok(Progress::Restart(Restart::Scan(None)));
+                        return Ok(Progress::Restart(
+                            inspecting.map_or(Restart::Scan(None), Restart::MoveOut),
+                        ));
                     }
                     stack.push(FolderPosition::new(item.id.clone()));
                 }
