@@ -81,11 +81,11 @@ impl Confluence {
             let (Some(operation), Some(subject)) = (entry.operation, entry.principal) else {
                 continue;
             };
-            // In the legacy model, View is a space-wide grant. The v2 API
-            // describes the legacy use permission using a page target.
+            // The schema gives use/page as an example without establishing
+            // that it grants read access across the space.
             if matches!(
                 (operation.key.as_deref(), operation.target_type.as_deref()),
-                (Some("use"), Some("page" | "space")) | (Some("read"), Some("space"))
+                (Some("read"), Some("space"))
             ) {
                 if let Some(principal) = principal(subject.kind.as_deref(), subject.id) {
                     grants.push(principal);

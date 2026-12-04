@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use munarium_matrix_docsource::{
@@ -7,11 +7,13 @@ use munarium_matrix_docsource::{
 };
 use reqwest::{header, Method, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
+use tokio::time::Instant;
 
 use crate::{auth::basic, markdown, request_timeout, Confluence, RequestAuth, SpaceSelector};
 
 const JSON_LIMIT: u64 = 16 * 1024 * 1024;
 const REDIRECTS: usize = 4;
+const MAX_QUOTA_DELAY: Duration = Duration::from_secs(15 * 60);
 pub(crate) const MARKDOWN: &str = "text/markdown";
 pub(crate) const ADF: &str = "application/json";
 
@@ -216,10 +218,13 @@ impl Confluence {
         if url.origin() != self.base.origin() || !url.path().starts_with(self.base.path()) {
             return Err(DocError::OutOfScope);
         }
-        if let Some(reset) = *self.quota_reset.lock().await {
-            if let Ok(retry_after) = (reset - Utc::now()).to_std() {
-                return Err(DocError::Throttled { retry_after });
-            }
+        if let Some(retry_after) = self
+            .quota_reset
+            .lock()
+            .await
+            .and_then(|reset| reset.checked_duration_since(Instant::now()))
+        {
+            return Err(cap_throttle(DocError::Throttled { retry_after }));
         }
         let mut request = self.http.request(Method::GET, url);
         if read != Read::Download {
@@ -236,9 +241,13 @@ impl Confluence {
             // collapses 404 and other unclassified 4xx statuses to Invalid.
             // On these validated ACL routes an ambiguous denial can grant nothing.
             Err(DocError::Invalid) if read == Read::Permissions => return Err(DocError::Denied),
-            result => result?,
+            result => result.map_err(cap_throttle)?,
         };
-        if let Some(reset) = quota_reset(response.headers(), Utc::now()) {
+        let now = Utc::now();
+        if let Some(delay) =
+            quota_reset(response.headers(), now).and_then(|reset| (reset - now).to_std().ok())
+        {
+            let reset = Instant::now() + delay.min(MAX_QUOTA_DELAY);
             let mut blocked = self.quota_reset.lock().await;
             *blocked = Some(blocked.map_or(reset, |previous| previous.max(reset)));
         }
@@ -608,7 +617,8 @@ impl Confluence {
                     self.http.request(Method::GET, url.clone()),
                     request_timeout(),
                 )
-                .await?;
+                .await
+                .map_err(cap_throttle)?;
             if response.status().is_redirection() {
                 continue;
             }
@@ -640,6 +650,15 @@ impl Confluence {
             return response.bytes(limit).await;
         }
         Err(DocError::Invalid)
+    }
+}
+
+fn cap_throttle(error: DocError) -> DocError {
+    match error {
+        DocError::Throttled { retry_after } => DocError::Throttled {
+            retry_after: retry_after.min(MAX_QUOTA_DELAY),
+        },
+        error => error,
     }
 }
 

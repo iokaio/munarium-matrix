@@ -16,7 +16,7 @@ requires registering a connector factory.
    Atlassian account or app grant changes. Token rotation for the same grant can
    keep the label.
 2. Choose an authentication option below. Give the account access to the intended
-   space and set its Confluence time zone to UTC for incremental search.
+   space.
 3. Set `allowHosts` to the API hostname, the OAuth token hostname when using 3LO,
    and the exact Atlassian download hostnames used by the tenant. Each hop is
    checked separately and follows a vendor download redirect without the API
@@ -55,7 +55,7 @@ scopes and refuses write or administrative grants.
 | `read:attachment:confluence` | List attachments, read versioned metadata and request original bytes. The v1 download schema marks this granular scope Beta. |
 | `read:content-details:confluence` | Search `lastmodified` by CQL. The v1 search schema marks this granular scope Beta. |
 | `read:content.metadata:confluence` | Walk the page ancestor chain. |
-| `read:folder:confluence`, `read:whiteboard:confluence`, `read:database:confluence` | Read restrictions on those ancestor types. |
+| `read:folder:confluence`, `read:whiteboard:confluence`, `read:database:confluence` | Optional for OAuth startup. Include the scopes for any of these ancestor types used in the space. A denied ancestor read leaves the affected items with no proved grants. |
 
 ## Content and change coverage
 
@@ -65,9 +65,9 @@ scopes and refuses write or administrative grants.
   are refused as unsupported media. A merged cell contributes its text at its first coordinate,
   with blank placeholders in the remaining coordinates. ADF formatting marks,
   macros, embedded media and comment content are outside the export. Attachments
-  keep their own bytes and source media type, with paths under their parent
-  title. The attachment ID distinguishes files even when parent titles and
-  filenames coincide.
+  keep their source bytes and media type. Their paths include the parent kind
+  and ID, the attachment ID, and the parent and file names. Previously listed
+  attachments keep their document ID and appear as moves on reconciliation.
 - `version.number` identifies the listed version. The connector checks the exact
   body response version and requests the pinned attachment version through the
   download endpoint. It verifies the attachment's parent, media and byte count
@@ -77,21 +77,24 @@ scopes and refuses write or administrative grants.
 - Full scans page through current pages, blogs and attachments in modification
   order. Matrix prefers the response body's next link and uses the `Link`
   header when the body omits it. The continued request stays on the verified tenant route.
-  Between scans, CQL reads recent changes with a 15-minute overlap to account
-  for minute precision and some search-index delay. The CQL context requests
-  current and archived records. Changes outside that overlap
-  are picked up by reconciliation. Current items may disappear from CQL when
-  archived, trashed or purged. Incremental pages emit `Delete` for verified
-  tombstones. A full scan excludes tombstones and reports an enumeration pass
+  Between scans, CQL reads recent changes with a 24-hour cushion for the
+  searching account's time zone and another 15 minutes for minute precision
+  and search-index delay. The CQL context requests current and archived
+  records. Incremental pages emit `Delete` for verified tombstones. Archived,
+  trashed or purged items may disappear from CQL altogether. Attachment detail
+  has no status filter, and a 404 cannot establish deletion. These cases wait
+  for full reconciliation. A full scan excludes tombstones and reports a pass
   to the worker. The worker compares sets after both collections and all their
   attachment listings finish and withdraws missing items, including attachments
   under archived or trashed parents. Items with unusable metadata and a known
   ID count as observed skips. A missing ID makes the traversal incomplete for
   deletion comparison, while other readable records can still be applied.
   A disappearance can mean a move outside the configured space, reduced account
-  visibility, or a purge. Confluence's cursor listing is a live view, so a full
-  scan can race with edits. This is full-enumeration deletion coverage, with lag
-  determined by account visibility, scan cadence, duration and successful retries.
+  visibility, or a purge. When the order or membership changes on a page Matrix
+  resumes partway through, it ends the pass without comparing sets. A later
+  sync starts a fresh pass. Confluence's live listing can still change across
+  vendor page boundaries. Deletion lag depends on account visibility, scan
+  cadence, duration and successful retries.
 - The 64 KiB cursor carries the listing position, source binding and incremental
   watermark. Inventory size is independent of the page and cursor limits.
   A listing failure leaves the caller's previous checkpoint unchanged. If the
@@ -102,9 +105,9 @@ scopes and refuses write or administrative grants.
 
 The connector reads space permission assignments, direct viewing restrictions,
 and restrictions inherited from page ancestors. Attachments inherit their
-parent's known grants. Matrix reports explicit users and groups by stable
-Atlassian IDs. It intersects identity grants across the space and each restricted
-ancestor and item. Accounts that qualify through different group memberships
+parent's known grants. User principals use Atlassian account IDs and group
+principals use Atlassian group IDs. Matrix intersects grants across the space,
+each restricted ancestor and the item. Accounts that qualify through different group memberships
 at different levels may be underrepresented. The connector emits `AccessChanged`
 when the known read set changes, including when the set becomes empty.
 
@@ -112,23 +115,31 @@ Without admin visibility, space-level permission information can be incomplete.
 Denied permission reads and an unverifiable ancestor chain leave the affected
 item with no proved grants. Confluence can return a 404 to conceal an ACL denial.
 The shared transport combines 404 with other unclassified client errors. On
-ACL requests, Matrix handles that ambiguous result by proving no grants.
+ACL requests, Matrix handles that ambiguous result by proving no grants. Matrix
+requires an explicit space `read` assignment on `space`. The API example shows
+legacy `use` on `page`, whose effect on space-wide access remains open for live
+qualification. A space that provides only those assignments yields no proved
+grants.
 Role-derived permissions, anonymous site-wide access,
 public links and organisation-wide sharing links are outside current ACL coverage.
 The documented content permission API exposes only users and groups. The public
 link setting is separate from those grants, and Matrix cannot infer access from
 it or translate it to `Anyone`. A full scan checks ACL-only changes even when no
 content has changed, so ACL withdrawal can lag by a full reconciliation cycle.
-The worker and receiving Server determine when the withdrawal takes effect on
-already ingested material. [Confluence permission model](https://support.atlassian.com/confluence-cloud/docs/what-are-confluence-cloud-permissions-and-restrictions/) · [Public links](https://support.atlassian.com/confluence-cloud/docs/share-content-externally-with-public-links/)
+Fetch checks the source's live content visibility and pins the version. ACLs
+come from the listing, so a restriction tightened between listing and fetch
+may still allow ingestion if the connector credential retains access. The next
+successful ACL observation gives the worker and Server the new read set.
+[Confluence permission model](https://support.atlassian.com/confluence-cloud/docs/what-are-confluence-cloud-permissions-and-restrictions/) · [Public links](https://support.atlassian.com/confluence-cloud/docs/share-content-externally-with-public-links/)
 
 ## Throttling and validation
 
 The shared HTTP transport honors `Retry-After` on 429 and 503 responses and
-returns the delay as `Throttled` when a retry would exceed its budget. Matrix
-defers the next API request when a successful response reports zero remaining
-quota and a future reset, using either `RateLimit` or the legacy
-`X-RateLimit-Remaining` and `X-RateLimit-Reset` headers. `RateLimit-Policy`
+returns `Throttled` when a retry would exceed its budget. The connector also
+defers API requests when a successful response reports zero remaining quota
+and a future reset through `RateLimit` or the legacy `X-RateLimit-Remaining`
+and `X-RateLimit-Reset` headers. The connector caps its cached deferral and
+reported retry delay at 15 minutes. `RateLimit-Policy`
 describes the quota and window. Atlassian recommends jitter and published quota
 reset times for retry scheduling. The shared transport owns retry backoff and
 consumes 429 responses before the connector can read their quota headers, so
@@ -142,8 +153,8 @@ An official local Confluence Cloud emulator was not identified.
 
 Live qualification remains open for OAuth scope expansion and resource grants,
 gateway and tenant continuation headers, masked ACL denials for non-admins,
-archived search visibility, legacy-editor body availability, signed download
-responses, and points-based throttling.
+the legacy space View assignment, CQL time-zone and archived visibility,
+legacy-editor body availability, signed downloads, and points-based throttling.
 
 ## Documentation basis
 

@@ -21,9 +21,6 @@ pub(crate) const SCOPES: &[&str] = &[
     "read:attachment:confluence",
     "read:content-details:confluence",
     "read:content.metadata:confluence",
-    "read:folder:confluence",
-    "read:whiteboard:confluence",
-    "read:database:confluence",
 ];
 
 fn read_only(scope: &str) -> bool {

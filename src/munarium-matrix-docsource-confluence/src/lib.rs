@@ -6,7 +6,6 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
     http::{EgressPolicy, HttpClient, RetryPolicy},
     AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError, DocLimits,
@@ -60,7 +59,7 @@ pub struct Confluence {
     binding: String,
     scope_prefix: String,
     full_scan_interval: Duration,
-    quota_reset: Mutex<Option<DateTime<Utc>>>,
+    quota_reset: Mutex<Option<Instant>>,
 }
 
 enum RequestAuth {

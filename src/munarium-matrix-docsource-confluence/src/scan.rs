@@ -8,6 +8,7 @@ use munarium_matrix_docsource::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     api::{
@@ -17,8 +18,9 @@ use crate::{
     Confluence,
 };
 
-const CURSOR_FORMAT: u8 = 4;
-const OVERLAP: TimeDelta = TimeDelta::minutes(15);
+const CURSOR_FORMAT: u8 = 5;
+// CQL interprets the UTC-looking literal in the searcher's configured zone.
+const OVERLAP: TimeDelta = TimeDelta::minutes(24 * 60 + 15);
 
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
@@ -52,6 +54,32 @@ enum Phase {
 struct PagePosition {
     next: Option<String>,
     index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page_digest: Option<String>,
+}
+
+impl PagePosition {
+    // An offset is safe only while the vendor page retains the same ordered
+    // identities. Store a fixed-size page digest, with no inventory in the cursor.
+    fn confirm(&mut self, rows: &[Value]) -> bool {
+        let mut digest = Sha256::new();
+        for row in rows {
+            let item = row.get("content").unwrap_or(row);
+            for field in ["id", "type"] {
+                let value = item.get(field).and_then(Value::as_str).unwrap_or_default();
+                digest.update(value.len().to_le_bytes());
+                digest.update(value);
+            }
+        }
+        let digest = hex::encode(digest.finalize());
+        match &self.page_digest {
+            Some(previous) => *previous == digest,
+            None => {
+                self.page_digest = Some(digest);
+                true
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,9 +112,9 @@ impl Confluence {
         }
         match checkpoint.format {
             CURSOR_FORMAT => {}
-            3 => {
-                // Old offsets refer to a different listing query. Start a new
-                // full pass so Matrix discards the prior partial visit marks.
+            3 | 4 => {
+                // Earlier cursors lack the page digest or refer to a different
+                // listing query. Supersede their partial visit marks.
                 checkpoint.format = CURSOR_FORMAT;
                 checkpoint.pass = None;
                 checkpoint.full_at = None;
@@ -165,12 +193,13 @@ impl Confluence {
         });
         let full = pass.phase != Phase::Incremental;
         let mut output = Output::new(known, scope, max_items, full);
-        let more = loop {
+        let (more, stable) = 'pages: loop {
             let page = self.parent_page(&space, &pass, state.watermark).await?;
-            if pass.position.index > page.rows.len()
+            if !pass.position.confirm(&page.rows)
+                || pass.position.index > page.rows.len()
                 || (pass.children.is_some() && pass.position.index == page.rows.len())
             {
-                return Err(DocError::VersionChanged);
+                break (false, false);
             }
             let count = page.rows.len();
             for row in page.rows.into_iter().skip(pass.position.index) {
@@ -179,12 +208,16 @@ impl Confluence {
                 }
                 let item = self.observation(&space, pass.phase, row).await?;
                 if pass.children.is_some() && !matches!(&item, Listing::Parent(..)) {
-                    return Err(DocError::VersionChanged);
+                    break 'pages (false, false);
                 }
                 match item {
                     Listing::Parent(kind, content) => {
-                        self.list_parent(&mut output, &grants, &mut pass.children, kind, &content)
-                            .await?;
+                        if !self
+                            .list_parent(&mut output, &grants, &mut pass.children, kind, &content)
+                            .await?
+                        {
+                            break 'pages (false, false);
+                        }
                         if pass.children.is_some() {
                             break;
                         }
@@ -207,40 +240,42 @@ impl Confluence {
                 pass.position.index += 1;
             }
             if pass.position.index < count {
-                break true;
+                break (true, true);
             }
             if let Some(next) = page.next {
                 pass.position = PagePosition {
                     next: Some(next),
-                    index: 0,
+                    ..PagePosition::default()
                 };
-                break true;
+                break (true, true);
             }
             if pass.phase == Phase::Pages {
                 pass.phase = Phase::Blogs;
                 pass.position = PagePosition::default();
                 if output.full() {
-                    break true;
+                    break (true, true);
                 }
                 continue;
             }
-            break false;
+            break (false, true);
         };
         pass.unidentified |= output.unidentified;
         let enumeration = full.then(|| EnumerationPass {
             id: pass.id.to_string(),
             scope: output.scope.clone(),
             first,
-            complete: !more && !pass.unidentified,
+            complete: !more && stable && !pass.unidentified,
             seen: std::mem::take(&mut output.seen),
         });
         if more {
             state.pass = Some(pass);
         } else {
             if full {
-                state.full_at = (!pass.unidentified).then_some(pass.started);
+                state.full_at = (stable && !pass.unidentified).then_some(pass.started);
             }
-            state.watermark = Some(pass.started);
+            if stable {
+                state.watermark = Some(pass.started);
+            }
         }
         output.finish(state, cursor, enumeration)
     }
@@ -372,7 +407,7 @@ impl Confluence {
         children: &mut Option<ChildrenPosition>,
         kind: Kind,
         item: &Content,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // The caller has resolved the space for this page. Verify every result
         // before requesting its restrictions or any of its child resources.
         if self.scope(&item.space_id) != output.scope || !numeric_id(&item.id) {
@@ -382,20 +417,22 @@ impl Confluence {
             .as_ref()
             .is_some_and(|position| position.parent_id != item.id)
         {
-            return Err(DocError::VersionChanged);
+            return Ok(false);
         }
         let deleted = item.status.is_deleted();
         if deleted.is_err() || matches!(&item.parent_id, ParentId::Item(id) if !numeric_id(id)) {
             children.take();
-            return output
+            output
                 .emit(Observed::Skip(invalid(Some(kind.document_id(&item.id)))))
-                .await;
+                .await?;
+            return Ok(true);
         }
         if deleted? {
             children.take();
-            return output
+            output
                 .emit(Observed::Delete(kind.document_id(&item.id)))
-                .await;
+                .await?;
+            return Ok(true);
         }
         let position = children.get_or_insert_with(|| ChildrenPosition {
             parent_id: item.id.clone(),
@@ -403,17 +440,21 @@ impl Confluence {
             exhausted: false,
         });
         let grants = self.item_grants(kind, item, space_grants).await?;
-        if !position.exhausted {
-            self.list_child_page(output, kind, item, &grants, position)
-                .await?;
+        if !position.exhausted
+            && !self
+                .list_child_page(output, kind, item, &grants, position)
+                .await?
+        {
+            return Ok(false);
         }
         if output.full() || !position.exhausted {
-            return Ok(());
+            return Ok(true);
         }
         children.take();
         output
             .emit(parent_item(&output.scope, kind, item, grants))
-            .await
+            .await?;
+        Ok(true)
     }
 
     async fn list_child_page(
@@ -423,7 +464,7 @@ impl Confluence {
         parent: &Content,
         grants: &[ReadPrincipal],
         position: &mut ChildrenPosition,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let path = format!("api/v2/{}/{}/attachments", kind.collection(), parent.id);
         let mut query = vec![
             ("status", "current"),
@@ -437,8 +478,8 @@ impl Confluence {
             .slice(&path, &query, position.page.next.as_deref())
             .await?;
         let count = page.rows.len();
-        if position.page.index > count {
-            return Err(DocError::VersionChanged);
+        if !position.page.confirm(&page.rows) || position.page.index > count {
+            return Ok(false);
         }
         for row in page.rows.into_iter().skip(position.page.index) {
             if output.full() {
@@ -480,10 +521,10 @@ impl Confluence {
             position.exhausted = page.next.is_none();
             position.page = PagePosition {
                 next: page.next,
-                index: 0,
+                ..PagePosition::default()
             };
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -586,7 +627,9 @@ fn attachment_item(
     item: Attachment,
     grants: Vec<ReadPrincipal>,
 ) -> Result<Observed> {
-    let id = Kind::Attachment.document_id(item.numeric_id()?);
+    let attachment_id = item.numeric_id()?;
+    let (kind, _) = item.parent()?;
+    let id = Kind::Attachment.document_id(attachment_id);
     let (Ok(parent_deleted), Ok(item_deleted)) =
         (parent.status.is_deleted(), item.status.is_deleted())
     else {
@@ -595,12 +638,6 @@ fn attachment_item(
     if parent_deleted || item_deleted {
         return Ok(Observed::Delete(id));
     }
-    let Some(media_type) = item.media_type.filter(|media| valid_media(media)) else {
-        return Ok(Observed::Skip(DocSkip {
-            id: Some(id),
-            reason: DocError::UnsupportedMedia,
-        }));
-    };
     let parent_title = parent.title.as_deref().unwrap_or_default();
     let title = item.title.as_deref().unwrap_or_default();
     let path = valid_title(parent_title)
@@ -609,8 +646,20 @@ fn attachment_item(
             if title.contains(['/', '\\', ':']) {
                 return Err(DocError::Invalid);
             }
-            LogicalPath::new(format!("{}/{}", segment(parent_title), segment(title)))
+            LogicalPath::new(format!(
+                "{}/{}/attachments/{attachment_id}/{}/{}",
+                kind.collection(),
+                parent.id,
+                segment(parent_title),
+                segment(title),
+            ))
         });
+    let Some(media_type) = item.media_type.filter(|media| valid_media(media)) else {
+        return Ok(Observed::Skip(DocSkip {
+            id: Some(id),
+            reason: DocError::UnsupportedMedia,
+        }));
+    };
     let (Ok(path), Some((version, modified_at))) =
         (path, item.version.as_ref().and_then(Version::listing))
     else {
