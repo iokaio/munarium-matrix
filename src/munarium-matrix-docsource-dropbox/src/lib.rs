@@ -8,8 +8,8 @@ use std::{fmt, path::PathBuf};
 use async_trait::async_trait;
 use munarium_matrix_docsource::{
     AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError, DocLimits,
-    DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument, KnownDocument,
-    KnownDocumentLookup, LogicalPath, Result,
+    DocPosture, DocumentListing, DocumentRef, DocumentSource, DocumentSyncPage, FetchedDocument,
+    KnownDocument, KnownDocumentLookup, LogicalPath, Result,
 };
 use munarium_matrix_types::{document_sources::DocumentConnector, DocumentSourceDoc};
 use serde_json::json;
@@ -361,6 +361,19 @@ impl DocumentSource for DropboxSource {
         limits: DocLimits,
         known: &mut dyn KnownDocumentLookup,
     ) -> Result<DocumentListing> {
+        Ok(self
+            .list_sync_page(cursor, limits, known)
+            .await?
+            .listing
+            .listing)
+    }
+
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
         let deadline = Instant::now()
             .checked_add(limits.timeout)
             .ok_or(DocError::Invalid)?;

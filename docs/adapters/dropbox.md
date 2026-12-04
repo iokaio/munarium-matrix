@@ -73,13 +73,12 @@ subset at refresh and verifies the scopes Dropbox returns.
   continues that traversal and publishes usable observations. Only a
   completed pass supplies deletion evidence. Malformed entries with a
   stable ID are recorded as skips.
-  After a traversal ends incomplete, use the
-  [Matrix pass reset](document-sources.md#full-enumeration-and-cursor-state)
-  before the next sync. The worker retains the active pass when the
-  terminal page has a cursor, and the reset preserves observed item state.
-  Use the same reset if Dropbox invalidates the cursor during an active
-  enumeration or a split-page replay no longer matches its recorded prefix.
-  The worker cannot open a replacement pass while the earlier pass is active.
+  A terminal incomplete page closes the pass without inferring deletions.
+  The next sync starts a fresh pass. If Dropbox invalidates the cursor
+  during an active enumeration, or a split-page replay no longer matches
+  its recorded prefix, the connector names the old pass when opening its
+  replacement. Matrix uses a fresh set of observations for deletion
+  reconciliation. [Enumeration and recovery](document-sources.md#full-enumeration-and-cursor-state)
   A feed tombstone at the configured folder re-lists that folder. If
   Dropbox reports the folder missing, Matrix returns a source unavailable
   refusal and retains its checkpoint. File deletion lag depends on polling

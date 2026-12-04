@@ -396,6 +396,7 @@ impl ConnectorFixture for Fixture {
             Pagination => {
                 ok_file(&mut responses, ID, PATH, OLD, "position-1", true);
                 responses.extend(auth(TOKEN));
+                responses.push(conflict("reset"));
                 ok_file(
                     &mut responses,
                     "id:second",
@@ -452,7 +453,17 @@ impl ConnectorFixture for Fixture {
                 responses.push(content_response(result_file(file(ID, PATH, NEW)), "new"));
             }
             Replacement => {
-                ok_file(&mut responses, ID, PATH, OLD, "position-1", false);
+                // The conformance inventory must close this incomplete pass
+                // before the next sync can start a fresh one.
+                responses.push(list(
+                    vec![
+                        file(ID, PATH, OLD),
+                        json!({".tag": "file", "path_lower": "/unidentified.txt"}),
+                    ],
+                    "position-1",
+                    false,
+                ));
+                responses.extend(acl(&["dbid:reader"]));
                 responses.push(ScriptedResponse::json(file(ID, PATH, OLD)));
                 responses.push(content_response(result_file(file(ID, PATH, OLD)), "old"));
                 responses.push(ScriptedResponse::json(file(ID, PATH, OLD)));
@@ -467,8 +478,14 @@ impl ConnectorFixture for Fixture {
                 responses.push(nested_conflict("path", "not_found"));
             }
             AclRemoval => {
-                ok_file(&mut responses, ID, PATH, OLD, "position-1", false);
-                responses.push(list(vec![], "position-2", false));
+                // A concurrent deletion ends the pass without deletion
+                // evidence. The next traversal must still be accepted.
+                responses.push(list(
+                    vec![file(ID, PATH, OLD), deleted("/old/other.txt")],
+                    "position-1",
+                    false,
+                ));
+                responses.extend(acl(&["dbid:reader"]));
                 responses.push(list(vec![file(ID, PATH, OLD)], "rescan", false));
                 responses.extend(acl(&[]));
             }
@@ -543,7 +560,7 @@ impl ConnectorFixture for Fixture {
             match scenario {
                 Pagination => vec!["position-1", "position-2"],
                 MidPageFailure | TokenRefresh => vec!["position-1", "position-1"],
-                Rename | Replacement | Deletion | AclRemoval => vec!["position-1"],
+                Rename | Deletion => vec!["position-1"],
                 _ => vec![],
             }
         );
@@ -764,7 +781,6 @@ async fn tombstones_during_enumeration_preserve_observations_without_completing_
     ));
     replies.extend(acl(&[]));
     ok_file(&mut replies, "id:last", "/last.txt", OLD, "third", false);
-    replies.push(list(vec![], "fresh", false));
     let fake = FakeHttp::start(replies).await;
     let connector = source(&fake, config()).unwrap();
     let first = connector
@@ -799,17 +815,6 @@ async fn tombstones_during_enumeration_preserve_observations_without_completing_
     let third_pass = third.enumeration.unwrap();
     assert_eq!(third_pass.id, first_pass.id);
     assert!(!third_pass.first && !third_pass.complete);
-    let next = connector
-        .list_page(
-            third.page.next_cursor.as_ref(),
-            LIMITS,
-            &mut NoKnownDocuments,
-        )
-        .await
-        .unwrap();
-    let next_pass = next.enumeration.unwrap();
-    assert_ne!(next_pass.id, first_pass.id);
-    assert!(next_pass.first && next_pass.complete);
     assert_eq!(fake.remaining(), 0);
 }
 
@@ -841,7 +846,6 @@ async fn unusual_records_preserve_other_files_and_anonymous_skips_withhold_delet
     replies.extend(acl(&[]));
     replies.extend(auth(TOKEN));
     ok_file(&mut replies, "id:last", "/last.txt", OLD, "end", false);
-    replies.push(list(vec![], "next-pass", false));
     let fake = FakeHttp::start(replies).await;
     let connector = source(&fake, config()).unwrap();
     let first = connector
@@ -880,18 +884,6 @@ async fn unusual_records_preserve_other_files_and_anonymous_skips_withhold_delet
     let third_pass = third.enumeration.unwrap();
     assert_eq!(third_pass.id, pass.id);
     assert!(!third_pass.first && !third_pass.complete);
-    let restarted = reopened
-        .list_page(
-            third.page.next_cursor.as_ref(),
-            LIMITS,
-            &mut NoKnownDocuments,
-        )
-        .await
-        .unwrap()
-        .enumeration
-        .unwrap();
-    assert_ne!(restarted.id, pass.id);
-    assert!(restarted.first && restarted.complete);
     let continued: Vec<_> = fake
         .requests()
         .iter()
@@ -946,7 +938,7 @@ async fn expired_cursor_requires_a_fresh_enumeration() {
         source
             .scan(Some(&next), 32, &mut NoKnownDocuments, deadline)
             .await,
-        Ok(Scan::Reset)
+        Ok(Scan::Reset(None))
     ));
     let Scan::Page {
         next,
@@ -1039,7 +1031,7 @@ async fn approximate_page_limit_and_path_tombstone_survive_reopening() {
         source
             .scan(Some(&next), 1, &mut NoKnownDocuments, deadline)
             .await,
-        Ok(Scan::Reset)
+        Ok(Scan::Reset(None))
     ));
     let Scan::Page {
         more: true,
@@ -1061,6 +1053,48 @@ async fn approximate_page_limit_and_path_tombstone_survive_reopening() {
         .map(|request| body(&request))
         .collect();
     assert_eq!(continuations, vec![json!({"cursor": "first"})]);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_changed_replay_prefix_supersedes_only_the_active_pass() {
+    let limits = DocLimits {
+        max_items: 1,
+        ..LIMITS
+    };
+    let mut replies = auth(TOKEN);
+    replies.push(list(
+        vec![file(ID, PATH, OLD), file("id:other", "/other.txt", OLD)],
+        "initial",
+        false,
+    ));
+    replies.extend(acl(&[]));
+    replies.push(list(
+        vec![file(ID, PATH, NEW), file("id:other", "/other.txt", OLD)],
+        "changed-replay",
+        false,
+    ));
+    ok_file(&mut replies, ID, PATH, NEW, "fresh", false);
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let mut known = NoKnownDocuments;
+    let first = connector
+        .list_sync_page(None, limits, &mut known)
+        .await
+        .unwrap();
+    let active = first.listing.listing.enumeration.unwrap();
+    assert!(active.first && !active.complete && first.listing.listing.page.more);
+    let cursor = first.listing.listing.page.next_cursor.as_ref();
+    let restarted = connector
+        .list_sync_page(cursor, limits, &mut known)
+        .await
+        .unwrap();
+    assert_eq!(restarted.superseded_pass_id(), Some(active.id.as_str()));
+    let pass = restarted.listing.listing.enumeration.unwrap();
+    assert_ne!(pass.id, active.id);
+    assert_eq!(pass.scope, active.scope);
+    assert!(pass.first && pass.complete && !restarted.listing.listing.page.more);
+    assert_eq!(item(&restarted.listing.listing.page).version, NEW);
     assert_eq!(fake.remaining(), 0);
 }
 
@@ -1140,22 +1174,16 @@ async fn file_tombstones_emit_scoped_deletes_and_unknown_paths_are_ignored() {
     let connector = source(&fake, config()).unwrap();
     let cursor = feed_position(&connector);
     let unknown = connector
-        .list_work(
-            Some(&cursor),
-            LIMITS.max_items,
-            &mut prior_file(PATH),
-            Instant::now() + LIMITS.timeout,
-        )
+        .list_page(Some(&cursor), LIMITS, &mut prior_file(PATH))
         .await
         .unwrap();
     assert!(unknown.enumeration.is_none() && unknown.page.more);
     assert!(unknown.page.changes.is_empty() && unknown.page.skipped.is_empty());
     let listing = connector
-        .list_work(
+        .list_page(
             unknown.page.next_cursor.as_ref(),
-            LIMITS.max_items,
+            LIMITS,
             &mut prior_file(PATH),
-            Instant::now() + LIMITS.timeout,
         )
         .await
         .unwrap();
@@ -1186,12 +1214,7 @@ async fn tombstoned_folder_with_known_descendants_starts_a_new_pass() {
     let connector = source(&fake, config()).unwrap();
     let cursor = feed_position(&connector);
     let listing = connector
-        .list_work(
-            Some(&cursor),
-            LIMITS.max_items,
-            &mut prior_file(PATH),
-            Instant::now() + LIMITS.timeout,
-        )
+        .list_page(Some(&cursor), LIMITS, &mut prior_file(PATH))
         .await
         .unwrap();
     assert!(listing.page.changes.is_empty() && listing.page.skipped.is_empty());
@@ -1253,16 +1276,19 @@ async fn a_rename_across_provider_pages_emits_only_the_move() {
     let connector = source(&fake, config()).unwrap();
     let cursor = feed_position(&connector);
     let mut known = prior_file(PATH);
-    let deadline = Instant::now() + LIMITS.timeout;
+    let limits = DocLimits {
+        max_items: 1,
+        ..LIMITS
+    };
     let first = connector
-        .list_work(Some(&cursor), 1, &mut known, deadline)
+        .list_page(Some(&cursor), limits, &mut known)
         .await
         .unwrap();
     assert!(first.enumeration.is_none() && first.page.more && first.page.changes.is_empty());
     let cursor = first.page.next_cursor.unwrap();
     assert!(!cursor.as_str().contains(ID));
     let second = connector
-        .list_work(Some(&cursor), 1, &mut known, deadline)
+        .list_page(Some(&cursor), limits, &mut known)
         .await
         .unwrap();
     assert!(second.enumeration.is_none());
@@ -1299,12 +1325,7 @@ async fn tombstone_verification_checks_the_live_id_and_scope() {
         let connector = source(&fake, settings).unwrap();
         let cursor = feed_position(&connector);
         let result = connector
-            .list_work(
-                Some(&cursor),
-                LIMITS.max_items,
-                &mut prior_file("report.txt"),
-                Instant::now() + LIMITS.timeout,
-            )
+            .list_page(Some(&cursor), LIMITS, &mut prior_file("report.txt"))
             .await;
         if let Some(expected) = expected_error {
             assert_eq!(result, Err(expected));

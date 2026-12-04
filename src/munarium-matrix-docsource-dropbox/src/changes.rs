@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
-    DocumentRef, EnumerationPass, KnownDocumentLookup, LogicalPath, Result,
+    DocumentRef, DocumentSyncPage, EnumerationPass, KnownDocumentLookup, LogicalPath, Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -47,7 +47,13 @@ pub(crate) enum Scan {
         idle: bool,
         enumeration: Option<EnumerationPass>,
     },
-    Reset,
+    Reset(Option<String>),
+}
+
+impl Scan {
+    fn reset(position: &Position) -> Self {
+        Self::Reset(position.enumeration().map(|(id, _, _)| id.to_owned()))
+    }
 }
 
 enum Tombstone {
@@ -63,9 +69,13 @@ impl DropboxSource {
         max_items: usize,
         known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
-    ) -> Result<DocumentListing> {
+    ) -> Result<DocumentSyncPage> {
         let mut scan = self.scan(cursor, max_items, known, deadline).await?;
-        if matches!(scan, Scan::Reset)
+        let superseded = match &scan {
+            Scan::Reset(pass_id) => pass_id.clone(),
+            _ => None,
+        };
+        if matches!(scan, Scan::Reset(_))
             || matches!(
                 &scan,
                 Scan::Page {
@@ -157,9 +167,12 @@ impl DropboxSource {
             }
             pass.seen = seen.into_iter().collect();
         }
-        let listing = DocumentListing { page, enumeration };
-        listing.validate(cursor, max_items)?;
-        Ok(listing)
+        let mut sync_page = DocumentSyncPage::from(DocumentListing { page, enumeration });
+        if let Some(pass_id) = superseded {
+            sync_page = sync_page.superseding(pass_id);
+        }
+        sync_page.validate(cursor, max_items)?;
+        Ok(sync_page)
     }
 
     pub(crate) async fn scan(
@@ -208,14 +221,16 @@ impl DropboxSource {
                     .await
                 {
                     Ok(listing) => listing,
-                    Err(error) if error.is_conflict("reset", None) => return Ok(Scan::Reset),
+                    Err(error) if error.is_conflict("reset", None) => {
+                        return Ok(Scan::reset(&position))
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
         };
         let offset = match position.consumed(&listing.entries) {
             Ok(offset) => offset,
-            Err(DocError::VersionChanged) => return Ok(Scan::Reset),
+            Err(DocError::VersionChanged) => return Ok(Scan::reset(&position)),
             Err(error) => return Err(error),
         };
         let end = offset.saturating_add(max_items).min(listing.entries.len());
@@ -257,7 +272,7 @@ impl DropboxSource {
                     Tombstone::Delete(id) => {
                         deleted_ids.insert(id);
                     }
-                    Tombstone::Rebaseline => return Ok(Scan::Reset),
+                    Tombstone::Rebaseline => return Ok(Scan::Reset(None)),
                 }
                 tombstones.insert(path.as_str());
             }
