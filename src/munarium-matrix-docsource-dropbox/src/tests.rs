@@ -406,12 +406,29 @@ impl ConnectorFixture for Fixture {
                     true,
                 );
                 responses.extend(auth(TOKEN));
+                // Dropbox's page limit is approximate. The harness must
+                // persist our split position and replay the original cursor.
+                let mut split = vec![file("id:third", "/third.txt", OLD)];
+                split.extend((0..32).map(|index| {
+                    json!({
+                        ".tag": "folder",
+                        "id": format!("id:folder-{index}"),
+                        "name": format!("folder-{index}"),
+                        "path_lower": format!("/folder-{index}"),
+                    })
+                }));
+                responses.push(list(split.clone(), "position-3", false));
+                responses.extend(acl(&["dbid:reader"]));
+                responses.extend(auth(TOKEN));
+                split[1]["name"] = json!("renamed-folder");
+                split[1]["path_lower"] = json!("/renamed-folder");
+                responses.push(list(split, "replayed-position", false));
                 ok_file(
                     &mut responses,
-                    "id:third",
-                    "/third.txt",
+                    "id:fourth",
+                    "/fourth.txt",
                     OLD,
-                    "position-3",
+                    "position-4",
                     false,
                 );
             }
@@ -558,12 +575,16 @@ impl ConnectorFixture for Fixture {
         assert_eq!(
             positions,
             match scenario {
-                Pagination => vec!["position-1", "position-2"],
+                Pagination => vec!["position-1", "position-2", "position-2"],
                 MidPageFailure | TokenRefresh => vec!["position-1", "position-1"],
                 Rename | Deletion => vec!["position-1"],
                 _ => vec![],
             }
         );
+        if scenario == Pagination {
+            // Initial enumeration, cursor reset, then changed prefix.
+            assert_eq!(listings.len(), 3);
+        }
         if scenario == TokenRefresh {
             assert_eq!(listings.len(), 2);
             assert_eq!(
