@@ -214,6 +214,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cosmos_dispatches_directly_with_an_empty_extension_registry() {
+        use munarium_matrix_types::{assets::AdapterKind, parse_asset, Asset};
+
+        let yaml = include_str!("../../../fixtures/assets/valid/cosmos.yaml");
+        let Asset::DataSource(mut source) = parse_asset(yaml).unwrap() else {
+            panic!("Cosmos fixture must parse as a data source");
+        };
+        assert_eq!(source.spec.adapter, AdapterKind::Cosmos);
+        assert_eq!(source.spec.adapter.as_str(), "cosmos");
+
+        let stock = AppState::new(
+            config(AuthMode::Disabled),
+            MatrixStore::disconnected_for_tests(),
+        );
+        assert!(stock.adapters.is_empty());
+        let adapter = crate::runtime::open_adapter(&stock, &source).await.unwrap();
+        assert_eq!(adapter.kind(), "cosmos");
+
+        source.spec.adapter = AdapterKind::Databricks;
+        let Err(refusal) = crate::runtime::open_adapter(&stock, &source).await else {
+            panic!("an unregistered extension kind must be refused");
+        };
+        assert_eq!(refusal.code, "adapter_not_available");
+        assert!(refusal.message.contains("'databricks'"));
+    }
+
     // A runtime is needed even for a LAZY pool: sqlx spawns its pool
     // maintenance task at construction.
     #[tokio::test]

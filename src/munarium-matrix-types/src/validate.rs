@@ -92,6 +92,16 @@ fn looks_like_a_hostname(t: &str) -> bool {
     })
 }
 
+/// The account label used to derive a Cosmos DB data-plane host.
+pub fn is_cosmos_account_name(name: &str) -> bool {
+    (3..=44).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// A plain, unquoted Postgres identifier: what a replication slot or a
 /// publication may be named without quoting rules entering the picture.
 fn is_pg_identifier(v: &str) -> bool {
@@ -205,7 +215,9 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
     // level down, and is the more likely one.
     for (k, v) in &spec.connection {
         if let Some(s) = v.as_str() {
-            if looks_like_a_literal_secret(s) {
+            let cosmos_account =
+                spec.adapter == AdapterKind::Cosmos && k == "account" && is_cosmos_account_name(s);
+            if !cosmos_account && looks_like_a_literal_secret(s) {
                 f.push(Finding::new(
                     "credential.literal",
                     &format!("spec.connection.{k}"),
@@ -376,6 +388,27 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
                     "spec.connection.dataset",
                     "a bigquery source names its default dataset: a contract's unqualified \
                      table name has nothing to resolve against without one",
+                ));
+            }
+        }
+        AdapterKind::Cosmos => {
+            if connection_str(spec, "database").is_none() {
+                f.push(Finding::new(
+                    "datasource.cosmos-no-database",
+                    "spec.connection.database",
+                    "a Cosmos DB source names the database containing its sync entity",
+                ));
+            }
+            let origin = if connection_str(spec, "auth").as_deref() == Some("emulator_key") {
+                "emulatorEndpoint"
+            } else {
+                "account"
+            };
+            if connection_str(spec, origin).is_none() {
+                f.push(Finding::new(
+                    "datasource.cosmos-no-origin",
+                    &format!("spec.connection.{origin}"),
+                    format!("a Cosmos DB source needs '{origin}' to determine its egress host"),
                 ));
             }
         }
@@ -1220,6 +1253,39 @@ mod secret_heuristic_tests {
         assert!(!looks_like_a_literal_secret(
             "adb-1234567890123456.11.azuredatabricks.net"
         ));
+    }
+
+    #[test]
+    fn only_a_valid_cosmos_account_field_is_exempt_from_secret_detection() {
+        let yaml = include_str!("../../../fixtures/assets/valid/cosmos.yaml");
+        let crate::Asset::DataSource(mut doc) = crate::parse_asset(yaml).unwrap() else {
+            panic!("expected a DataSource fixture");
+        };
+        let account = format!("sk-{}", "a".repeat(41));
+        let secret_fields = |doc: &DataSourceDoc| {
+            validate_data_source(doc)
+                .into_iter()
+                .filter(|finding| finding.code == "credential.literal")
+                .map(|finding| finding.path)
+                .collect::<Vec<_>>()
+        };
+
+        doc.spec
+            .connection
+            .insert("account".into(), account.clone().into());
+        assert!(secret_fields(&doc).is_empty());
+        doc.spec
+            .connection
+            .insert("other".into(), account.clone().into());
+        assert_eq!(secret_fields(&doc), ["spec.connection.other"]);
+        doc.spec.connection.remove("other");
+
+        doc.spec.adapter = AdapterKind::Postgres;
+        assert_eq!(secret_fields(&doc), ["spec.connection.account"]);
+        doc.spec.adapter = AdapterKind::Cosmos;
+        let invalid = format!("{}-", &account[..43]);
+        doc.spec.connection.insert("account".into(), invalid.into());
+        assert_eq!(secret_fields(&doc), ["spec.connection.account"]);
     }
 
     #[test]

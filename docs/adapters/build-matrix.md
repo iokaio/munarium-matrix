@@ -22,6 +22,7 @@ silently substitutes a different adapter: it refuses, by name.
 | **landing** | manifest + snapshot, over `file` and Azure Blob (`store: az`, managed identity) | refused `not_covered` — an export serves materialization, not query contracts | `sealed_result` | `file` locally; the blob transport over managed identity |
 | **mysql** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `mysql` tier |
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
+| [**cosmos**](cosmos.md) | snapshot + watermark, deletion detection unavailable | `not_covered` — declared projections only | `sealed_result` | axum fake and Linux vNext emulator (AMD64); Azure account not run |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
 **What an Enterprise adapter must satisfy** is a specification, not an

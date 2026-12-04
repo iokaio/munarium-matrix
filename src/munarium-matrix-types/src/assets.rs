@@ -59,6 +59,8 @@ pub enum AdapterKind {
     Bigquery,
     Databricks,
     Landing,
+    /// Azure Cosmos DB for NoSQL.
+    Cosmos,
     /// A Cube deployment: its REST API answers bounded intents over the
     /// metrics its own schema defines.
     Cube,
@@ -76,6 +78,7 @@ impl AdapterKind {
             AdapterKind::Bigquery => "bigquery",
             AdapterKind::Databricks => "databricks",
             AdapterKind::Landing => "landing",
+            AdapterKind::Cosmos => "cosmos",
             AdapterKind::Cube => "cube",
             AdapterKind::Dbt => "dbt",
         }

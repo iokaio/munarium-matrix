@@ -35,6 +35,9 @@ allow = ["Apache-2.0"]
 name = "munarium-matrix-adapter"
 allow = ["Apache-2.0"]
 [[licenses.exceptions]]
+name = "munarium-matrix-adapter-cosmos"
+allow = ["Apache-2.0"]
+[[licenses.exceptions]]
 name = "munarium-matrix-adapter-landing"
 allow = ["Apache-2.0"]
 [[licenses.exceptions]]

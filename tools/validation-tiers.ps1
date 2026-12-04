@@ -80,17 +80,13 @@ function Add-MatrixValidationTiers {
         foreach ($entry in Get-ChildItem Env:MUNARIUM_MATRIX_TEST_*) { $values[$entry.Name]=$null }
         Invoke-ValidationEnvironment $values { Invoke-MatrixTests @('test','--workspace','--','--nocapture') }
     } -Requires cargo
-    foreach ($check in @(
-        @('boundaries','scripts/boundaries.py'),
-        @('examples','contract/validate_examples.py'),
-        @('publisher-self-test','contract/publish.py','--self-test'),
-        @('license','check_license.py'),
-        @('notices','scripts/third_party_notices.py','--check','--cargo-target','x86_64-unknown-linux-musl'),
-        @('doclint','scripts/doclint.py')
-    )) {
-        $argsForCheck = @($check | Select-Object -Skip 1)
-        $pythonForCheck = $script:MatrixPython
-        Add-ValidationStep "matrix.$($check[0])" { Invoke-ValidationCommand $pythonForCheck $argsForCheck }.GetNewClosure() -Requires $script:MatrixPython
+    $pythonChecks = [ordered]@{
+        'matrix.boundaries' = @('scripts/boundaries.py')
+        'matrix.examples' = @('contract/validate_examples.py')
+        'matrix.publisher-self-test' = @('contract/publish.py','--self-test')
+        'matrix.license' = @('check_license.py')
+        'matrix.notices' = @('scripts/third_party_notices.py','--check','--cargo-target','x86_64-unknown-linux-musl')
+        'matrix.doclint' = @('scripts/doclint.py')
     }
     # The Server's vendored cut of contract/ lives in iokaio/munarium, which
     # re-vendors from a published Matrix release rather than in the same change.
@@ -99,11 +95,17 @@ function Add-MatrixValidationTiers {
     $serverContract = if ($env:MUNARIUM_SERVER_CONTRACT_DIR) { $env:MUNARIUM_SERVER_CONTRACT_DIR }
         else { Join-Path $script:Validation.Root '../munarium/server/contract/matrix' }
     if (Test-Path -LiteralPath (Join-Path $serverContract 'contract.lock') -PathType Leaf) {
-        $driftArgs = @('contract/publish.py','--check',[IO.Path]::GetFullPath($serverContract))
-        $pythonForDrift = $script:MatrixPython
-        Add-ValidationStep 'matrix.publisher-drift' { Invoke-ValidationCommand $pythonForDrift $driftArgs }.GetNewClosure() -Requires $script:MatrixPython
+        $pythonChecks['matrix.publisher-drift'] = @('contract/publish.py','--check',[IO.Path]::GetFullPath($serverContract))
     } else {
         $script:Validation.Receipt.not_requested += 'publisher-drift'
+    }
+    # Keep each body in the runner's script scope so it can resolve the
+    # command helper even when the entry point is invoked by another script.
+    $script:Validation['PythonChecks'] = $pythonChecks
+    foreach ($id in $pythonChecks.Keys) {
+        Add-ValidationStep $id {
+            Invoke-ValidationCommand $script:MatrixPython $script:Validation.PythonChecks[$script:Validation.Current.id]
+        } -Requires $script:MatrixPython
     }
     Add-ValidationStep 'matrix.runner-controls' {
         Invoke-ValidationCommand $script:MatrixPython @('-m','unittest','discover','-s','tools','-p','test_validation.py')
@@ -118,10 +120,8 @@ function Add-MatrixValidationTiers {
         } else {
             Add-ValidationStep 'matrix.postgres.setup' { Start-MatrixValidationPostgres } -Requires docker
         }
-        foreach ($scope in 'postgres','cdc') {
-            $filter = "scenarios::${scope}::"
-            Add-ValidationStep "matrix.$scope" { Invoke-MatrixPostgresTests $filter }.GetNewClosure() -Requires cargo -DependsOn 'matrix.postgres.setup'
-        }
+        Add-ValidationStep 'matrix.postgres' { Invoke-MatrixPostgresTests 'scenarios::postgres::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
+        Add-ValidationStep 'matrix.cdc' { Invoke-MatrixPostgresTests 'scenarios::cdc::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
     }
     if ($BlackBox) {
         Add-ValidationStep 'matrix.blackbox.environment' {
