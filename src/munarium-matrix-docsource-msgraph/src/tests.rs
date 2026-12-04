@@ -1875,21 +1875,8 @@ async fn a_replacement_pass_omits_a_moved_folder_and_its_nested_files() {
     s.item(sub2.clone());
     s.item(files[3].clone());
     s.item(outside);
-    s.item(sub1.clone());
-    s.json(
-        "/v1.0/drives/drive/items/sub1/children",
-        json!({"value":[feed("b"), sub2.clone()]}),
-    );
-    s.json(
-        "/v1.0/drives/drive/items/sub2/children",
-        json!({"value":[feed("c"), feed("d")]}),
-    );
-    s.item(sub2);
     s.item(sub1);
-    s.json(
-        "/v1.0/drives/drive/items/sub2/children",
-        json!({"value":[feed("c"), feed("d")]}),
-    );
+    s.item(sub2);
 
     let source = managed(
         &s.fake,
@@ -2501,35 +2488,65 @@ async fn verify_outside_folder_fallback(at_depth_limit: bool) {
     let mut s = Script::start().await;
     let next = format!("{DELTA}?$skipToken=next");
     let done = format!("{DELTA}?token=done");
-    let outside = folder("outside-0", "Outside", Some("root-id"));
+    let wrapper = folder("wrapper", "Wrapper", Some("root-id"));
+    let outside_folder = |depth: usize| {
+        let parent = if depth == 0 {
+            "wrapper".into()
+        } else {
+            format!("outside-{}", depth - 1)
+        };
+        let id = format!("outside-{depth}");
+        folder(&id, &id, Some(&parent))
+    };
+    let outside = outside_folder(0);
     s.token("initial");
     s.page(DELTA, vec![], &next, true);
     s.page(&next, vec![outside.clone()], &done, false);
     s.item(outside.clone());
+    s.item(wrapper.clone());
     s.item(folder("root-id", "root", None));
     if at_depth_limit {
         for depth in 0..128 {
             if (depth + 1) % 32 == 0 {
                 s.page(&next, vec![outside.clone()], &done, false);
             }
-            let child = format!("outside-{}", depth + 1);
             s.json(
                 &format!("/v1.0/drives/drive/items/outside-{depth}/children"),
-                json!({"value":[{"id":child,"folder":{}}]}),
+                json!({"value":[outside_folder(depth + 1)]}),
             );
         }
     } else {
-        let children = "/v1.0/drives/drive/items/outside-0/children";
+        for depth in 0..4 {
+            s.json(
+                &format!("/v1.0/drives/drive/items/outside-{depth}/children"),
+                json!({"value":[outside_folder(depth + 1)]}),
+            );
+        }
+        let children = "/v1.0/drives/drive/items/outside-4/children";
         let huge = format!("{children}?$skipToken={}", "x".repeat(MAX_CURSOR_BYTES));
-        let unknown: Vec<_> = (0..31)
+        let unknown: Vec<_> = (0..27)
             .map(|index| feed(&format!("unknown-{index}")))
             .collect();
         s.page(children, unknown, &huge, true);
     }
     s.page(DELTA, vec![], &next, true);
-    s.page(&next, vec![outside.clone()], &done, false);
-    s.item(outside);
+    // Delta repeats the independently listed descendants and their parent.
+    // Neither route should inspect the outside subtree again.
+    let mut replacement: Vec<_> = (0..=4).map(outside_folder).collect();
+    replacement.push(wrapper.clone());
+    s.page(&next, replacement, &done, false);
+    s.item(outside.clone());
+    s.item(wrapper.clone());
     s.item(folder("root-id", "root", None));
+    for depth in 1..=4 {
+        s.item(outside_folder(depth));
+        s.item(outside_folder(depth - 1));
+    }
+    s.item(wrapper);
+    s.json(
+        "/v1.0/drives/drive/items/wrapper/children",
+        json!({"value":[outside]}),
+    );
 
     let source = managed(
         &s.fake,

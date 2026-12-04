@@ -95,7 +95,9 @@ invalidates a visit committed in the current pass or observed while building
 the current page. Earlier passes' visit marks do not count, so a rescan can
 finish while omitting items that were already outside the selected folder.
 Checking descendants can add paged Graph reads for folders outside the
-selected folder. If visit tracking is unavailable, Matrix can continue when
+selected folder. A replacement pass skips recursive inspection of an
+outside tree already recorded during recovery, including descendants Graph
+lists separately. If visit tracking is unavailable, Matrix can continue when
 the item lookup confirms there is no present item that could carry a visit
 mark. An unresolved visit returns `unavailable` at the saved checkpoint
 without consuming the restart budget. A later run can retry that page

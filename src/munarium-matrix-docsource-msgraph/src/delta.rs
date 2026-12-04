@@ -44,6 +44,23 @@ struct Recovery {
     moved_out: BTreeSet<String>,
 }
 
+impl Recovery {
+    fn contains_moved_out<'a>(
+        &self,
+        drive: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<bool> {
+        if !self.moved_out.is_empty() {
+            for id in ids {
+                if self.moved_out.contains(&fingerprint(&(drive, id))?) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Inventory {
     next: Option<String>,
@@ -631,10 +648,15 @@ impl GraphSource {
                         let location = self
                             .locate(drive, &metadata, &mut folders, out.deadline)
                             .await?;
-                        let key = fingerprint(&(drive, &entry.id))?;
                         if location.path.is_some() {
-                            recovery.moved_out.remove(&key);
-                        } else if !recovery.moved_out.contains(&key) {
+                            recovery
+                                .moved_out
+                                .remove(&fingerprint(&(drive, &entry.id))?);
+                        } else if !recovery.contains_moved_out(
+                            drive,
+                            std::iter::once(entry.id.as_str())
+                                .chain(location.ancestors.iter().map(String::as_str)),
+                        )? {
                             // The folder's cached parent can predate the move
                             // just detected by reading its metadata.
                             folders.remove(&entry.id);
@@ -824,6 +846,9 @@ impl GraphSource {
                         .await?;
                     }
                 }
+                EntryKind::Folder
+                    if inspecting.is_some()
+                        && recovery.contains_moved_out(drive, [item.id.as_str()])? => {}
                 EntryKind::Folder => {
                     if stack.iter().any(|frame| frame.id == item.id) {
                         return Err(DocError::Invalid);
