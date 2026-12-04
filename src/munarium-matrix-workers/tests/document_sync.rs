@@ -49,6 +49,7 @@ struct Source {
     pages: BTreeMap<String, DocumentListing>,
     change_detection: ChangeDetection,
     expected_known: Vec<(&'static str, Option<KnownDocument>)>,
+    expected_visits: Vec<(&'static str, bool)>,
     expected_paths: Vec<(&'static str, PathLookupResult)>,
     expected_descendants: Vec<(&'static str, bool)>,
     provenance: BTreeMap<usize, DocumentProvenance>,
@@ -114,6 +115,13 @@ impl DocumentSource for Source {
         let cursor = cursor.map_or("", Cursor::as_str);
         if self.unavailable_at == Some(cursor) {
             return Err(munarium_matrix_docsource::DocError::Unavailable);
+        }
+        for (id, expected) in &self.expected_visits {
+            assert_eq!(
+                known.visited_in_active_pass(id).await?,
+                *expected,
+                "active pass visit for {id} at cursor {cursor}"
+            );
         }
         Ok(self.pages[cursor].clone())
     }
@@ -214,6 +222,7 @@ fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection
             .collect(),
         change_detection,
         expected_known: Vec::new(),
+        expected_visits: Vec::new(),
         expected_paths: Vec::new(),
         expected_descendants: Vec::new(),
         provenance: BTreeMap::new(),
@@ -1202,8 +1211,15 @@ async fn closed_or_superseded_passes_preserve_visits_without_authorizing_deletio
         }
         let completed_cursor = cursor(&store, &key).await;
         assert_eq!(completed_cursor.as_deref(), Some("old-next"));
-        let stored = store.begin_document_page(&key).await.unwrap();
+        let mut stored = store.begin_document_page(&key).await.unwrap();
         assert_eq!(stored.enumeration_id(), supersedes);
+        assert_eq!(
+            stored
+                .visited_in_active_pass("previous-only")
+                .await
+                .unwrap(),
+            supersedes.is_some()
+        );
         drop(stored);
         let visit: i64 = sqlx::query_scalar(
             "SELECT seen_epoch FROM matrix.document_source_items
@@ -1230,6 +1246,13 @@ async fn closed_or_superseded_passes_preserve_visits_without_authorizing_deletio
             .await
             .unwrap_err();
         assert_eq!(interrupted.code, "source_unavailable");
+        let mut stored = store.begin_document_page(&key).await.unwrap();
+        assert!(stored.visited_in_active_pass("keep").await.unwrap());
+        assert!(!stored
+            .visited_in_active_pass("previous-only")
+            .await
+            .unwrap());
+        drop(stored);
         let mut stale = full(&[("new-next", opening)]);
         stale.supersedes = supersedes.into_iter().map(|id| ("new-next", id)).collect();
         let replay = run_document_sync(&store, &key, &stale, &spec, &clients, &cancel)
@@ -1567,6 +1590,30 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
         .unwrap();
     }
 
+    // Stamp the same epoch in the other partitions to test the lookup's
+    // tenant and asset predicates as well as its epoch predicate.
+    for (partition, id) in [
+        (&neighboring_asset, "neighbor"),
+        (&neighboring_tenant, "tenant-only"),
+    ] {
+        let mut other = store.begin_document_page(partition).await.unwrap();
+        other.start_enumeration("refresh".into()).unwrap();
+        other
+            .commit_listing(
+                Some("resume"),
+                &BTreeMap::new(),
+                &[],
+                &DocumentMeter::default(),
+                Some(DocumentEnumerationPage {
+                    seen: &[id.into()],
+                    complete: false,
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+
     let wrong_scope = run_document_sync(
         &store,
         &key,
@@ -1604,6 +1651,7 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
         ("neighbor", None),
         ("tenant-only", None),
     ];
+    first.expected_visits = vec![("keep", false)];
     let interrupted = run_document_sync(&store, &key, &first, &spec, &clients, &cancel)
         .await
         .unwrap_err();
@@ -1615,7 +1663,7 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
         .unwrap()
         .is_empty());
 
-    let resumed = full(&[(
+    let mut resumed = full(&[(
         "resume",
         scan(
             "refresh",
@@ -1626,6 +1674,13 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
             &[],
         ),
     )]);
+    resumed.expected_visits = vec![
+        ("keep", true),
+        ("gone", false),
+        ("neighbor", false),
+        ("tenant-only", false),
+        ("unknown", false),
+    ];
     run_document_sync(&store, &key, &resumed, &spec, &clients, &cancel)
         .await
         .unwrap();
@@ -1658,6 +1713,7 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
         ),
     )]);
     later.expected_known.push(("gone", None));
+    later.expected_visits = vec![("keep", false), ("gone", false)];
     run_document_sync(&store, &key, &later, &spec, &clients, &cancel)
         .await
         .unwrap();
@@ -1839,7 +1895,7 @@ async fn cancelling_the_terminal_enumeration_page_does_not_infer_deletions() {
     // A visit on the cancelled terminal page cannot keep an item alive
     // when replay of that page no longer returns it.
     cancel.store(false, Ordering::Release);
-    let retry = full(&[(
+    let mut retry = full(&[(
         "next",
         scan(
             "refresh",
@@ -1850,6 +1906,7 @@ async fn cancelling_the_terminal_enumeration_page_does_not_infer_deletions() {
             &[],
         ),
     )]);
+    retry.expected_visits = vec![("absent", false), ("replacement", false)];
     run_document_sync(&store, &key, &retry, &spec, &clients, &cancel)
         .await
         .unwrap();
