@@ -3,7 +3,9 @@
 //! download locator and follow it without forwarding the source credential.
 
 use std::{
+    collections::hash_map::RandomState,
     fmt,
+    hash::BuildHasher,
     net::IpAddr,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -104,9 +106,39 @@ impl Default for RetryPolicy {
 
 impl RetryPolicy {
     fn backoff(self, attempt: u8) -> Duration {
-        self.initial_backoff
+        let ceiling = self
+            .initial_backoff
             .saturating_mul(1_u32 << attempt.min(31))
-            .min(self.max_backoff)
+            .min(self.max_backoff);
+        jitter_backoff(ceiling, RandomState::new().hash_one(attempt))
+    }
+}
+
+fn jitter_backoff(ceiling: Duration, entropy: u64) -> Duration {
+    let floor = ceiling / 2;
+    floor + ((ceiling - floor) / 1024) * (entropy % 1024) as u32
+}
+
+/// A redacted HTTP failure and its status, when there was a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct HttpError {
+    pub status: Option<StatusCode>,
+    pub reason: DocError,
+}
+
+impl From<DocError> for HttpError {
+    fn from(reason: DocError) -> Self {
+        Self {
+            status: None,
+            reason,
+        }
+    }
+}
+
+impl From<HttpError> for DocError {
+    fn from(error: HttpError) -> Self {
+        error.reason
     }
 }
 
@@ -143,7 +175,10 @@ pub struct HttpClient {
     egress: EgressPolicy,
     retry: RetryPolicy,
     auth: Option<Arc<Auth>>,
+    throttle_delay: Option<Arc<ThrottleDelay>>,
 }
+
+type ThrottleDelay = dyn Fn(&HeaderMap) -> Option<Duration> + Send + Sync;
 
 /// A request whose debug output omits URLs, headers and bodies. URLs may
 /// contain signed download locators or vendor cursor tokens.
@@ -208,7 +243,18 @@ impl HttpClient {
             egress,
             retry,
             auth: None,
+            throttle_delay: None,
         })
+    }
+
+    /// Supply a vendor delay for a 429 without a usable `Retry-After`.
+    /// Explicit delays retain the existing retry count, delay and deadline bounds.
+    pub fn with_throttle_delay(
+        mut self,
+        delay: impl Fn(&HeaderMap) -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.throttle_delay = Some(Arc::new(delay));
+        self
     }
 
     pub fn with_token_provider(
@@ -236,6 +282,17 @@ impl HttpClient {
     /// Read with the cached bearer if configured. The bearer is bound to
     /// the configured origin, including its port. A 401 can refresh once.
     pub async fn send(&self, request: HttpRequest, timeout: Duration) -> Result<HttpResponse> {
+        self.send_with_status(request, timeout)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Like `send`, with the response status preserved on HTTP failures.
+    pub async fn send_with_status(
+        &self,
+        request: HttpRequest,
+        timeout: Duration,
+    ) -> std::result::Result<HttpResponse, HttpError> {
         self.send_inner(request, timeout, self.auth.as_deref())
             .await
     }
@@ -247,6 +304,17 @@ impl HttpClient {
         request: HttpRequest,
         timeout: Duration,
     ) -> Result<HttpResponse> {
+        self.send_without_token_with_status(request, timeout)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Like `send_without_token`, with the response status preserved on failure.
+    pub async fn send_without_token_with_status(
+        &self,
+        request: HttpRequest,
+        timeout: Duration,
+    ) -> std::result::Result<HttpResponse, HttpError> {
         self.send_inner(request, timeout, None).await
     }
 
@@ -255,12 +323,12 @@ impl HttpClient {
         request: HttpRequest,
         timeout: Duration,
         auth: Option<&Auth>,
-    ) -> Result<HttpResponse> {
+    ) -> std::result::Result<HttpResponse, HttpError> {
         let HttpRequest { builder, read_only } = request;
         let mut request = builder.build().map_err(|_| DocError::Invalid)?;
         self.egress.check(request.url())?;
         if auth.is_some_and(|a| a.origin.origin() != request.url().origin()) {
-            return Err(DocError::OutOfScope);
+            return Err(DocError::OutOfScope.into());
         }
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -270,7 +338,7 @@ impl HttpClient {
         }
         tokio::time::timeout_at(deadline, self.attempt(&request, deadline, auth, read_only))
             .await
-            .map_err(|_| DocError::Unavailable)?
+            .map_err(|_| HttpError::from(DocError::Unavailable))?
     }
 
     async fn attempt(
@@ -279,7 +347,7 @@ impl HttpClient {
         deadline: Instant,
         auth: Option<&Auth>,
         read_only: bool,
-    ) -> Result<HttpResponse> {
+    ) -> std::result::Result<HttpResponse, HttpError> {
         let mut token = match auth {
             Some(auth) => Some(auth.token(None).await?),
             None => None,
@@ -301,42 +369,65 @@ impl HttpClient {
             *request.timeout_mut() = Some(deadline.saturating_duration_since(Instant::now()));
             let backoff = self.retry.backoff(retries);
             let (error, delay) = match self.client.execute(request).await {
-                Ok(mut response) => match response.status() {
-                    status if status.is_success() || status.is_redirection() => {
-                        // A signed Location or vendor-specific cursor header
-                        // remains available to callers but redacted in Debug.
-                        for (_, value) in response.headers_mut() {
-                            value.set_sensitive(true);
+                Ok(mut response) => {
+                    let status = response.status();
+                    let failure = |reason| HttpError {
+                        status: Some(status),
+                        reason,
+                    };
+                    match status {
+                        status if status.is_success() || status.is_redirection() => {
+                            // A signed Location or vendor-specific cursor header
+                            // remains available to callers but redacted in Debug.
+                            for (_, value) in response.headers_mut() {
+                                value.set_sensitive(true);
+                            }
+                            return Ok(HttpResponse(response));
                         }
-                        return Ok(HttpResponse(response));
-                    }
-                    StatusCode::UNAUTHORIZED => match (auth, &token, refreshed) {
-                        (Some(auth), Some((generation, _)), false) => {
-                            token = Some(auth.token(Some(*generation)).await?);
-                            refreshed = true;
-                            continue;
+                        StatusCode::UNAUTHORIZED => match (auth, &token, refreshed) {
+                            (Some(auth), Some((generation, _)), false) => {
+                                token = Some(auth.token(Some(*generation)).await.map_err(failure)?);
+                                refreshed = true;
+                                continue;
+                            }
+                            _ => return Err(failure(DocError::Denied)),
+                        },
+                        StatusCode::FORBIDDEN => return Err(failure(DocError::Denied)),
+                        StatusCode::PRECONDITION_FAILED => {
+                            return Err(failure(DocError::VersionChanged))
                         }
-                        _ => return Err(DocError::Denied),
-                    },
-                    StatusCode::FORBIDDEN => return Err(DocError::Denied),
-                    StatusCode::PRECONDITION_FAILED => return Err(DocError::VersionChanged),
-                    StatusCode::PAYLOAD_TOO_LARGE => return Err(DocError::TooLarge),
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE => return Err(DocError::UnsupportedMedia),
-                    status @ (StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) => {
-                        let retry_after = parse_retry_after(response.headers()).unwrap_or(backoff);
-                        let error = if status == StatusCode::TOO_MANY_REQUESTS
-                            || response.headers().contains_key(RETRY_AFTER)
-                        {
-                            DocError::Throttled { retry_after }
-                        } else {
-                            DocError::Unavailable
-                        };
-                        (error, retry_after)
+                        StatusCode::PAYLOAD_TOO_LARGE => return Err(failure(DocError::TooLarge)),
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                            return Err(failure(DocError::UnsupportedMedia))
+                        }
+                        status @ (StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::SERVICE_UNAVAILABLE) => {
+                            let mut delay = parse_retry_after(response.headers());
+                            if status == StatusCode::TOO_MANY_REQUESTS && delay.is_none() {
+                                if let Some(fallback) = &self.throttle_delay {
+                                    for (_, value) in response.headers_mut() {
+                                        value.set_sensitive(true);
+                                    }
+                                    delay = fallback(response.headers());
+                                }
+                            }
+                            let retry_after = delay.unwrap_or(backoff);
+                            let error = if status == StatusCode::TOO_MANY_REQUESTS
+                                || response.headers().contains_key(RETRY_AFTER)
+                            {
+                                DocError::Throttled { retry_after }
+                            } else {
+                                DocError::Unavailable
+                            };
+                            (failure(error), retry_after)
+                        }
+                        status if status.is_server_error() => {
+                            (failure(DocError::Unavailable), backoff)
+                        }
+                        _ => return Err(failure(DocError::Invalid)),
                     }
-                    status if status.is_server_error() => (DocError::Unavailable, backoff),
-                    _ => return Err(DocError::Invalid),
-                },
-                Err(_) => (DocError::Unavailable, backoff),
+                }
+                Err(_) => (HttpError::from(DocError::Unavailable), backoff),
             };
             if !read_only
                 || retries == self.retry.max_retries
@@ -426,6 +517,92 @@ mod tests {
             RetryPolicy::default(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn keeps_client_status_without_changing_legacy_error_classes() {
+        let fake = FakeHttp::start([
+            ScriptedResponse::new(StatusCode::NOT_FOUND, MARKER),
+            ScriptedResponse::new(StatusCode::GONE, MARKER),
+            ScriptedResponse::new(StatusCode::NOT_FOUND, MARKER),
+        ])
+        .await;
+        let client = client();
+        let url = fake.base_url.join(&format!("?cursor={MARKER}")).unwrap();
+        let missing = client
+            .send_with_status(client.request(Method::GET, url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        let gone = client
+            .send_without_token_with_status(client.request(Method::GET, url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.status, Some(StatusCode::NOT_FOUND));
+        assert_eq!(gone.status, Some(StatusCode::GONE));
+        assert_eq!(missing.reason, DocError::Invalid);
+        assert_eq!(gone.reason, DocError::Invalid);
+        assert!(!format!("{missing:?} {missing} {gone:?} {gone}").contains(MARKER));
+        assert_eq!(
+            client
+                .send(client.request(Method::GET, url), TIMEOUT)
+                .await
+                .unwrap_err(),
+            DocError::Invalid
+        );
+        assert_eq!(fake.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn honors_connector_fallback_and_gives_retry_after_precedence() {
+        const QUOTA: &str = "x-fictional-quota-delay-ms";
+        let mut first = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
+        first.headers.insert(QUOTA, HeaderValue::from_static("40"));
+        let mut last = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
+        last.headers.insert(QUOTA, HeaderValue::from_static("1"));
+        last.headers
+            .insert(RETRY_AFTER, HeaderValue::from_static("60"));
+        let fake = FakeHttp::start([first, ScriptedResponse::new(StatusCode::OK, ""), last]).await;
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let calls = invoked.clone();
+        let client = client().with_throttle_delay(move |headers| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let delay = headers.get(QUOTA)?;
+            assert!(delay.is_sensitive());
+            Some(Duration::from_millis(delay.to_str().ok()?.parse().ok()?))
+        });
+        client
+            .send(client.request(Method::GET, fake.base_url.clone()), TIMEOUT)
+            .await
+            .unwrap();
+        let exhausted = client
+            .send_with_status(client.request(Method::GET, fake.base_url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(exhausted.status, Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(
+            exhausted.reason,
+            DocError::Throttled {
+                retry_after: Duration::from_secs(60)
+            }
+        );
+        assert_eq!(invoked.load(Ordering::SeqCst), 1);
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].received_at - requests[0].received_at >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn retry_jitter_varies_within_the_capped_window() {
+        let ceiling = Duration::from_secs(4);
+        assert_eq!(jitter_backoff(ceiling, 0), Duration::from_secs(2));
+        let spread = jitter_backoff(ceiling, 1023);
+        assert!(Duration::from_secs(3) < spread && spread <= ceiling);
+        let policy = RetryPolicy {
+            max_backoff: ceiling,
+            ..RetryPolicy::default()
+        };
+        let delay = policy.backoff(31);
+        assert!((ceiling / 2..=ceiling).contains(&delay));
     }
 
     #[tokio::test]

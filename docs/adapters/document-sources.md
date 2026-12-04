@@ -164,6 +164,15 @@ HTTPS outside numeric loopback, binds its bearer to the configured origin, and
 leaves redirects for the connector to validate. Probe reports the identity and
 granted scopes and warns when read-only posture is unproven.
 
+Use `HttpClient::send_with_status` or `send_without_token_with_status` to
+inspect `HttpError::status` for vendor responses such as 404 or 410.
+`HttpError::reason` is the same redacted `DocError` returned by `send` and
+`send_without_token`. For a 429 without a usable `Retry-After`, a connector
+can supply a quota delay through `HttpClient::with_throttle_delay`. The hook
+receives response headers and returns `Option<Duration>`. Standard and vendor
+delays retain the retry policy's limits. Local exponential backoff adds jitter
+between half of the capped interval and the cap.
+
 ## Record derived content provenance
 
 Connectors that export or transform documents can override
