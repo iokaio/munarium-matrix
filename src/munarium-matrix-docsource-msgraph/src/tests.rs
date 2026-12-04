@@ -1541,9 +1541,11 @@ async fn an_enumeration_restarts_when_a_folder_moves_out() {
     s.item(moved.clone());
     s.item(folder("root-id", "root", None));
     s.page(DELTA, vec![], &next, true);
-    s.page(&next, vec![moved.clone()], &done, false);
-    s.item(moved);
+    s.page(&next, vec![feed("a"), moved.clone()], &done, false);
+    s.item(tagged("a", "branch", "report.txt", "\"first\""));
+    s.item(moved.clone());
     s.item(folder("root-id", "root", None));
+    s.item(moved);
 
     verify_move_out_recovery(s, "Branch/report.txt", true).await;
 }
