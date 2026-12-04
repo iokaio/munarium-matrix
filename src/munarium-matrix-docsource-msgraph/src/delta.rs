@@ -603,6 +603,9 @@ impl GraphSource {
                         if location.path.is_some() {
                             recovery.moved_out.remove(&key);
                         } else if !recovery.moved_out.contains(&key) {
+                            // The folder's cached parent can predate the move
+                            // just detected by reading its metadata.
+                            folders.remove(&entry.id);
                             work.folders.push(FolderPosition::new(entry.id.clone()));
                             work.inspecting_move = true;
                         }
@@ -767,7 +770,8 @@ impl GraphSource {
                 EntryKind::File => {
                     if let Some(root_key) = &inspecting {
                         let item_id = format!("{drive}:{}", item.id);
-                        if out.known.lookup(&item_id).await?.is_some()
+                        if (out.observed.contains(&item_id)
+                            || out.known.lookup(&item_id).await?.is_some())
                             && !recovery
                                 .moved_out
                                 .contains(&fingerprint(&(drive, &item.id))?)
@@ -870,6 +874,7 @@ impl GraphSource {
         let location = self.locate(drive, &metadata, folders, out.deadline).await?;
         let Some(path) = location.path else {
             if out.pass {
+                out.observed.remove(&item_id);
                 return Ok(true);
             }
             if out.known.lookup(&item_id).await?.is_some() {

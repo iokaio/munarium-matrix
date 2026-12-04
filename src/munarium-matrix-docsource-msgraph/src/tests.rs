@@ -1432,6 +1432,89 @@ async fn an_enumeration_restarts_when_a_folder_moves_out() {
 }
 
 #[tokio::test]
+async fn a_folder_move_out_discards_a_file_observed_in_the_same_call() {
+    let mut s = Script::start().await;
+    let done = format!("{DELTA}?token=done");
+    let moved = folder("branch", "Branch", Some("root-id"));
+    let report = tagged("a", "branch", "report.txt", "\"first\"");
+    s.token("initial");
+    s.page(DELTA, vec![feed("a"), moved.clone()], &done, false);
+    s.item(report.clone());
+    s.item(folder("branch", "Branch", Some("selected")));
+    s.item(folder("selected", "Selected", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.item(moved.clone());
+    s.json(
+        "/v1.0/drives/drive/items/branch/children",
+        json!({"value":[feed("a")]}),
+    );
+    s.item(report.clone());
+    s.item(moved.clone());
+    s.page(DELTA, vec![feed("a"), moved.clone()], &done, false);
+    s.item(report);
+    s.item(moved.clone());
+    s.item(folder("root-id", "root", None));
+    s.item(moved);
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let replacement = known.list(&source, None, LIMITS).await.unwrap();
+    let pass = replacement.enumeration.unwrap();
+    assert!(pass.first && !pass.complete && replacement.page.more);
+    assert!(pass.seen.is_empty() && replacement.page.changes.is_empty());
+    assert!(known.items.is_empty());
+    let complete = known
+        .list(&source, replacement.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let finished = complete.enumeration.unwrap();
+    assert_eq!(finished.id, pass.id);
+    assert!(finished.complete && !complete.page.more);
+    assert!(finished.seen.is_empty() && complete.page.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn an_outside_file_observed_in_the_same_call_does_not_mark_a_visit() {
+    let mut s = Script::start().await;
+    let done = format!("{DELTA}?token=done");
+    let outside = folder("branch", "Branch", Some("root-id"));
+    s.token("initial");
+    s.page(DELTA, vec![feed("a"), outside.clone()], &done, false);
+    s.item(tagged("a", "branch", "report.txt", "\"first\""));
+    s.item(outside.clone());
+    s.item(folder("root-id", "root", None));
+    s.item(outside);
+    s.json(
+        "/v1.0/drives/drive/items/branch/children",
+        json!({"value":[feed("a")]}),
+    );
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let listed = WorkerState::default()
+        .list(&source, None, LIMITS)
+        .await
+        .unwrap();
+    let pass = listed.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !listed.page.more);
+    assert!(pass.seen.is_empty() && listed.page.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
 async fn an_unrelated_outside_folder_does_not_restart_the_pass() {
     let mut s = Script::start().await;
     let next = format!("{DELTA}?$skipToken=next");
