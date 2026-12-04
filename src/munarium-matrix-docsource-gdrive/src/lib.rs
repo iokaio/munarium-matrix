@@ -13,9 +13,10 @@ use std::{collections::BTreeSet, fmt, time::Duration};
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
 use munarium_matrix_docsource::{
-    verify_version, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError,
-    DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument,
-    KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
+    verify_version, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange,
+    DocError, DocLimits, DocPosture, DocumentListing, DocumentListingWithProvenance,
+    DocumentProvenance, DocumentRef, DocumentSource, DocumentSyncPage, FetchedDocument,
+    KnownDocumentLookup, LogicalPath, ReadPrincipal, Result, MAX_PROVENANCE_FIELD_BYTES,
 };
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION, CACHE_CONTROL},
@@ -379,7 +380,11 @@ impl GoogleDrive {
         let export = export_type(&file.mime_type)?;
         let version = file.version()?;
         let source_size = file.size()?;
-        if export.is_some() && source_size.is_some_and(|size| size > EXPORT_LIMIT) {
+        if export.is_some()
+            && (source_size.is_some_and(|size| size > EXPORT_LIMIT)
+                || file.id.len() > MAX_PROVENANCE_FIELD_BYTES
+                || version.len() > MAX_PROVENANCE_FIELD_BYTES)
+        {
             return Err(DocError::TooLarge);
         }
         let size = if export.is_some() { None } else { source_size };
@@ -480,16 +485,65 @@ impl GoogleDrive {
         let fetched = tokio::time::timeout_at(deadline, self.fetch_inner(item, limits, deadline))
             .await
             .map_err(|_| DocError::Unavailable)??;
-        let provenance = item
-            .export_media_type
-            .as_ref()
-            .map(|media_type| DriveExportProvenance {
-                file_id: item.id.clone(),
-                version: fetched.version.clone(),
-                source_media_type: item.media_type.clone(),
-                media_type: media_type.clone(),
+        let provenance = self
+            .export_provenance(item)
+            .map(|provenance| DriveExportProvenance {
+                file_id: provenance.source_item_id,
+                version: provenance.source_version,
+                source_media_type: provenance.source_media_type,
+                media_type: provenance.export_media_type,
             });
         Ok((fetched, provenance))
+    }
+
+    fn export_provenance(&self, item: &DocumentRef) -> Option<DocumentProvenance> {
+        let export_media_type = item.export_media_type.clone()?;
+        Some(DocumentProvenance {
+            source_item_id: item.id.clone(),
+            source_version: item.version.clone(),
+            source_media_type: item.media_type.clone(),
+            export_media_type,
+            exporter_version: self.connector_version().into(),
+            attributes: Default::default(),
+        })
+    }
+
+    fn attribute_exports(&self, listing: DocumentListing) -> DocumentListingWithProvenance {
+        let provenance = listing
+            .page
+            .changes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, change)| {
+                let item = match change {
+                    DocChange::Upsert { item }
+                    | DocChange::Moved { item, .. }
+                    | DocChange::AccessChanged { item } => item,
+                    DocChange::Delete { .. } => return None,
+                };
+                self.export_provenance(item)
+                    .map(|provenance| (index, provenance))
+            })
+            .collect();
+        DocumentListingWithProvenance {
+            listing,
+            provenance,
+        }
+    }
+
+    async fn read_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: Option<&mut dyn KnownDocumentLookup>,
+    ) -> Result<(DocumentListing, Option<String>)> {
+        let deadline = deadline(limits)?;
+        tokio::time::timeout_at(
+            deadline,
+            self.advance_with_pass(cursor, limits.max_items, deadline, Utc::now(), known),
+        )
+        .await
+        .map_err(|_| DocError::Unavailable)?
     }
 }
 
@@ -558,13 +612,7 @@ impl DocumentSource for GoogleDrive {
     }
 
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
-        let deadline = deadline(limits)?;
-        let listing = tokio::time::timeout_at(
-            deadline,
-            self.advance(cursor, limits.max_items, deadline, Utc::now(), None),
-        )
-        .await
-        .map_err(|_| DocError::Unavailable)??;
+        let (listing, _) = self.read_page(cursor, limits, None).await?;
         Ok(listing.page)
     }
 
@@ -574,13 +622,32 @@ impl DocumentSource for GoogleDrive {
         limits: DocLimits,
         known: &mut dyn KnownDocumentLookup,
     ) -> Result<DocumentListing> {
-        let deadline = deadline(limits)?;
-        tokio::time::timeout_at(
-            deadline,
-            self.advance(cursor, limits.max_items, deadline, Utc::now(), Some(known)),
-        )
-        .await
-        .map_err(|_| DocError::Unavailable)?
+        let (listing, _) = self.read_page(cursor, limits, Some(known)).await?;
+        Ok(listing)
+    }
+
+    async fn list_page_with_provenance(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListingWithProvenance> {
+        let (listing, _) = self.read_page(cursor, limits, Some(known)).await?;
+        Ok(self.attribute_exports(listing))
+    }
+
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
+        let (listing, superseded) = self.read_page(cursor, limits, Some(known)).await?;
+        let page = DocumentSyncPage::from(self.attribute_exports(listing));
+        Ok(match superseded {
+            Some(pass_id) => page.superseding(pass_id),
+            None => page,
+        })
     }
 
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {

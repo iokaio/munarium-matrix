@@ -68,23 +68,43 @@ struct ScanLimits {
 }
 
 impl Position {
-    fn resume(cursor: &Cursor, scope: &str, root: &str, count: usize) -> Result<Self> {
+    fn resume(
+        cursor: &Cursor,
+        scope: &str,
+        root: &str,
+        count: usize,
+    ) -> Result<(Self, Option<String>)> {
         cursor.validate()?;
         let mut wire: Value =
             serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
         // Format 4 used an unchecked row anchor. Keep its feed checkpoint,
         // but replace any unfinished pass before accepting more visits.
         let restart = wire["format"] == 4 && wire["phase"].get("Scan").is_some();
+        let mut superseded = None;
         if restart {
             let phase = wire["phase"].as_object().ok_or(DocError::Invalid)?;
             let scan = phase["Scan"].as_object().ok_or(DocError::Invalid)?;
             if phase.len() != 1
                 || scan.len() != 3
-                || !scan.get("pass_id").is_some_and(Value::is_string)
                 || !scan.get("page_size").is_some_and(Value::is_u64)
-                || !scan.get("stack").is_some_and(Value::is_array)
             {
                 return Err(DocError::Invalid);
+            }
+            let id = scan
+                .get("pass_id")
+                .and_then(Value::as_str)
+                .filter(|id| (1..=256).contains(&id.len()))
+                .ok_or(DocError::Invalid)?;
+            let stack = scan
+                .get("stack")
+                .and_then(Value::as_array)
+                .ok_or(DocError::Invalid)?;
+            // A feed page can checkpoint a scan before its first page opens.
+            // Only a scan that already returned a page has an active visit epoch.
+            let queued = matches!(stack.as_slice(), [frame] if frame["id"] == root
+                && frame["depth"] == 1 && frame["page"].is_null() && frame["offset"] == 0);
+            if !queued {
+                superseded = Some(id.to_owned());
             }
             wire["phase"] = Value::String("Feed".into());
         }
@@ -99,7 +119,7 @@ impl Position {
         if restart {
             position.begin_scan(root, count, Vec::new())?;
         }
-        Ok(position)
+        Ok((position, superseded))
     }
 
     fn begin_scan(
@@ -210,20 +230,20 @@ impl GoogleDrive {
             .ok_or(DocError::Invalid)
     }
 
-    pub(crate) async fn advance(
+    pub(crate) async fn advance_with_pass(
         &self,
         previous: Option<&Cursor>,
         max_items: usize,
         deadline: Instant,
         now: DateTime<Utc>,
         mut known: Option<&mut dyn KnownDocumentLookup>,
-    ) -> Result<DocumentListing> {
+    ) -> Result<(DocumentListing, Option<String>)> {
         if max_items == 0 {
             return Err(DocError::Invalid);
         }
         let count = max_items.min(100);
         let root = self.config.root.id();
-        let mut position = match previous {
+        let (mut position, mut superseded) = match previous {
             Some(cursor) => Position::resume(cursor, &self.scope, root, count)?,
             None => {
                 let mut position = Position {
@@ -234,7 +254,7 @@ impl GoogleDrive {
                     last_scan_started_at: None,
                 };
                 position.begin_scan(root, count, Vec::new())?;
-                position
+                (position, None)
             }
         };
         // Neither the old pass's visits nor observations from its replay can
@@ -298,6 +318,9 @@ impl GoogleDrive {
                         {
                             return Err(DocError::Unavailable);
                         }
+                        if !first {
+                            superseded = Some(pass_id);
+                        }
                         restarted_pages.push(page);
                         position.begin_scan(root, count, restarted_pages)?;
                         continue;
@@ -337,12 +360,12 @@ impl GoogleDrive {
                 result.page.more = false;
                 result.page.next_cursor = previous.cloned();
                 result.validate(previous, max_items)?;
-                return Ok(result);
+                return Ok((result, superseded));
             }
             if let Some(pass) = &mut result.enumeration {
                 pass.complete = !result.page.more;
             }
-            return finish(position, result, previous, max_items);
+            return Ok((finish(position, result, previous, max_items)?, superseded));
         }
         Err(DocError::Unavailable)
     }

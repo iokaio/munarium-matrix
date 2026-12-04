@@ -43,6 +43,22 @@ const LIMITS: DocLimits = DocLimits {
     timeout: Duration::from_secs(10),
 };
 
+impl GoogleDrive {
+    async fn advance(
+        &self,
+        cursor: Option<&Cursor>,
+        max_items: usize,
+        deadline: Instant,
+        now: chrono::DateTime<Utc>,
+        known: Option<&mut dyn KnownDocumentLookup>,
+    ) -> Result<DocumentListing> {
+        let (listing, _) = self
+            .advance_with_pass(cursor, max_items, deadline, now, known)
+            .await?;
+        Ok(listing)
+    }
+}
+
 #[derive(Default)]
 struct Script {
     responses: Vec<ScriptedResponse>,
@@ -865,7 +881,7 @@ async fn feed_ignores_unknown_removals_and_folders_outside_the_scope() {
     assert_requests(&fake, &s.requests);
 }
 
-fn folder_move_reconciliation_fixture() -> Script {
+fn folder_move_reconciliation_fixture(surviving_grants: Vec<Value>) -> Script {
     let mut s = Script::default();
     let folder_id = "moved-folder";
     let child = folder(folder_id, "Moved", &[ROOT]);
@@ -901,13 +917,13 @@ fn folder_move_reconciliation_fixture() -> Script {
     s.metadata("other-parent", folder("other-parent", "Outside", &[]));
     s.token(MARKER);
     s.change("after-move", "after-reconciliation", false, vec![]);
-    s.direct_document(surviving, vec![]);
+    s.direct_document(surviving, surviving_grants);
     s
 }
 
 #[tokio::test]
 async fn my_drive_reconciles_at_the_configured_interval_after_a_folder_move() {
-    let s = folder_move_reconciliation_fixture();
+    let s = folder_move_reconciliation_fixture(vec![]);
     let fake = FakeHttp::start(s.responses).await;
     let drive = source(&fake, false, true);
     assert_eq!(drive.reconciliation_interval, TimeDelta::hours(24));
@@ -1099,6 +1115,7 @@ async fn reconciliation_interval_must_be_positive_and_representable() {
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn scheduled_drive_reconciliation_commits_moved_descendant_deletions() {
+    use munarium_matrix_docsource::PrincipalKind;
     use munarium_matrix_store::{document_sources::DocumentSourceKey, new_id, MatrixStore};
     use munarium_matrix_types::{parse_asset, Asset};
     use munarium_matrix_workers::document_sync::run_document_sync;
@@ -1112,7 +1129,9 @@ async fn scheduled_drive_reconciliation_commits_moved_descendant_deletions() {
         tenant: new_id("gdrive-test"),
         asset_ref: "reconcile@1".into(),
     };
-    let s = folder_move_reconciliation_fixture();
+    let s = folder_move_reconciliation_fixture(vec![json!({
+        "id":"reader-group", "type":"group", "role":"reader"
+    })]);
     let fake = FakeHttp::start(s.responses).await;
     let drive = source(&fake, false, true);
     let Asset::DocumentSource(asset) = parse_asset(&json!({
@@ -1134,6 +1153,32 @@ async fn scheduled_drive_reconciliation_commits_moved_descendant_deletions() {
         .unwrap();
     assert_eq!(first.pages, 2);
     assert_eq!(first.meter.items, 3);
+    // Seed bindings for previously uploaded items. The worker queues Server
+    // denials only when an observed item actually had an upload to retire.
+    let mut tx = store.begin_document_page(&key).await.unwrap();
+    let mut uploaded = BTreeMap::new();
+    let grants = [ReadPrincipal {
+        id: "reader-group".into(),
+        kind: PrincipalKind::Group,
+    }];
+    for (id, bytes) in [
+        (DOC, FIRST),
+        ("second-descendant", SECOND),
+        ("surviving-file", FIRST),
+    ] {
+        let mut item = tx.item(id).await.unwrap().unwrap();
+        assert!(item.present);
+        item.principal_digest = Some(principal_digest(&grants));
+        item.content_hash = Some(hex::encode(Sha256::digest(bytes)));
+        item.mapped_class = Some("readers".into());
+        item.server_path = Some(format!("uploads/readers/{id}.txt"));
+        uploaded.insert(id.into(), item);
+    }
+    let cursor = tx.cursor().unwrap().to_owned();
+    tx.commit(Some(&cursor), &uploaded, &[], &Default::default())
+        .await
+        .unwrap();
+
     let pre_due = run_document_sync(&store, &key, &drive, &asset.spec, &clients, &cancel)
         .await
         .unwrap();
@@ -1174,15 +1219,26 @@ async fn scheduled_drive_reconciliation_commits_moved_descendant_deletions() {
     assert_eq!(
         denials
             .iter()
-            .map(|event| event.item_id.as_str())
+            .map(|event| (event.item_id.as_str(), event.server_path.as_deref()))
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([DOC, "second-descendant"])
+        BTreeSet::from([
+            (DOC, Some("uploads/readers/file-report.txt")),
+            (
+                "second-descendant",
+                Some("uploads/readers/second-descendant.txt")
+            ),
+        ])
     );
     let mut tx = store.begin_document_page(&key).await.unwrap();
     for id in [DOC, "second-descendant"] {
         assert!(!tx.item(id).await.unwrap().unwrap().present);
     }
-    assert!(tx.item("surviving-file").await.unwrap().unwrap().present);
+    let surviving = tx.item("surviving-file").await.unwrap().unwrap();
+    assert!(surviving.present);
+    assert_eq!(
+        surviving.server_path.as_deref(),
+        Some("uploads/readers/surviving-file.txt")
+    );
     assert_requests(&fake, &s.requests);
 }
 
@@ -1342,9 +1398,11 @@ async fn reordered_parent_page_restarts_without_missing_the_live_sibling() {
     assert!(pass.first && !pass.complete && opening.page.more);
     inventory.apply(&opening.page);
     let restarted = drive
-        .list_page(opening.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .list_sync_page(opening.page.next_cursor.as_ref(), LIMITS, &mut inventory)
         .await
         .unwrap();
+    assert_eq!(restarted.superseded_pass_id(), Some(pass.id.as_str()));
+    let restarted = restarted.listing.listing;
     let replacement = restarted.enumeration.unwrap();
     assert!(replacement.first && !replacement.complete && restarted.page.more);
     assert_ne!(replacement.id, pass.id);
@@ -1352,9 +1410,11 @@ async fn reordered_parent_page_restarts_without_missing_the_live_sibling() {
     assert_eq!(first_item(&restarted.page).id, "live-sibling");
     inventory.apply(&restarted.page);
     let terminal = drive
-        .list_page(restarted.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .list_sync_page(restarted.page.next_cursor.as_ref(), LIMITS, &mut inventory)
         .await
         .unwrap();
+    assert_eq!(terminal.superseded_pass_id(), None);
+    let terminal = terminal.listing.listing;
     let terminal_pass = terminal.enumeration.unwrap();
     assert_eq!(terminal_pass.id, replacement.id);
     assert!(!terminal_pass.first && terminal_pass.complete && !terminal.page.more);
@@ -1381,12 +1441,15 @@ async fn rejected_folder_page_token_starts_a_fresh_pass() {
     let first = drive.list_page(None, LIMITS, &mut inventory).await.unwrap();
     inventory.apply(&first.page);
     let restarted = drive
-        .list_page(first.page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .list_sync_page(first.page.next_cursor.as_ref(), LIMITS, &mut inventory)
         .await
         .unwrap();
+    let old_pass = first.enumeration.unwrap();
+    assert_eq!(restarted.superseded_pass_id(), Some(old_pass.id.as_str()));
+    let restarted = restarted.listing.listing;
     let pass = restarted.enumeration.unwrap();
     assert!(pass.first && pass.complete && !restarted.page.more);
-    assert_ne!(pass.id, first.enumeration.unwrap().id);
+    assert_ne!(pass.id, old_pass.id);
     assert_eq!(pass.seen, [DOC]);
     assert_requests(&fake, &s.requests);
 }
@@ -1492,6 +1555,8 @@ async fn old_scan_cursors_restart_while_preserving_the_feed_token() {
     s.token(MARKER);
     s.root();
     s.snapshot(ROOT, None, None, vec![]);
+    s.root();
+    s.snapshot(ROOT, None, None, vec![]);
     s.change(FEED_NEXT, "new-feed-position", false, vec![]);
     s.change(FEED_NEXT, "new-feed-position", false, vec![]);
     let fake = FakeHttp::start(s.responses).await;
@@ -1509,22 +1574,31 @@ async fn old_scan_cursors_restart_while_preserving_the_feed_token() {
         "pass_id":"old-pass", "page_size":32, "stack":[{"id":ROOT,"depth":1,
         "page":FILE_NEXT,"offset":1,"after_id":DOC}]
     }}));
-    let now = Utc::now();
     let deadline = Instant::now() + LIMITS.timeout;
     let mut inventory = AppliedItems::default();
     let fresh = drive
-        .advance(
-            Some(&old_scan),
-            LIMITS.max_items,
-            deadline,
-            now,
-            Some(&mut inventory),
-        )
+        .list_sync_page(Some(&old_scan), LIMITS, &mut inventory)
         .await
         .unwrap();
+    assert_eq!(fresh.superseded_pass_id(), Some("old-pass"));
+    let fresh = fresh.listing.listing;
     let pass = fresh.enumeration.unwrap();
     assert!(pass.first && pass.complete);
     assert_ne!(pass.id, "old-pass");
+    let unopened = old_cursor(json!({"Scan":{
+        "pass_id":"unopened-pass", "page_size":32, "stack":[{"id":ROOT,"depth":1,
+        "page":null,"offset":0,"after_id":null}]
+    }}));
+    let first = drive
+        .list_sync_page(Some(&unopened), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    assert_eq!(first.superseded_pass_id(), None);
+    let first = first.listing.listing.enumeration.unwrap();
+    assert!(first.first && first.complete);
+    let checkpoint: Value =
+        serde_json::from_str(fresh.page.next_cursor.as_ref().unwrap().as_str()).unwrap();
+    let now = serde_json::from_value(checkpoint["last_scan_started_at"].clone()).unwrap();
     let resumed = drive
         .advance(
             fresh.page.next_cursor.as_ref(),
@@ -2526,8 +2600,24 @@ async fn native_exports_record_the_office_format_and_enforce_the_vendor_limit() 
         s.root();
         let fake = FakeHttp::start(s.responses).await;
         let drive = source(&fake, false, true);
-        let page = drive.list_changes(None, LIMITS).await.unwrap();
+        let listed = drive
+            .list_page_with_provenance(None, LIMITS, &mut AppliedItems::default())
+            .await
+            .unwrap();
+        let page = listed.listing.page;
         let item = first_item(&page);
+        assert_eq!(listed.provenance.len(), 1);
+        assert_eq!(
+            listed.provenance[&0],
+            munarium_matrix_docsource::DocumentProvenance {
+                source_item_id: DOC.into(),
+                source_version: "1".into(),
+                source_media_type: format!("application/vnd.google-apps.{native}"),
+                export_media_type: target.clone(),
+                exporter_version: drive.connector_version().into(),
+                attributes: BTreeMap::new(),
+            }
+        );
         assert_eq!(item.export_media_type.as_deref(), Some(target.as_str()));
         assert_eq!(item.size, None);
         let limits = DocLimits {
@@ -2590,6 +2680,134 @@ async fn trait_fetch_records_verified_native_export_provenance() {
         "application/vnd.google-apps.document"
     );
     assert_eq!(event["export_media_type"], DOCX);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn worker_listing_attributes_native_moves_and_access_changes_by_event_index() {
+    let binary_id = "binary-file";
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let native = native_file("document", "4");
+    s.root();
+    s.snapshot(
+        ROOT,
+        None,
+        None,
+        vec![
+            file(binary_id, "other.txt", ROOT, "1", FIRST),
+            native.clone(),
+        ],
+    );
+    s.root();
+    s.permissions(binary_id, vec![]);
+    s.root();
+    let grant = json!({
+        "id":"reader", "type":"user", "role":"reader", "emailAddress":"reader@example.com"
+    });
+    s.permissions(DOC, vec![grant.clone()]);
+    let mut renamed = native;
+    renamed["name"] = json!("Renamed");
+    let native_change = json!({"changeType":"file","fileId":DOC,"file":renamed});
+    s.change(
+        "change-1",
+        FEED_NEXT,
+        true,
+        vec![
+            json!({"changeType":"file","fileId":binary_id,"removed":true}),
+            native_change.clone(),
+        ],
+    );
+    s.root();
+    s.permissions(DOC, vec![grant]);
+    s.change(FEED_NEXT, "change-2", false, vec![native_change]);
+    s.root();
+    s.permissions(DOC, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let mut inventory = AppliedItems::default();
+    let baseline = drive
+        .list_sync_page(None, LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    assert_eq!(
+        baseline
+            .listing
+            .provenance
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    let expected = &baseline.listing.provenance[&1];
+    let baseline = &baseline.listing.listing.page;
+    inventory.apply(baseline);
+    let moved = drive
+        .list_sync_page(baseline.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    let page = &moved.listing.listing.page;
+    assert!(matches!(
+        page.changes.as_slice(),
+        [DocChange::Delete { id, .. }, DocChange::Moved { item, .. }]
+            if id == binary_id && item.id == DOC
+    ));
+    assert_eq!(
+        moved.listing.provenance,
+        BTreeMap::from([(1, expected.clone())])
+    );
+    inventory.apply(page);
+    let access = drive
+        .list_sync_page(page.next_cursor.as_ref(), LIMITS, &mut inventory)
+        .await
+        .unwrap();
+    assert!(matches!(
+        access.listing.listing.page.changes.as_slice(),
+        [DocChange::AccessChanged { item }] if item.id == DOC && item.read_principals.is_empty()
+    ));
+    assert_eq!(
+        access.listing.provenance,
+        BTreeMap::from([(0, expected.clone())])
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn native_files_with_oversized_provenance_leave_other_observations_in_the_pass() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut oversized = native_file("document", "4");
+    oversized["id"] = json!("oversized-provenance");
+    oversized["headRevisionId"] = json!("r".repeat(256));
+    s.root();
+    s.snapshot(
+        ROOT,
+        None,
+        None,
+        vec![oversized, native_file("spreadsheet", "5")],
+    );
+    s.root();
+    s.root();
+    s.permissions(DOC, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let listed = drive
+        .list_sync_page(None, LIMITS, &mut AppliedItems::default())
+        .await
+        .unwrap();
+    let listing = &listed.listing.listing;
+    assert!(listing.enumeration.as_ref().unwrap().complete);
+    assert_eq!(first_item(&listing.page).id, DOC);
+    assert_eq!(listed.listing.provenance[&0].source_version, "5");
+    assert_eq!(
+        listing.page.skipped,
+        [munarium_matrix_docsource::DocSkip {
+            id: Some("oversized-provenance".into()),
+            reason: DocError::TooLarge,
+        }]
+    );
     assert_requests(&fake, &s.requests);
 }
 

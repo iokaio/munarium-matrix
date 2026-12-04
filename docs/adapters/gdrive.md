@@ -55,16 +55,18 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   resumes with the same ID after interruption. The connector requests folder
   listings by name and checks the ordered page before resuming an offset.
   A changed listing page or rejected folder page token can restart a pass
-  at most twice. The cursor records which folder pages caused those
-  restarts. If the same page causes another failure, or the pass exhausts
-  the restart budget, the connector returns `unavailable` and retains the
-  preceding checkpoint. Matrix can retry that checkpoint when the listing
+  at most twice. Matrix replaces the active pass with a fresh visit epoch
+  and infers no deletions from the old pass. The cursor records which folder
+  pages caused those restarts. If the same page causes another failure or
+  the pass exhausts the restart budget, the connector returns `unavailable`
+  and retains the preceding checkpoint. Matrix can retry it when the listing
   stabilizes. A persistent refusal can require operator reconciliation.
   If Drive rejects a change token with HTTP 404 or 410, the connector
   gets a new start token before starting a new pass. Polling resumes from
   the saved feed position on the next sync after a pass completes.
   Format-4 checkpoints preserve their feed token. An unfinished format-4
-  scan restarts with the page checks used by format 5.
+  scan also replaces its active pass before using the page checks in
+  format 5.
 - **Deletion and moves.** Removed, trashed and out-of-scope items previously
   applied to the inventory produce deletions. A removal can mean loss of access
   for the reader. Scoped folder changes trigger a fresh enumeration,
@@ -133,10 +135,12 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   The connector checks the native file version before and after exporting
   and refuses a changed version. This is a check around the export because
   Drive supplies no revision selector in `files.export`.
-  `fetch_with_provenance` returns the native file ID, observed version,
-  source media type and export media type together with the bytes. The
-  worker's fetch path logs these fields after a successful verified export.
-  Persisting them with the Server item requires worker ingest metadata support.
+  Matrix records the source file ID, pinned version, Google MIME type,
+  Office export MIME type and connector version with each committed export,
+  including after a move or access change. Operators can read these fields
+  through the [Matrix management status API](document-sources.md#record-derived-content-provenance).
+  Matrix skips native items whose ID or encoded version exceeds the
+  256-byte provenance field limit.
   The connector skips native files whose reported source size exceeds 10 MiB
   before making an export request. The final export length can differ from
   the source size. The response remains subject to the 10 MiB connector
