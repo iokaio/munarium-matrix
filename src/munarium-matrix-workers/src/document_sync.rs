@@ -373,6 +373,13 @@ impl KnownDocumentLookup for StoredKnownDocuments<'_> {
             .transpose()
     }
 
+    async fn visited_in_active_pass(&mut self, item_id: &str) -> Result<bool, DocError> {
+        self.0
+            .visited_in_active_pass(item_id)
+            .await
+            .map_err(|_| DocError::Unavailable)
+    }
+
     async fn lookup_path(
         &mut self,
         path: &LogicalPath,

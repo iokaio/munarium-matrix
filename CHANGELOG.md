@@ -37,6 +37,9 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   require a non-empty `aclMapping`.
 - Add `KnownDocumentLookup::lookup_path` and `has_present_descendants` so
   connectors can handle path-only file and folder deletions.
+- Add `KnownDocumentLookup::visited_in_active_pass` so connectors can
+  detect scope changes that invalidate a committed visit in the active
+  enumeration pass.
 - Persist bounded provenance for derived documents and expose it through
   the Matrix management status API. Reject secret-shaped fields and cap each
   serialized provenance record at 8 KiB.
