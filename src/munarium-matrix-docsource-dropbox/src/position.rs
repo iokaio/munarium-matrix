@@ -88,16 +88,12 @@ impl Position {
         Ok(state)
     }
 
-    pub fn enumeration(&self) -> Option<(String, bool)> {
-        let Phase::Enumeration {
-            id,
-            incomplete: false,
-        } = &self.phase
-        else {
+    pub fn enumeration(&self) -> Option<(&str, bool, bool)> {
+        let Phase::Enumeration { id, incomplete } = &self.phase else {
             return None;
         };
         let first = matches!(self.request, RequestPosition::Start { .. }) && self.partial.is_none();
-        Some((id.clone(), first))
+        Some((id, first, !incomplete))
     }
 
     pub fn mark_incomplete(&mut self) {
@@ -148,7 +144,13 @@ impl Position {
             self.partial = None;
         }
         if !more {
-            self.phase = if matches!(self.phase, Phase::Enumeration { .. }) {
+            self.phase = if matches!(
+                self.phase,
+                Phase::Enumeration {
+                    incomplete: false,
+                    ..
+                }
+            ) {
                 Phase::Feed
             } else {
                 Phase::Refresh

@@ -21,7 +21,7 @@ must declare no deletion detection.
 | `onedrive` | OneDrive | — | — | — | — | — | Not run |
 | `gdrive` | Google Drive | — | — | — | — | — | Not run |
 | `box` | Box | — | — | — | — | — | Not run |
-| `dropbox` | [Dropbox](dropbox.md) | Cursor updates and deletion on completed full pass | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Axum fake and document-source conformance |
+| `dropbox` | [Dropbox](dropbox.md) | Cursor updates and worker deletion reconciliation after a completed re-baseline | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Axum fake and document-source conformance, including Rename |
 | `confluence` | Confluence Cloud | — | — | — | — | — | Not run |
 | `azblob` | Azure Blob Storage | — | — | — | — | No | Not run |
 | `s3` | Amazon S3 | — | — | — | — | No | Not run |

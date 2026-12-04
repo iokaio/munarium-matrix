@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
+
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
     DocumentRef, EnumerationPass, KnownDocumentLookup, Result,
@@ -77,13 +79,24 @@ impl DropboxSource {
             next_cursor: Some(next),
             more,
         };
+        let mut seen = BTreeSet::new();
         for observation in observations {
             match observation {
-                Observation::Skip(skip) => page.skipped.push(skip),
+                Observation::Skip(skip) => {
+                    if enumeration.is_none() || skip.id.is_some() {
+                        page.skipped.push(skip);
+                    }
+                }
                 Observation::File(item) => {
                     let previous = known.lookup(&item.id).await?;
                     let digest = principal_digest(&item.read_principals);
                     match previous {
+                        Some(old) if old.path != item.path => {
+                            page.changes.push(DocChange::Moved {
+                                item,
+                                old_path: old.path,
+                            });
+                        }
                         Some(old)
                             if old
                                 .principal_digest
@@ -92,24 +105,36 @@ impl DropboxSource {
                         {
                             page.changes.push(DocChange::AccessChanged { item });
                         }
-                        Some(old) if old.path != item.path => {
-                            page.changes.push(DocChange::Moved {
-                                item,
-                                old_path: old.path,
-                            });
-                        }
                         Some(old)
                             if old.version == item.version
                                 && old.principal_digest.as_ref() == Some(&digest) =>
                         {
-                            if let Some(pass) = &mut enumeration {
-                                pass.seen.push(item.id);
+                            if enumeration.is_some() {
+                                seen.insert(item.id);
                             }
                         }
                         _ => page.changes.push(DocChange::Upsert { item }),
                     }
                 }
             }
+        }
+        if let Some(pass) = &mut enumeration {
+            // A repeated ID may be unchanged in one entry and changed or
+            // skipped in another. The worker counts it through that event.
+            for change in &page.changes {
+                match change {
+                    DocChange::Upsert { item }
+                    | DocChange::Moved { item, .. }
+                    | DocChange::AccessChanged { item } => {
+                        seen.remove(&item.id);
+                    }
+                    DocChange::Delete { .. } => return Err(DocError::Invalid),
+                }
+            }
+            for id in page.skipped.iter().filter_map(|skip| skip.id.as_ref()) {
+                seen.remove(id);
+            }
+            pass.seen = seen.into_iter().collect();
         }
         let listing = DocumentListing { page, enumeration };
         listing.validate(cursor, max_items)?;
@@ -189,14 +214,16 @@ impl DropboxSource {
                 observations.push(observation);
             }
         }
-        let pass = position.enumeration();
+        let pass = position
+            .enumeration()
+            .map(|(id, first, authoritative)| (id.to_owned(), first, authoritative));
         let (next, more) =
             position.advance(listing.cursor, listing.has_more, &listing.entries, end)?;
-        let enumeration = pass.map(|(id, first)| EnumerationPass {
+        let enumeration = pass.map(|(id, first, authoritative)| EnumerationPass {
             id,
             scope: self.scope.clone(),
             first,
-            complete: !more,
+            complete: authoritative && !more,
             seen: Vec::new(),
         });
         Ok(Scan::Page {
@@ -241,6 +268,11 @@ impl DropboxSource {
                         | DocError::VersionChanged),
                     ) => {
                         let id = qualified_id(&file.id, "id:").then(|| file.id.clone());
+                        let reason = if reason == DocError::VersionChanged {
+                            DocError::Invalid
+                        } else {
+                            reason
+                        };
                         return Ok(Some(Observation::Skip(DocSkip { id, reason })));
                     }
                     Err(error) => return Err(error),

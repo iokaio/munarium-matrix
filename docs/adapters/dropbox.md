@@ -58,8 +58,11 @@ subset at refresh and verifies the scopes Dropbox returns.
   tombstones by path, including folder tombstones that cover descendants.
   A tombstone or 409 `reset` starts a fresh pass. The connector reports when
   that pass completes so the worker can compare it with its document
-  inventory and retire missing IDs. Malformed entries are skipped individually.
-  If an entry has no stable ID, the pass supplies no deletion evidence.
+  inventory and retire missing IDs. Malformed entries with a stable ID are
+  recorded as skips. If an entry has no stable ID, the connector keeps the
+  usable observations, leaves the pass incomplete and starts a new pass on
+  the next poll after that traversal ends. Only a completed pass can
+  contribute deletion evidence.
   An inaccessible or missing configured folder fails the read. Deletion lag
   depends on polling and the time needed to finish a pass.
   [Dropbox List Folder](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder), [List Folder Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder-continue)

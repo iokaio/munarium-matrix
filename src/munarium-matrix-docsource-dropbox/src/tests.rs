@@ -364,11 +364,16 @@ impl ConnectorFixture for Fixture {
             Rename => {
                 ok_file(&mut responses, ID, PATH, OLD, "position-1", false);
                 responses.push(list(
-                    vec![deleted(PATH), file(ID, "/new/report.txt", OLD)],
+                    vec![deleted(PATH), file(ID, "/new/report.txt", NEW)],
                     "position-2",
                     false,
                 ));
-                ok_file(&mut responses, ID, "/new/report.txt", OLD, "rescan", false);
+                responses.push(list(
+                    vec![file(ID, "/new/report.txt", NEW)],
+                    "rescan",
+                    false,
+                ));
+                responses.extend(acl(&[]));
             }
             VersionRace => {
                 ok_file(&mut responses, ID, PATH, OLD, "position-1", false);
@@ -615,6 +620,7 @@ async fn unusual_records_preserve_other_files_and_anonymous_skips_withhold_delet
     replies.extend(acl(&[]));
     replies.extend(auth(TOKEN));
     ok_file(&mut replies, "id:last", "/last.txt", OLD, "end", false);
+    replies.push(list(vec![], "next-pass", false));
     let fake = FakeHttp::start(replies).await;
     let connector = source(&fake, config()).unwrap();
     let first = connector
@@ -635,8 +641,10 @@ async fn unusual_records_preserve_other_files_and_anonymous_skips_withhold_delet
         .await
         .unwrap();
     assert_eq!(item(&second.page).id, "id:second");
-    assert_eq!(second.page.skipped[0].id, None);
-    assert!(second.enumeration.is_none() && second.page.more);
+    assert!(second.page.skipped.is_empty() && second.page.more);
+    let second_pass = second.enumeration.unwrap();
+    assert_eq!(second_pass.id, pass.id);
+    assert!(!second_pass.first && !second_pass.complete);
     let reopened = source(&fake, config()).unwrap();
     let third = reopened
         .list_page(
@@ -647,7 +655,22 @@ async fn unusual_records_preserve_other_files_and_anonymous_skips_withhold_delet
         .await
         .unwrap();
     assert_eq!(item(&third.page).id, "id:last");
-    assert!(third.enumeration.is_none() && !third.page.more);
+    assert!(!third.page.more);
+    let third_pass = third.enumeration.unwrap();
+    assert_eq!(third_pass.id, pass.id);
+    assert!(!third_pass.first && !third_pass.complete);
+    let restarted = reopened
+        .list_page(
+            third.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut NoKnownDocuments,
+        )
+        .await
+        .unwrap()
+        .enumeration
+        .unwrap();
+    assert_ne!(restarted.id, pass.id);
+    assert!(restarted.first && restarted.complete);
     let continued: Vec<_> = fake
         .requests()
         .iter()
@@ -813,7 +836,19 @@ async fn a_nonempty_delta_schedules_a_full_pass_and_records_unchanged_items() {
     let mut replies = auth(TOKEN);
     ok_file(&mut replies, ID, PATH, OLD, "first", false);
     ok_file(&mut replies, ID, PATH, NEW, "delta", false);
-    ok_file(&mut replies, ID, PATH, NEW, "refreshed", false);
+    let current = file(ID, PATH, NEW);
+    replies.push(list(
+        vec![current.clone(), current.clone()],
+        "refreshed",
+        false,
+    ));
+    replies.extend(acl(&["dbid:reader"]));
+    replies.extend(acl(&["dbid:reader"]));
+    replies.push(list(vec![], "empty-delta", false));
+    let mut malformed = current.clone();
+    malformed["size"] = json!("invalid");
+    replies.push(list(vec![current, malformed], "refreshed-with-skip", false));
+    replies.extend(acl(&["dbid:reader"]));
     let fake = FakeHttp::start(replies).await;
     let connector = source(&fake, config()).unwrap();
     let mut known = Known(None);
@@ -841,6 +876,13 @@ async fn a_nonempty_delta_schedules_a_full_pass_and_records_unchanged_items() {
     assert_eq!(pass.scope, connector.scope_id());
     assert!(pass.first && pass.complete);
     assert_eq!(pass.seen, [ID]);
+    let skipped = connector
+        .list_page(refreshed.page.next_cursor.as_ref(), LIMITS, &mut known)
+        .await
+        .unwrap();
+    assert!(skipped.page.changes.is_empty());
+    assert_eq!(skipped.page.skipped[0].id.as_deref(), Some(ID));
+    assert!(skipped.enumeration.unwrap().seen.is_empty());
     let requests = fake.requests();
     let listings: Vec<_> = requests
         .iter()
@@ -850,6 +892,8 @@ async fn a_nonempty_delta_schedules_a_full_pass_and_records_unchanged_items() {
     assert_eq!(
         listings,
         [
+            "/2/files/list_folder",
+            "/2/files/list_folder/continue",
             "/2/files/list_folder",
             "/2/files/list_folder/continue",
             "/2/files/list_folder"
