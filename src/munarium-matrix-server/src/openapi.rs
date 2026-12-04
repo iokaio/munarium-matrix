@@ -39,6 +39,7 @@ fn schemas() -> serde_json::Value {
         AssetSummary,
         AssetListResponse,
         JobAccepted,
+        DocumentSourceItemStatus,
         PendingDocumentDenial,
         PendingDocumentDenials,
         JournalEntry,
@@ -106,6 +107,15 @@ pub fn document() -> serde_json::Value {
         "/v1/document-sources/{name}/sync": {
           "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
           "post": { "summary": "Enqueue document sync (rw)", "responses": { "202": { "description": "queued job id" }, "422": { "description": "connector unavailable in this build" } } }
+        },
+        "/v1/document-sources/{name}/status": {
+          "get": { "summary": "Read a committed document upload and its Matrix provenance (mgmt)",
+            "parameters": [
+              { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "itemId", "in": "query", "required": true, "schema": { "type": "string" } }
+            ],
+            "responses": { "200": { "description": "document upload status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DocumentSourceItemStatus" } } } }, "403": { "description": "management role required" }, "404": { "description": "document upload not found" } }
+          }
         },
         "/v1/document-sources/{name}/reset-pass": {
           "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],

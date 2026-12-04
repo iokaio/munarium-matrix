@@ -258,8 +258,11 @@ impl KnownItems {
         cursor: Option<&Cursor>,
         limits: DocLimits,
     ) -> Result<DocumentListing> {
-        let listing = source.list_page(cursor, limits, self).await?;
-        listing.validate(cursor, limits.max_items)?;
+        let listed = source
+            .list_page_with_provenance(cursor, limits, self)
+            .await?;
+        listed.validate(cursor, limits.max_items)?;
+        let listing = listed.listing;
         match (&listing.enumeration, &self.active) {
             (Some(pass), None) if pass.first => {
                 self.active = Some(ActivePass {

@@ -14,7 +14,8 @@ ALTER TABLE matrix.document_source_cursors
 ALTER TABLE matrix.document_source_items
     ADD COLUMN principal_digest TEXT,
     ADD COLUMN seen_epoch BIGINT,
-    ADD COLUMN present BOOLEAN NOT NULL DEFAULT true;
+    ADD COLUMN present BOOLEAN NOT NULL DEFAULT true,
+    ADD COLUMN provenance JSONB;
 
 -- Use byte order for exact paths and ranges of slash-separated descendants.
 CREATE INDEX document_source_present_path

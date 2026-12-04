@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -287,6 +287,99 @@ impl From<ChangePage> for DocumentListing {
     }
 }
 
+pub const MAX_PROVENANCE_FIELDS: usize = 16;
+pub const MAX_PROVENANCE_FIELD_BYTES: usize = 256;
+
+/// Provenance supplied by the connector for derived document bytes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentProvenance {
+    pub source_item_id: String,
+    pub source_version: String,
+    pub source_media_type: String,
+    pub export_media_type: String,
+    pub exporter_version: String,
+    /// Bounded, non-secret exporter details.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for DocumentProvenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DocumentProvenance([redacted])")
+    }
+}
+
+impl DocumentProvenance {
+    pub fn validate_for(&self, item: &DocumentRef) -> Result<()> {
+        let required = [
+            self.source_item_id.as_str(),
+            self.source_version.as_str(),
+            self.source_media_type.as_str(),
+            self.export_media_type.as_str(),
+            self.exporter_version.as_str(),
+        ];
+        let fields = || {
+            required.into_iter().chain(
+                self.attributes
+                    .iter()
+                    .flat_map(|(key, value)| [key.as_str(), value.as_str()]),
+            )
+        };
+        if self.attributes.len() > MAX_PROVENANCE_FIELDS
+            || fields().any(|field| field.len() > MAX_PROVENANCE_FIELD_BYTES)
+        {
+            return Err(DocError::TooLarge);
+        }
+        if required.contains(&"")
+            || self.attributes.contains_key("")
+            || fields().any(|field| field.contains('\0'))
+            || self.source_item_id != item.id
+            || self.source_version != item.version
+            || self.source_media_type != item.media_type
+            || self.export_media_type != item.fetch_media_type()
+        {
+            return Err(DocError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// An ordinary listing with optional provenance keyed by the zero-based
+/// index of an `Upsert`, `Moved`, or `AccessChanged` in `page.changes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentListingWithProvenance {
+    pub listing: DocumentListing,
+    pub provenance: BTreeMap<usize, DocumentProvenance>,
+}
+
+impl From<DocumentListing> for DocumentListingWithProvenance {
+    fn from(listing: DocumentListing) -> Self {
+        Self {
+            listing,
+            provenance: Default::default(),
+        }
+    }
+}
+
+impl DocumentListingWithProvenance {
+    pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
+        self.listing.validate(previous, max_items)?;
+        for (&index, provenance) in &self.provenance {
+            let item = match self.listing.page.changes.get(index) {
+                Some(
+                    DocChange::Upsert { item }
+                    | DocChange::Moved { item, .. }
+                    | DocChange::AccessChanged { item },
+                ) => item,
+                _ => return Err(DocError::Invalid),
+            };
+            provenance.validate_for(item)?;
+        }
+        Ok(())
+    }
+}
+
 impl DocumentListing {
     pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
         self.page.validate(previous, max_items)?;
@@ -501,6 +594,17 @@ pub trait DocumentSource: Send + Sync {
         Ok(page.into())
     }
 
+    /// Worker entry point for listings with optional derived-content
+    /// provenance. The default delegates to `list_page` with no provenance.
+    async fn list_page_with_provenance(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListingWithProvenance> {
+        self.list_page(cursor, limits, known).await.map(Into::into)
+    }
+
     /// Enforce scope, version, media and byte ceilings before returning bytes.
     /// Check the complete stream, including when Content-Length is absent.
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument>;
@@ -509,6 +613,55 @@ pub trait DocumentSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provenance_is_bound_to_a_listed_document_and_limits_utf8_bytes() {
+        let item = DocumentRef {
+            id: "document-1".into(),
+            scope: "test-site".into(),
+            path: LogicalPath::new("report.md").unwrap(),
+            version: "rev-1".into(),
+            size: None,
+            media_type: "text/html".into(),
+            modified_at: Utc::now(),
+            read_principals: vec![],
+            export_media_type: Some("text/markdown".into()),
+        };
+        let mut provenance = DocumentProvenance {
+            source_item_id: item.id.clone(),
+            source_version: item.version.clone(),
+            source_media_type: item.media_type.clone(),
+            export_media_type: item.fetch_media_type().into(),
+            exporter_version: "exporter-1".into(),
+            attributes: (0..MAX_PROVENANCE_FIELDS)
+                .map(|n| (format!("key-{n}"), "é".repeat(128)))
+                .collect(),
+        };
+        assert_eq!(provenance.validate_for(&item), Ok(()));
+        provenance.attributes.insert("extra".into(), "value".into());
+        assert_eq!(provenance.validate_for(&item), Err(DocError::TooLarge));
+        provenance.attributes = BTreeMap::from([("é".repeat(129), "value".into())]);
+        assert_eq!(provenance.validate_for(&item), Err(DocError::TooLarge));
+        provenance.attributes = BTreeMap::from([("key".into(), "é".repeat(129))]);
+        assert_eq!(provenance.validate_for(&item), Err(DocError::TooLarge));
+        provenance.attributes.clear();
+        let mut listing = DocumentListingWithProvenance {
+            listing: ChangePage {
+                changes: vec![DocChange::Upsert { item: item.clone() }],
+                skipped: vec![],
+                next_cursor: None,
+                more: false,
+            }
+            .into(),
+            provenance: BTreeMap::from([(0, provenance.clone())]),
+        };
+        assert_eq!(listing.validate(None, 1), Ok(()));
+        listing.provenance = BTreeMap::from([(1, provenance.clone())]);
+        assert_eq!(listing.validate(None, 1), Err(DocError::Invalid));
+        provenance.source_version = "wrong-revision".into();
+        listing.provenance = BTreeMap::from([(0, provenance)]);
+        assert_eq!(listing.validate(None, 1), Err(DocError::Invalid));
+    }
 
     #[tokio::test]
     async fn existing_id_only_lookups_use_conservative_path_defaults() {

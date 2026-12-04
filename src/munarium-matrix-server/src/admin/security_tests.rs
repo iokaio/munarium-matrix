@@ -100,6 +100,19 @@ async fn non_mgmt_callers_cannot_reset_document_passes() {
     }
 }
 
+#[tokio::test]
+async fn non_mgmt_callers_cannot_read_document_provenance() {
+    let path = "/v1/document-sources/manuals/status?itemId=fixture%2Freport";
+    for (token, expected) in [
+        ("mxrw", StatusCode::FORBIDDEN),
+        ("mxro", StatusCode::FORBIDDEN),
+        ("invalid", StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, _, _) = send(state(Role::All, true), get(path, Some(token))).await;
+        assert_eq!(status, expected);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // reachability
 // ---------------------------------------------------------------------------

@@ -122,7 +122,7 @@ returned cursors before a page publishes or advances its checkpoint. An
 oversized cursor returns `DocError::TooLarge`, mapped to `result_too_large`.
 Migration 0009 adds durable visit marks and principal digests to the existing
 PostgreSQL state. Cursor size stays independent of the number of documents.
-Unreleased migration 0009 changed in place to add and update the path index.
+Unreleased migration 0009 changed in place for the path index and provenance.
 Recreate disposable developer databases that applied an earlier version of
 0009 before running migrations again. Matrix rejects the old checksum.
 
@@ -145,6 +145,38 @@ download hosts it needs. The shared REST transport checks each request, uses
 HTTPS outside numeric loopback, binds its bearer to the configured origin, and
 leaves redirects for the connector to validate. Probe reports the identity and
 granted scopes and warns when read-only posture is unproven.
+
+## Record derived content provenance
+
+Connectors that export or transform documents can override
+`DocumentSource::list_page_with_provenance` to return a
+`DocumentListingWithProvenance`. The default wraps `list_page` with an empty
+provenance map. Key the map by the zero-based position of the `Upsert`, `Moved`
+or `AccessChanged` event in `listing.page.changes`.
+
+`DocumentProvenance` records `sourceItemId`, `sourceVersion`,
+`sourceMediaType`, `exportMediaType` and `exporterVersion`. The worker matches
+the first four against the listed item and its fetch media type. Optional
+`attributes` can hold up to 16 exporter-specific string pairs. Each core field,
+attribute key and attribute value can occupy at most 256 UTF-8 bytes. Use
+non-secret values. Matrix refuses an oversized declaration before any upload
+or cursor advancement.
+
+Server v1.4.0 bulk chunks use `IngestFileRequest`, which has no free-form
+metadata field. Matrix persists provenance with the committed upload status.
+Use a Matrix management credential to read
+`GET /v1/document-sources/{name}/status?itemId=<encoded-id>`. The response has
+`assetRef`, `itemId`, `serverPath` and `provenance`. A name resolves the
+current version, and `name@version` selects an applied version. The lookup
+is restricted to the caller's tenant and the asset's scope. An upload without
+recorded provenance has `provenance: null`. Missing and retired uploads
+return 404.
+[Server v1.4.0 ingest request types](https://github.com/iokaio/munarium/blob/25012c22087fbaa8ce29ddd68d2880d6e9499b1c/server/src/munarium-api-types/src/lib.rs#L1373-L1389)
+
+The worker commits supplied provenance even when the bytes already match
+the last upload. A new publication without provenance clears the previous
+record. Supply provenance on every derived publication, including a move that
+creates a new Server path.
 
 ## Map source access to Server classes
 

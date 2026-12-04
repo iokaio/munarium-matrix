@@ -12,9 +12,10 @@ use std::{
 use chrono::Utc;
 use munarium_matrix_docsource::{
     principal_digest, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange,
-    DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, EnumerationPass,
-    FetchedDocument, KnownDocument, KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal,
-    Result, MAX_CURSOR_BYTES,
+    DocLimits, DocPosture, DocumentListing, DocumentListingWithProvenance, DocumentProvenance,
+    DocumentRef, DocumentSource, EnumerationPass, FetchedDocument, KnownDocument,
+    KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal, Result, MAX_CURSOR_BYTES,
+    MAX_PROVENANCE_FIELDS,
 };
 use munarium_matrix_server_client::{MockServer, ServerClient, ServerError};
 use munarium_matrix_store::{
@@ -50,6 +51,7 @@ struct Source {
     expected_known: Vec<(&'static str, Option<KnownDocument>)>,
     expected_paths: Vec<(&'static str, PathLookupResult)>,
     expected_descendants: Vec<(&'static str, bool)>,
+    provenance: BTreeMap<usize, DocumentProvenance>,
     cancel_on_fetch: Option<(String, Arc<AtomicBool>)>,
 }
 
@@ -101,6 +103,17 @@ impl DocumentSource for Source {
         }
         Ok(self.pages[cursor.map_or("", Cursor::as_str)].clone())
     }
+    async fn list_page_with_provenance(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListingWithProvenance> {
+        Ok(DocumentListingWithProvenance {
+            listing: self.list_page(cursor, limits, known).await?,
+            provenance: self.provenance.clone(),
+        })
+    }
     async fn fetch(&self, item: &DocumentRef, _: DocLimits) -> Result<FetchedDocument> {
         if let Some((id, flag)) = &self.cancel_on_fetch {
             if id == &item.id {
@@ -108,7 +121,7 @@ impl DocumentSource for Source {
             }
         }
         Ok(FetchedDocument {
-            media_type: item.media_type.clone(),
+            media_type: item.fetch_media_type().into(),
             version: item.version.clone(),
             bytes: format!("content for {} {}", item.id, item.version).into_bytes(),
         })
@@ -170,6 +183,7 @@ fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection
         expected_known: Vec::new(),
         expected_paths: Vec::new(),
         expected_descendants: Vec::new(),
+        provenance: BTreeMap::new(),
         cancel_on_fetch: None,
     }
 }
@@ -243,6 +257,130 @@ async fn cursor(store: &MatrixStore, key: &DocumentSourceKey) -> Option<String> 
         .unwrap()
         .cursor()
         .map(str::to_owned)
+}
+
+fn derived_fixture() -> (DocumentRef, DocumentProvenance) {
+    let item = DocumentRef {
+        path: LogicalPath::new("manuals/derived.md").unwrap(),
+        media_type: "text/html".into(),
+        export_media_type: Some("text/markdown".into()),
+        ..item("derived", true)
+    };
+    let provenance = DocumentProvenance {
+        source_item_id: item.id.clone(),
+        source_version: item.version.clone(),
+        source_media_type: item.media_type.clone(),
+        export_media_type: item.fetch_media_type().into(),
+        exporter_version: "fixture-exporter-1".into(),
+        attributes: BTreeMap::from([("representation".into(), "storage".into())]),
+    };
+    (item, provenance)
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn derived_provenance_round_trips_in_the_committed_uploads_tenant() {
+    let store = store().await;
+    let key = key();
+    let neighbor = DocumentSourceKey {
+        tenant: new_id("docsrc-test"),
+        ..key.clone()
+    };
+    let mut spec = spec().spec;
+    spec.scope.media_types = vec!["text/markdown".into()];
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let (item, provenance) = derived_fixture();
+    let change = DocChange::Upsert { item: item.clone() };
+    let mut listing = setup(&[("", page(vec![change.clone()], "saved", false))]);
+    run_document_sync(&store, &neighbor, &listing, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    listing.provenance.insert(0, provenance.clone());
+    run_document_sync(&store, &key, &listing, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+
+    let scope = spec.scope.id.as_str();
+    let read_status = |partition| store.document_source_item_status(partition, scope, &item.id);
+    let status = read_status(&key).await.unwrap().unwrap();
+    assert_eq!(status.asset_ref, key.asset_ref);
+    assert_eq!(status.item_id, item.id);
+    assert_eq!(
+        serde_json::from_value::<DocumentProvenance>(status.provenance.unwrap()).unwrap(),
+        provenance
+    );
+    let other = read_status(&neighbor).await.unwrap().unwrap();
+    assert_ne!(other.server_path, status.server_path);
+    assert!(other.provenance.is_none());
+    assert!(store
+        .document_source_item_status(&key, "another-scope", &item.id)
+        .await
+        .unwrap()
+        .is_none());
+    let another_version = DocumentSourceKey {
+        asset_ref: "manuals@2".into(),
+        ..key.clone()
+    };
+    assert!(read_status(&another_version).await.unwrap().is_none());
+
+    let mut refreshed = provenance;
+    refreshed.exporter_version = "fixture-exporter-2".into();
+    let mut replay = setup(&[("saved", page(vec![change], "after-replay", false))]);
+    replay.provenance.insert(0, refreshed.clone());
+    let outcome = run_document_sync(&store, &key, &replay, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(outcome.meter.unchanged, 1);
+    assert_eq!(
+        read_status(&key).await.unwrap().unwrap().provenance,
+        Some(serde_json::to_value(refreshed).unwrap())
+    );
+
+    let deletion = setup(&[(
+        "after-replay",
+        page(
+            vec![DocChange::Delete {
+                id: item.id.clone(),
+                scope: spec.scope.id.clone(),
+            }],
+            "deleted",
+            false,
+        ),
+    )]);
+    run_document_sync(&store, &key, &deletion, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert!(read_status(&key).await.unwrap().is_none());
+    assert!(read_status(&neighbor).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn oversized_provenance_cannot_publish_or_advance_the_cursor() {
+    let store = store().await;
+    let key = key();
+    let mut spec = spec().spec;
+    spec.scope.media_types = vec!["text/markdown".into()];
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let (item, mut provenance) = derived_fixture();
+    provenance.attributes = (0..=MAX_PROVENANCE_FIELDS)
+        .map(|index| (format!("fixture-{index}"), "value".into()))
+        .collect();
+    let mut listing = setup(&[(
+        "",
+        page(vec![DocChange::Upsert { item }], "not-committed", false),
+    )]);
+    listing.provenance.insert(0, provenance);
+    let refused = run_document_sync(&store, &key, &listing, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "result_too_large");
+    assert_eq!(cursor(&store, &key).await, None);
+    assert_eq!(server.document_count(), 0);
 }
 
 fn class_assets() -> [(String, Asset); 2] {
