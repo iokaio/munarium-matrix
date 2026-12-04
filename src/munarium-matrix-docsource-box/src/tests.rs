@@ -1383,3 +1383,44 @@ async fn uses_the_version_checksum_and_keeps_web_links_out_of_the_file_namespace
     );
     script.verify();
 }
+
+#[tokio::test]
+async fn checks_the_incoming_cursor_limit_in_bytes_before_authentication() {
+    let script = Script::new().await;
+    let source = script.open();
+    let boundary = " ".repeat(crate::scan::MAX_CURSOR_BYTES);
+    let over_limit = "é".repeat(crate::scan::MAX_CURSOR_BYTES / 2 + 1);
+    assert_eq!(
+        source
+            .list_changes(Some(&Cursor::new(boundary)), LIMITS)
+            .await,
+        Err(DocError::Invalid)
+    );
+    assert_eq!(
+        source
+            .list_changes(Some(&Cursor::new(over_limit)), LIMITS)
+            .await,
+        Err(DocError::TooLarge)
+    );
+    script.verify();
+}
+
+#[tokio::test]
+async fn refuses_an_oversized_outgoing_cursor_without_returning_a_partial_page() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", &"1".repeat(crate::scan::MAX_CURSOR_BYTES), &[]);
+    script.root_file("201", "601", CONTENT, Vec::new());
+    script.events("now", "10", &[]);
+    script.root_file("201", "601", CONTENT, Vec::new());
+
+    let source = script.open();
+    assert_eq!(
+        source.list_changes(None, LIMITS).await,
+        Err(DocError::TooLarge)
+    );
+    let replayed = source.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(listed(&replayed).id, "201");
+    assert!(replayed.next_cursor.unwrap().as_str().len() <= crate::scan::MAX_CURSOR_BYTES);
+    script.verify();
+}

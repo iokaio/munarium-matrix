@@ -17,6 +17,7 @@ use crate::{
 
 const FOLDER_FIELDS: &str = "id,type,shared_link,path_collection,item_status";
 const FILE_FIELDS: &str = "id,type,name,size,modified_at,file_version,sha1,owned_by,shared_link,path_collection,item_status,is_accessible_via_shared_link";
+pub(crate) const MAX_CURSOR_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 pub(crate) struct MarkerPage<T> {
@@ -131,12 +132,99 @@ struct State {
     scan: Option<Scan>,
 }
 
+impl State {
+    fn from_cursor(scope: &str, cursor: Option<&Cursor>) -> Result<Self> {
+        let Some(cursor) = cursor else {
+            return Ok(Self {
+                scope: scope.to_owned(),
+                position: None,
+                reconciled_at: None,
+                prior: BTreeMap::new(),
+                scan: None,
+            });
+        };
+        check_cursor_size(cursor.as_str())?;
+        let state: Self = serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
+        if state.scope != scope {
+            return Err(DocError::OutOfScope);
+        }
+        Ok(state)
+    }
+
+    fn cursor(&self) -> Result<Cursor> {
+        let encoded = serde_json::to_string(self).map_err(|_| DocError::Invalid)?;
+        check_cursor_size(&encoded)?;
+        Ok(Cursor::new(encoded))
+    }
+}
+
+fn check_cursor_size(encoded: &str) -> Result<()> {
+    if encoded.len() > MAX_CURSOR_BYTES {
+        return Err(DocError::TooLarge);
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct Scan {
+    // Keep the existing wire shape until the worker owns the inventory.
+    #[serde(flatten)]
+    traversal: Traversal,
+    #[serde(flatten)]
+    items: ScanItems,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Traversal {
     todo: VecDeque<FolderPage>,
     folders: BTreeSet<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ScanItems {
     current: BTreeMap<String, Option<Fingerprint>>,
     pending: VecDeque<DocChange>,
+}
+
+enum Observation {
+    File {
+        id: String,
+        item: Result<DocumentRef>,
+    },
+    Skipped(DocSkip),
+}
+
+impl ScanItems {
+    fn observe(
+        &mut self,
+        observation: Observation,
+        prior: &mut BTreeMap<String, Fingerprint>,
+        skipped: &mut Vec<DocSkip>,
+    ) -> Result<()> {
+        let (id, item) = match observation {
+            Observation::File { id, item } => (id, item),
+            Observation::Skipped(skip) => {
+                skipped.push(skip);
+                return Ok(());
+            }
+        };
+        if self.current.contains_key(&id) {
+            return Err(DocError::Invalid);
+        }
+        let summary = match item {
+            Ok(item) => Some(record_changes(&mut self.pending, item, prior.remove(&id))?),
+            Err(reason) => {
+                skipped.push(DocSkip {
+                    id: Some(id.clone()),
+                    reason,
+                });
+                // A formerly supported file leaves coverage at pass completion.
+                None
+            }
+        };
+        self.current.insert(id, summary);
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -207,47 +295,48 @@ impl BoxSource {
         max_items: usize,
         deadline: Instant,
     ) -> Result<ChangePage> {
-        let mut state = match cursor {
-            Some(cursor) => serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?,
-            None => State {
-                scope: self.scope.clone(),
-                position: None,
-                reconciled_at: None,
-                prior: BTreeMap::new(),
-                scan: None,
-            },
-        };
-        if state.scope != self.scope {
-            return Err(DocError::OutOfScope);
-        }
+        let mut state = State::from_cursor(&self.scope, cursor)?;
         let mut changes = Vec::new();
         let mut skipped = Vec::new();
         if state.scan.is_none() && self.reconcile(&mut state, deadline).await? {
             state.scan = Some(Scan {
-                todo: self
-                    .config
-                    .folder_ids
-                    .iter()
-                    .map(|id| FolderPage::new(vec![id.clone()]))
-                    .collect(),
-                folders: self.config.folder_ids.iter().cloned().collect(),
-                current: BTreeMap::new(),
-                pending: VecDeque::new(),
+                traversal: Traversal {
+                    todo: self
+                        .config
+                        .folder_ids
+                        .iter()
+                        .map(|id| FolderPage::new(vec![id.clone()]))
+                        .collect(),
+                    folders: self.config.folder_ids.iter().cloned().collect(),
+                },
+                items: ScanItems::default(),
             });
         }
         if let Some(scan) = &mut state.scan {
             // A folder-only response may open a new frame without producing
             // a document. Bound that traversal work for an individual call.
             for _ in 0..8 {
-                if !scan.pending.is_empty() || !skipped.is_empty() || scan.todo.is_empty() {
+                if !scan.items.pending.is_empty()
+                    || !skipped.is_empty()
+                    || scan.traversal.todo.is_empty()
+                {
                     break;
                 }
-                self.scan_page(scan, &mut state.prior, &mut skipped, max_items, deadline)
-                    .await?;
+                for observation in self
+                    .scan_page(&mut scan.traversal, max_items, deadline)
+                    .await?
+                {
+                    scan.items
+                        .observe(observation, &mut state.prior, &mut skipped)?;
+                }
             }
             let available = max_items - skipped.len();
-            changes.extend(scan.pending.drain(..available.min(scan.pending.len())));
-            if scan.todo.is_empty() && scan.pending.is_empty() {
+            changes.extend(
+                scan.items
+                    .pending
+                    .drain(..available.min(scan.items.pending.len())),
+            );
+            if scan.traversal.todo.is_empty() && scan.items.pending.is_empty() {
                 while changes.len() < available {
                     let Some((id, _)) = state.prior.pop_first() else {
                         break;
@@ -258,7 +347,7 @@ impl BoxSource {
                     });
                 }
                 if state.prior.is_empty() {
-                    state.prior = std::mem::take(&mut scan.current)
+                    state.prior = std::mem::take(&mut scan.items.current)
                         .into_iter()
                         .filter_map(|(id, item)| item.map(|item| (id, item)))
                         .collect();
@@ -270,9 +359,7 @@ impl BoxSource {
         let page = ChangePage {
             changes,
             skipped,
-            next_cursor: Some(Cursor::new(
-                serde_json::to_string(&state).map_err(|_| DocError::Invalid)?,
-            )),
+            next_cursor: Some(state.cursor()?),
             more: state.scan.is_some(),
         };
         page.validate(cursor, max_items)?;
@@ -322,13 +409,11 @@ impl BoxSource {
 
     async fn scan_page(
         &self,
-        scan: &mut Scan,
-        prior: &mut BTreeMap<String, Fingerprint>,
-        skipped: &mut Vec<DocSkip>,
+        traversal: &mut Traversal,
         max_items: usize,
         deadline: Instant,
-    ) -> Result<()> {
-        let mut frame = scan.todo.pop_front().ok_or(DocError::Invalid)?;
+    ) -> Result<Vec<Observation>> {
+        let mut frame = traversal.todo.pop_front().ok_or(DocError::Invalid)?;
         let inherited = self.folder_grants(&frame.chain, deadline).await?;
         let id = frame.chain.last().ok_or(DocError::Invalid)?;
         let limit = max_items.min(100);
@@ -348,6 +433,7 @@ impl BoxSource {
         if page.entries.len() > limit {
             return Err(DocError::Invalid);
         }
+        let mut observations = Vec::new();
         for entry in page.entries {
             if !valid_id(&entry.id)
                 || entry.item_status != "active"
@@ -365,52 +451,33 @@ impl BoxSource {
             }
             match entry.kind.as_str() {
                 "folder" => {
-                    if !scan.folders.insert(entry.id.clone()) {
+                    if !traversal.folders.insert(entry.id.clone()) {
                         return Err(DocError::Invalid);
                     }
                     let mut chain = frame.chain.clone();
                     chain.push(entry.id);
-                    scan.todo.push_back(FolderPage::new(chain));
+                    traversal.todo.push_back(FolderPage::new(chain));
                 }
-                "web_link" => skipped.push(DocSkip {
+                "web_link" => observations.push(Observation::Skipped(DocSkip {
                     id: Some(format!("web_link:{}", entry.id)),
                     reason: DocError::UnsupportedMedia,
-                }),
+                })),
                 "file" => {
-                    let id = entry.id.clone();
-                    if scan.current.contains_key(&id) {
-                        return Err(DocError::Invalid);
-                    }
-                    let previous = prior.remove(&id);
-                    let summary = match self
-                        .document(entry, &frame.chain, &inherited, deadline)
-                        .await?
-                    {
-                        Ok(item) => Some(record_changes(&mut scan.pending, item, previous)?),
-                        Err(reason) => {
-                            skipped.push(DocSkip {
-                                id: Some(id.clone()),
-                                reason,
-                            });
-                            // A formerly supported file can become unsupported
-                            // without disappearing from the Box listing. It
-                            // leaves the covered set only at scan completion.
-                            if let Some(previous) = previous {
-                                prior.insert(id.clone(), previous);
-                            }
-                            None
-                        }
-                    };
-                    scan.current.insert(id, summary);
+                    observations.push(Observation::File {
+                        id: entry.id.clone(),
+                        item: self
+                            .document(entry, &frame.chain, &inherited, deadline)
+                            .await?,
+                    });
                 }
                 _ => return Err(DocError::Invalid),
             }
         }
         frame.marker = advance_marker(&mut frame.seen_markers, page.next_marker)?;
         if frame.marker.is_some() {
-            scan.todo.push_front(frame);
+            traversal.todo.push_front(frame);
         }
-        Ok(())
+        Ok(observations)
     }
 
     async fn folder_grants(

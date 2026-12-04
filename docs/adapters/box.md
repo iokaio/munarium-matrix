@@ -67,7 +67,10 @@ Persist the cursor after applying its whole page. Continue while `more` is
 true, including pages that contain no document changes. The cursor contains
 the events position, the current folder marker during a scan, and a scoped
 file inventory used to compare paths, content and ACLs. Cursor size grows
-with the number of covered files.
+with the number of covered files. The current interface accepts and emits
+cursors up to 64 KiB. If a cursor exceeds that limit, the connector returns
+`TooLarge` without a page or a new cursor. Larger inventories depend on
+the worker-side inventory and full-pass interface.
 
 The connector pins `GET /files/{id}/content` to the listed
 `file_version.id` and verifies Box's SHA-1 checksum and the listed length
