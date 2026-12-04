@@ -20,7 +20,7 @@ must declare no deletion detection.
 | `sharepoint` | SharePoint Online | — | — | — | — | — | Not run |
 | `onedrive` | OneDrive | — | — | — | — | — | Not run |
 | `gdrive` | Google Drive | — | — | — | — | — | Not run |
-| `box` | Box | — | — | — | — | — | Not run |
+| `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | None | Box version ID and SHA-1 | Yes | Axum fixture and foundation conformance, including Rename. Live Box qualification pending. |
 | `dropbox` | Dropbox | — | — | — | — | — | Not run |
 | `confluence` | Confluence Cloud | — | — | — | — | — | Not run |
 | `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, Azurite |
