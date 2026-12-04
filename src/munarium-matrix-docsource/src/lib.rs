@@ -380,6 +380,58 @@ impl DocumentListingWithProvenance {
     }
 }
 
+/// A listing and its coordination instructions for the sync worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSyncPage {
+    pub listing: DocumentListingWithProvenance,
+    superseded_pass_id: Option<String>,
+}
+
+impl From<DocumentListingWithProvenance> for DocumentSyncPage {
+    fn from(listing: DocumentListingWithProvenance) -> Self {
+        Self {
+            listing,
+            superseded_pass_id: None,
+        }
+    }
+}
+
+impl From<DocumentListing> for DocumentSyncPage {
+    fn from(listing: DocumentListing) -> Self {
+        DocumentListingWithProvenance::from(listing).into()
+    }
+}
+
+impl DocumentSyncPage {
+    /// Replace a still-active pass on the opening page of a new pass.
+    pub fn superseding(mut self, pass_id: impl Into<String>) -> Self {
+        self.superseded_pass_id = Some(pass_id.into());
+        self
+    }
+
+    pub fn superseded_pass_id(&self) -> Option<&str> {
+        self.superseded_pass_id.as_deref()
+    }
+
+    pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
+        self.listing.validate(previous, max_items)?;
+        if let Some(id) = self.superseded_pass_id() {
+            if id.is_empty()
+                || id.len() > 256
+                || !self
+                    .listing
+                    .listing
+                    .enumeration
+                    .as_ref()
+                    .is_some_and(|pass| pass.first && pass.id != id)
+            {
+                return Err(DocError::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl DocumentListing {
     pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
         self.page.validate(previous, max_items)?;
@@ -421,8 +473,8 @@ pub struct EnumerationPass {
     pub id: String,
     /// Independently verified scope ID, matching the asset and its documents.
     pub scope: String,
-    /// True only on the first page. Starting another pass abandons any prior
-    /// incomplete pass.
+    /// True only on the first page. To replace an active pass, use
+    /// `DocumentSyncPage::superseding` with that pass's ID.
     pub first: bool,
     /// True only on the terminal page of an authoritative traversal, for
     /// which `ChangePage::more` must be false.
@@ -603,6 +655,19 @@ pub trait DocumentSource: Send + Sync {
         known: &mut dyn KnownDocumentLookup,
     ) -> Result<DocumentListingWithProvenance> {
         self.list_page(cursor, limits, known).await.map(Into::into)
+    }
+
+    /// List with optional worker coordination instructions. Legacy listing
+    /// implementations are called through `list_page_with_provenance`.
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
+        self.list_page_with_provenance(cursor, limits, known)
+            .await
+            .map(Into::into)
     }
 
     /// Enforce scope, version, media and byte ceilings before returning bytes.

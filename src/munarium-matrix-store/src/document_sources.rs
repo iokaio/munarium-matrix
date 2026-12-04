@@ -73,6 +73,7 @@ pub struct DocumentPage {
     scope_id: Option<String>,
     enumeration_id: Option<String>,
     enumeration_epoch: i64,
+    close_incomplete: bool,
 }
 
 pub struct DocumentEnumerationPage<'a> {
@@ -160,6 +161,7 @@ impl MatrixStore {
             scope_id,
             enumeration_id,
             enumeration_epoch,
+            close_incomplete: false,
         })
     }
 
@@ -375,6 +377,11 @@ impl DocumentPage {
         Ok(())
     }
 
+    /// Close an incomplete pass on commit, preserving this page's visit marks.
+    pub fn close_incomplete_enumeration(&mut self) {
+        self.close_incomplete = true;
+    }
+
     pub async fn item(&mut self, id: &str) -> Result<Option<DocumentItemState>> {
         Ok(sqlx::query_as(
             "SELECT path, version, content_hash, mapped_class, server_path, generation, principal_digest, present, provenance
@@ -525,7 +532,7 @@ impl DocumentPage {
                 self.enumeration_id = None;
             } else {
                 mark_seen(&mut self.tx, &self.key, self.enumeration_epoch, pass.seen).await?;
-                if cursor.is_none() {
+                if self.close_incomplete || cursor.is_none() {
                     self.enumeration_id = None;
                 }
             }

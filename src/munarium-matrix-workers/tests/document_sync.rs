@@ -13,7 +13,7 @@ use chrono::Utc;
 use munarium_matrix_docsource::{
     principal_digest, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange,
     DocLimits, DocPosture, DocumentListing, DocumentListingWithProvenance, DocumentProvenance,
-    DocumentRef, DocumentSource, EnumerationPass, FetchedDocument, KnownDocument,
+    DocumentRef, DocumentSource, DocumentSyncPage, EnumerationPass, FetchedDocument, KnownDocument,
     KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal, Result, MAX_CURSOR_BYTES,
     MAX_PROVENANCE_FIELDS,
 };
@@ -52,7 +52,16 @@ struct Source {
     expected_paths: Vec<(&'static str, PathLookupResult)>,
     expected_descendants: Vec<(&'static str, bool)>,
     provenance: BTreeMap<usize, DocumentProvenance>,
+    supersedes: Option<&'static str>,
+    unavailable_at: Option<&'static str>,
     cancel_on_fetch: Option<(String, Arc<AtomicBool>)>,
+}
+
+impl Source {
+    fn interrupted_at(mut self, cursor: &'static str) -> Self {
+        self.unavailable_at = Some(cursor);
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -101,7 +110,11 @@ impl DocumentSource for Source {
                 "{prefix}"
             );
         }
-        Ok(self.pages[cursor.map_or("", Cursor::as_str)].clone())
+        let cursor = cursor.map_or("", Cursor::as_str);
+        if self.unavailable_at == Some(cursor) {
+            return Err(munarium_matrix_docsource::DocError::Unavailable);
+        }
+        Ok(self.pages[cursor].clone())
     }
     async fn list_page_with_provenance(
         &self,
@@ -112,6 +125,21 @@ impl DocumentSource for Source {
         Ok(DocumentListingWithProvenance {
             listing: self.list_page(cursor, limits, known).await?,
             provenance: self.provenance.clone(),
+        })
+    }
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
+        let listed = self
+            .list_page_with_provenance(cursor, limits, known)
+            .await?;
+        let page = DocumentSyncPage::from(listed);
+        Ok(match self.supersedes {
+            Some(id) => page.superseding(id),
+            None => page,
         })
     }
     async fn fetch(&self, item: &DocumentRef, _: DocLimits) -> Result<FetchedDocument> {
@@ -184,6 +212,8 @@ fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection
         expected_paths: Vec::new(),
         expected_descendants: Vec::new(),
         provenance: BTreeMap::new(),
+        supersedes: None,
+        unavailable_at: None,
         cancel_on_fetch: None,
     }
 }
@@ -918,24 +948,32 @@ async fn an_active_pass_cannot_restart_without_an_operator_reset() {
     let server = MockServer::new();
     let clients = client(&server);
     let cancel = AtomicBool::new(false);
-    for source in [
-        initial_enumeration(scope, &["keep", "gone"]),
-        full(&[(
+    run_document_sync(
+        &store,
+        &key,
+        &initial_enumeration(scope, &["keep", "gone"]),
+        &spec,
+        &clients,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let opening = full(&[(
+        "refresh",
+        scan(
             "refresh",
-            scan(
-                "refresh",
-                scope,
-                true,
-                false,
-                page(vec![], "resume", false),
-                &["keep"],
-            ),
-        )]),
-    ] {
-        run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
-            .await
-            .unwrap();
-    }
+            scope,
+            true,
+            false,
+            page(vec![], "resume", true),
+            &["keep"],
+        ),
+    )])
+    .interrupted_at("resume");
+    let interrupted = run_document_sync(&store, &key, &opening, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(interrupted.code, "source_unavailable");
     let restarted = full(&[(
         "resume",
         scan(
@@ -1005,6 +1043,120 @@ async fn an_active_pass_cannot_restart_without_an_operator_reset() {
 
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn closed_or_superseded_passes_preserve_visits_without_authorizing_deletions() {
+    let store = store().await;
+    let spec = spec().spec;
+    let scope = &spec.scope.id;
+    let clients = client(&MockServer::new());
+    let cancel = AtomicBool::new(false);
+    for supersedes in [None, Some("old")] {
+        let key = key();
+        run_document_sync(
+            &store,
+            &key,
+            &initial_enumeration(scope, &["keep", "previous-only", "missing"]),
+            &spec,
+            &clients,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let old = full(&[(
+            "refresh",
+            scan(
+                "old",
+                scope,
+                true,
+                false,
+                page(vec![], "old-next", supersedes.is_some()),
+                &["previous-only"],
+            ),
+        )])
+        .interrupted_at("old-next");
+        let result = run_document_sync(&store, &key, &old, &spec, &clients, &cancel).await;
+        if supersedes.is_some() {
+            assert_eq!(result.unwrap_err().code, "source_unavailable");
+        } else {
+            result.unwrap();
+        }
+        let completed_cursor = cursor(&store, &key).await;
+        assert_eq!(completed_cursor.as_deref(), Some("old-next"));
+        let stored = store.begin_document_page(&key).await.unwrap();
+        assert_eq!(stored.enumeration_id(), supersedes);
+        drop(stored);
+        let visit: i64 = sqlx::query_scalar(
+            "SELECT seen_epoch FROM matrix.document_source_items
+             WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = 'previous-only'",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(visit, 2);
+
+        let opening = scan(
+            "new",
+            scope,
+            true,
+            false,
+            page(vec![], "new-next", true),
+            &["keep"],
+        );
+        let mut replacement = full(&[("old-next", opening.clone())]).interrupted_at("new-next");
+        replacement.supersedes = supersedes;
+        let interrupted = run_document_sync(&store, &key, &replacement, &spec, &clients, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(interrupted.code, "source_unavailable");
+        let mut stale = full(&[("new-next", opening)]);
+        stale.supersedes = supersedes;
+        let replay = run_document_sync(&store, &key, &stale, &spec, &clients, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(replay.code, "invalid_asset");
+        assert_eq!(cursor(&store, &key).await.as_deref(), Some("new-next"));
+        assert!(store
+            .list_document_denials(&key.tenant, "", 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let complete = full(&[
+            (
+                "new-next",
+                scan("new", scope, false, true, page(vec![], "ready", false), &[]),
+            ),
+            (
+                "ready",
+                scan(
+                    "recheck",
+                    scope,
+                    true,
+                    true,
+                    page(vec![], "done", false),
+                    &["keep"],
+                ),
+            ),
+        ]);
+        for _ in 0..2 {
+            run_document_sync(&store, &key, &complete, &spec, &clients, &cancel)
+                .await
+                .unwrap();
+        }
+        let events = store
+            .list_document_denials(&key.tenant, "", 10)
+            .await
+            .unwrap();
+        assert!(events.iter().all(|event| event.reason == "deleted"));
+        let mut removed: Vec<_> = events.iter().map(|event| event.item_id.as_str()).collect();
+        removed.sort_unstable();
+        assert_eq!(removed, ["missing", "previous-only"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn a_feed_can_baseline_report_deletes_and_rebaseline_after_expiry() {
     let store = store().await;
     let key = key();
@@ -1053,7 +1205,7 @@ async fn a_feed_can_baseline_report_deletes_and_rebaseline_after_expiry() {
                 scope,
                 true,
                 false,
-                page(Vec::new(), "rebaseline-resume", false),
+                page(Vec::new(), "rebaseline-resume", true),
                 &["keep"],
             ),
             "rebaseline-resume",
@@ -1088,10 +1240,17 @@ async fn a_feed_can_baseline_report_deletes_and_rebaseline_after_expiry() {
         ),
     ];
     for (input, listing, next, deleted) in phases {
-        let source = listings(&[(input, listing)], ChangeDetection::FeedWithDeletions);
-        run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
-            .await
-            .unwrap();
+        let interrupted = listing.page.more;
+        let mut source = listings(&[(input, listing)], ChangeDetection::FeedWithDeletions);
+        if interrupted {
+            source = source.interrupted_at(next);
+        }
+        let outcome = run_document_sync(&store, &key, &source, &spec, &clients, &cancel).await;
+        if interrupted {
+            assert_eq!(outcome.unwrap_err().code, "source_unavailable");
+        } else {
+            outcome.unwrap();
+        }
         assert_eq!(cursor(&store, &key).await.as_deref(), Some(next));
         let events = store
             .list_document_denials(&key.tenant, "", 10)
@@ -1221,10 +1380,11 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
             scope,
             true,
             false,
-            page(Vec::new(), "resume", false),
+            page(Vec::new(), "resume", true),
             &["keep"],
         ),
-    )]);
+    )])
+    .interrupted_at("resume");
     let kept = item("keep", true);
     first.expected_known = vec![
         (
@@ -1238,9 +1398,10 @@ async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_it
         ("neighbor", None),
         ("tenant-only", None),
     ];
-    run_document_sync(&store, &key, &first, &spec, &clients, &cancel)
+    let interrupted = run_document_sync(&store, &key, &first, &spec, &clients, &cancel)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(interrupted.code, "source_unavailable");
     assert_eq!(cursor(&store, &key).await.as_deref(), Some("resume"));
     assert!(store
         .list_document_denials(&key.tenant, "", 10)
@@ -1341,7 +1502,7 @@ async fn a_partial_enumeration_and_an_orphaned_completion_do_not_delete_items() 
     let orphan = full(&[(
         "next",
         scan(
-            "wrong-pass",
+            "partial",
             scope,
             false,
             true,

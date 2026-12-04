@@ -82,9 +82,19 @@ source asset version and scope. Omitted items become pending deletion denials
 only when a pass completes. If cancellation interrupts completion, Matrix
 keeps the input cursor and the prior visit marks so the terminal page can be
 retried. Keep the pass ID and vendor paging position in the cursor to resume an
-interrupted pass. Matrix accepts an opening page when there is no active pass.
-A page marked `first` while a pass is active is refused, even if it names the
-same pass. If a cursor cannot resume the stored pass, use a Matrix management
+interrupted pass. A page with `complete: false` and `more: false` closes its
+pass, preserving its visit marks and returned cursor without inferring deletions.
+Use `complete: false` and `more: true` for a pass that can continue from the
+returned cursor after an interruption.
+
+To replace an active pass, override `DocumentSource::list_sync_page` and
+return `DocumentSyncPage::from(listing).superseding(old_pass_id)` on the first
+page of a new pass with a different ID. Matrix requires the supplied ID to
+match the active pass, drops the old pass without inferring deletions, and
+starts a fresh visit epoch. Ordinary opening pages require no active pass.
+The default `list_sync_page` delegates to `list_page_with_provenance`.
+
+If a cursor cannot resume the stored pass, use a Matrix management
 credential to run `mxctl reset-document-pass <name>` or send
 `POST /v1/document-sources/{name}/reset-pass`. This clears the active pass and
 its cursor and preserves item state and visit marks. A subsequent sync starts

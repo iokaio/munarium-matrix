@@ -113,13 +113,9 @@ pub async fn run_document_sync(
             .map(Cursor::try_new)
             .transpose()
             .map_err(DocError::to_refusal)?;
-        let mut listed = tokio::time::timeout(
+        let listed = tokio::time::timeout(
             limits.timeout,
-            source.list_page_with_provenance(
-                cursor.as_ref(),
-                limits,
-                &mut StoredKnownDocuments(&mut tx),
-            ),
+            source.list_sync_page(cursor.as_ref(), limits, &mut StoredKnownDocuments(&mut tx)),
         )
         .await
         .map_err(|_| DocError::Unavailable.to_refusal())?
@@ -127,9 +123,7 @@ pub async fn run_document_sync(
         listed
             .validate(cursor.as_ref(), limits.max_items)
             .map_err(DocError::to_refusal)?;
-        let listing = listed.listing;
-        let enumeration = listing.enumeration;
-        if let Some(pass) = &enumeration {
+        if let Some(pass) = &listed.listing.listing.enumeration {
             if caps.change_detection == ChangeDetection::None {
                 return Err(DocError::Invalid.to_refusal());
             }
@@ -137,7 +131,7 @@ pub async fn run_document_sync(
                 return Err(DocError::OutOfScope.to_refusal());
             }
             if pass.first {
-                if tx.enumeration_id().is_some() {
+                if tx.enumeration_id() != listed.superseded_pass_id() {
                     return Err(DocError::Invalid.to_refusal());
                 }
                 tx.start_enumeration(pass.id.clone())
@@ -148,7 +142,12 @@ pub async fn run_document_sync(
         } else if tx.enumeration_id().is_some() {
             return Err(DocError::Invalid.to_refusal());
         }
-        let page = listing.page;
+        let mut listed = listed.listing;
+        let enumeration = listed.listing.enumeration;
+        let page = listed.listing.page;
+        if !page.more && enumeration.as_ref().is_some_and(|pass| !pass.complete) {
+            tx.close_incomplete_enumeration();
+        }
         if caps.change_detection == ChangeDetection::FeedWithDeletions && page.next_cursor.is_none()
         {
             return Err(DocError::Invalid.to_refusal());
