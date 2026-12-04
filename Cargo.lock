@@ -1448,6 +1448,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "munarium-matrix-adapter-dynamodb"
+version = "1.2.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64",
+ "chrono",
+ "hex",
+ "httpdate",
+ "munarium-matrix-adapter",
+ "munarium-matrix-core",
+ "munarium-matrix-types",
+ "quick-xml",
+ "reqwest 0.12.28",
+ "ring",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "munarium-matrix-adapter-landing"
 version = "1.2.0"
 dependencies = [
@@ -1550,6 +1575,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "munarium-matrix-adapter",
+ "munarium-matrix-adapter-dynamodb",
  "munarium-matrix-adapter-landing",
  "munarium-matrix-adapter-mysql",
  "munarium-matrix-adapter-postgres",
@@ -1613,6 +1639,7 @@ dependencies = [
  "hex",
  "munarium-matrix-adapter",
  "munarium-matrix-adapter-cosmos",
+ "munarium-matrix-adapter-dynamodb",
  "munarium-matrix-adapter-landing",
  "munarium-matrix-adapter-mysql",
  "munarium-matrix-adapter-postgres",

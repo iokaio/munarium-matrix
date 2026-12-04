@@ -7,7 +7,10 @@
 
 #[cfg(test)]
 mod offline {
-    use munarium_matrix_adapter::{EffectiveIdentity, Limits, ReadMode, SourceAdapter};
+    use munarium_matrix_adapter::{
+        BoundParameters, EffectiveIdentity, Limits, ReadMode, SourceAdapter,
+    };
+    use munarium_matrix_adapter_dynamodb::{DynamoAdapter, DynamoConfig};
     use munarium_matrix_adapter_landing::LandingAdapter;
     use munarium_matrix_core::checkpoint::{Checkpoint, SyncMode};
     use munarium_matrix_core::result::{AuthorizationClass, Column, ResultSchema, Row, RowIdRule};
@@ -17,6 +20,65 @@ mod offline {
     use munarium_matrix_types::contract::*;
     use rust_decimal::Decimal;
     use std::str::FromStr;
+
+    fn dynamodb_snapshot_fixture() -> DynamoAdapter {
+        let yaml = include_str!("../../fixtures/assets/valid/dynamodb-datasource.yaml");
+        let munarium_matrix_types::Asset::DataSource(doc) =
+            munarium_matrix_types::parse_asset(yaml).unwrap()
+        else {
+            panic!("expected DynamoDB DataSource fixture")
+        };
+        DynamoAdapter::new(DynamoConfig::from_data_source(&doc).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dynamodb_scan_declares_sealed_replay_without_a_source_snapshot() {
+        let adapter = dynamodb_snapshot_fixture();
+        let capability = adapter.capabilities();
+        assert_eq!(
+            capability.sync_modes,
+            [SyncMode::Snapshot, SyncMode::Watermark]
+        );
+        assert_eq!(capability.replay_level, "sealed_result");
+        assert_eq!(capability.snapshot_marker, None);
+    }
+
+    #[tokio::test]
+    async fn dynamodb_refuses_mode_b_and_per_class_credentials() {
+        let adapter = dynamodb_snapshot_fixture();
+        let identity = EffectiveIdentity {
+            principal: "fictional-role".into(),
+            class: None,
+            credential_ref: Some("env:FICTIONAL".into()),
+        };
+        let limits = Limits {
+            max_rows: 1,
+            max_bytes: 1024,
+            timeout_ms: 1000,
+        };
+        let error = adapter
+            .execute(
+                "SELECT * FROM Inventory",
+                &BoundParameters::default(),
+                &identity,
+                limits,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "not_covered");
+        let error = adapter
+            .read_batch(
+                "Inventory",
+                &["item".into()],
+                &Checkpoint::start("inventory", "Inventory", "1"),
+                ReadMode::of(SyncMode::Snapshot),
+                &identity,
+                limits,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "policy_delegation_unavailable");
+    }
 
     fn table(rows: Vec<Row>, truncated: bool) -> TypedResult {
         TypedResult {

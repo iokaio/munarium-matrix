@@ -13,6 +13,14 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - Add an [Azure Cosmos DB for NoSQL source adapter](docs/adapters/cosmos.md) for
   snapshot and watermark materialization with `adapter: cosmos`. It reports read
   coverage and cannot detect deletions or execute Matrix query contracts.
+- Add a [DynamoDB Mode A adapter](docs/adapters/dynamodb.md) for paginated
+  table scans with a typed projection in the commercial, GovCloud (US), and
+  China partitions. Set `connection.fips` to select a supported FIPS endpoint.
+  Timestamp watermarks use `connection.watermarkLookbackSeconds` (300 seconds
+  by default). Other watermark types require the explicit
+  `connection.allowMaxObservedWatermark: true` opt-in. Watermark filtering
+  still scans the full table. Deletion detection requires comparing full scans.
+  The asset grammar now accepts `dynamodb` as a source adapter kind.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - Use `ring` for SQL Server TLS and reject AWS-LC in both musl release
   dependency graphs. The SQL Server adapter now offers TLS 1.3 alongside TLS 1.2.

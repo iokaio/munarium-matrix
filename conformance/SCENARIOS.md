@@ -27,6 +27,11 @@ is a claim with no test.
 | `landing.separate_exports_bind_separate_class_principals` | G6 | 2 | offline |
 | `evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation` | G5 | 3 | postgres |
 | `evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim` | G1 | 4 | offline |
+| `dynamodb.scan_declares_sealed_replay_without_a_source_snapshot` | G2 | 2 | offline |
+| `dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key` | G1 | 2 | dynamodb-fake |
+| `dynamodb.service_data_limit_can_end_a_page_before_the_requested_limit` | G4 | 2 | dynamodb-fake |
+| `dynamodb.fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name` | G5 | 2 | dynamodb-fake |
+| `dynamodb.refuses_mode_b_and_per_class_credentials` | G7 | 2 | offline |
 | `postgres.watermark_advances_and_an_unchanged_source_reads_nothing` | G4 | 2 | postgres |
 | `postgres.watermark_reads_the_columns_the_source_declared` | G4 | 2 | postgres |
 | `policy.denied_column_never_appears_anywhere` | G6 | 2 | offline |
@@ -107,21 +112,22 @@ is a claim with no test.
 
 ## Guarantee coverage
 
-- **G1**: 14 scenario(s)
-- **G2**: 3 scenario(s)
+- **G1**: 15 scenario(s)
+- **G2**: 4 scenario(s)
 - **G3**: 5 scenario(s)
-- **G4**: 16 scenario(s)
-- **G5**: 3 scenario(s)
+- **G4**: 17 scenario(s)
+- **G5**: 4 scenario(s)
 - **G6**: 19 scenario(s)
-- **G7**: 26 scenario(s)
+- **G7**: 27 scenario(s)
 
 ## Tiers, and whether they have ever run
 
 | Tier | Scenarios | Run against a real thing? |
 |---|---|---|
+| `dynamodb-fake` | 3 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
 | `http` | 7 | yes — compose, $0 |
 | `mysql` | 7 | yes — compose, $0, behind a profile and a variable |
-| `offline` | 51 | yes — every push, $0 |
+| `offline` | 53 | yes — every push, $0 |
 | `postgres` | 18 | yes — compose, $0 |
 | `sqlserver` | 7 | yes — compose, $0, behind a profile and a variable |

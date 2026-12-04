@@ -15,6 +15,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [user-guide.md](user-guide.md) | Author a DataSource, a QueryContract and a ClaimMapping; apply them; read a refusal. |
 | [adapters/build-matrix.md](adapters/build-matrix.md) | **What each adapter can actually do, and what it refuses** — mode A/B support, replay level, the run behind each row, and which adapters are in this repository. |
 | [adapters/cosmos.md](adapters/cosmos.md) | Configure Azure Cosmos DB for NoSQL materialization, partition scope, and watermark coverage. |
+| [adapters/dynamodb.md](adapters/dynamodb.md) | DynamoDB table projection, scan checkpoints, credential setup, and local qualification. |
 | [architecture.md](architecture.md) | The shape in one sitting: three modes, seven guarantees, the runtime roles, the four ground rules, and how a query actually flows. |
 | [errors.md](errors.md) | **The refusal registry** — the six closed classes, every code, and which refusals spend budget. Kept honest by a test. |
 | [api/rest.md](api/rest.md) | The REST surface, beside the generated [openapi.json](api/openapi.json). |

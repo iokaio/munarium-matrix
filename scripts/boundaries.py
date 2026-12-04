@@ -72,6 +72,7 @@ ENTERPRISE_ADAPTERS = [
 # fails, and a core adapter going missing fails too.
 CORE_ADAPTERS = {
     "munarium-matrix-adapter-cosmos",
+    "munarium-matrix-adapter-dynamodb",
     "munarium-matrix-adapter-landing",
     "munarium-matrix-adapter-postgres",
     "munarium-matrix-adapter-mysql",

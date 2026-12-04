@@ -198,6 +198,25 @@ fn connection_str(spec: &DataSourceSpec, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A bounded regional identifier suitable for a DynamoDB endpoint label.
+pub fn is_dynamodb_region(region: &str) -> bool {
+    let Some((prefix, rest)) = region.split_once('-') else {
+        return false;
+    };
+    let Some((location, index)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    region.len() <= 32
+        && prefix.len() == 2
+        && !location.split('-').any(|part| part.starts_with("iso"))
+        && prefix.bytes().all(|b| b.is_ascii_lowercase())
+        && location
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
     let mut f = check_envelope(&doc.api_version, &doc.kind, "DataSource", &doc.metadata);
     let spec = &doc.spec;
@@ -217,7 +236,9 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
         if let Some(s) = v.as_str() {
             let cosmos_account =
                 spec.adapter == AdapterKind::Cosmos && k == "account" && is_cosmos_account_name(s);
-            if !cosmos_account && looks_like_a_literal_secret(s) {
+            let dynamodb_region =
+                spec.adapter == AdapterKind::Dynamodb && k == "region" && is_dynamodb_region(s);
+            if !(cosmos_account || dynamodb_region) && looks_like_a_literal_secret(s) {
                 f.push(Finding::new(
                     "credential.literal",
                     &format!("spec.connection.{k}"),
@@ -409,6 +430,47 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
                     "datasource.cosmos-no-origin",
                     &format!("spec.connection.{origin}"),
                     format!("a Cosmos DB source needs '{origin}' to determine its egress host"),
+                ));
+            }
+        }
+        AdapterKind::Dynamodb => {
+            use munarium_matrix_core::checkpoint::{DeleteSemantics, SyncMode};
+            let scan = spec.sync.as_ref().is_some_and(|sync| {
+                matches!(sync.mode, SyncMode::Snapshot | SyncMode::Watermark)
+                    && sync.cdc.is_none()
+                    && matches!(sync.deletes, None | Some(DeleteSemantics::Unsupported))
+                    && !sync.projection.is_empty()
+            });
+            let attributes = spec
+                .connection
+                .get("attributes")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|attributes| !attributes.is_empty());
+            let region = connection_str(spec, "region");
+            if !region.as_deref().is_some_and(is_dynamodb_region) {
+                let named_region = region.as_deref().filter(|region| {
+                    region.len() <= 32
+                        && region.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        })
+                        && ["eusc-", "us-iso", "eu-iso"]
+                            .iter()
+                            .any(|prefix| region.starts_with(prefix))
+                });
+                f.push(Finding::new(
+                    "datasource.dynamodb-scan",
+                    "spec.connection.region",
+                    named_region.map_or_else(
+                        || "DynamoDB needs a valid AWS, GovCloud (US), or China region".to_string(),
+                        |region| format!("DynamoDB region '{region}' is unsupported"),
+                    ),
+                ));
+            }
+            if !attributes || !scan || spec.snapshot.is_some() {
+                f.push(Finding::new(
+                    "datasource.dynamodb-scan",
+                    "spec",
+                    "DynamoDB needs a region, typed attributes and a snapshot or watermark projection. Scan supplies no deletion events or snapshot marker.",
                 ));
             }
         }

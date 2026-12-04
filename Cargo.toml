@@ -10,6 +10,7 @@ members = [
     "src/munarium-matrix-adapter-mysql",
     "src/munarium-matrix-adapter-sqlserver",
     "src/munarium-matrix-adapter-cosmos",
+    "src/munarium-matrix-adapter-dynamodb",
     "src/munarium-matrix-server-client",
     "src/munarium-matrix-store",
     "src/munarium-matrix-workers",
@@ -39,6 +40,7 @@ munarium-matrix-adapter-postgres = { path = "src/munarium-matrix-adapter-postgre
 munarium-matrix-adapter-mysql = { path = "src/munarium-matrix-adapter-mysql" }
 munarium-matrix-adapter-sqlserver = { path = "src/munarium-matrix-adapter-sqlserver" }
 munarium-matrix-adapter-cosmos = { path = "src/munarium-matrix-adapter-cosmos" }
+munarium-matrix-adapter-dynamodb = { path = "src/munarium-matrix-adapter-dynamodb" }
 munarium-matrix-server-client = { path = "src/munarium-matrix-server-client" }
 munarium-matrix-store = { path = "src/munarium-matrix-store" }
 munarium-matrix-workers = { path = "src/munarium-matrix-workers" }
@@ -80,6 +82,7 @@ serde_json = "1"
 serde_saphyr = { package = "serde-saphyr", version = "=2.0.0", default-features = false, features = ["deserialize"] }
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
 csv = "1"
+quick-xml = { version = "=0.41.0", features = ["serialize"] }
 
 # --- typed values -----------------------------------------------------------
 rust_decimal = { version = "1", default-features = false, features = ["serde-str", "std"] }
@@ -93,6 +96,8 @@ sqlparser = "0.52"
 async-trait = "0.1"
 sha2 = "0.10"
 hex = "0.4"
+httpdate = "=1.0.3"
+ring = "=0.17.14"
 base64 = "0.22"
 thiserror = "2"
 tracing = "0.1"

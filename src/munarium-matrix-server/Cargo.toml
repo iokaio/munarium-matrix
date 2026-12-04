@@ -19,6 +19,7 @@ munarium-matrix-core = { workspace = true }
 munarium-matrix-types = { workspace = true }
 munarium-matrix-adapter = { workspace = true }
 munarium-matrix-adapter-cosmos = { workspace = true }
+munarium-matrix-adapter-dynamodb = { workspace = true }
 munarium-matrix-adapter-landing = { workspace = true }
 munarium-matrix-adapter-postgres = { workspace = true }
 munarium-matrix-adapter-mysql = { workspace = true }
