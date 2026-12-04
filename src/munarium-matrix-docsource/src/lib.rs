@@ -20,6 +20,9 @@ pub type Result<T> = std::result::Result<T, DocError>;
 /// Maximum size of the opaque cursor in UTF-8 bytes before serialization.
 pub const MAX_CURSOR_BYTES: usize = 64 * 1024;
 
+/// Maximum throttle delay Matrix reports to a caller or scheduler.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeDetection {
@@ -385,6 +388,7 @@ impl DocumentListingWithProvenance {
 pub struct DocumentSyncPage {
     pub listing: DocumentListingWithProvenance,
     superseded_pass_id: Option<String>,
+    skip_retirements: BTreeMap<usize, String>,
 }
 
 impl From<DocumentListingWithProvenance> for DocumentSyncPage {
@@ -392,6 +396,7 @@ impl From<DocumentListingWithProvenance> for DocumentSyncPage {
         Self {
             listing,
             superseded_pass_id: None,
+            skip_retirements: BTreeMap::new(),
         }
     }
 }
@@ -413,6 +418,18 @@ impl DocumentSyncPage {
         self.superseded_pass_id.as_deref()
     }
 
+    /// Retire the prior upload for a verified, present item that cannot be
+    /// ingested. Index the existing `page.skipped` list and name the verified
+    /// scope. The skip must name the stable source item ID.
+    pub fn retiring_skip(mut self, skip_index: usize, scope: impl Into<String>) -> Self {
+        self.skip_retirements.insert(skip_index, scope.into());
+        self
+    }
+
+    pub fn skip_retirements(&self) -> &BTreeMap<usize, String> {
+        &self.skip_retirements
+    }
+
     pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
         self.listing.validate(previous, max_items)?;
         if let Some(id) = self.superseded_pass_id() {
@@ -424,6 +441,24 @@ impl DocumentSyncPage {
                     .enumeration
                     .as_ref()
                     .is_some_and(|pass| pass.first && pass.id != id)
+            {
+                return Err(DocError::Invalid);
+            }
+        }
+        for (index, scope) in &self.skip_retirements {
+            let skip = self
+                .listing
+                .listing
+                .page
+                .skipped
+                .get(*index)
+                .ok_or(DocError::Invalid)?;
+            if scope.is_empty()
+                || skip.id.as_deref().is_none_or(str::is_empty)
+                || !matches!(
+                    skip.reason,
+                    DocError::Invalid | DocError::UnsupportedMedia | DocError::TooLarge
+                )
             {
                 return Err(DocError::Invalid);
             }
@@ -578,6 +613,15 @@ pub enum DocError {
 }
 
 impl DocError {
+    fn cap_retry_after(self) -> Self {
+        match self {
+            Self::Throttled { retry_after } => Self::Throttled {
+                retry_after: retry_after.min(MAX_RETRY_AFTER),
+            },
+            error => error,
+        }
+    }
+
     pub fn reason(self) -> &'static str {
         match self {
             Self::Denied => "denied",
@@ -593,13 +637,11 @@ impl DocError {
 
     pub fn to_refusal(self) -> Refusal {
         let message = self.to_string();
-        match self {
+        match self.cap_retry_after() {
             Self::Denied | Self::OutOfScope => Refusal::policy_denied(message),
             Self::Throttled { retry_after } => Refusal::source_unavailable(message)
                 .with_retry_after(
-                    retry_after
-                        .as_secs()
-                        .saturating_add(u64::from(retry_after.subsec_nanos() > 0)),
+                    retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0),
                 ),
             Self::Unavailable => Refusal::source_unavailable(message),
             Self::Invalid => Refusal::invalid("invalid_asset", message),
@@ -678,6 +720,15 @@ pub trait DocumentSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_refusals_cap_connector_supplied_throttle_delays() {
+        let error = DocError::Throttled {
+            retry_after: Duration::MAX,
+        }
+        .to_refusal();
+        assert_eq!(error.retry_after_seconds, Some(MAX_RETRY_AFTER.as_secs()));
+    }
 
     #[test]
     fn provenance_is_bound_to_a_listed_document_and_limits_utf8_bytes() {

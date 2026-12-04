@@ -308,6 +308,17 @@ impl KnownItems {
                 }
             }
         }
+        for (index, scope) in listed.skip_retirements() {
+            let id = listing.page.skipped[*index]
+                .id
+                .as_ref()
+                .expect("validated retirement ID");
+            if let Some((known_scope, item)) = self.items.get_mut(id) {
+                if known_scope == scope {
+                    item.principal_digest = None;
+                }
+            }
+        }
         if let (Some(pass), Some(active)) = (&listing.enumeration, self.active.as_mut()) {
             active.seen.extend(pass.seen.iter().cloned());
             active.seen.extend(

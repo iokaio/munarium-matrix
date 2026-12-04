@@ -110,6 +110,14 @@ skips already count as observed, so only put additional IDs in `seen`. Every
 skip in an enumeration needs an item ID. The total of changes, skips and
 additional seen IDs must stay within `DocLimits::max_items`.
 
+To retire a prior upload for a verified item that still exists in scope, mark
+an `Invalid`, `UnsupportedMedia` or `TooLarge` skip with
+`DocumentSyncPage::retiring_skip(skip_index, verified_scope)`. The index is
+zero-based in `page.skipped`, and the skip must contain the stable item ID.
+Matrix counts the item as seen, clears its upload binding and cached ACL
+digest, and queues an `acl_removed` denial when there was a prior upload.
+Ordinary skips keep their existing upload binding.
+
 For deletion notices that supply only a path, call
 `KnownDocumentLookup::lookup_path(&mut self, path: &LogicalPath)`. It returns
 the item ID and the last committed state for an exact match among present
@@ -155,6 +163,22 @@ download hosts it needs. The shared REST transport checks each request, uses
 HTTPS outside numeric loopback, binds its bearer to the configured origin, and
 leaves redirects for the connector to validate. Probe reports the identity and
 granted scopes and warns when read-only posture is unproven.
+
+Use `HttpClient::send_with_status` or `send_without_token_with_status` to
+inspect `HttpError::status` for vendor responses such as 404 or 410.
+`HttpError::reason` is the same redacted `DocError` returned by `send` and
+`send_without_token`. For a 429, a usable `Retry-After` takes precedence. The
+shared client otherwise uses the longest available `RateLimit` `t` interval
+or `X-RateLimit-Reset` timestamp. `RateLimit` intervals are seconds, and
+`X-RateLimit-Reset` timestamps can be ISO 8601 or UTC epoch seconds. Connectors
+can supply a further fallback through `HttpClient::with_throttle_delay`, which
+receives response headers and returns `Option<Duration>`.
+
+Matrix reports a throttle delay of at most `MAX_RETRY_AFTER` (15 minutes).
+The client returns a throttle refusal if the vendor wait exceeds the retry
+budget, without resending the request early. Retries within the budget add
+jitter after the server's requested minimum. Local exponential backoff adds
+jitter between half of the capped interval and the cap.
 
 ## Record derived content provenance
 
@@ -298,5 +322,9 @@ Checked 3 December 2026.
 - Conditional requests and Retry-After
   [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after),
   [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html#section-4).
+- Quota reset intervals and timestamps, checked 4 December 2026.
+  [Confluence Cloud rate limiting](https://developer.atlassian.com/cloud/confluence/rate-limiting/),
+  [RateLimit header draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/),
+  [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
 - Expired OAuth bearer credentials
   [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html#section-3.1).

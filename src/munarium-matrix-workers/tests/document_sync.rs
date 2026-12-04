@@ -54,6 +54,7 @@ struct Source {
     provenance: BTreeMap<usize, DocumentProvenance>,
     supersedes: Option<&'static str>,
     unavailable_at: Option<&'static str>,
+    skip_retirements: Vec<(usize, String)>,
     cancel_on_fetch: Option<(String, Arc<AtomicBool>)>,
 }
 
@@ -137,10 +138,14 @@ impl DocumentSource for Source {
             .list_page_with_provenance(cursor, limits, known)
             .await?;
         let page = DocumentSyncPage::from(listed);
-        Ok(match self.supersedes {
+        let mut page = match self.supersedes {
             Some(id) => page.superseding(id),
             None => page,
-        })
+        };
+        for (index, scope) in &self.skip_retirements {
+            page = page.retiring_skip(*index, scope.clone());
+        }
+        Ok(page)
     }
     async fn fetch(&self, item: &DocumentRef, _: DocLimits) -> Result<FetchedDocument> {
         if let Some((id, flag)) = &self.cancel_on_fetch {
@@ -214,6 +219,7 @@ fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection
         provenance: BTreeMap::new(),
         supersedes: None,
         unavailable_at: None,
+        skip_retirements: Vec::new(),
         cancel_on_fetch: None,
     }
 }
@@ -1262,6 +1268,91 @@ async fn a_feed_can_baseline_report_deletes_and_rebaseline_after_expiry() {
         assert!(events.iter().all(|event| event.reason == "deleted"));
         assert_eq!(server.document_count(), 3);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn a_verified_invalid_skip_retires_the_upload_and_keeps_the_item_seen() {
+    use munarium_matrix_docsource::{DocError, DocSkip};
+
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let scope = &spec.scope.id;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let initial = initial_enumeration(scope, &["verified", "ordinary"]);
+    run_document_sync(&store, &key, &initial, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let original = store
+        .document_source_item_status(&key, scope, "verified")
+        .await
+        .unwrap()
+        .unwrap()
+        .server_path;
+    let scan_skips = |pass_id, next| {
+        scan(
+            pass_id,
+            scope,
+            true,
+            true,
+            ChangePage {
+                skipped: ["verified", "ordinary"]
+                    .map(|id| DocSkip {
+                        id: Some(id.into()),
+                        reason: DocError::Invalid,
+                    })
+                    .into(),
+                ..page(vec![], next, false)
+            },
+            &[],
+        )
+    };
+    let mut source = full(&[
+        ("refresh", scan_skips("first", "checked")),
+        ("checked", scan_skips("replay", "done")),
+    ]);
+    source.skip_retirements = vec![(0, "wrong-tenant/other-site".into())];
+    let error = run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "policy_denied");
+    assert_eq!(cursor(&store, &key).await.as_deref(), Some("refresh"));
+
+    source.skip_retirements = vec![(0, scope.clone())];
+    for _ in 0..2 {
+        let outcome = run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(outcome.meter.skips.get("invalid"), Some(&2));
+    }
+    let events = store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].item_id, "verified");
+    assert_eq!(events[0].reason, "acl_removed");
+    assert_eq!(events[0].server_path.as_deref(), Some(original.as_str()));
+    let item = store
+        .begin_document_page(&key)
+        .await
+        .unwrap()
+        .item("verified")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(item.present);
+    assert!(item.server_path.is_none());
+    assert!(item.principal_digest.is_none());
+    assert!(store
+        .document_source_item_status(&key, scope, "ordinary")
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(server.document_count(), 2);
 }
 
 #[tokio::test]
