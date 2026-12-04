@@ -579,14 +579,12 @@ impl ConnectorFixture for Fixture {
                 script.events("now", "10", &[]);
                 match scenario {
                     Pagination => {
+                        // All pages share the same connector and cached token.
                         for (id, marker, next) in [
                             ("201", None, Some("page+2=")),
                             ("202", Some("page+2="), Some("page/3=")),
                             ("203", Some("page/3="), None),
                         ] {
-                            if marker.is_some() {
-                                script.login();
-                            }
                             script.folder_page(
                                 root(marker, next),
                                 vec![file(
