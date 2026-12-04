@@ -51,14 +51,15 @@ API will compare a completed listing with durable item state. Until that
 integration, there is no deletion propagation or lag bound.
 
 The connector uses the key as the document identity within the source. It
-checks metadata and downloads with `If-Match`; a stale ETag or missing object
-refuses the read. The returned media type comes from object metadata and
-the bytes stay in their original format. Coverage excludes unrepresentable
-paths, content encodings other than identity and invalid declared media
-types. A key that the transport cannot parse, or a transient metadata
-failure, can stop a page until the operator resolves it. The cursor stores
-the provider's paging position and a source-scope binding. If the serialized
-cursor exceeds 64 KiB, the connector refuses the page as too large.
+checks metadata and downloads with `If-Match`. A successful conditional read
+proves the listed version. If the response includes an ETag, the connector
+checks that it agrees. The returned media type comes from object metadata and
+the bytes stay in their original format. The connector reports individual
+skips for incomplete metadata, unrepresentable paths, unpinnable versions,
+unsupported media types and content encodings other than identity. The cursor
+stores the provider's opaque paging token and a source-scope binding. The
+connector passes the token back to the same configured prefix and refuses
+serialized cursors over 64 KiB.
 
 ACL support is **none**. Assign every object under a prefix to the same
 configured Matrix class. The connector reads neither IAM nor bucket,
@@ -66,11 +67,13 @@ container or per-object access policies and emits no source principals.
 There is no ACL lag bound. A source-side permission change can deny a
 connector read, but it produces no per-object ACL event.
 
-Throttling returns the provider's `Retry-After` delay when supplied
-(`x-ms-retry-after-ms` is also recognized). A recognized throttling
-response without a delay returns one second. Retry the page from its
-current cursor. The connector refreshes credentials and retries once after
-an HTTP 401 or a recognized S3 expired-credential error.
+The connector retries transient HTTP failures up to twice, using exponential
+backoff with jitter within the operation deadline. It waits for `Retry-After`
+or Azure's `x-ms-retry-after-ms` when supplied. If the delay would exceed the
+deadline, the connector returns it to the caller. A final throttling response
+without a delay returns one second. Retry the page from its current cursor.
+The connector refreshes credentials and retries once after an HTTP 401 or a
+recognized S3 expired-credential error.
 
 The connector uses Azure public Blob endpoints, general-purpose S3 buckets
 in the standard AWS partition, and the GCS XML API. Scope binds the configured
@@ -101,8 +104,8 @@ The following sources were checked on **2026-12-03**.
 |---|---|
 | Azure container listing, blob metadata and bytes, conditional headers | [List Blobs](https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs), [Get Blob Properties](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob-properties), [Get Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob), [conditional headers](https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations) |
 | Azure managed identity and workload token exchange | [Container Apps managed identity](https://learn.microsoft.com/en-us/azure/container-apps/managed-identity), [App Service managed identity](https://learn.microsoft.com/en-us/azure/app-service/overview-managed-identity#rest-endpoint-reference), [VM managed identity token](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token), [AKS Workload ID](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview), [client credentials with a federated assertion](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow) |
-| Azure throttling and local emulator | [Storage REST error codes](https://learn.microsoft.com/rest/api/storageservices/common-rest-api-error-codes), [Azure SDK retry headers](https://github.com/Azure/azure-sdk-for-js/blob/main/sdk/core/core-rest-pipeline/CHANGELOG.md), [Azurite](https://learn.microsoft.com/en-us/azure/storage/common/storage-use-azurite) |
-| S3 bucket listing, object metadata and bytes, throttling | [ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html), [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html), [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [S3 error codes](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html) |
+| Azure throttling and local emulator | [Storage REST error codes](https://learn.microsoft.com/rest/api/storageservices/common-rest-api-error-codes), [Blob Storage retry policy](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-retry-policy), [Azure SDK retry headers](https://github.com/Azure/azure-sdk-for-js/blob/main/sdk/core/core-rest-pipeline/CHANGELOG.md), [Azurite](https://learn.microsoft.com/en-us/azure/storage/common/storage-use-azurite) |
+| S3 bucket listing, object metadata and bytes, throttling | [ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html), [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html), [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [S3 error codes](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html), [AWS retry behavior](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html) |
 | AWS credential exchanges | [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html), [container credential endpoint](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html), [EKS Pod Identity Agent](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html), [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html), [instance role credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html) |
 | GCS XML listing, metadata and download | [List objects](https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-list), [HEAD object](https://docs.cloud.google.com/storage/docs/xml-api/head-object), [Download an object](https://docs.cloud.google.com/storage/docs/xml-api/get-object-download), [XML request and response headers](https://docs.cloud.google.com/storage/docs/xml-api/reference-headers), [transcoding](https://docs.cloud.google.com/storage/docs/transcoding), [retry strategy](https://docs.cloud.google.com/storage/docs/retry-strategy) |
 | GCS credentials and authorization | [Compute Engine metadata tokens](https://docs.cloud.google.com/compute/docs/access/authenticate-workloads), [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity), [STS token exchange](https://cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token), [service-account OAuth](https://developers.google.com/identity/protocols/oauth2/service-account), [Cloud Storage IAM roles](https://docs.cloud.google.com/storage/docs/access-control/iam-roles) |

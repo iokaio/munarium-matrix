@@ -75,7 +75,7 @@ impl AzureToken {
 struct ManagedBearer {
     #[serde(flatten)]
     token: Bearer,
-    expires_on: UnixTime,
+    expires_on: Option<UnixTime>,
 }
 
 #[derive(Deserialize)]
@@ -120,12 +120,14 @@ impl RefreshCredential for AzureToken {
                 let body = auth_response(wire, request).await?;
                 let token: ManagedBearer =
                     serde_json::from_slice(&body).map_err(|_| DocError::Invalid)?;
-                let seconds = match token.expires_on {
-                    UnixTime::Number(seconds) => seconds,
-                    UnixTime::String(seconds) => seconds.parse().map_err(|_| DocError::Invalid)?,
+                let expiry = match token.expires_on {
+                    Some(UnixTime::Number(seconds)) => unix_expiry(seconds)?,
+                    Some(UnixTime::String(seconds)) => {
+                        unix_expiry(seconds.parse().map_err(|_| DocError::Invalid)?)?
+                    }
+                    None => Instant::now(),
                 };
-                let moment = DateTime::from_timestamp_secs(seconds).ok_or(DocError::Invalid)?;
-                (expires_at(moment)?, token.token)
+                (expiry, token.token)
             }
             Self::Federated {
                 endpoint,
@@ -150,7 +152,7 @@ impl RefreshCredential for AzureToken {
                 let body = auth_response(wire, request).await?;
                 let token: TimedBearer =
                     serde_json::from_slice(&body).map_err(|_| DocError::Invalid)?;
-                (ttl(Duration::from_secs(token.expires_in))?, token.token)
+                (ttl(token.expires_in.map(Duration::from_secs))?, token.token)
             }
         };
         Ok((
@@ -158,4 +160,9 @@ impl RefreshCredential for AzureToken {
             AzureCredential::BearerToken(token.into_access_token()?),
         ))
     }
+}
+
+fn unix_expiry(seconds: i64) -> Result<Instant> {
+    let moment = DateTime::from_timestamp_secs(seconds).ok_or(DocError::Invalid)?;
+    expires_at(moment)
 }

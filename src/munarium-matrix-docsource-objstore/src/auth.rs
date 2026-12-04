@@ -199,7 +199,7 @@ impl RefreshCredential for GoogleToken {
         wire.check_auth(self.endpoint())?;
         let bytes = auth_response(wire, self.request().await?).await?;
         let token: TimedBearer = serde_json::from_slice(&bytes).map_err(|_| DocError::Invalid)?;
-        let expiry = ttl(Duration::from_secs(token.expires_in))?;
+        let expiry = ttl(token.expires_in.map(Duration::from_secs))?;
         Ok((
             expiry,
             GcpCredential {
@@ -280,12 +280,17 @@ async fn auth_response(wire: &Wire, request: HttpRequest) -> std::result::Result
 #[derive(Deserialize)]
 struct Bearer {
     access_token: String,
-    token_type: String,
+    token_type: Option<String>,
 }
 
 impl Bearer {
     fn into_access_token(self) -> Result<String> {
-        if !self.token_type.eq_ignore_ascii_case("Bearer") || !visible_ascii(&self.access_token) {
+        if self
+            .token_type
+            .as_deref()
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("Bearer"))
+            || !visible_ascii(&self.access_token)
+        {
             return Err(DocError::Denied);
         }
         Ok(self.access_token)
@@ -296,14 +301,17 @@ impl Bearer {
 struct TimedBearer {
     #[serde(flatten)]
     token: Bearer,
-    expires_in: u64,
+    expires_in: Option<u64>,
 }
 
 fn visible_ascii(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn ttl(duration: Duration) -> Result<Instant> {
+fn ttl(duration: Option<Duration>) -> Result<Instant> {
+    let Some(duration) = duration else {
+        return Ok(Instant::now());
+    };
     if duration.is_zero() {
         return Err(DocError::Denied);
     }
@@ -316,7 +324,7 @@ fn expires_at(expiry: DateTime<Utc>) -> Result<Instant> {
     let duration = (expiry - Utc::now())
         .to_std()
         .map_err(|_| DocError::Denied)?;
-    ttl(duration)
+    ttl(Some(duration))
 }
 
 #[derive(Clone)]
@@ -338,7 +346,7 @@ impl Secret {
 struct Key {
     client_email: String,
     private_key: String,
-    private_key_id: String,
+    private_key_id: Option<String>,
 }
 
 async fn secret_file(path: impl AsRef<std::path::Path>) -> Result<String> {
@@ -374,7 +382,10 @@ fn assertion(secret: &str) -> Result<String> {
         .map_err(|_| DocError::Invalid)?;
     let key_pair = ring::signature::RsaKeyPair::from_pkcs8(&der).map_err(|_| DocError::Invalid)?;
     let now = Utc::now().timestamp();
-    let jwt_header = serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": key.private_key_id });
+    let mut jwt_header = serde_json::json!({ "alg": "RS256", "typ": "JWT" });
+    if let Some(kid) = key.private_key_id {
+        jwt_header["kid"] = kid.into();
+    }
     let claims = serde_json::json!({
         "iss": key.client_email, "scope": GCS_SCOPE, "aud": GCS_OAUTH, "iat": now, "exp": now + 3600
     });

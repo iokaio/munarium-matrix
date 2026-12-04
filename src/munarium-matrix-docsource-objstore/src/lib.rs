@@ -32,7 +32,7 @@ use tokio::sync::Mutex;
 
 pub use auth::GcsAuth;
 use auth::{AwsIdentity, AzureToken, Credentials, GoogleToken};
-use wire::{AuthRoute, Failure, FetchLength, ListRequest, ListedNames, Wire};
+use wire::{within_timeout, AuthRoute, Failure, ListRequest, ListedNames, PinnedMeta, Wire};
 
 const MAX_PAGE_SIZE: usize = 1000;
 const MAX_CURSOR_BYTES: usize = 64 * 1024;
@@ -271,16 +271,20 @@ impl ObjectDocumentSource {
         }
     }
 
-    async fn get(&self, key: &Path, version: &str, fetch_length: Option<u64>) -> Result<GetResult> {
+    async fn get(
+        &self,
+        key: &Path,
+        version: &str,
+        meta: PinnedMeta,
+        head: bool,
+    ) -> Result<GetResult> {
         self.read(|store| async move {
             let mut opts = GetOptions {
                 if_match: Some(version.to_owned()),
-                head: fetch_length.is_none(),
+                head,
                 ..Default::default()
             };
-            if let Some(length) = fetch_length {
-                opts.extensions.insert(FetchLength(length));
-            }
+            opts.extensions.insert(meta);
             store.get_opts(key, opts).await
         })
         .await
@@ -292,7 +296,17 @@ impl ObjectDocumentSource {
         path: LogicalPath,
         version: &str,
     ) -> Result<DocumentRef> {
-        let head = self.get(&meta.location, version, None).await?;
+        let head = self
+            .get(
+                &meta.location,
+                version,
+                PinnedMeta {
+                    size: meta.size,
+                    modified: meta.last_modified,
+                },
+                true,
+            )
+            .await?;
         verify_version(version, &etag(self.kind, head.meta.e_tag.as_deref())?)?;
         if meta.size != head.meta.size {
             return Err(DocError::VersionChanged);
@@ -323,7 +337,7 @@ impl ObjectDocumentSource {
                     page_token: token.clone(),
                     ..Default::default()
                 };
-                opts.extensions.insert(ListRequest);
+                opts.extensions.insert(ListRequest(self.prefix.clone()));
                 async move { store.list_paginated(Some(&self.prefix), opts).await }
             })
             .await?;
@@ -338,21 +352,21 @@ impl ObjectDocumentSource {
         // use this page boundary to finish a pass and compare durable items.
         let more = next.is_some();
         let next_cursor = self.encode_position(next)?;
-        let names = page
+        let listed = page
             .result
             .extensions
             .get::<ListedNames>()
             .ok_or(DocError::Invalid)?;
-        if page.result.objects.len() != names.0.len()
-            || names.0.len() > MAX_PAGE_SIZE.min(max_items)
+        if page.result.objects.len() != listed.names.len()
+            || listed.names.len() + listed.skipped.len() > MAX_PAGE_SIZE.min(max_items)
             || !page.result.common_prefixes.is_empty()
         {
             return Err(DocError::Invalid);
         }
         let mut page_keys = BTreeSet::new();
         let mut changes = Vec::new();
-        let mut skipped = Vec::new();
-        for (raw, meta) in names.0.iter().zip(&page.result.objects) {
+        let mut skipped = listed.skipped.clone();
+        for (raw, meta) in listed.names.iter().zip(&page.result.objects) {
             let rel = raw.strip_prefix(&self.prefix).ok_or(DocError::OutOfScope)?;
             if !page_keys.insert(rel) {
                 return Err(DocError::Invalid);
@@ -370,10 +384,10 @@ impl ObjectDocumentSource {
             let version = etag(self.kind, meta.e_tag.as_deref())?;
             match self.reference(meta, path, &version).await {
                 Ok(item) => changes.push(DocChange::Upsert { item }),
-                Err(DocError::UnsupportedMedia) => {
+                Err(reason @ (DocError::UnsupportedMedia | DocError::VersionChanged)) => {
                     skipped.push(DocSkip {
                         id: Some(rel.to_owned()),
-                        reason: DocError::UnsupportedMedia,
+                        reason,
                     });
                 }
                 Err(error) => return Err(error),
@@ -437,7 +451,17 @@ impl ObjectDocumentSource {
         logical_path(item.path.as_str())?;
         let key = Path::parse(format!("{}{}", self.prefix, item.path.as_str()))
             .map_err(|_| DocError::Invalid)?;
-        let result = self.get(&key, &version, Some(size)).await?;
+        let result = self
+            .get(
+                &key,
+                &version,
+                PinnedMeta {
+                    size,
+                    modified: item.modified_at,
+                },
+                false,
+            )
+            .await?;
         verify_version(&version, &etag(self.kind, result.meta.e_tag.as_deref())?)?;
         let media_type = media_type(&result)?;
         if media_type != item.media_type {
@@ -493,19 +517,18 @@ impl DocumentSource for ObjectDocumentSource {
     }
 
     async fn probe(&self) -> Result<DocPosture> {
-        tokio::time::timeout(
+        within_timeout(
             Duration::from_secs(10),
             self.read(|store| async move {
                 let mut opts = PaginatedListOptions {
                     max_keys: Some(1),
                     ..Default::default()
                 };
-                opts.extensions.insert(ListRequest);
+                opts.extensions.insert(ListRequest(self.prefix.clone()));
                 store.list_paginated(Some(&self.prefix), opts).await
             }),
         )
-        .await
-        .map_err(|_| DocError::Unavailable)??;
+        .await?;
         Ok(DocPosture {
             identity: self.scope.clone(), granted_scopes: Vec::new(), read_only_proven: false,
             warning: Some("Listing succeeded. The connector cannot inspect the credential's effective cloud permissions.".to_owned()),
@@ -513,15 +536,11 @@ impl DocumentSource for ObjectDocumentSource {
     }
 
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
-        tokio::time::timeout(limits.timeout, self.scan(cursor, limits.max_items))
-            .await
-            .map_err(|_| DocError::Unavailable)?
+        within_timeout(limits.timeout, self.scan(cursor, limits.max_items)).await
     }
 
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
-        tokio::time::timeout(limits.timeout, self.fetch_pinned(item, limits.max_bytes))
-            .await
-            .map_err(|_| DocError::Unavailable)?
+        within_timeout(limits.timeout, self.fetch_pinned(item, limits.max_bytes)).await
     }
 }
 

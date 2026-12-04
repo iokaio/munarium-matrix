@@ -214,6 +214,42 @@ async fn malformed_expired_and_denied_tokens_do_not_reach_the_data_endpoint() {
 }
 
 #[tokio::test]
+async fn bearer_without_expiry_is_used_for_one_request() {
+    let kind = Kind::Gcs;
+    let token = || ScriptedResponse::json(serde_json::json!({ "access_token": MARKER }));
+    let fake = FakeHttp::start([
+        token(),
+        listing(kind, &[], None),
+        token(),
+        listing(kind, &[], None),
+    ])
+    .await;
+    let endpoint = fake
+        .base_url
+        .join("computeMetadata/v1/instance/service-accounts/default/token")
+        .unwrap();
+    let connector = open(
+        kind,
+        &fake.base_url,
+        &["127.0.0.1"],
+        Some(GoogleToken::Metadata(endpoint)),
+        None,
+        None,
+    );
+    connector.probe().await.unwrap();
+    connector.probe().await.unwrap();
+    let calls = fake.requests();
+    assert_eq!(calls.len(), 4);
+    for index in [0, 2] {
+        assert!(calls[index].path_and_query.starts_with("/computeMetadata/"));
+        assert_eq!(
+            calls[index + 1].headers[header::AUTHORIZATION],
+            format!("Bearer {MARKER}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn projected_token_file_failures_stop_before_network_requests() {
     let token = ProjectedToken::create();
     let kind = Kind::Gcs;

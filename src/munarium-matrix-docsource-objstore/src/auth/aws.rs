@@ -96,7 +96,7 @@ struct AwsToken {
     secret_access_key: String,
     #[serde(alias = "Token")]
     session_token: String,
-    expiration: DateTime<Utc>,
+    expiration: Option<DateTime<Utc>>,
 }
 
 #[async_trait]
@@ -157,7 +157,11 @@ impl RefreshCredential for AwsIdentity {
             return Err(DocError::Denied.into());
         }
         Ok((
-            expires_at(token.expiration)?,
+            token
+                .expiration
+                .map(expires_at)
+                .transpose()?
+                .unwrap_or_else(Instant::now),
             AwsCredential {
                 key_id: token.access_key_id,
                 secret_key: token.secret_access_key,
