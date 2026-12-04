@@ -38,10 +38,6 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - Add the `invalid_asset` refusal code. The published cross-repository
   contract under `contract/` keeps its existing version.
 - Update rustls to 0.23.45 and refresh third-party notices.
-- Add the document-source interface, asset and sync worker for binary
-  documents. Document sync uses class-specific Server ingest targets and
-  records source deletions and ACL removals for operator denial in Server.
-  See [document sources](docs/adapters/document-sources.md).
 - Add the Google Drive document-source crate for My Drive folder trees and
   shared drives. It reads per-file grants, reports removals from the Drive
   change feed, verifies binary downloads and exports Google Docs, Sheets and

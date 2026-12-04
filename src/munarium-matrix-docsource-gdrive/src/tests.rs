@@ -2888,6 +2888,50 @@ async fn native_files_with_oversized_provenance_leave_other_observations_in_the_
 }
 
 #[tokio::test]
+async fn worker_listing_skips_secret_shaped_native_provenance() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let id = "sk-fictional-drive-file";
+    let mut unsafe_native = native_file("document", "4");
+    unsafe_native["id"] = json!(id);
+    unsafe_native["name"] = json!("supplement");
+    s.root();
+    s.snapshot(
+        ROOT,
+        None,
+        None,
+        vec![native_file("spreadsheet", "5"), unsafe_native],
+    );
+    s.root();
+    s.permissions(DOC, vec![]);
+    s.root();
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let listed = drive
+        .list_sync_page(None, LIMITS, &mut AppliedItems::default())
+        .await
+        .unwrap();
+    listed.validate(None, LIMITS.max_items).unwrap();
+    let listing = &listed.listing.listing;
+    assert!(listing.enumeration.as_ref().unwrap().complete && !listing.page.more);
+    let [DocChange::Upsert { item }] = listing.page.changes.as_slice() else {
+        panic!("expected one valid native item");
+    };
+    assert_eq!(item.id, DOC);
+    assert_eq!(listed.listing.provenance.len(), 1);
+    assert_eq!(listed.listing.provenance[&0].source_item_id, DOC);
+    assert_eq!(
+        listing.page.skipped,
+        [munarium_matrix_docsource::DocSkip {
+            id: Some(id.into()),
+            reason: DocError::Invalid,
+        }]
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
 async fn native_exports_refuse_secret_shaped_provenance_before_export() {
     let mut s = Script::default();
     s.token(MARKER);
