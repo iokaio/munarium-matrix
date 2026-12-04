@@ -23,6 +23,8 @@ pub const MAX_CURSOR_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeDetection {
+    /// Incremental feed with deletions. An authoritative enumeration can
+    /// establish the baseline or replace an expired feed position.
     FeedWithDeletions,
     /// Only compare sets after an authoritative, uninterrupted enumeration.
     FullEnumeration,

@@ -297,6 +297,168 @@ fn initial_enumeration(scope: &str, ids: &[&str]) -> Source {
 
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn a_feed_can_baseline_report_deletes_and_rebaseline_after_expiry() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let scope = &spec.scope.id;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let initial_items = ["delta-delete", "missed-delete", "keep"].map(|id| DocChange::Upsert {
+        item: item(id, true),
+    });
+    let phases = [
+        (
+            "",
+            scan(
+                "baseline",
+                scope,
+                true,
+                true,
+                page(initial_items.into(), "feed-start", false),
+                &[],
+            ),
+            "feed-start",
+            &[][..],
+        ),
+        (
+            "feed-start",
+            page(
+                vec![DocChange::Delete {
+                    id: "delta-delete".into(),
+                    scope: scope.clone(),
+                }],
+                "expired-feed",
+                false,
+            )
+            .into(),
+            "expired-feed",
+            &["delta-delete"][..],
+        ),
+        // The connector replaces the expired feed position with an opening
+        // page of a new pass and a durable cursor for resuming it.
+        (
+            "expired-feed",
+            scan(
+                "rebaseline",
+                scope,
+                true,
+                false,
+                page(Vec::new(), "rebaseline-resume", false),
+                &["keep"],
+            ),
+            "rebaseline-resume",
+            &["delta-delete"][..],
+        ),
+        (
+            "rebaseline-resume",
+            scan(
+                "rebaseline",
+                scope,
+                false,
+                true,
+                page(Vec::new(), "feed-recovered", false),
+                &[],
+            ),
+            "feed-recovered",
+            &["delta-delete", "missed-delete"][..],
+        ),
+        (
+            "feed-recovered",
+            page(
+                vec![DocChange::Delete {
+                    id: "keep".into(),
+                    scope: scope.clone(),
+                }],
+                "feed-current",
+                false,
+            )
+            .into(),
+            "feed-current",
+            &["delta-delete", "keep", "missed-delete"][..],
+        ),
+    ];
+    for (input, listing, next, deleted) in phases {
+        let source = listings(&[(input, listing)], ChangeDetection::FeedWithDeletions);
+        run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(cursor(&store, &key).await.as_deref(), Some(next));
+        let events = store
+            .list_document_denials(&key.tenant, "", 10)
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = events.iter().map(|event| event.item_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, deleted, "denials at {next}");
+        assert!(events.iter().all(|event| event.reason == "deleted"));
+        assert_eq!(server.document_count(), 3);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn a_feed_pass_refuses_explicit_deletes_or_a_missing_feed_position() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let scope = &spec.scope.id;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    run_document_sync(
+        &store,
+        &key,
+        &setup(&[(
+            "",
+            page(
+                vec![DocChange::Upsert {
+                    item: item("keep", true),
+                }],
+                "feed",
+                false,
+            ),
+        )]),
+        &spec,
+        &clients,
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    let explicit_delete = page(
+        vec![DocChange::Delete {
+            id: "keep".into(),
+            scope: scope.clone(),
+        }],
+        "new-feed",
+        false,
+    );
+    let missing_cursor = ChangePage {
+        next_cursor: None,
+        ..page(Vec::new(), "unused", false)
+    };
+    for invalid in [explicit_delete, missing_cursor] {
+        let source = listings(
+            &[("feed", scan("bad-pass", scope, true, true, invalid, &[]))],
+            ChangeDetection::FeedWithDeletions,
+        );
+        let error = run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_asset");
+        assert_eq!(cursor(&store, &key).await.as_deref(), Some("feed"));
+        assert!(store
+            .list_document_denials(&key.tenant, "", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_its_scope() {
     let store = store().await;
     let key = key();

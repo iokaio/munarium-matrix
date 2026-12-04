@@ -58,11 +58,19 @@ removal by omitting it from the observed set.
 
 ## Full enumeration and cursor state
 
-A connector that declares `ChangeDetection::FullEnumeration` can use
-`DocumentSource::list_page` to let Matrix own deletion detection. The default
-implementation wraps `list_changes` in a `DocumentListing` with no enumeration
-metadata. Change feeds can continue to send explicit `Delete` events through
-that method.
+Connectors that declare `ChangeDetection::FullEnumeration` or
+`ChangeDetection::FeedWithDeletions` can use `DocumentSource::list_page` for
+worker-managed enumeration. The default implementation wraps `list_changes`
+in a `DocumentListing` with no enumeration metadata. Feed pages outside a pass
+can carry explicit `Delete` events. Pass pages cannot carry `Delete` events.
+
+A feed connector can enumerate to establish its initial baseline or rebuild it
+after the vendor expires a saved feed position. On intermediate pages, return a
+cursor that resumes the traversal. When the pass completes, return the vendor
+feed position that follows the traversal as `ChangePage::next_cursor`. Matrix
+commits that position with the completed pass and supplies it on the next read.
+The connector must establish an authoritative enumeration and a feed position
+that covers changes after it, according to the vendor's API.
 
 Set `DocumentListing::enumeration` to an `EnumerationPass` on every page of a
 traversal. Use the same pass ID, from 1 to 256 UTF-8 bytes, and independently

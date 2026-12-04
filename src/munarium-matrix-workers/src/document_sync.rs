@@ -99,7 +99,7 @@ pub async fn run_document_sync(
             .map_err(DocError::to_refusal)?;
         let enumeration = listing.enumeration;
         if let Some(pass) = &enumeration {
-            if caps.change_detection != ChangeDetection::FullEnumeration {
+            if caps.change_detection == ChangeDetection::None {
                 return Err(DocError::Invalid.to_refusal());
             }
             if pass.scope != spec.scope.id {
