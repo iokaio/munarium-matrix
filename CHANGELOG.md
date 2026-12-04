@@ -2,10 +2,9 @@
 
 ## 1.5 connector work
 
-- Add a [DynamoDB Mode A adapter crate](docs/adapters/dynamodb.md) for paginated
+- Add a [DynamoDB Mode A adapter](docs/adapters/dynamodb.md) for paginated
   table scans with a typed projection. Watermark filtering still scans the full
-  table. Deletion detection requires comparing full scans. Matrix runtime
-  registration is pending.
+  table. Deletion detection requires comparing full scans.
 
 ## 1.2.0 — unreleased, the standalone repository
 

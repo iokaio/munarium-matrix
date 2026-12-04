@@ -49,6 +49,22 @@ fn every_valid_fixture_parses_and_validates_clean() {
 }
 
 #[test]
+fn dynamodb_kind_round_trips_without_the_adapter_crate() {
+    use munarium_matrix_types::{assets::AdapterKind, Asset};
+
+    let yaml = include_str!("../../../fixtures/assets/valid/dynamodb-datasource.yaml");
+    let Asset::DataSource(source) = parse_asset(yaml).unwrap() else {
+        panic!("expected a DynamoDB DataSource");
+    };
+    assert_eq!(source.spec.adapter, AdapterKind::Dynamodb);
+    assert_eq!(source.spec.adapter.as_str(), "dynamodb");
+    assert_eq!(
+        serde_json::to_value(source.spec.adapter).unwrap(),
+        "dynamodb"
+    );
+}
+
+#[test]
 fn every_invalid_fixture_produces_the_code_its_filename_names() {
     for path in yaml_files(&fixtures("invalid")) {
         let expected = path.file_stem().unwrap().to_string_lossy().to_string();

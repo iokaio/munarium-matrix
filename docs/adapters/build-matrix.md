@@ -22,7 +22,7 @@ silently substitutes a different adapter: it refuses, by name.
 | **landing** | manifest + snapshot, over `file` and Azure Blob (`store: az`, managed identity) | refused `not_covered` — an export serves materialization, not query contracts | `sealed_result` | `file` locally; the blob transport over managed identity |
 | **mysql** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `mysql` tier |
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
-| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan through the Rust adapter | `not_covered` | `sealed_result` | 13 crate tests including the Axum fake, plus DynamoDB Local 3.3.2 on amd64. Runtime registration and live AWS qualification pending. |
+| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | `not_covered` | `sealed_result` | Axum protocol tests and DynamoDB Local 3.3.2 on amd64. Live AWS and worker coverage qualification pending. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
 **What an Enterprise adapter must satisfy** is a specification, not an

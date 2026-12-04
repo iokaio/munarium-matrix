@@ -379,6 +379,27 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
                 ));
             }
         }
+        AdapterKind::Dynamodb => {
+            use munarium_matrix_core::checkpoint::{DeleteSemantics, SyncMode};
+            let scan = spec.sync.as_ref().is_some_and(|sync| {
+                matches!(sync.mode, SyncMode::Snapshot | SyncMode::Watermark)
+                    && sync.cdc.is_none()
+                    && matches!(sync.deletes, None | Some(DeleteSemantics::Unsupported))
+                    && !sync.projection.is_empty()
+            });
+            let attributes = spec
+                .connection
+                .get("attributes")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|attributes| !attributes.is_empty());
+            if connection_str(spec, "region").is_none() || !attributes || !scan {
+                f.push(Finding::new(
+                    "datasource.dynamodb-scan",
+                    "spec",
+                    "DynamoDB needs a region, typed attributes and a snapshot or watermark projection with unsupported deletes",
+                ));
+            }
+        }
         _ => {}
     }
 

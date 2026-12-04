@@ -209,7 +209,12 @@ pub async fn run() {
         compat::Compatibility::Unknown => {}
     }
 
-    let state = state::AppState::with_server_version(config, store, server_version);
+    let state = state::AppState::with_adapters(
+        config,
+        store,
+        server_version,
+        Arc::new(adapters::AdapterRegistry::bundled()),
+    );
 
     // Step 5: the listeners.
     let rest_addr = state.config.http_addr.clone();

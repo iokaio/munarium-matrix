@@ -1671,6 +1671,7 @@ dependencies = [
  "chrono",
  "hex",
  "munarium-matrix-adapter",
+ "munarium-matrix-adapter-dynamodb",
  "munarium-matrix-adapter-landing",
  "munarium-matrix-adapter-mysql",
  "munarium-matrix-adapter-postgres",

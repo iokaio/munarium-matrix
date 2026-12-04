@@ -1,17 +1,17 @@
 # Amazon DynamoDB
 
-The DynamoDB crate implements Matrix Mode A for a single DynamoDB table. It
-reads typed items with the public `SourceAdapter` interface. This branch
-provides the Rust integration point, `DynamoAdapter::new(DynamoConfig)`. Using it
-through an applied Matrix `DataSource` requires the shared asset grammar and
-runtime registration.
+The DynamoDB adapter implements Matrix Mode A for a single DynamoDB table.
+Use `spec.adapter: dynamodb` in a `DataSource`. The Matrix binary registers the
+adapter at startup. Hosts that omit that registration still accept the
+declaration and refuse execution as `adapter_not_available`.
+[Example DataSource](../../fixtures/assets/valid/dynamodb-datasource.yaml).
 
 ## Table and projection
 
-Declare the region, table, and exact projection. For each top-level attribute,
-declare the DynamoDB tag and Matrix column type. Attribute names are case
-sensitive. The caller supplies the same table, projection order, and primary
-key to the adapter and to the materialization renderer. Declare both the
+Set `connection.region`, `sync.entity.table`, and `sync.projection`.
+List each top-level attribute in `connection.attributes` in projection order,
+with its DynamoDB `kind` and typed Matrix `column`. Attribute names are case
+sensitive. Declare both the
 partition key and any sort key, in that order, as non-null attributes.
 `DescribeTable` verifies the key names and DynamoDB types.
 
@@ -32,19 +32,23 @@ projection, column metadata, and key order.
 
 ## Scans, checkpoints, and coverage
 
-A snapshot walks the table with paginated `Scan`. Set `consistent_read` for
+A snapshot walks the table with paginated `Scan`. Set `connection.consistentRead` for
 strongly consistent item reads. DynamoDB provides no point-in-time isolation
 across the scan, so Matrix emits no native snapshot marker or source time-travel
-claim. Set `segments` to 1 for a sequential scan or 2–16 to
+claim. Set `connection.segments` to 1 for a sequential scan or 2–16 to
 evaluate multiple segments concurrently within the batch limits.
 
-Each batch reports the items returned and the number DynamoDB evaluated and
+Each adapter batch reports the items returned and the number DynamoDB evaluated and
 filtered out. A continuation remains active while any segment has pages left,
 including when a page returns zero items. Persist the returned checkpoint after
 committing the batch. Resuming uses each segment's `LastEvaluatedKey` as that
 segment's `ExclusiveStartKey`. Replaying a batch against a stable table reproduces
 its row identities. Concurrent writes can change results from a repeated scan.
 A completed checkpoint clears its cursors so the next run can start a new scan.
+The Matrix scheduler advances one batch per run. Its current evidence describes
+the run's row count. It labels exclusions as row-limit exclusions, including
+items excluded by a DynamoDB watermark filter. Use adapter batch counts for
+the filtering breakdown until worker coverage reporting is qualified.
 
 Watermark mode filters on a declared, non-null `S` or `N` attribute. Configure
 an optional tie break of the same supported types and require one for an
@@ -67,9 +71,12 @@ Grant the process role only `dynamodb:Scan` and `dynamodb:DescribeTable` on the
 declared table ARN. One adapter uses one ambient AWS identity. DynamoDB
 `DescribeTable` verifies the table key, and the operator controls the IAM grant.
 Matrix refuses declarations that require it to prove read-only IAM privileges,
-non-ownership, or row-level authorization from DynamoDB. The standalone
-constructor requires the caller to make that posture choice explicitly. Matrix
-sends only `DescribeTable` and `Scan` to DynamoDB in production.
+non-ownership, or row-level authorization from DynamoDB. The example explicitly
+waives those IAM posture checks and uses a single `source_native` collection.
+All DynamoDB sources in the process share its IAM grant. The factory refuses
+multiple configured Matrix tenants. Use separate Matrix instances and database
+scopes for tenants with distinct AWS permissions. Matrix sends only
+`DescribeTable` and `Scan` to DynamoDB in production.
 
 Credential selection checks web identity first. Set `AWS_WEB_IDENTITY_TOKEN_FILE`
 and `AWS_ROLE_ARN` or use EKS IRSA, which supplies them. `AWS_ROLE_SESSION_NAME`
@@ -96,7 +103,8 @@ binds a dynamically allocated loopback port, and removes its test container.
 The test prints a skip reason if Docker is unavailable.
 
 ```powershell
-$env:CARGO_BUILD_JOBS = '2'
+$env:CARGO_BUILD_JOBS = '1'
+$env:RUST_TEST_THREADS = '2'
 cargo test -p munarium-matrix-adapter-dynamodb
 cargo test -p munarium-matrix-adapter-dynamodb dynamodb_local -- --ignored --nocapture
 ```

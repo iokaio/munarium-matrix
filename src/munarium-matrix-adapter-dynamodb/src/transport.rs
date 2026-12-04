@@ -230,7 +230,7 @@ pub(crate) struct Transport {
     url: Url,
     host: String,
     client: Client,
-    provider: Provider,
+    provider: Result<Provider>,
 }
 
 #[derive(Clone, Copy)]
@@ -267,11 +267,18 @@ impl Transport {
             "amazonaws.com"
         };
         let url = checked_endpoint(&format!("https://dynamodb.{region}.{domain}/"), egress)?;
-        let provider = Provider::from_env(region, domain, egress, |name| std::env::var_os(name))?;
+        // Keep the transport available for capability refusals. A source call
+        // still requires the configured provider to resolve successfully.
+        let provider = Provider::from_env(region, domain, egress, |name| std::env::var_os(name));
         Self::new(region, url, egress, provider)
     }
 
-    fn new(region: &str, url: Url, egress: &EgressSpec, provider: Provider) -> Result<Self> {
+    fn new(
+        region: &str,
+        url: Url,
+        egress: &EgressSpec,
+        provider: Result<Provider>,
+    ) -> Result<Self> {
         munarium_matrix_adapter::install_crypto_provider();
         let host = url.authority();
         let mut builder = Client::builder()
@@ -301,19 +308,20 @@ impl Transport {
             "us-east-1",
             url,
             egress,
-            Provider::Static(Credentials::local()),
+            Ok(Provider::Static(Credentials::local())),
         )
     }
 
     pub(crate) fn principal(&self) -> &'static str {
         match self.provider {
-            Provider::Static(_) => "aws-environment",
-            Provider::Web(_) => "aws-web-identity",
+            Ok(Provider::Static(_)) => "aws-environment",
+            Ok(Provider::Web(_)) => "aws-web-identity",
+            Err(_) => "aws-unresolved",
         }
     }
 
     pub(crate) async fn credentials(&self) -> Result<Credentials> {
-        match &self.provider {
+        match self.provider.as_ref().map_err(Clone::clone)? {
             Provider::Static(c) => Ok(c.clone()),
             Provider::Web(w) => w.credentials(&self.client).await,
         }

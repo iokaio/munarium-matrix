@@ -174,6 +174,49 @@ fn start() -> Checkpoint {
     Checkpoint::start("fictional", "Inventory", "1")
 }
 
+#[tokio::test]
+async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_identity() {
+    let yaml = include_str!("../../../fixtures/assets/valid/dynamodb-datasource.yaml");
+    let munarium_matrix_types::Asset::DataSource(mut doc) =
+        munarium_matrix_types::parse_asset(yaml).unwrap()
+    else {
+        panic!("expected a DynamoDB DataSource");
+    };
+    let wiring = DynamoConfig::from_data_source(&doc).unwrap();
+    assert_eq!(wiring.source_id, "inventory");
+    assert_eq!(wiring.table, "Inventory");
+    assert_eq!(wiring.key, ["item"]);
+    assert_eq!(wiring.projection[0].column.name, "item");
+    assert!(wiring.consistent_read);
+    assert_eq!(wiring.segments, 1);
+    assert_eq!(
+        wiring.egress.allow_hosts,
+        ["dynamodb.us-east-1.amazonaws.com"]
+    );
+    let adapter = DynamoAdapter::new(wiring).unwrap();
+    assert_eq!(
+        adapter
+            .execute(
+                "select *",
+                &BoundParameters::default(),
+                &identity(),
+                limits()
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "not_covered"
+    );
+
+    doc.spec.credential_ref = Some("env:FICTIONAL_AWS".into());
+    assert!(
+        matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
+    );
+    doc.spec.credential_ref = None;
+    doc.spec.connection.get_mut("attributes").unwrap()[0]["column"]["name"] = json!("other");
+    assert!(matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "not_covered"));
+}
+
 fn limits() -> Limits {
     Limits {
         max_rows: 2,

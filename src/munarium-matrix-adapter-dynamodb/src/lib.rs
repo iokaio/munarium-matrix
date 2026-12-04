@@ -20,7 +20,10 @@ use munarium_matrix_core::{
     checkpoint::{Checkpoint, SyncMode},
     Refusal,
 };
-use munarium_matrix_types::assets::{EgressSpec, RoleRequirements};
+use munarium_matrix_types::{
+    assets::{AdapterKind, AuthorizationStrategy, DataSourceDoc, EgressSpec, RoleRequirements},
+    validate::{is_error, validate_data_source},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -45,6 +48,65 @@ pub struct DynamoConfig {
     pub segments: u8,
     pub egress: EgressSpec,
     pub role: RoleRequirements,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Connection {
+    region: String,
+    attributes: Vec<Attribute>,
+    #[serde(default)]
+    consistent_read: bool,
+    segments: Option<u8>,
+}
+
+impl DynamoConfig {
+    pub fn from_data_source(doc: &DataSourceDoc) -> Result<Self> {
+        let spec = &doc.spec;
+        if spec.adapter != AdapterKind::Dynamodb || validate_data_source(doc).iter().any(is_error) {
+            return Err(Refusal::not_covered(
+                "invalid DynamoDB DataSource declaration",
+            ));
+        }
+        if spec.credential_ref.is_some()
+            || spec.authorization.strategy != AuthorizationStrategy::SourceNative
+            || !spec.authorization.classes.is_empty()
+        {
+            return Err(Refusal::policy_delegation_unavailable(
+                "DynamoDB uses one ambient AWS identity and one collection without per-class credentials",
+            ));
+        }
+        let sync = spec.sync.as_ref().ok_or_else(|| {
+            Refusal::not_covered("DynamoDB needs a snapshot or watermark sync declaration")
+        })?;
+        let connection: Connection = serde_json::from_value(serde_json::Value::Object(
+            spec.connection.clone(),
+        ))
+        .map_err(|_| {
+            Refusal::not_covered("invalid DynamoDB connection settings or typed attributes")
+        })?;
+        if connection
+            .attributes
+            .iter()
+            .map(|attribute| &attribute.column.name)
+            .ne(&sync.projection)
+        {
+            return Err(Refusal::not_covered(
+                "DynamoDB connection.attributes must follow the exact order of sync.projection",
+            ));
+        }
+        Ok(Self {
+            source_id: doc.metadata.name.clone(),
+            region: connection.region,
+            table: sync.entity.table.clone(),
+            key: sync.entity.key.clone(),
+            projection: connection.attributes,
+            consistent_read: connection.consistent_read,
+            segments: connection.segments.unwrap_or(1),
+            egress: spec.egress.clone(),
+            role: spec.role.must_be.clone(),
+        })
+    }
 }
 
 pub struct DynamoAdapter {
