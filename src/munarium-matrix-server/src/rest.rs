@@ -1763,8 +1763,16 @@ pub fn router(state: Arc<AppState>) -> Router {
             )
             .route("/v1/document-sources/{name}", get(get_document_source))
             .route(
+                "/v1/document-sources/{name}/status",
+                get(crate::document_sources::item_status),
+            )
+            .route(
                 "/v1/document-sources/{name}/sync",
                 post(crate::document_sources::enqueue),
+            )
+            .route(
+                "/v1/document-sources/{name}/reset-pass",
+                post(crate::document_sources::reset_pass),
             )
             .route(
                 "/v1/document-denials",

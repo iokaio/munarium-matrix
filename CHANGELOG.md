@@ -1,12 +1,5 @@
 # Munarium Matrix — release notes
 
-## Unreleased
-
-- Add the document-source interface, asset and sync worker for binary
-  documents. Document sync uses class-specific Server ingest targets and
-  records source deletions and ACL removals for operator denial in Server.
-  See [document sources](docs/adapters/document-sources.md).
-
 ## 1.2.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
@@ -14,9 +7,25 @@ Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
 service, its container image and its clients take one version number, 1.2.0.
 Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 
-- **No wire change.** The REST, gRPC and MCP surfaces, the contract under
-  `contract/` (VERSION unchanged), the asset grammar and the refusal registry
-  are the 1.0.0 ones. The clients' API is unchanged.
+- Add the document-source interface, asset and sync worker for binary
+  documents, with Matrix REST and CLI operations for sync, pass reset and
+  operator denials. Document sync uses class-specific Server ingest targets
+  and records source deletions and ACL removals for operator denial in Server.
+  See [document sources](docs/adapters/document-sources.md).
+- Bind ACL-free document sources to a Server class with `sourceClass`. On the
+  first committed sync page after a class change, Matrix queues denials for
+  earlier uploads of that source under a different class. ACL-capable sources
+  require a non-empty `aclMapping`.
+- Add `KnownDocumentLookup::lookup_path` and `has_present_descendants` so
+  connectors can handle path-only file and folder deletions.
+- Persist bounded provenance for derived documents and expose it through
+  the Matrix management status API.
+- Unreleased migration 0009 changed in place for the document path index and
+  provenance storage.
+  Recreate disposable developer databases that applied an earlier 0009
+  because the migration checksum changed.
+- Add the `invalid_asset` refusal code. The published cross-repository
+  contract under `contract/` keeps its existing version.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - Add the Box document source crate for v1.5 with version-pinned reads and
   folder, ACL and deletion reconciliation. Live read-only download
