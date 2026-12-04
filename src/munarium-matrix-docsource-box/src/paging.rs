@@ -23,11 +23,7 @@ pub(crate) struct Traversal {
 pub(crate) struct FolderFrame {
     pub(crate) id: String,
     pub(crate) marker: Marker,
-    #[serde(
-        default,
-        alias = "restarted_for_size",
-        skip_serializing_if = "std::ops::Not::not"
-    )]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     restarted: bool,
 }
 

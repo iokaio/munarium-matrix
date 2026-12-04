@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use munarium_matrix_docsource::{
     http::{EgressPolicy, RetryPolicy},
     AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError, DocLimits,
-    DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument, KnownDocument,
-    KnownDocumentLookup, Result,
+    DocPosture, DocumentListing, DocumentRef, DocumentSource, DocumentSyncPage, FetchedDocument,
+    KnownDocument, KnownDocumentLookup, Result,
 };
 use reqwest::{
     header::{AUTHORIZATION, LOCATION},
@@ -306,8 +306,7 @@ impl DocumentSource for BoxSource {
     }
 
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
-        // The legacy entry point can enumerate observations. Use list_page
-        // with a worker lookup for incremental changes and omission detection.
+        // Use list_sync_page for worker lookups and retirement dispositions.
         Ok(self
             .list_page(cursor, limits, &mut UnknownDocuments)
             .await?
@@ -320,6 +319,17 @@ impl DocumentSource for BoxSource {
         limits: DocLimits,
         known: &mut dyn KnownDocumentLookup,
     ) -> Result<DocumentListing> {
+        self.list_sync_page(cursor, limits, known)
+            .await
+            .map(|page| page.listing.listing)
+    }
+
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
         if limits.max_items == 0 {
             return Err(DocError::Invalid);
         }

@@ -67,9 +67,10 @@ folder prevents the pass from establishing deletions by omission. A denied or
 failed request leaves the page uncommitted. A root that becomes unreadable
 requires operator attention. Box exposes no atomic tree snapshot.
 After an incomplete pass, Matrix waits the reconciliation interval of 15
-minutes before retrying. During that back-off it preserves the pass checkpoint
-and defers event polling, including trash confirmation. The next eligible poll
-captures the stream tip and starts a fresh pass.
+minutes before retrying. The terminal page closes the pass without inferring
+deletions. During the back-off the connector returns idle pages and defers event
+polling, including trash confirmation. The next eligible poll captures the
+stream tip and starts a fresh pass.
 Concurrent changes can affect observations across API pages and are revisited
 on a later scan. The `changes` stream excludes shared-link revocations.
 When no scan is in progress, the next scheduled reconciliation detects a
@@ -138,10 +139,12 @@ restrictions and Box Shield can further limit effective access. A connector
 change reports an observation to Matrix. Retention and retrieval enforcement
 for earlier copies depend on the receiving integration.
 
-A previously synced file that now returns an `Invalid` skip keeps its last
-stored content and grants. The worker records its presence and queues no
-denial for that skip. Retiring the prior grants on this observation requires
-a worker change.
+When the connector verifies that a Box file is active and in scope but rejects
+it as `Invalid`, it asks the worker to retire the prior upload. The worker
+records the file as seen, clears the upload binding and grant digest, and
+queues an `acl_removed` denial if the file had a prior upload. Unverified
+records produce ordinary skips. An operator applies pending denials in Server.
+[Apply pending denials](document-sources.md#sync-and-apply-pending-denials)
 
 ## Throttling and qualification
 

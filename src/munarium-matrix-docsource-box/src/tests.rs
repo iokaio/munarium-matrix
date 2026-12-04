@@ -903,9 +903,7 @@ async fn repeated_marker_rejections_end_the_pass_and_enter_backoff() {
         .list(&source, ended.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    let idle_pass = idle.enumeration.unwrap();
-    assert_eq!(idle_pass.id, pass.id);
-    assert!(!idle_pass.complete && !idle.page.more && idle.page.changes.is_empty());
+    assert!(idle.enumeration.is_none() && !idle.page.more && idle.page.changes.is_empty());
     assert_eq!(idle.page.next_cursor, ended.page.next_cursor);
     script.verify();
 }
@@ -1709,6 +1707,63 @@ async fn a_verified_file_with_a_reserved_path_keeps_omission_detection_and_event
 }
 
 #[tokio::test]
+async fn a_known_verified_invalid_file_requests_retirement_at_its_skip_index() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    script.root_file("201", "601", CONTENT, Vec::new());
+    script.events("10", "11", &["ITEM_MOVE"]);
+    script.folder_page(root(None, None), vec![folder("101", "evidence", ROOT_PATH)]);
+    let chain = &[ROOT_PATH[0], ROOT_PATH[1], ("101", "evidence")];
+    let malformed = json!({"type":"file", "id":"202", "modified_at":42});
+    script.folder_page(
+        FolderFixture {
+            chain,
+            ..root(None, None)
+        },
+        vec![malformed, file("201", "601", CONTENT, "report.txt", chain)],
+    );
+    let source = script.open();
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let previous = listed(&first.page);
+    assert_eq!(previous.id, "201");
+    assert!(!previous.read_principals.is_empty());
+    assert!(known.0.contains_key("201"));
+    let sync_page = source
+        .list_sync_page(first.page.next_cursor.as_ref(), LIMITS, &mut known)
+        .await
+        .unwrap();
+    sync_page
+        .validate(first.page.next_cursor.as_ref(), LIMITS.max_items)
+        .unwrap();
+    let listed = &sync_page.listing.listing;
+    assert!(listed.page.changes.is_empty() && !listed.page.more);
+    let pass = listed.enumeration.as_ref().unwrap();
+    assert!(pass.first && !pass.complete);
+    assert_eq!(pass.scope, previous.scope);
+    assert_eq!(
+        listed.page.skipped,
+        [
+            DocSkip {
+                id: Some("202".into()),
+                reason: DocError::Invalid
+            },
+            DocSkip {
+                id: Some("201".into()),
+                reason: DocError::Invalid
+            },
+        ]
+    );
+    assert_eq!(
+        sync_page.skip_retirements(),
+        &BTreeMap::from([(1, previous.scope.clone())])
+    );
+    assert!(sync_page.superseded_pass_id().is_none() && sync_page.listing.provenance.is_empty());
+    script.verify();
+}
+
+#[tokio::test]
 async fn invalid_non_file_entries_cannot_mask_a_file_with_the_same_id() {
     let mut script = Script::new().await;
     script.login();
@@ -2405,12 +2460,8 @@ async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incom
             .list(&source, Some(&checkpoint), LIMITS)
             .await
             .unwrap();
-        let pass = idle.enumeration.unwrap();
-        assert_eq!(pass.id, abandoned.id);
-        assert!(!pass.first && !pass.complete && !idle.page.more);
-        assert!(
-            pass.seen.is_empty() && idle.page.changes.is_empty() && idle.page.skipped.is_empty()
-        );
+        assert!(idle.enumeration.is_none() && !idle.page.more);
+        assert!(idle.page.changes.is_empty() && idle.page.skipped.is_empty());
         assert_eq!(idle.page.next_cursor.as_ref(), Some(&checkpoint));
     }
     let expired = past_reconciliation_interval(&checkpoint);

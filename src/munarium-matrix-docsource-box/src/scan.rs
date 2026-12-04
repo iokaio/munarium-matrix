@@ -7,8 +7,8 @@ use std::{
 use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
-    DocumentRef, EnumerationPass, KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal,
-    Result, MAX_CURSOR_BYTES,
+    DocumentRef, DocumentSyncPage, EnumerationPass, KnownDocumentLookup, LogicalPath,
+    PrincipalKind, ReadPrincipal, Result, MAX_CURSOR_BYTES,
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -228,6 +228,8 @@ impl State {
             let scan = self.scan.as_mut().ok_or(DocError::TooLarge)?;
             scan.traversal.discard_suffix_for_size(roots, excess)?;
             scan.incomplete = true;
+            // Settling the traversal can add the next root frame.
+            self.cursor()?;
         }
         Ok(())
     }
@@ -368,46 +370,47 @@ impl BoxSource {
         max_items: usize,
         known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
-    ) -> Result<DocumentListing> {
+    ) -> Result<DocumentSyncPage> {
         let mut state = State::from_cursor(&self.scope, cursor)?;
+        let resuming = state.traversing();
         state.fit_markers(&self.config.folder_ids)?;
-        let mut changes = Vec::new();
-        let mut skipped = Vec::new();
-        let mut enumeration = None;
+        let mut page = ChangePage {
+            changes: Vec::new(),
+            skipped: Vec::new(),
+            next_cursor: None,
+            more: false,
+        };
         if state.scan.is_none() {
-            changes = self
+            page.changes = self
                 .poll_events(&mut state, max_items, known, deadline)
                 .await?;
-        } else if !state.traversing() && state.due(self.reconcile_interval) {
+        } else if !resuming && state.due(self.reconcile_interval) {
             self.start_baseline(&mut state, deadline).await?;
         }
         // A feed page with confirmed removals commits before the pass opens.
-        if changes.is_empty() && state.scan.is_some() {
-            let traversing = state.traversing();
-            let (pass, observed, skips) = self
-                .scan_pass_page(&mut state, max_items, known, deadline)
-                .await?;
-            changes = observed;
-            skipped = skips;
-            if traversing && !state.traversing() {
-                // Matrix retains an incomplete pass ID. Keep returning an
-                // empty page for that pass until its retry interval elapses.
-                state.reconciled_at = Some(Utc::now());
-                if pass.complete {
-                    state.scan = None;
+        let (enumeration, retiring_skips) =
+            if page.changes.is_empty() && (resuming || state.traversing()) {
+                let (pass, retiring_skips) = self
+                    .scan_pass_page(&mut state, &mut page, max_items, known, deadline)
+                    .await?;
+                if !state.traversing() {
+                    // The worker closes either kind of terminal page. Retain an
+                    // empty traversal only to schedule the incomplete pass retry.
+                    state.reconciled_at = Some(Utc::now());
+                    if pass.complete {
+                        state.scan = None;
+                    }
                 }
-            }
-            enumeration = Some(pass);
+                (Some(pass), retiring_skips)
+            } else {
+                (None, Vec::new())
+            };
+        page.next_cursor = Some(state.cursor()?);
+        page.more = state.traversing();
+        let mut listing = DocumentSyncPage::from(DocumentListing { page, enumeration });
+        for index in retiring_skips {
+            listing = listing.retiring_skip(index, self.scope.as_str());
         }
-        let listing = DocumentListing {
-            page: ChangePage {
-                changes,
-                skipped,
-                next_cursor: Some(state.cursor()?),
-                more: state.traversing(),
-            },
-            enumeration,
-        };
         listing.validate(cursor, max_items)?;
         Ok(listing)
     }
@@ -415,12 +418,12 @@ impl BoxSource {
     async fn scan_pass_page(
         &self,
         state: &mut State,
+        page: &mut ChangePage,
         max_items: usize,
         known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
-    ) -> Result<(EnumerationPass, Vec<DocChange>, Vec<DocSkip>)> {
-        let mut changes = Vec::new();
-        let mut skipped = Vec::new();
+    ) -> Result<(EnumerationPass, Vec<usize>)> {
+        let mut retiring_skips = Vec::new();
         let mut seen = Vec::new();
         let mut ids = BTreeSet::new();
         let scan = state.scan.as_mut().ok_or(DocError::Invalid)?;
@@ -437,12 +440,14 @@ impl BoxSource {
                 .scan_page(&mut scan.traversal, &mut cache, max_items, deadline)
                 .await?;
             for observation in observations {
-                let (id, item) = match observation {
-                    Observation::File { id, item } => (Some(id), item),
-                    Observation::UnsupportedLink(id) => (Some(id), Err(DocError::UnsupportedMedia)),
+                let (id, item, verified_file) = match observation {
+                    Observation::File { id, item } => (Some(id), item, true),
+                    Observation::UnsupportedLink(id) => {
+                        (Some(id), Err(DocError::UnsupportedMedia), false)
+                    }
                     Observation::Uncertain(skip) => {
                         scan.incomplete = true;
-                        (skip.id, Err(skip.reason))
+                        (skip.id, Err(skip.reason), false)
                     }
                     Observation::FolderRestarted => {
                         scan.incomplete = true;
@@ -461,11 +466,14 @@ impl BoxSource {
                 }
                 match item {
                     Ok(item) => match change_for(known, item).await? {
-                        Some(change) => changes.push(change),
+                        Some(change) => page.changes.push(change),
                         None => seen.push(id),
                     },
                     Err(reason) => {
-                        skipped.push(DocSkip {
+                        if verified_file && reason == DocError::Invalid {
+                            retiring_skips.push(page.skipped.len());
+                        }
+                        page.skipped.push(DocSkip {
                             id: Some(id),
                             reason,
                         });
@@ -482,7 +490,7 @@ impl BoxSource {
             complete: scan.traversal.is_empty() && !scan.incomplete,
             seen,
         };
-        Ok((pass, changes, skipped))
+        Ok((pass, retiring_skips))
     }
 
     async fn poll_events(
@@ -1036,6 +1044,38 @@ mod tests {
             State::from_cursor("box-test", Some(&cursor)),
             Err(DocError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn rejects_a_checkpoint_if_the_next_root_pushed_after_pruning_does_not_fit() {
+        let roots = vec!["1".into(), "9".repeat(32)];
+        let mut state = State::from_cursor("box-test", None).unwrap();
+        state.scan = Some(Scan::start(&roots));
+        // Pad the scope to exercise the exact boundary. Real Box scope IDs
+        // are bounded, leaving ample room for a single root frame.
+        let padding = MAX_CURSOR_BYTES - state.cursor().unwrap().as_str().len() - 4;
+        state.scope.push_str(&"a".repeat(padding));
+        assert!(state.cursor().is_ok());
+        state
+            .scan
+            .as_mut()
+            .unwrap()
+            .traversal
+            .advance(
+                Marker::Within {
+                    token: None,
+                    offset: 1,
+                    limit: 1000,
+                    signature: "a".repeat(64),
+                },
+                None,
+                &roots,
+            )
+            .unwrap();
+        assert_eq!(state.cursor(), Err(DocError::TooLarge));
+        assert_eq!(state.fit_markers(&roots), Err(DocError::TooLarge));
+        let scan = state.scan.unwrap();
+        assert_eq!(scan.traversal.current().unwrap().id, roots[1]);
     }
 
     #[test]
