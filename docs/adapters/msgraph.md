@@ -48,8 +48,9 @@ worker interface. Built-in registration remains with the integrator.
    links against the Graph origin and configured resource before following the
    vendor's path and query intact. Site listings stay at the site's drives
    collection, permission and children pages stay with the same item and
-   collection, and delta links stay within the drive. Matrix refuses paging
-   links with userinfo or dot segments.
+   collection, and delta links stay within the drive. Matrix accepts
+   parenthesized OData item keys on permission and children continuations
+   for that same item. Matrix refuses paging links with userinfo or dot segments.
    It follows the Graph content redirect without a bearer token and refuses
    other redirects.
 
@@ -72,18 +73,24 @@ cursor stores each drive's vendor position, a pass ID during enumeration,
 and a depth-bounded traversal position during a folder refresh. A partially
 processed vendor page is retrieved again and checked before resuming at its
 saved offset. Matrix stores document paths, versions and ACL digests in its
-database. Cursor size stays independent of document count. The 64 KiB limit
-still applies to the combined vendor positions and traversal state. An older
-connector cursor for the same scope starts a new baseline.
+database. Cursor size stays independent of document count. If an incremental
+folder refresh would exceed 128 levels or the 64 KiB cursor budget, Matrix
+restarts with a flat drive delta enumeration. The cursor limit still applies
+to the combined vendor positions for the configured drives. An older connector
+cursor for the same scope starts a new baseline.
 
 The first sync and recovery from a Graph `410 Gone` enumerate the entire
-configured scope. A change to the visible library set, or a folder tombstone
-whose descendants Graph may have omitted, also starts a replacement pass.
+configured scope. A change to the visible library set or a folder tombstone
+whose descendants Graph may have omitted also starts a replacement pass.
+Graph may repeat an item on later pages. If a later tombstone confirms that
+an item already counted in the pass may have disappeared, Matrix abandons
+that pass and starts a fresh one from the drive roots.
 Matrix can infer deletions only after every drive in that pass has supplied a
 terminal delta link. Changed items and skips count as observations. Unchanged
 items contribute only their IDs. On incremental feed pages, the connector
 emits explicit deletions for confirmed file tombstones and known files that
-move out of the configured folder. A removal from coverage can reflect lost
+move out of the configured folder. For a folder scope, a file tombstone needs
+a matching item already known to Matrix. A removal from coverage can reflect lost
 visibility. Detection lag depends on Graph publication, the poll schedule
 and, for omission-based deletions, successful completion of a pass. Applying
 the denial to Server is an operator action.
@@ -94,8 +101,10 @@ into relative paths and emits moves with the same ID when those paths change.
 A move carries the current version and full observed grant set. Site-wide paths
 start with the drive ID to distinguish libraries with identical paths. Shortcuts
 to other drives, packages such as OneNote, and items with unusable paths or
-media types are outside byte coverage. The connector emits coverage skips for
-these when it can identify the item's path. It provides no format exports.
+media types are outside byte coverage. The connector emits coverage skips
+for unusable paths and media types. A missing version tag produces a
+`version_changed` refusal in the worker. Neither condition establishes
+deletion. The connector provides no format exports.
 
 Each `DocumentRef` records the Graph eTag, with cTag as a fallback. Microsoft
 documents a `302` and `If-None-Match` for `/content`. Matrix checks both tags
@@ -158,14 +167,18 @@ The qualification
 tier is a local Graph-shaped HTTP fake covering the foundation conformance
 suite and Graph-specific protocol cases. Microsoft's developer sandbox is an
 online subscription. No official local Graph emulator or live tenant was used.
+Live qualification still needs to confirm which continuation forms Graph
+returns for these collections and how tombstones are delivered during a scan
+with concurrent changes.
 
 ## Documentation basis
 
-Checked against Microsoft Learn on 3 December 2026.
+Checked against Microsoft Learn on 3 December 2026. Delta and OData paging
+behavior checked again on 4 December 2026.
 
 | Calls and behavior | Reference |
 |---|---|
-| `GET /sites/{site-id}/drives` and drive paging | [List available drives](https://learn.microsoft.com/en-us/graph/api/drive-list?view=graph-rest-1.0), [Site IDs](https://learn.microsoft.com/en-us/graph/api/resources/site?view=graph-rest-1.0), [Microsoft Graph paging](https://learn.microsoft.com/en-us/graph/paging) |
+| `GET /sites/{site-id}/drives`, paging, and OData key forms | [List available drives](https://learn.microsoft.com/en-us/graph/api/drive-list?view=graph-rest-1.0), [Site IDs](https://learn.microsoft.com/en-us/graph/api/resources/site?view=graph-rest-1.0), [Microsoft Graph paging](https://learn.microsoft.com/en-us/graph/paging), [OData entity routing](https://learn.microsoft.com/en-us/odata/webapi-8/fundamentals/entity-routing) |
 | `GET /drives/{drive-id}/root/delta`, opaque next and delta links, `deleted`, 410 recovery, and permission delta headers | [Drive item delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0), [Delta query](https://learn.microsoft.com/en-us/graph/delta-query-overview), [Deleted facet](https://learn.microsoft.com/en-us/graph/api/resources/deleted?view=graph-rest-1.0), [OneDrive and SharePoint errors](https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/errors?view=odsp-graph-online) |
 | `GET /drives/{drive-id}/items/{item-id}` and `/root`, metadata, file and folder facets and ancestry | [Get driveItem](https://learn.microsoft.com/en-us/graph/api/driveitem-get?view=graph-rest-1.0), [Drive item resource](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0), [Item reference](https://learn.microsoft.com/en-us/graph/api/resources/itemreference?view=graph-rest-1.0) |
 | `GET /drives/{drive-id}/items/{item-id}/children` and children paging for folders reported by delta | [List children of a driveItem](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children?view=graph-rest-1.0) |

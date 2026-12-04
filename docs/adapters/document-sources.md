@@ -17,8 +17,8 @@ must declare no deletion detection.
 
 | Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Stable rename identity | Verification |
 |---|---|---|---|---|---|---|---|
-| `sharepoint` | [SharePoint Online](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake |
-| `onedrive` | [OneDrive](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake |
+| `sharepoint` | [SharePoint Online](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake |
+| `onedrive` | [OneDrive](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake |
 | `gdrive` | Google Drive | — | — | — | — | — | Not run |
 | `box` | Box | — | — | — | — | — | Not run |
 | `dropbox` | Dropbox | — | — | — | — | — | Not run |

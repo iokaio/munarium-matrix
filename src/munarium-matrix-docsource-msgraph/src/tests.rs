@@ -604,6 +604,183 @@ async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
 }
 
 #[tokio::test]
+async fn late_file_and_folder_tombstones_replace_incomplete_passes() {
+    for resync in [false, true] {
+        let mut s = Script::start().await;
+        let poll = format!("{DELTA}?token=old");
+        let late = format!("{DELTA}?$skipToken=late");
+        let discarded = format!("{DELTA}?token=discarded");
+        let fresh = format!("{DELTA}?token=fresh");
+        s.token("initial");
+        if resync {
+            s.page(DELTA, vec![feed("a")], &poll, false);
+            s.report("a", vec![]);
+            s.graph(&poll, error(StatusCode::GONE, "resyncRequired"));
+        }
+        s.page(DELTA, vec![feed("a")], &late, true);
+        if resync {
+            s.item(tagged("a", "parent", "report.txt", "\"first\""));
+            s.item(folder("parent", "Folder", Some("root-id")));
+            s.item(folder("root-id", "root", None));
+            s.acl("a", vec![]);
+            s.page(
+                &late,
+                vec![json!({"id":"parent","folder":{},"deleted":{}})],
+                &discarded,
+                false,
+            );
+            s.graph(
+                "/v1.0/drives/drive/items/parent",
+                error(StatusCode::NOT_FOUND, "itemNotFound"),
+            );
+        } else {
+            s.report("a", vec![]);
+            s.page(
+                &late,
+                vec![json!({"id":"a","file":{},"deleted":{}})],
+                &discarded,
+                false,
+            );
+            s.graph(
+                "/v1.0/drives/drive/items/a",
+                error(StatusCode::NOT_FOUND, "itemNotFound"),
+            );
+        }
+        s.page(DELTA, vec![feed("b")], &fresh, false);
+        s.report("b", vec![]);
+        s.page(&fresh, vec![], &fresh, false);
+
+        let source = s.source();
+        let mut known = WorkerState::default();
+        let initial = if resync {
+            known
+                .list(&source, None, LIMITS)
+                .await
+                .unwrap()
+                .page
+                .next_cursor
+        } else {
+            None
+        };
+        let first = known.list(&source, initial.as_ref(), LIMITS).await.unwrap();
+        let pass = first.enumeration.unwrap();
+        assert!(pass.first && !pass.complete && first.page.more);
+        assert_eq!(known.0.keys().collect::<Vec<_>>(), ["drive:a"]);
+        let replacement = known
+            .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        let complete = replacement.enumeration.unwrap();
+        assert_ne!(complete.id, pass.id);
+        assert_eq!(complete.scope, pass.scope);
+        assert!(complete.first && complete.complete && !replacement.page.more);
+        assert!(complete.seen.is_empty() && replacement.page.skipped.is_empty());
+        assert_eq!(upsert(&replacement.page).id, "drive:b");
+        let next = known
+            .list(&source, replacement.page.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert!(next.enumeration.is_none() && next.page.changes.is_empty());
+        s.verify();
+    }
+}
+
+#[tokio::test]
+async fn known_files_with_unusable_metadata_are_skipped_on_feed_pages() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.first("a", vec![]);
+    let cases = [
+        DocError::VersionChanged,
+        DocError::Invalid,
+        DocError::UnsupportedMedia,
+    ];
+    let mut position = format!("{DELTA}?token=poll");
+    for (index, reason) in cases.iter().enumerate() {
+        let next = format!("{DELTA}?token=case-{index}");
+        s.page(&position, vec![feed("a")], &next, false);
+        position = next;
+        let mut metadata = tagged("a", "root-id", "report.txt", "\"first\"");
+        match reason {
+            DocError::VersionChanged => {
+                let object = metadata.as_object_mut().unwrap();
+                object.remove("eTag");
+                object.remove("cTag");
+            }
+            DocError::Invalid => metadata["name"] = json!("invalid/name.txt"),
+            DocError::UnsupportedMedia => metadata["file"] = json!({}),
+            _ => unreachable!(),
+        }
+        s.item(metadata);
+        s.item(folder("root-id", "root", None));
+    }
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let mut cursor = known
+        .list(&source, None, LIMITS)
+        .await
+        .unwrap()
+        .page
+        .next_cursor;
+    for reason in cases {
+        let listed = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
+        assert!(listed.enumeration.is_none() && listed.page.changes.is_empty());
+        assert!(
+            matches!(&listed.page.skipped[..], [skip] if skip.id.as_deref() == Some("drive:a") && skip.reason == reason)
+        );
+        assert!(known.0.contains_key("drive:a"));
+        cursor = listed.page.next_cursor;
+    }
+    s.verify();
+}
+
+#[tokio::test]
+async fn folder_feed_deletes_only_known_file_tombstones() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &poll, false);
+    s.item(tagged("a", "selected", "report.txt", "\"first\""));
+    s.item(folder("selected", "Selected", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.page(
+        &poll,
+        vec![
+            json!({"id":"a","file":{},"deleted":{}}),
+            json!({"id":"outside","file":{},"deleted":{}}),
+        ],
+        &done,
+        false,
+    );
+    s.graph(
+        "/v1.0/drives/drive/items/a",
+        error(StatusCode::NOT_FOUND, "itemNotFound"),
+    );
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let removed = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(removed.enumeration.is_none() && removed.page.skipped.is_empty());
+    assert!(
+        matches!(&removed.page.changes[..], [DocChange::Delete { id, scope }] if id == "drive:a" && scope == source.scope_id())
+    );
+    s.verify();
+}
+
+#[tokio::test]
 async fn site_pages_libraries_and_checks_their_membership_on_fetch() {
     let mut s = Script::start().await;
     let libraries = format!("/v1.0/sites/{SITE}/drives");
@@ -679,6 +856,53 @@ async fn site_pages_libraries_and_checks_their_membership_on_fetch() {
     assert_eq!(new_pass.seen, std::slice::from_ref(&first.id));
     assert!(replacement.page.changes.is_empty());
     assert!(!new_pass.seen.contains(&second.id));
+    s.verify();
+}
+
+#[tokio::test]
+async fn contradictory_cursor_phases_are_refused_before_a_graph_request() {
+    let mut s = Script::start().await;
+    let libraries = format!("/v1.0/sites/{SITE}/drives");
+    let next = format!("{libraries}?$skipToken=next");
+    s.token("initial");
+    s.json(
+        &libraries,
+        json!({"value":[{"id":"drive"}], "@odata.nextLink":s.url(&next)}),
+    );
+    let source = managed(
+        &s.fake,
+        Scope::Site {
+            site_id: SITE.into(),
+        },
+    );
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let raw = first.next_cursor.unwrap();
+    let state: Value = serde_json::from_str(raw.as_str()).unwrap();
+    let mut drive_work = json!({
+        "drive":"drive","position":{"index":0,"fingerprint":null},"folders":[],
+        "cycle":{"anchor":"","span":0,"limit":0}
+    });
+    let mut contradictory = state.clone();
+    contradictory["links"] = json!({"drive":null});
+    contradictory["work"] = drive_work.clone();
+    let cursor = Cursor::try_new(contradictory.to_string()).unwrap();
+    assert_eq!(
+        source.list_changes(Some(&cursor), LIMITS).await,
+        Err(DocError::Invalid)
+    );
+    drive_work["folders"] = json!([{
+        "id":"parent","next":null,"offset":{"index":0,"fingerprint":null},
+        "cycle":{"anchor":"","span":0,"limit":0}
+    }]);
+    let mut contradictory = state;
+    contradictory["inventory"] = Value::Null;
+    contradictory["links"] = json!({"drive":null});
+    contradictory["work"] = drive_work;
+    let cursor = Cursor::try_new(contradictory.to_string()).unwrap();
+    assert_eq!(
+        source.list_changes(Some(&cursor), LIMITS).await,
+        Err(DocError::Invalid)
+    );
     s.verify();
 }
 
@@ -762,7 +986,7 @@ async fn folder_refresh_resumes_nested_children_and_binds_the_next_link() {
     let poll = format!("{DELTA}?token=poll");
     let done = format!("{DELTA}?token=done");
     let nested = "/v1.0/drives/drive/items/nested/children";
-    let next = format!("{CHILDREN}/?$skipToken=next");
+    let next = "/v1.0/drives('drive')/items('parent')/children/?$skipToken=next".to_owned();
     let folder_delta = || vec![json!({"id":"parent","folder":{"childCount":2}})];
     s.token("initial");
     s.page(DELTA, vec![feed("a")], &poll, false);
@@ -926,6 +1150,114 @@ async fn a_folder_tombstone_enumerates_omitted_descendants() {
 }
 
 #[tokio::test]
+async fn deep_incremental_folder_refresh_falls_back_to_a_flat_pass() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let done = format!("{DELTA}?token=done");
+    let changed = || vec![json!({"id":"nested-0","folder":{}})];
+    s.token("initial");
+    s.page(DELTA, vec![], &poll, false);
+    s.page(&poll, changed(), &done, false);
+    for depth in 0..128 {
+        if depth > 0 && (depth + 1) % 32 == 0 {
+            s.page(&poll, changed(), &done, false);
+        }
+        let next = format!("nested-{}", depth + 1);
+        s.json(
+            &format!("/v1.0/drives/drive/items/nested-{depth}/children"),
+            json!({"value":[{"id":next,"folder":{}}]}),
+        );
+    }
+    s.first("a", vec![]);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let mut cursor = first.page.next_cursor;
+    for _ in 0..4 {
+        let feed = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
+        assert!(feed.enumeration.is_none() && feed.page.more);
+        assert!(feed.page.changes.is_empty());
+        cursor = feed.page.next_cursor;
+    }
+    let fallback = known.list(&source, cursor.as_ref(), LIMITS).await.unwrap();
+    let pass = fallback.enumeration.unwrap();
+    assert!(pass.first && !pass.complete && fallback.page.more);
+    assert!(!fallback
+        .page
+        .next_cursor
+        .as_ref()
+        .unwrap()
+        .as_str()
+        .contains("nested-"));
+    let flat = known
+        .list(&source, fallback.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(upsert(&flat.page).id, "drive:a");
+    let complete = flat.enumeration.unwrap();
+    assert!(complete.complete && !complete.first && !flat.page.more);
+    assert_eq!(complete.id, pass.id);
+    s.verify();
+}
+
+#[tokio::test]
+async fn oversized_folder_stack_falls_back_without_publishing_partial_moves() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let done = format!("{DELTA}?token=done");
+    let huge = format!("{CHILDREN}?$skipToken={}", "x".repeat(MAX_CURSOR_BYTES));
+    s.token("initial");
+    s.first("a", vec![]);
+    s.page(
+        &poll,
+        vec![json!({"id":"parent","folder":{}})],
+        &done,
+        false,
+    );
+    s.json(
+        CHILDREN,
+        json!({"value":[feed("a")],"@odata.nextLink":s.url(&huge)}),
+    );
+    s.item(tagged("a", "parent", "report.txt", "\"first\""));
+    s.item(folder("parent", "New", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.page(DELTA, vec![feed("a")], &done, false);
+    s.item(tagged("a", "parent", "report.txt", "\"first\""));
+    s.item(folder("parent", "New", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let limits = DocLimits {
+        max_items: 1,
+        ..LIMITS
+    };
+    let first = known.list(&source, None, limits).await.unwrap();
+    let fallback = known
+        .list(&source, first.page.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    let pass = fallback.enumeration.unwrap();
+    assert!(pass.first && !pass.complete && fallback.page.more);
+    assert!(fallback.page.changes.is_empty() && fallback.page.skipped.is_empty());
+    assert!(fallback.page.next_cursor.as_ref().unwrap().as_str().len() < 512);
+    let flat = known
+        .list(&source, fallback.page.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    let complete = flat.enumeration.unwrap();
+    assert!(complete.complete && !complete.first && !flat.page.more);
+    assert_eq!(complete.id, pass.id);
+    assert!(
+        matches!(&flat.page.changes[..], [DocChange::Moved { item, old_path }] if item.id == "drive:a" && old_path.as_str() == "report.txt" && item.path.as_str() == "New/report.txt")
+    );
+    s.verify();
+}
+
+#[tokio::test]
 async fn an_oversized_vendor_position_cannot_be_returned_as_a_cursor() {
     let mut s = Script::start().await;
     s.token("initial");
@@ -954,7 +1286,7 @@ async fn permission_pages_preserve_source_principal_kinds_and_exclude_restricted
     s.item(tagged("a", "root-id", "report.txt", "\"first\""));
     s.item(folder("root-id", "root", None));
     let acl = "/v1.0/drives/drive/items/a/permissions";
-    let next = format!("{acl}/?$skipToken=permissions-2");
+    let next = "/v1.0/drives/drive/items('a')/permissions/?$skipToken=permissions-2".to_owned();
     s.json(acl, json!({"value": [
         {"id":"group-permission", "roles":["write"], "grantedToV2":{"group":{"id":"group-id"}},
             "expirationDateTime":"0001-01-01T00:00:00Z"},
@@ -2235,11 +2567,13 @@ async fn library_and_permission_pages_refuse_links_outside_their_collection() {
 
     s.token("drive");
     let permissions = "/v1.0/drives/drive/items/a/permissions";
-    for path in [
+    let outside_permissions = [
         "/v1.0/drives/drive/items/b/permissions?$skipToken=next",
         "/v1.0/drives('drive')/items/b/permissions?$skipToken=next",
+        "/v1.0/drives('drive')/items('b')/permissions?$skipToken=next",
         "/v1.0/drives/drive/items/a/children?$skipToken=next",
-    ] {
+    ];
+    for path in outside_permissions {
         s.page(
             DELTA,
             vec![feed("a")],
@@ -2251,7 +2585,7 @@ async fn library_and_permission_pages_refuse_links_outside_their_collection() {
         s.page(permissions, vec![grant("person")], path, true);
     }
     let drive = s.source();
-    for _ in 0..3 {
+    for _ in outside_permissions {
         assert_eq!(
             drive.list_changes(None, LIMITS).await,
             Err(DocError::OutOfScope)

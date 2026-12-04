@@ -220,6 +220,10 @@ enum Progress {
 }
 
 impl State {
+    fn cursor(&self) -> Result<Cursor> {
+        Cursor::try_new(serde_json::to_string(self).map_err(|_| DocError::Invalid)?)
+    }
+
     fn baseline(binding: &str) -> Self {
         Self {
             version: CURSOR_VERSION,
@@ -303,6 +307,16 @@ impl GraphSource {
             }
             None => (State::baseline(&self.cursor_binding), None),
         };
+        if state.inventory.is_some()
+            && (state.work.is_some() || !matches!(self.scope, Scope::Site { .. }))
+            || state.pass.is_some()
+                && state
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| !work.folders.is_empty())
+        {
+            return Err(DocError::Invalid);
+        }
         let started = Instant::now();
         let mut listing = Listing {
             known,
@@ -317,23 +331,37 @@ impl GraphSource {
             work_count: 0,
         };
         let more = self.advance(&mut state, &mut listing).await?;
-        let enumeration = state.pass.map(|id| EnumerationPass {
+        let mut pass = state.pass;
+        if !more {
+            state.pass = None;
+        }
+        let next_cursor = match state.cursor() {
+            Err(DocError::TooLarge)
+                if state
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| !work.folders.is_empty()) =>
+            {
+                let work = state.work.take().ok_or(DocError::Invalid)?;
+                state.restart(work.drive, None);
+                listing.clear();
+                pass = state.pass;
+                state.cursor()?
+            }
+            cursor => cursor?,
+        };
+        let enumeration = pass.map(|id| EnumerationPass {
             id: id.to_string(),
             scope: self.scope_id.clone(),
             first: previous_pass != Some(id),
             complete: !more,
             seen: listing.seen,
         });
-        if !more {
-            state.pass = None;
-        }
         let result = DocumentListing {
             page: ChangePage {
                 changes: listing.changes,
                 skipped: listing.skips,
-                next_cursor: Some(Cursor::try_new(
-                    serde_json::to_string(&state).map_err(|_| DocError::Invalid)?,
-                )?),
+                next_cursor: Some(next_cursor),
                 more,
             },
             enumeration,
@@ -447,6 +475,9 @@ impl GraphSource {
             return Ok(Progress::Restart(None));
         }
 
+        // A later tombstone can invalidate marks from already committed
+        // pages of this drive. The opening page has no prior marks to clear.
+        let earlier_pages = work.cycle.span != 0 || work.position.index != 0;
         let mut folders = BTreeMap::new();
         while out.can_read() {
             if !work.folders.is_empty() {
@@ -471,7 +502,8 @@ impl GraphSource {
                         .await?
                 }
                 EntryKind::Deleted { folder, file }
-                    if !out.pass && self.tombstone(drive, &entry.id, folder, file, out).await? =>
+                    if (!out.pass || earlier_pages)
+                        && self.tombstone(drive, &entry.id, folder, file, out).await? =>
                 {
                     return Ok(Progress::Restart(None));
                 }
@@ -580,10 +612,11 @@ impl GraphSource {
             match item.kind {
                 EntryKind::File => self.refresh_item(drive, &item.id, folders, out).await?,
                 EntryKind::Folder => {
-                    if stack.len() >= MAX_FOLDER_DEPTH
-                        || stack.iter().any(|frame| frame.id == item.id)
-                    {
+                    if stack.iter().any(|frame| frame.id == item.id) {
                         return Err(DocError::Invalid);
+                    }
+                    if stack.len() >= MAX_FOLDER_DEPTH {
+                        return Ok(Progress::Restart(None));
                     }
                     stack.push(FolderPosition::new(item.id.clone()));
                 }
@@ -602,15 +635,22 @@ impl GraphSource {
         file: bool,
         out: &mut Listing<'_>,
     ) -> Result<bool> {
+        let item_id = format!("{drive}:{id}");
+        let needs_membership = out.pass || self.folder_id().is_some();
+        let known =
+            !folder && (!file || needs_membership) && out.known.lookup(&item_id).await?.is_some();
+        let may_be_folder = folder || (!file && !known);
+        if needs_membership && !known && !may_be_folder {
+            return Ok(false);
+        }
         // Graph may repeat an item on later pages; verify that the tombstone
         // still describes the item before issuing a durable denial.
         if self.metadata(drive, id, out.deadline).await?.is_some() {
             return Ok(false);
         }
-        let item_id = format!("{drive}:{id}");
-        if folder || (!file && out.known.lookup(&item_id).await?.is_none()) {
-            // A folder tombstone may omit its descendants. Only Graph's
-            // complete replacement view establishes which of them have gone.
+        if out.pass || may_be_folder {
+            // Restart to discard visit marks for a deleted file or for
+            // descendants that a folder tombstone omitted.
             return Ok(true);
         }
         if out.observed.insert(item_id.clone()) {
@@ -649,21 +689,13 @@ impl GraphSource {
             }
             return Ok(());
         };
-        let known = out.known.lookup(&item_id).await?;
         let (path, version, media_type) = match document_fields(&metadata, path) {
             Ok(fields) => fields,
             Err(reason) => {
-                if !out.pass && known.is_some() {
-                    out.changes.push(DocChange::Delete {
-                        id: item_id,
-                        scope: self.scope_id.clone(),
-                    });
-                } else {
-                    out.skips.push(DocSkip {
-                        id: Some(item_id),
-                        reason,
-                    });
-                }
+                out.skips.push(DocSkip {
+                    id: Some(item_id),
+                    reason,
+                });
                 return Ok(());
             }
         };
@@ -678,6 +710,7 @@ impl GraphSource {
             read_principals: self.permissions(drive, id, out.deadline).await?,
             export_media_type: None,
         };
+        let known = out.known.lookup(&item.id).await?;
         record(known, item, out);
         Ok(())
     }

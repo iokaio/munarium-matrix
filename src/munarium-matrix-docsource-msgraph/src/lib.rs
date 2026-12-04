@@ -587,8 +587,18 @@ impl Continuation<'_> {
                     Self::Permissions { .. } => "permissions",
                     _ => "children",
                 };
-                segments.next().flatten().as_deref() == Some("items")
-                    && segments.next().flatten().as_deref() == Some(item)
+                let Some(collection) = segments.next().flatten() else {
+                    return false;
+                };
+                let same_item = if collection == "items" {
+                    segments.next().flatten().as_deref() == Some(item)
+                } else {
+                    collection
+                        .strip_prefix("items('")
+                        .and_then(|key| key.strip_suffix("')"))
+                        == Some(item)
+                };
+                same_item
                     && segments.next().flatten().as_deref() == Some(relation)
                     && segments.next().is_none()
             }
