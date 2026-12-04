@@ -1,9 +1,9 @@
 # Document sources
 
 A Matrix `DocumentSource` reads file bytes and preserves the source item ID,
-relative path, version and known read grants. A source rename keeps the same
-item ID. The worker validates the listed scope, selects the export media type
-when supplied, and checks that the fetched bytes match the listed version.
+relative path, version and known read grants. The worker validates the listed
+scope, selects the export media type when supplied, and checks that the fetched
+bytes match the listed version.
 Binary documents go through Munarium Server's bulk ingest API.
 
 ## Connector coverage
@@ -15,17 +15,17 @@ An interrupted or partial enumeration provides no deletion evidence. A
 connector with snapshot or watermark reads and no authoritative set comparison
 must declare no deletion detection.
 
-| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Verification |
-|---|---|---|---|---|---|---|
-| `sharepoint` | SharePoint Online | — | — | — | — | Not run |
-| `onedrive` | OneDrive | — | — | — | — | Not run |
-| `gdrive` | Google Drive | — | — | — | — | Not run |
-| `box` | Box | — | — | — | — | Not run |
-| `dropbox` | Dropbox | — | — | — | — | Not run |
-| `confluence` | Confluence Cloud | — | — | — | — | Not run |
-| `azblob` | Azure Blob Storage | — | — | — | — | Not run |
-| `s3` | Amazon S3 | — | — | — | — | Not run |
-| `gcs` | Google Cloud Storage | — | — | — | — | Not run |
+| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Stable rename identity | Verification |
+|---|---|---|---|---|---|---|---|
+| `sharepoint` | SharePoint Online | — | — | — | — | — | Not run |
+| `onedrive` | OneDrive | — | — | — | — | — | Not run |
+| `gdrive` | Google Drive | — | — | — | — | — | Not run |
+| `box` | Box | — | — | — | — | — | Not run |
+| `dropbox` | Dropbox | — | — | — | — | — | Not run |
+| `confluence` | Confluence Cloud | — | — | — | — | — | Not run |
+| `azblob` | Azure Blob Storage | — | — | — | — | No | Not run |
+| `s3` | Amazon S3 | — | — | — | — | No | Not run |
+| `gcs` | Google Cloud Storage | — | — | — | — | No | Not run |
 
 A dash leaves a capability open for the connector's qualification. Record the
 connector's declared capabilities and the tests that exercised them in its row
@@ -47,6 +47,14 @@ HTTP responses, then runs `assert_conformance` against the real connector.
 The harness checks cursor recovery, version integrity, scope and access
 changes. Fixture assertions also check the outbound requests against the
 vendor documentation.
+
+The mandatory Rename scenario follows
+`DocumentSource::stable_identity_across_renames()`. The default is `true` and
+requires `DocChange::Moved` with the original item ID. Key-based connectors
+return `false`. Their scenario must show `Delete` for the old key followed by
+`Upsert` for the new key in the same scope, with identical fetched bytes and
+no `Moved`. A fresh, completed enumeration can establish the old key's
+removal by omitting it from the observed set.
 
 ## Full enumeration and cursor state
 
