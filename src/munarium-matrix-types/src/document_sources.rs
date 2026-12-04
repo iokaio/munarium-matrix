@@ -26,6 +26,10 @@ pub enum DocumentConnector {
 }
 
 impl DocumentConnector {
+    pub(crate) fn requires_source_class(self) -> bool {
+        matches!(self, Self::Azblob | Self::S3 | Self::Gcs)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sharepoint => "sharepoint",
@@ -61,7 +65,11 @@ pub struct DocumentSourceSpec {
     /// The per-class Server destination. Path prefixes are required because
     /// the bulk session label is operational metadata, not a binding.
     pub server_targets: BTreeMap<String, DocumentUploadTarget>,
+    /// Operator-selected Server class for a connector that has no ACL support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_class: Option<String>,
     /// Keys are stable source identities prefixed with `user:` or `group:`.
+    #[serde(default)]
     pub acl_mapping: BTreeMap<String, String>,
     pub unmapped: UnmappedPrincipal,
 }
@@ -199,7 +207,14 @@ spec:
             "s3",
             "gcs",
         ] {
-            let parsed = parse_asset(&SOURCE.replace("onedrive", connector)).unwrap();
+            let mut yaml = SOURCE.replace("onedrive", connector);
+            if matches!(connector, "azblob" | "s3" | "gcs") {
+                yaml = yaml.replace(
+                    "aclMapping: {\"group:example-readers\": readers}",
+                    "sourceClass: readers",
+                );
+            }
+            let parsed = parse_asset(&yaml).unwrap();
             assert!(parsed.validate().is_empty());
             let Asset::DocumentSource(source) = parsed else {
                 unreachable!()
@@ -211,6 +226,54 @@ spec:
             assert!(!includes.is_match("report.txt"));
             assert!(excludes.is_match("drafts/a/b/report.pdf"));
             assert!(!excludes.is_match("draftship/report.pdf"));
+        }
+    }
+
+    #[test]
+    fn validates_operator_class_bindings() {
+        let yaml = SOURCE.replace("onedrive", "s3");
+        for invalid in [
+            yaml.clone(),
+            yaml.replace("unmapped: skip", "sourceClass: readers\n  unmapped: skip"),
+            yaml.replace(
+                "aclMapping: {\"group:example-readers\": readers}",
+                "sourceClass: unknown",
+            ),
+        ] {
+            assert!(parse_asset(&invalid)
+                .unwrap()
+                .validate()
+                .iter()
+                .any(|finding| { finding.code == "document-source.source-class" }));
+        }
+    }
+
+    #[test]
+    fn acl_connectors_require_a_mapping_and_refuse_source_class() {
+        const MAPPING: &str = "  aclMapping: {\"group:example-readers\": readers}\n";
+        for connector in [
+            "sharepoint",
+            "onedrive",
+            "gdrive",
+            "box",
+            "dropbox",
+            "confluence",
+        ] {
+            let yaml = SOURCE.replace("onedrive", connector);
+            for (replacement, expected) in [
+                ("  sourceClass: readers\n", "document-source.source-class"),
+                ("", "document-source.acl-mapping"),
+                ("  aclMapping: {}\n", "document-source.acl-mapping"),
+            ] {
+                let asset = parse_asset(&yaml.replace(MAPPING, replacement)).unwrap();
+                let findings = asset.validate();
+                assert!(
+                    findings.iter().any(|finding| {
+                        finding.code == expected && finding.message.contains(connector)
+                    }),
+                    "{findings:?}"
+                );
+            }
         }
     }
 

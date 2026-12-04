@@ -20,7 +20,7 @@ use munarium_matrix_store::{
 };
 use munarium_matrix_types::{
     document_sources::DocumentConnector,
-    dto::{JobAccepted, PendingDocumentDenials, Problem},
+    dto::{DocumentSourceItemStatus, JobAccepted, PendingDocumentDenials, Problem},
     Asset, DocumentSourceDoc,
 };
 
@@ -137,6 +137,62 @@ pub(crate) async fn enqueue(
             detail: format!("queued document source {asset_ref}"),
         }),
     ))
+}
+
+pub(crate) async fn reset_pass(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = auth(&state, &headers)?;
+    caller.require_mgmt()?;
+    let asset = load_asset(&state, &caller.tenant, &name).await?;
+    let key = DocumentSourceKey {
+        tenant: caller.tenant,
+        asset_ref: asset.metadata.asset_ref(),
+    };
+    let reset = state.store.reset_document_pass(&key).await?;
+    if reset {
+        state
+            .store
+            .journal(
+                &key.tenant,
+                JournalRecord::new("reset_document_pass", "ok")
+                    .source(&key.asset_ref)
+                    .via("api"),
+            )
+            .await?;
+    }
+    Ok(Json(
+        serde_json::json!({ "assetRef": key.asset_ref, "reset": reset }),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ItemStatusQuery {
+    item_id: String,
+}
+
+pub(crate) async fn item_status(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(query): Query<ItemStatusQuery>,
+    headers: HeaderMap,
+) -> Result<Json<DocumentSourceItemStatus>, ApiError> {
+    let caller = auth(&state, &headers)?;
+    caller.require_mgmt()?;
+    let asset = load_asset(&state, &caller.tenant, &name).await?;
+    let key = DocumentSourceKey {
+        tenant: caller.tenant,
+        asset_ref: asset.metadata.asset_ref(),
+    };
+    let item = state
+        .store
+        .document_source_item_status(&key, &asset.spec.scope.id, &query.item_id)
+        .await?
+        .ok_or_else(|| Problem::new("not-found", 404, "not found", "document upload not found"))?;
+    Ok(Json(item))
 }
 
 pub(crate) async fn run_job(state: &AppState, job: &ClaimedJob) -> Result<(), Refusal> {

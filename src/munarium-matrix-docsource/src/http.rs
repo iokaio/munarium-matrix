@@ -3,14 +3,16 @@
 //! download locator and follow it without forwarding the source credential.
 
 use std::{
+    collections::hash_map::RandomState,
     fmt,
+    hash::BuildHasher,
     net::IpAddr,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, RETRY_AFTER},
     Method, Request, RequestBuilder, StatusCode, Url,
@@ -19,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::{sync::Mutex, time::Instant};
 
-use crate::{DocError, Result};
+use crate::{DocError, Result, MAX_RETRY_AFTER};
 
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
@@ -104,9 +106,47 @@ impl Default for RetryPolicy {
 
 impl RetryPolicy {
     fn backoff(self, attempt: u8) -> Duration {
-        self.initial_backoff
+        let ceiling = self
+            .initial_backoff
             .saturating_mul(1_u32 << attempt.min(31))
-            .min(self.max_backoff)
+            .min(self.max_backoff);
+        jitter_backoff(ceiling, RandomState::new().hash_one(attempt))
+    }
+}
+
+fn jitter_backoff(ceiling: Duration, entropy: u64) -> Duration {
+    jitter_within(ceiling / 2, ceiling, entropy)
+}
+
+fn jitter_server_delay(delay: Duration, budget: Duration, entropy: u64) -> Duration {
+    let window = (delay / 4).min(Duration::from_millis(250));
+    jitter_within(delay, budget.min(delay.saturating_add(window)), entropy)
+}
+
+fn jitter_within(floor: Duration, ceiling: Duration, entropy: u64) -> Duration {
+    floor + (ceiling.saturating_sub(floor) / 1024) * (entropy % 1024) as u32
+}
+
+/// A redacted HTTP failure and its status, when there was a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct HttpError {
+    pub status: Option<StatusCode>,
+    pub reason: DocError,
+}
+
+impl From<DocError> for HttpError {
+    fn from(reason: DocError) -> Self {
+        Self {
+            status: None,
+            reason: reason.cap_retry_after(),
+        }
+    }
+}
+
+impl From<HttpError> for DocError {
+    fn from(error: HttpError) -> Self {
+        error.reason
     }
 }
 
@@ -143,7 +183,10 @@ pub struct HttpClient {
     egress: EgressPolicy,
     retry: RetryPolicy,
     auth: Option<Arc<Auth>>,
+    throttle_delay: Option<Arc<ThrottleDelay>>,
 }
+
+type ThrottleDelay = dyn Fn(&HeaderMap) -> Option<Duration> + Send + Sync;
 
 /// A request whose debug output omits URLs, headers and bodies. URLs may
 /// contain signed download locators or vendor cursor tokens.
@@ -208,6 +251,33 @@ impl HttpClient {
             egress,
             retry,
             auth: None,
+            throttle_delay: None,
+        })
+    }
+
+    /// Supply a vendor delay for a 429 without a usable retry or reset hint.
+    /// Explicit delays retain the existing retry count, delay and deadline bounds.
+    pub fn with_throttle_delay(
+        mut self,
+        delay: impl Fn(&HeaderMap) -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.throttle_delay = Some(Arc::new(delay));
+        self
+    }
+
+    fn throttle_hint(&self, status: StatusCode, headers: &mut HeaderMap) -> Option<Duration> {
+        if let Some(delay) = parse_retry_after(headers) {
+            return Some(delay);
+        }
+        if status != StatusCode::TOO_MANY_REQUESTS {
+            return None;
+        }
+        parse_quota_reset(headers, Utc::now()).or_else(|| {
+            let fallback = self.throttle_delay.as_ref()?;
+            for (_, value) in headers.iter_mut() {
+                value.set_sensitive(true);
+            }
+            fallback(headers)
         })
     }
 
@@ -236,6 +306,17 @@ impl HttpClient {
     /// Read with the cached bearer if configured. The bearer is bound to
     /// the configured origin, including its port. A 401 can refresh once.
     pub async fn send(&self, request: HttpRequest, timeout: Duration) -> Result<HttpResponse> {
+        self.send_with_status(request, timeout)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Like `send`, with the response status preserved on HTTP failures.
+    pub async fn send_with_status(
+        &self,
+        request: HttpRequest,
+        timeout: Duration,
+    ) -> std::result::Result<HttpResponse, HttpError> {
         self.send_inner(request, timeout, self.auth.as_deref())
             .await
     }
@@ -247,6 +328,17 @@ impl HttpClient {
         request: HttpRequest,
         timeout: Duration,
     ) -> Result<HttpResponse> {
+        self.send_without_token_with_status(request, timeout)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Like `send_without_token`, with the response status preserved on failure.
+    pub async fn send_without_token_with_status(
+        &self,
+        request: HttpRequest,
+        timeout: Duration,
+    ) -> std::result::Result<HttpResponse, HttpError> {
         self.send_inner(request, timeout, None).await
     }
 
@@ -255,12 +347,12 @@ impl HttpClient {
         request: HttpRequest,
         timeout: Duration,
         auth: Option<&Auth>,
-    ) -> Result<HttpResponse> {
+    ) -> std::result::Result<HttpResponse, HttpError> {
         let HttpRequest { builder, read_only } = request;
         let mut request = builder.build().map_err(|_| DocError::Invalid)?;
         self.egress.check(request.url())?;
         if auth.is_some_and(|a| a.origin.origin() != request.url().origin()) {
-            return Err(DocError::OutOfScope);
+            return Err(DocError::OutOfScope.into());
         }
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -270,7 +362,7 @@ impl HttpClient {
         }
         tokio::time::timeout_at(deadline, self.attempt(&request, deadline, auth, read_only))
             .await
-            .map_err(|_| DocError::Unavailable)?
+            .map_err(|_| HttpError::from(DocError::Unavailable))?
     }
 
     async fn attempt(
@@ -279,13 +371,14 @@ impl HttpClient {
         deadline: Instant,
         auth: Option<&Auth>,
         read_only: bool,
-    ) -> Result<HttpResponse> {
+    ) -> std::result::Result<HttpResponse, HttpError> {
         let mut token = match auth {
             Some(auth) => Some(auth.token(None).await?),
             None => None,
         };
         let mut refreshed = false;
         let mut retries = 0;
+        let retry_budget = self.retry.max_backoff.min(MAX_RETRY_AFTER);
         loop {
             if let (Some(auth), Some((_, cached))) = (auth, &token) {
                 if cached.expires_at <= Utc::now() {
@@ -301,46 +394,70 @@ impl HttpClient {
             *request.timeout_mut() = Some(deadline.saturating_duration_since(Instant::now()));
             let backoff = self.retry.backoff(retries);
             let (error, delay) = match self.client.execute(request).await {
-                Ok(mut response) => match response.status() {
-                    status if status.is_success() || status.is_redirection() => {
-                        // A signed Location or vendor-specific cursor header
-                        // remains available to callers but redacted in Debug.
-                        for (_, value) in response.headers_mut() {
-                            value.set_sensitive(true);
+                Ok(mut response) => {
+                    let status = response.status();
+                    let failure = |reason| HttpError {
+                        status: Some(status),
+                        ..HttpError::from(reason)
+                    };
+                    match status {
+                        status if status.is_success() || status.is_redirection() => {
+                            // A signed Location or vendor-specific cursor header
+                            // remains available to callers but redacted in Debug.
+                            for (_, value) in response.headers_mut() {
+                                value.set_sensitive(true);
+                            }
+                            return Ok(HttpResponse(response));
                         }
-                        return Ok(HttpResponse(response));
-                    }
-                    StatusCode::UNAUTHORIZED => match (auth, &token, refreshed) {
-                        (Some(auth), Some((generation, _)), false) => {
-                            token = Some(auth.token(Some(*generation)).await?);
-                            refreshed = true;
-                            continue;
+                        StatusCode::UNAUTHORIZED => match (auth, &token, refreshed) {
+                            (Some(auth), Some((generation, _)), false) => {
+                                token = Some(auth.token(Some(*generation)).await.map_err(failure)?);
+                                refreshed = true;
+                                continue;
+                            }
+                            _ => return Err(failure(DocError::Denied)),
+                        },
+                        StatusCode::FORBIDDEN => return Err(failure(DocError::Denied)),
+                        StatusCode::PRECONDITION_FAILED => {
+                            return Err(failure(DocError::VersionChanged))
                         }
-                        _ => return Err(DocError::Denied),
-                    },
-                    StatusCode::FORBIDDEN => return Err(DocError::Denied),
-                    StatusCode::PRECONDITION_FAILED => return Err(DocError::VersionChanged),
-                    StatusCode::PAYLOAD_TOO_LARGE => return Err(DocError::TooLarge),
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE => return Err(DocError::UnsupportedMedia),
-                    status @ (StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) => {
-                        let retry_after = parse_retry_after(response.headers()).unwrap_or(backoff);
-                        let error = if status == StatusCode::TOO_MANY_REQUESTS
-                            || response.headers().contains_key(RETRY_AFTER)
-                        {
-                            DocError::Throttled { retry_after }
-                        } else {
-                            DocError::Unavailable
-                        };
-                        (error, retry_after)
+                        StatusCode::PAYLOAD_TOO_LARGE => return Err(failure(DocError::TooLarge)),
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                            return Err(failure(DocError::UnsupportedMedia))
+                        }
+                        status @ (StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::SERVICE_UNAVAILABLE) => {
+                            let hint = self.throttle_hint(status, response.headers_mut());
+                            let retry_after = hint.unwrap_or(backoff);
+                            let wait = hint.map_or(backoff, |hint| {
+                                let budget = retry_budget
+                                    .min(deadline.saturating_duration_since(Instant::now()));
+                                jitter_server_delay(
+                                    hint,
+                                    budget,
+                                    RandomState::new().hash_one(retries),
+                                )
+                            });
+                            let error = if status == StatusCode::TOO_MANY_REQUESTS
+                                || response.headers().contains_key(RETRY_AFTER)
+                            {
+                                DocError::Throttled { retry_after }
+                            } else {
+                                DocError::Unavailable
+                            };
+                            (failure(error), wait)
+                        }
+                        status if status.is_server_error() => {
+                            (failure(DocError::Unavailable), backoff)
+                        }
+                        _ => return Err(failure(DocError::Invalid)),
                     }
-                    status if status.is_server_error() => (DocError::Unavailable, backoff),
-                    _ => return Err(DocError::Invalid),
-                },
-                Err(_) => (DocError::Unavailable, backoff),
+                }
+                Err(_) => (HttpError::from(DocError::Unavailable), backoff),
             };
             if !read_only
                 || retries == self.retry.max_retries
-                || delay > self.retry.max_backoff
+                || delay > retry_budget
                 || delay >= deadline.saturating_duration_since(Instant::now())
             {
                 return Err(error);
@@ -358,6 +475,66 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     }
     let at = httpdate::parse_http_date(value).ok()?;
     Some(at.duration_since(SystemTime::now()).unwrap_or_default())
+}
+
+fn parse_quota_reset(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
+    let legacy = headers
+        .get_all("x-ratelimit-reset")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| parse_reset_at(value.trim(), now));
+    let structured = headers
+        .get_all("ratelimit")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(parse_ratelimit_delay);
+    legacy.chain(structured).max()
+}
+
+fn parse_reset_at(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let delay = if let Ok(epoch) = value.parse::<u64>() {
+        let seconds = epoch.checked_sub(u64::try_from(now.timestamp()).ok()?)?;
+        Duration::from_secs(seconds)
+            .checked_sub(Duration::from_nanos(now.timestamp_subsec_nanos().into()))?
+    } else {
+        let reset = value.parse::<DateTime<Utc>>().ok().or_else(|| {
+            NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%MZ")
+                .ok()
+                .map(|at| at.and_utc())
+        })?;
+        (reset - now).to_std().ok()?
+    };
+    (!delay.is_zero()).then_some(delay)
+}
+
+fn parse_ratelimit_delay(value: &str) -> Option<Duration> {
+    // Split policy entries and parameters outside quoted strings only.
+    let mut quoted = false;
+    let mut escaped = false;
+    value
+        .split(|ch| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match ch {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                ',' | ';' if !quoted => return true,
+                _ => {}
+            }
+            false
+        })
+        .filter_map(|parameter| {
+            let (key, seconds) = parameter.split_once('=')?;
+            if key.trim() == "t" {
+                let seconds = seconds.trim().parse().ok()?;
+                Some(Duration::from_secs(seconds))
+            } else {
+                None
+            }
+        })
+        .max()
 }
 
 pub struct HttpResponse(reqwest::Response);
@@ -429,6 +606,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_client_status_without_changing_legacy_error_classes() {
+        let fake = FakeHttp::start([
+            ScriptedResponse::new(StatusCode::NOT_FOUND, MARKER),
+            ScriptedResponse::new(StatusCode::GONE, MARKER),
+            ScriptedResponse::new(StatusCode::NOT_FOUND, MARKER),
+        ])
+        .await;
+        let client = client();
+        let url = fake.base_url.join(&format!("?cursor={MARKER}")).unwrap();
+        let missing = client
+            .send_with_status(client.request(Method::GET, url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        let gone = client
+            .send_without_token_with_status(client.request(Method::GET, url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.status, Some(StatusCode::NOT_FOUND));
+        assert_eq!(gone.status, Some(StatusCode::GONE));
+        assert_eq!(missing.reason, DocError::Invalid);
+        assert_eq!(gone.reason, DocError::Invalid);
+        assert!(!format!("{missing:?} {missing} {gone:?} {gone}").contains(MARKER));
+        assert_eq!(
+            client
+                .send(client.request(Method::GET, url), TIMEOUT)
+                .await
+                .unwrap_err(),
+            DocError::Invalid
+        );
+        assert_eq!(fake.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn honors_connector_fallback_and_gives_retry_after_precedence() {
+        const QUOTA: &str = "x-fictional-quota-delay-ms";
+        let mut first = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
+        first.headers.insert(QUOTA, HeaderValue::from_static("40"));
+        let mut last = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
+        last.headers.insert(QUOTA, HeaderValue::from_static("1"));
+        last.headers
+            .insert(RETRY_AFTER, HeaderValue::from_static("60"));
+        last.headers
+            .insert("ratelimit", HeaderValue::from_static(r#""quota";r=0;t=42"#));
+        let fake = FakeHttp::start([first, ScriptedResponse::new(StatusCode::OK, ""), last]).await;
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let calls = invoked.clone();
+        let client = client().with_throttle_delay(move |headers| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let delay = headers.get(QUOTA)?;
+            assert!(delay.is_sensitive());
+            Some(Duration::from_millis(delay.to_str().ok()?.parse().ok()?))
+        });
+        client
+            .send(client.request(Method::GET, fake.base_url.clone()), TIMEOUT)
+            .await
+            .unwrap();
+        let exhausted = client
+            .send_with_status(client.request(Method::GET, fake.base_url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(exhausted.status, Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(
+            exhausted.reason,
+            DocError::Throttled {
+                retry_after: Duration::from_secs(60)
+            }
+        );
+        assert_eq!(invoked.load(Ordering::SeqCst), 1);
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].received_at - requests[0].received_at >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn parses_absolute_and_structured_quota_resets() {
+        let now: DateTime<Utc> = "2026-12-04T12:00:00Z".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset", "2026-12-04T12:00:10Z".parse().unwrap());
+        assert_eq!(
+            parse_quota_reset(&headers, now),
+            Some(Duration::from_secs(10))
+        );
+        headers.insert("x-ratelimit-reset", "2026-12-04T12:02Z".parse().unwrap());
+        assert_eq!(
+            parse_quota_reset(&headers, now),
+            Some(Duration::from_secs(120))
+        );
+        headers.insert(
+            "x-ratelimit-reset",
+            (now.timestamp() + 20).to_string().parse().unwrap(),
+        );
+        assert_eq!(
+            parse_quota_reset(&headers, now),
+            Some(Duration::from_secs(20))
+        );
+
+        headers.append(
+            "ratelimit",
+            r#""policy;t=999;quoted";r=0;t=7, "policy2";r=0;t=30"#
+                .parse()
+                .unwrap(),
+        );
+        headers.append("ratelimit", r#""policy3";t=45"#.parse().unwrap());
+        assert_eq!(
+            parse_quota_reset(&headers, now),
+            Some(Duration::from_secs(45))
+        );
+        headers.remove("ratelimit");
+        headers.insert("x-ratelimit-reset", "2026-12-04T11:59:59Z".parse().unwrap());
+        headers.insert("ratelimit", r#""policy";t=invalid"#.parse().unwrap());
+        assert_eq!(parse_quota_reset(&headers, now), None);
+    }
+
+    #[tokio::test]
+    async fn uses_shared_quota_hints_and_caps_every_reported_throttle_delay() {
+        let mut reset = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
+        reset
+            .headers
+            .insert("ratelimit", HeaderValue::from_static(r#""quota";r=0;t=1"#));
+        let mut distant = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
+        distant.headers.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_static("2090-01-01T00:00:00Z"),
+        );
+        let mut unavailable = ScriptedResponse::new(StatusCode::SERVICE_UNAVAILABLE, MARKER);
+        unavailable
+            .headers
+            .insert(RETRY_AFTER, HeaderValue::from_static("3600"));
+        let fake = FakeHttp::start([
+            reset,
+            ScriptedResponse::new(StatusCode::OK, ""),
+            distant,
+            unavailable,
+            ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER),
+        ])
+        .await;
+        let client = client().with_throttle_delay(|_| Some(Duration::MAX));
+        let url = fake.base_url.clone();
+        client
+            .send(client.request(Method::GET, url.clone()), TIMEOUT)
+            .await
+            .unwrap();
+        let calls = fake.requests();
+        assert!(calls[1].received_at - calls[0].received_at >= Duration::from_secs(1));
+        let expected = DocError::Throttled {
+            retry_after: MAX_RETRY_AFTER,
+        };
+        assert_eq!(
+            client
+                .send(client.request(Method::GET, url.clone()), TIMEOUT)
+                .await
+                .unwrap_err(),
+            expected
+        );
+        let error = client
+            .send_with_status(client.request(Method::GET, url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            HttpError {
+                status: Some(StatusCode::SERVICE_UNAVAILABLE),
+                reason: expected
+            }
+        );
+        assert_eq!(
+            client
+                .send_without_token(client.request(Method::GET, url), TIMEOUT)
+                .await
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(fake.requests().len(), 5);
+    }
+
+    #[test]
+    fn retry_jitter_varies_within_the_capped_window() {
+        let ceiling = Duration::from_secs(4);
+        assert_eq!(jitter_backoff(ceiling, 0), Duration::from_secs(2));
+        let spread = jitter_backoff(ceiling, 1023);
+        assert!(Duration::from_secs(3) < spread && spread <= ceiling);
+        let policy = RetryPolicy {
+            max_backoff: ceiling,
+            ..RetryPolicy::default()
+        };
+        let delay = policy.backoff(31);
+        assert!((ceiling / 2..=ceiling).contains(&delay));
+
+        let advertised = Duration::from_secs(1);
+        let budget = Duration::from_millis(1150);
+        assert_eq!(jitter_server_delay(advertised, budget, 0), advertised);
+        let delayed = jitter_server_delay(advertised, budget, 1023);
+        assert!(advertised < delayed && delayed <= budget);
+        assert_eq!(jitter_server_delay(ceiling, budget, 1023), ceiling);
+    }
+
+    #[tokio::test]
     async fn honors_retry_after_and_preserves_delays_over_the_budget() {
         let mut first = ScriptedResponse::new(StatusCode::TOO_MANY_REQUESTS, MARKER);
         first
@@ -462,6 +836,39 @@ mod tests {
     }
 
     struct Provider(AtomicUsize);
+
+    struct ThrottledProvider;
+
+    #[async_trait]
+    impl TokenProvider for ThrottledProvider {
+        async fn refresh(&self) -> Result<AccessToken> {
+            Err(DocError::Throttled {
+                retry_after: Duration::MAX,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn caps_throttle_errors_from_custom_token_providers() {
+        let fake = FakeHttp::start([]).await;
+        let client = client()
+            .with_token_provider(fake.base_url.clone(), Arc::new(ThrottledProvider))
+            .unwrap();
+        let error = client
+            .send_with_status(client.request(Method::GET, fake.base_url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            HttpError {
+                status: None,
+                reason: DocError::Throttled {
+                    retry_after: MAX_RETRY_AFTER
+                }
+            }
+        );
+        assert!(fake.requests().is_empty());
+    }
 
     #[async_trait]
     impl TokenProvider for Provider {
