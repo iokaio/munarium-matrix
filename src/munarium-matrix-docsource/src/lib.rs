@@ -580,6 +580,15 @@ pub struct KnownDocument {
 pub trait KnownDocumentLookup: Send {
     async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>>;
 
+    /// Check whether an earlier committed page marked this present item as
+    /// seen in the active enumeration pass. Returns false without an
+    /// active pass or a matching mark. Track observations on the current
+    /// page separately. Implementations without visit tracking return
+    /// `Unavailable` so a connector cannot mistake an unknown mark for absence.
+    async fn visited_in_active_pass(&mut self, _item_id: &str) -> Result<bool> {
+        Err(DocError::Unavailable)
+    }
+
     /// Resolve an exact logical path to a present item in the current source
     /// scope. Use this when a deletion notice contains a path without an ID.
     /// Implementations without path lookup return `Ok(None)`.
@@ -1016,7 +1025,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn existing_id_only_lookups_use_conservative_path_defaults() {
+    async fn existing_id_only_lookups_use_conservative_defaults() {
         struct IdOnly;
 
         #[async_trait]
@@ -1027,6 +1036,10 @@ mod tests {
         }
 
         let path = LogicalPath::new("manuals/report.txt").unwrap();
+        assert_eq!(
+            IdOnly.visited_in_active_pass("item").await,
+            Err(DocError::Unavailable)
+        );
         assert_eq!(IdOnly.lookup_path(&path).await, Ok(None));
         assert_eq!(IdOnly.has_present_descendants(&path).await, Ok(true));
     }

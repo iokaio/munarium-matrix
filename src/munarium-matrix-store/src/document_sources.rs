@@ -396,6 +396,27 @@ impl DocumentPage {
         .await?)
     }
 
+    /// Read the mark for a present item in this checkpoint's bound scope.
+    /// The checkpoint lock keeps the active epoch stable while listing.
+    pub async fn visited_in_active_pass(&mut self, id: &str) -> Result<bool> {
+        if self.enumeration_id.is_none() {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM matrix.document_source_items
+                 WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = $3
+                   AND seen_epoch = $4 AND present
+             )",
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(id)
+        .bind(self.enumeration_epoch)
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
+
     pub async fn count_present(&mut self, ids: &[&str]) -> Result<i64> {
         Ok(sqlx::query_scalar(
             "SELECT count(*) FROM matrix.document_source_items
