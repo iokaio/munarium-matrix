@@ -677,7 +677,7 @@ async fn empty_s3_head_400_refreshes_once_then_reports_invalid() {
     assert_eq!(calls[4].headers["x-amz-security-token"], "fictional-second");
 }
 
-fn aws_source(fake: &FakeHttp, auth: AwsIdentity) -> ObjectDocumentSource {
+pub(super) fn aws_source(fake: &FakeHttp, auth: AwsIdentity) -> ObjectDocumentSource {
     let retry = RetryConfig {
         max_retries: 0,
         ..Default::default()

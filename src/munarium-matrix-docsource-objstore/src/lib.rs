@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Read-only, ETag-pinned document reads from one object-store prefix.
+//! Read-only, version-pinned document reads from one object-store prefix.
 
 #![forbid(unsafe_code)]
 
@@ -13,8 +13,9 @@ use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use munarium_matrix_docsource::{
-    verify_version, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange,
-    DocError, DocLimits, DocPosture, DocSkip, DocumentRef, DocumentSource, FetchedDocument,
+    principal_digest, verify_version, AclSupport, ChangeDetection, ChangePage, Cursor,
+    DocCapabilities, DocChange, DocError, DocLimits, DocPosture, DocSkip, DocumentListing,
+    DocumentRef, DocumentSource, EnumerationPass, FetchedDocument, KnownDocumentLookup,
     LogicalPath, Result,
 };
 use object_store::{
@@ -26,6 +27,7 @@ use object_store::{
     Attribute, GetOptions, GetResult, ObjectStore, RetryConfig,
 };
 use reqwest::Url;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -37,7 +39,6 @@ use wire::{
 };
 
 const MAX_PAGE_SIZE: usize = 1000;
-const MAX_CURSOR_BYTES: usize = 64 * 1024;
 const CURSOR_SCHEMA: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -406,29 +407,31 @@ impl ObjectDocumentSource {
         }
     }
 
-    async fn scan(&self, cursor: Option<&Cursor>, max_items: usize) -> Result<ChangePage> {
+    async fn scan(&self, mut position: CursorPosition, max_items: usize) -> Result<ChangePage> {
         if max_items == 0 {
             return Err(DocError::Invalid);
         }
         self.wire.check_data()?;
-        let token = self.decode_position(cursor)?;
         let page = self
             .read(|store| {
-                let opts = self.list_options(token.clone(), MAX_PAGE_SIZE.min(max_items));
+                let opts = self.list_options(position.token.clone(), MAX_PAGE_SIZE.min(max_items));
                 async move { store.list_paginated(Some(&self.prefix), opts).await }
             })
             .await?;
         let next = page.page_token;
         if next
             .as_deref()
-            .is_some_and(|next| next.is_empty() || Some(next) == token.as_deref())
+            .is_some_and(|next| next.is_empty() || Some(next) == position.token.as_deref())
         {
             return Err(DocError::Invalid);
         }
-        // The terminal position restarts at the prefix. The worker will
-        // use this page boundary to finish a pass and compare durable items.
         let more = next.is_some();
-        let next_cursor = self.encode_position(next)?;
+        position.token = next;
+        if !more {
+            // The next sync opens a fresh pass from the prefix.
+            position.pass_id = None;
+        }
+        let next_cursor = position.into_cursor()?;
         let listed = page
             .result
             .extensions
@@ -443,6 +446,11 @@ impl ObjectDocumentSource {
         let mut page_keys = BTreeSet::new();
         let mut changes = Vec::new();
         let mut skipped = listed.skipped.clone();
+        for id in listed.skipped.iter().filter_map(|skip| skip.id.as_deref()) {
+            if !page_keys.insert(id) {
+                return Err(DocError::Invalid);
+            }
+        }
         for item in &listed.items {
             let rel = item
                 .key
@@ -463,46 +471,91 @@ impl ObjectDocumentSource {
                 Err(error) => return Err(error),
             }
         }
-        let page = ChangePage {
+        Ok(ChangePage {
             changes,
             skipped,
             next_cursor: Some(next_cursor),
             more,
-        };
-        page.validate(cursor, max_items)?;
-        Ok(page)
-    }
-
-    fn encode_position(&self, token: Option<String>) -> Result<Cursor> {
-        let encoded = serde_json::to_string(&CursorPosition {
-            schema: CURSOR_SCHEMA,
-            scope: self.scope.clone(),
-            token,
         })
-        .map_err(|_| DocError::Invalid)?;
-        if encoded.len() > MAX_CURSOR_BYTES {
-            return Err(DocError::TooLarge);
-        }
-        Ok(Cursor::new(encoded))
     }
 
-    fn decode_position(&self, cursor: Option<&Cursor>) -> Result<Option<String>> {
+    fn decode_position(&self, cursor: Option<&Cursor>) -> Result<CursorPosition> {
         let Some(cursor) = cursor else {
-            return Ok(None);
+            return Ok(CursorPosition {
+                schema: CURSOR_SCHEMA,
+                scope: self.scope.clone(),
+                token: None,
+                pass_id: None,
+            });
         };
-        if cursor.as_str().len() > MAX_CURSOR_BYTES {
-            return Err(DocError::TooLarge);
-        }
+        cursor.validate()?;
         let position: CursorPosition =
             serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
         if position.scope != self.scope {
             return Err(DocError::OutOfScope);
         }
-        if position.schema != CURSOR_SCHEMA || position.token.as_deref().is_some_and(str::is_empty)
+        if position.schema != CURSOR_SCHEMA
+            || position.token.as_deref().is_some_and(str::is_empty)
+            || position
+                .pass_id
+                .as_ref()
+                .is_some_and(|id| id.is_empty() || id.len() > 256 || position.token.is_none())
         {
             return Err(DocError::Invalid);
         }
-        Ok(position.token)
+        Ok(position)
+    }
+
+    async fn enumerate(
+        &self,
+        cursor: Option<&Cursor>,
+        max_items: usize,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
+        let mut position = self.decode_position(cursor)?;
+        let first = position.pass_id.is_none();
+        if first {
+            // Older connector-only cursors could resume a listing without a
+            // pass ID. Restart them rather than declaring a partial pass.
+            position.token = None;
+            let mut nonce = [0; 16];
+            SystemRandom::new()
+                .fill(&mut nonce)
+                .map_err(|_| DocError::Unavailable)?;
+            position.pass_id = Some(hex::encode(nonce));
+        }
+        let id = position.pass_id.clone().ok_or(DocError::Invalid)?;
+        let mut page = self.scan(position, max_items).await?;
+        let mut seen = Vec::new();
+        let mut changes = Vec::new();
+        for change in std::mem::take(&mut page.changes) {
+            let DocChange::Upsert { item } = change else {
+                return Err(DocError::Invalid);
+            };
+            let digest = principal_digest(&item.read_principals);
+            if known.lookup(&item.id).await?.is_some_and(|previous| {
+                previous.version == item.version
+                    && previous.path == item.path
+                    && previous.principal_digest.as_deref() == Some(digest.as_str())
+            }) {
+                seen.push(item.id);
+            } else {
+                changes.push(DocChange::Upsert { item });
+            }
+        }
+        page.changes = changes;
+        let listing = DocumentListing {
+            enumeration: Some(EnumerationPass {
+                id,
+                scope: self.scope.clone(),
+                first,
+                complete: !page.more,
+                seen,
+            }),
+            page,
+        };
+        listing.validate(cursor, max_items)?;
+        Ok(listing)
     }
 
     async fn fetch_pinned(&self, item: &DocumentRef, max_bytes: u64) -> Result<FetchedDocument> {
@@ -595,6 +648,10 @@ impl DocumentSource for ObjectDocumentSource {
         }
     }
 
+    fn stable_identity_across_renames(&self) -> bool {
+        false
+    }
+
     async fn probe(&self) -> Result<DocPosture> {
         let timeout = if self.kind == Kind::AzBlob { 70 } else { 10 };
         within_timeout(
@@ -612,7 +669,23 @@ impl DocumentSource for ObjectDocumentSource {
     }
 
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
-        within_timeout(limits.timeout, self.scan(cursor, limits.max_items)).await
+        let position = self.decode_position(cursor)?;
+        let page = within_timeout(limits.timeout, self.scan(position, limits.max_items)).await?;
+        page.validate(cursor, limits.max_items)?;
+        Ok(page)
+    }
+
+    async fn list_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
+        within_timeout(
+            limits.timeout,
+            self.enumerate(cursor, limits.max_items, known),
+        )
+        .await
     }
 
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
@@ -626,6 +699,14 @@ struct CursorPosition {
     schema: u8,
     scope: String,
     token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pass_id: Option<String>,
+}
+
+impl CursorPosition {
+    fn into_cursor(self) -> Result<Cursor> {
+        Cursor::try_new(serde_json::to_string(&self).map_err(|_| DocError::Invalid)?)
+    }
 }
 
 fn name_byte(byte: u8) -> bool {

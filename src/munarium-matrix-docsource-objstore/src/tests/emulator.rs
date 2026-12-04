@@ -162,16 +162,27 @@ fn connector(kind: Kind, data: Url, factory: Box<OpenStore>) -> ObjectDocumentSo
 }
 
 async fn verify_read(source: &ObjectDocumentSource) -> Cursor {
-    let first = source.list_changes(None, LIMITS).await.unwrap();
-    let item = upsert(&first);
+    let listing = source
+        .list_page(None, LIMITS, &mut KnownItems::default())
+        .await
+        .unwrap();
+    let pass = listing.enumeration.unwrap();
+    assert!(pass.first && pass.complete);
+    let item = upsert(&listing.page);
     assert_eq!(item.path.as_str(), "report.txt");
     let fetched = source.fetch(item, LIMITS).await.unwrap();
     assert_eq!(fetched.bytes, DATA);
-    first.next_cursor.unwrap()
+    listing.page.next_cursor.unwrap()
 }
 
 async fn verify_absent_from_snapshot(source: &ObjectDocumentSource, checkpoint: &Cursor) {
-    let page = source.list_changes(Some(checkpoint), LIMITS).await.unwrap();
+    let listing = source
+        .list_page(Some(checkpoint), LIMITS, &mut KnownItems::default())
+        .await
+        .unwrap();
+    let pass = listing.enumeration.unwrap();
+    assert!(pass.first && pass.complete && pass.seen.is_empty());
+    let page = listing.page;
     assert!(page.changes.is_empty());
     assert!(page.skipped.is_empty());
     assert!(!page.more);
@@ -366,7 +377,9 @@ async fn fake_gcs_server() {
     // This emulator's XML ListBucketResult omits IsTruncated. Production
     // requires that field before it can declare a scan complete.
     assert_eq!(
-        reader.list_changes(None, LIMITS).await,
+        reader
+            .list_page(None, LIMITS, &mut KnownItems::default())
+            .await,
         Err(DocError::Invalid)
     );
     let item = DocumentRef {

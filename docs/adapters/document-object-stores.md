@@ -4,8 +4,9 @@ The `munarium-matrix-docsource-objstore` crate reads documents from one Azure
 Blob container (`azblob`), Amazon S3 bucket (`s3`) or Google Cloud Storage
 bucket (`gcs`). The constructor takes a Matrix tenant and source namespace,
 the cloud location, one directory prefix, the egress `allowHosts` and one
-Matrix authorization class. The library is ready for registry integration.
-Asset registration and scheduling depend on the document-source worker.
+Matrix authorization class. The library implements the worker's enumeration
+interface. Built-in registry entries for these three connectors are reserved.
+The worker's current principal mapping requires source ACLs for uploads.
 
 ## Set up access
 
@@ -46,19 +47,19 @@ also use POST, or PUT for the IMDSv2 session token.
 
 ## Coverage, deletion and access
 
-Each scan enumerates the configured prefix in full and emits the current
-documents as upserts. The listing is paged across independent requests, so
-concurrent changes can appear on a later scan. A denied, interrupted or
-malformed page leaves the cursor at its previous position. A new scan starts
-at the beginning of the prefix after a terminal page.
+Each pass enumerates the configured prefix in full. The connector emits new
+and changed documents as upserts. It consults Matrix's known-item state for
+the current version and read grants, and reports unchanged IDs as seen.
+The listing is paged across independent requests, so concurrent changes can
+appear on a later scan. A denied, interrupted or malformed page leaves the
+cursor at its previous position.
 
-The connector declares full enumeration. With the worker pass interface
-connected, the document-source worker compares the current keys with its
-durable item state at the end of a successful pass and detects deletions by
-set difference. The deletion
-detection lag is bounded by the interval between successful full passes.
-A new key is a new document identity. A key change appears as an upsert
-for the new key and a deletion for the old key when the pass completes.
+After a successful pass, the document-source worker compares the observed
+keys with its durable item state and queues omitted keys for deletion
+denials. The deletion detection lag is bounded by the interval between
+successful full passes. A key change creates a fresh document identity.
+The connector upserts the new key, and a completed pass that omits the
+old key establishes its removal.
 
 Azure and S3 pin downloads with `If-Match`. The connector compares any
 returned ETag and verifies the byte count. If a successful read omits an
@@ -77,9 +78,12 @@ HEAD only to recover missing metadata. Azure normally supplies the media
 type in its listing. S3 and GCS listings lack a media type, so complete
 listing records use `application/octet-stream`. The original bytes are
 preserved. Unsupported encodings or media types are refused when known.
-Entries without a representable key or usable version are reported as
-skips. The cursor stores the opaque paging token and a source-scope
-binding. Serialized cursors over 64 KiB are refused.
+Entries with a known key that cannot be represented as a document path
+carry the key as the skip ID. If the connector cannot identify an entry,
+the worker page refuses the listing to prevent a false deletion. The
+scope-bound cursor stores the pass ID and opaque vendor paging token.
+The terminal cursor starts a fresh pass from the beginning of the prefix.
+Serialized cursors over 64 KiB are refused.
 
 ACL support is **none**. Assign every object under a prefix to the same
 configured Matrix class. The connector reads neither IAM nor bucket,

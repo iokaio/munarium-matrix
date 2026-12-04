@@ -6,6 +6,7 @@ use chrono::Utc;
 use munarium_matrix_docsource::testkit::{
     assert_conformance, ConnectorFixture, FakeHttp, RecordedRequest, Scenario, ScriptedResponse,
 };
+use munarium_matrix_docsource::{KnownDocument, MAX_CURSOR_BYTES};
 use reqwest::{header, Method, StatusCode};
 
 use super::*;
@@ -786,7 +787,7 @@ async fn invalid_paths_and_content_encodings_do_not_alias_documents() {
             page.skipped,
             [
                 DocSkip {
-                    id: None,
+                    id: Some("directory/".into()),
                     reason: DocError::Invalid
                 },
                 DocSkip {
@@ -1404,7 +1405,7 @@ async fn incomplete_or_repeated_continuation_refuses_the_page() {
 #[tokio::test]
 async fn incoming_and_outgoing_positions_are_capped_at_64_kib() {
     for kind in KINDS {
-        let token = "é".repeat(32 * 1024);
+        let token = "é".repeat(MAX_CURSOR_BYTES / 2);
         let fake = FakeHttp::start([listing(
             kind,
             &[("item.txt", tag(kind, 1), 3)],
@@ -1412,24 +1413,34 @@ async fn incoming_and_outgoing_positions_are_capped_at_64_kib() {
         )])
         .await;
         let connector = source(kind, &fake);
-        let overhead = connector
-            .encode_position(Some("x".into()))
-            .unwrap()
-            .as_str()
-            .len()
-            - 1;
-        let exact = "x".repeat(64 * 1024 - overhead);
-        let cursor = connector.encode_position(Some(exact.clone())).unwrap();
-        assert_eq!(cursor.as_str().len(), 64 * 1024);
-        assert_eq!(connector.decode_position(Some(&cursor)), Ok(Some(exact)));
-        let oversized = Cursor::new(format!("{} ", cursor.as_str()));
+        let encode = |token| {
+            CursorPosition {
+                schema: CURSOR_SCHEMA,
+                scope: connector.scope.clone(),
+                token: Some(token),
+                pass_id: Some("fixture-pass".into()),
+            }
+            .into_cursor()
+        };
+        let overhead = encode("x".into()).unwrap().as_str().len() - 1;
+        let exact = "x".repeat(MAX_CURSOR_BYTES - overhead);
+        let cursor = encode(exact.clone()).unwrap();
+        assert_eq!(cursor.as_str().len(), MAX_CURSOR_BYTES);
         assert_eq!(
-            connector.list_changes(Some(&oversized), LIMITS).await,
+            connector.decode_position(Some(&cursor)).unwrap().token,
+            Some(exact)
+        );
+        let oversized = Cursor::new(format!("{} ", cursor.as_str()));
+        let mut known = KnownItems::default();
+        assert_eq!(
+            connector
+                .list_page(Some(&oversized), LIMITS, &mut known)
+                .await,
             Err(DocError::TooLarge)
         );
         assert!(fake.requests().is_empty());
         assert_eq!(
-            connector.list_changes(None, LIMITS).await,
+            connector.list_page(None, LIMITS, &mut known).await,
             Err(DocError::TooLarge)
         );
         assert_eq!(fake.requests().len(), 1);
@@ -1459,9 +1470,172 @@ async fn rejects_a_cursor_with_legacy_inventory() {
     assert!(fake.requests().is_empty());
 }
 
-// The unmodified foundation runner is deliberately callable for integration
-// evidence. It currently requires stable IDs across Rename for all sources.
+#[derive(Default)]
+struct KnownItems(BTreeMap<String, KnownDocument>);
+
+#[async_trait]
+impl KnownDocumentLookup for KnownItems {
+    async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>> {
+        Ok(self.0.get(item_id).cloned())
+    }
+}
+
+#[tokio::test]
+async fn enumeration_resumes_the_same_pass_and_reports_only_additional_seen_ids() {
+    for kind in KINDS {
+        let old = tag(kind, 1);
+        let new = tag(kind, 2);
+        let fake = FakeHttp::start([
+            listing(kind, &[("same.txt", old, 3)], Some(OPAQUE_TOKEN)),
+            listing(kind, &[("replace.txt", new, 3)], Some("tail")),
+            listing(kind, &[("unsafe/", old, 0)], None),
+            listing(kind, &[], None),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let old_version = if kind == Kind::Gcs {
+            generation_for(old).to_owned()
+        } else {
+            format!("\"{old}\"")
+        };
+        let mut known = KnownItems::default();
+        for key in ["same.txt", "replace.txt"] {
+            known.0.insert(
+                key.into(),
+                KnownDocument {
+                    path: logical_path(key).unwrap(),
+                    version: old_version.clone(),
+                    principal_digest: Some(principal_digest(&[])),
+                },
+            );
+        }
+        let limits = DocLimits {
+            max_items: 1,
+            ..LIMITS
+        };
+        let first = connector.list_page(None, limits, &mut known).await.unwrap();
+        let opening = first.enumeration.unwrap();
+        assert!(opening.first && !opening.complete);
+        assert_eq!(opening.scope, connector.scope);
+        assert_eq!(opening.seen, ["same.txt"]);
+        assert!(first.page.changes.is_empty() && first.page.skipped.is_empty());
+        let cursor = first.page.next_cursor.unwrap();
+        let state: serde_json::Value = serde_json::from_str(cursor.as_str()).unwrap();
+        assert_eq!(
+            state,
+            serde_json::json!({
+                "schema": CURSOR_SCHEMA, "scope": opening.scope,
+                "pass_id": opening.id, "token": OPAQUE_TOKEN,
+            })
+        );
+
+        let reopened = source(kind, &fake);
+        let second = reopened
+            .list_page(Some(&cursor), limits, &mut known)
+            .await
+            .unwrap();
+        let middle = second.enumeration.unwrap();
+        assert_eq!((&middle.id, &middle.scope), (&opening.id, &opening.scope));
+        assert!(!middle.first && !middle.complete && middle.seen.is_empty());
+        assert_eq!(upsert(&second.page).id, "replace.txt");
+        let third = reopened
+            .list_page(second.page.next_cursor.as_ref(), limits, &mut known)
+            .await
+            .unwrap();
+        let closing = third.enumeration.unwrap();
+        assert!(!closing.first && closing.complete && closing.seen.is_empty());
+        assert_eq!((&closing.id, &closing.scope), (&opening.id, &opening.scope));
+        assert!(!third.page.more && third.page.changes.is_empty());
+        assert_eq!(
+            third.page.skipped,
+            [DocSkip {
+                id: Some("unsafe/".into()),
+                reason: DocError::Invalid
+            }]
+        );
+
+        let next = reopened
+            .list_page(third.page.next_cursor.as_ref(), limits, &mut known)
+            .await
+            .unwrap();
+        let next = next.enumeration.unwrap();
+        assert!(next.first && next.complete);
+        assert_ne!(opening.id, next.id);
+        let calls = fake.requests();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(position(&calls[1], kind).as_deref(), Some(OPAQUE_TOKEN));
+        assert_eq!(position(&calls[2], kind).as_deref(), Some("tail"));
+        assert_eq!(position(&calls[3], kind), None);
+    }
+}
+
+#[tokio::test]
+async fn enumeration_reobserves_missing_or_different_principal_digests_and_restarts_legacy_cursors()
+{
+    let kind = Kind::S3;
+    let v = tag(kind, 1);
+    let fake = FakeHttp::start([listing(
+        kind,
+        &[("legacy.txt", v, 3), ("changed.txt", v, 3)],
+        None,
+    )])
+    .await;
+    let connector = source(kind, &fake);
+    let mut known = KnownItems::default();
+    for (key, digest) in [
+        ("legacy.txt", None),
+        ("changed.txt", Some("previous-digest".into())),
+    ] {
+        known.0.insert(
+            key.into(),
+            KnownDocument {
+                path: logical_path(key).unwrap(),
+                version: format!("\"{v}\""),
+                principal_digest: digest,
+            },
+        );
+    }
+    let legacy_cursor = Cursor::try_new(
+        serde_json::json!({
+            "schema": CURSOR_SCHEMA, "scope": connector.scope, "token": "old-mid-prefix",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let listing = connector
+        .list_page(Some(&legacy_cursor), LIMITS, &mut known)
+        .await
+        .unwrap();
+    let pass = listing.enumeration.unwrap();
+    assert!(pass.first && pass.complete && pass.seen.is_empty());
+    assert_eq!(listing.page.changes.len(), 2);
+    assert_eq!(position(&fake.requests()[0], kind), None);
+}
+
+#[tokio::test]
+async fn enumeration_refuses_a_page_with_an_unidentifiable_object() {
+    let kind = Kind::S3;
+    let fake = FakeHttp::start([
+        xml(StatusCode::OK, "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents/></ListBucketResult>"),
+        listing(kind, &[], None),
+    ]).await;
+    let connector = source(kind, &fake);
+    let mut known = KnownItems::default();
+    assert_eq!(
+        connector.list_page(None, LIMITS, &mut known).await,
+        Err(DocError::Invalid)
+    );
+    let retry = connector
+        .list_page(None, LIMITS, &mut known)
+        .await
+        .unwrap()
+        .enumeration
+        .unwrap();
+    assert!(retry.first && retry.complete);
+}
+
 struct Foundation {
+    kind: Kind,
     fake: Option<FakeHttp>,
     scenario: Scenario,
 }
@@ -1469,7 +1643,7 @@ struct Foundation {
 #[async_trait]
 impl ConnectorFixture for Foundation {
     async fn start(&mut self, scenario: Scenario) -> Box<dyn DocumentSource> {
-        let kind = Kind::Gcs;
+        let kind = self.kind;
         let v = tag(kind, 1);
         let w = tag(kind, 2);
         let replies = match scenario {
@@ -1493,8 +1667,15 @@ impl ConnectorFixture for Foundation {
             ],
             Scenario::Throttled => (0..3)
                 .map(|_| {
-                    let mut throttled =
-                        vendor_error(kind, StatusCode::TOO_MANY_REQUESTS, "TooManyRequests");
+                    let mut throttled = match kind {
+                        Kind::AzBlob => {
+                            vendor_error(kind, StatusCode::SERVICE_UNAVAILABLE, "ServerBusy")
+                        }
+                        Kind::S3 => vendor_error(kind, StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
+                        Kind::Gcs => {
+                            vendor_error(kind, StatusCode::TOO_MANY_REQUESTS, "TooManyRequests")
+                        }
+                    };
                     throttled
                         .headers
                         .insert(header::RETRY_AFTER, "3".parse().unwrap());
@@ -1502,20 +1683,22 @@ impl ConnectorFixture for Foundation {
                 })
                 .collect(),
             Scenario::TokenRefresh => vec![
-                google_token("fictional-first"),
-                vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
-                google_token("fictional-second"),
+                foundation_token(kind, "fictional-first"),
+                foundation_auth_error(kind),
+                foundation_token(kind, "fictional-second"),
                 sparse_listing(kind, &[("item.txt", v, 3)], None),
                 object(kind, v, 3, ""),
-                vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
-                google_token(MARKER),
-                vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
+                foundation_auth_error(kind),
+                foundation_token(kind, MARKER),
+                foundation_auth_error(kind),
             ],
             Scenario::Rename => vec![
                 sparse_listing(kind, &[("old/report.txt", v, 3)], None),
                 object(kind, v, 3, ""),
+                object(kind, v, 3, "old"),
                 sparse_listing(kind, &[("new/report.txt", v, 3)], None),
                 object(kind, v, 3, ""),
+                object(kind, v, 3, "old"),
             ],
             Scenario::VersionRace => vec![
                 sparse_listing(kind, &[("item.txt", v, 3)], None),
@@ -1565,19 +1748,41 @@ impl ConnectorFixture for Foundation {
 
     async fn reopen(&mut self) -> Box<dyn DocumentSource> {
         let fake = self.fake.as_ref().unwrap();
-        let google = (self.scenario == Scenario::TokenRefresh).then(|| {
+        let token_refresh = self.scenario == Scenario::TokenRefresh;
+        if self.kind == Kind::S3 && token_refresh {
+            return Box::new(identities::aws_source(
+                fake,
+                AwsIdentity::Container {
+                    endpoint: fake.base_url.join("v2/credentials/fixture").unwrap(),
+                    authorization: None,
+                },
+            ));
+        }
+        let google = (self.kind == Kind::Gcs && token_refresh).then(|| {
             GoogleToken::Metadata(
                 fake.base_url
                     .join("computeMetadata/v1/instance/service-accounts/default/token")
                     .unwrap(),
             )
         });
+        let azure = (self.kind == Kind::AzBlob && token_refresh).then(|| {
+            fake.base_url
+                .join("metadata/identity/oauth2/token")
+                .unwrap()
+        });
         let hosts = if self.scenario == Scenario::WrongHost {
             ["example.com"]
         } else {
             ["127.0.0.1"]
         };
-        Box::new(open(Kind::Gcs, &fake.base_url, &hosts, google, None, None))
+        Box::new(open(
+            self.kind,
+            &fake.base_url,
+            &hosts,
+            google,
+            None,
+            azure.as_ref(),
+        ))
     }
 
     fn verify_requests(&self, scenario: Scenario) {
@@ -1594,28 +1799,30 @@ impl ConnectorFixture for Foundation {
                 } else {
                     (6, "one")
                 };
-                let positions = [0, 2, index].map(|index| position(&calls[index], Kind::Gcs));
+                let positions = [0, 2, index].map(|index| position(&calls[index], self.kind));
                 assert_eq!(positions, [None, Some("one".into()), Some(last.into())]);
             }
             Scenario::TokenRefresh => {
-                assert_eq!(
-                    calls[1].headers[header::AUTHORIZATION],
-                    "Bearer fictional-first"
-                );
-                assert_eq!(
-                    calls[3].headers[header::AUTHORIZATION],
-                    "Bearer fictional-second"
-                );
-                assert_eq!(
-                    calls[7].headers[header::AUTHORIZATION],
-                    format!("Bearer {MARKER}")
-                );
+                for (index, credential) in
+                    [(1, "fictional-first"), (3, "fictional-second"), (7, MARKER)]
+                {
+                    if self.kind == Kind::S3 {
+                        assert_eq!(calls[index].headers["x-amz-security-token"], credential);
+                    } else {
+                        assert_eq!(
+                            calls[index].headers[header::AUTHORIZATION],
+                            format!("Bearer {credential}")
+                        );
+                    }
+                }
             }
             Scenario::Replacement | Scenario::VersionRace => {
-                assert_eq!(
-                    calls[2].headers[wire::GCS_GENERATION_MATCH],
-                    generation_for(tag(Kind::Gcs, 1))
-                );
+                assert_foundation_download(&calls[2], self.kind);
+            }
+            Scenario::Rename => {
+                assert_foundation_download(&calls[2], self.kind);
+                assert_foundation_download(&calls[5], self.kind);
+                assert_ne!(calls[2].path_and_query, calls[5].path_and_query);
             }
             _ => (),
         }
@@ -1626,10 +1833,59 @@ impl ConnectorFixture for Foundation {
     }
 }
 
+fn foundation_token(kind: Kind, credential: &str) -> ScriptedResponse {
+    match kind {
+        Kind::AzBlob => ScriptedResponse::json(serde_json::json!({
+            "access_token": credential, "expires_on": (Utc::now() + chrono::Duration::hours(1)).timestamp(),
+            "token_type": "Bearer",
+        })),
+        Kind::S3 => ScriptedResponse::json(serde_json::json!({
+            "AccessKeyId": "fixture-access-id", "SecretAccessKey": "fixture-example-only",
+            "Token": credential, "Expiration": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        })),
+        Kind::Gcs => google_token(credential),
+    }
+}
+
+fn foundation_auth_error(kind: Kind) -> ScriptedResponse {
+    match kind {
+        Kind::AzBlob => vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationFailed"),
+        Kind::S3 => vendor_error(kind, StatusCode::BAD_REQUEST, "TokenRefreshRequired"),
+        Kind::Gcs => vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
+    }
+}
+
+fn assert_foundation_download(call: &RecordedRequest, kind: Kind) {
+    let version = tag(kind, 1);
+    assert_eq!(call.method, Method::GET);
+    if kind == Kind::Gcs {
+        assert_eq!(
+            call.headers[wire::GCS_GENERATION_MATCH],
+            generation_for(version)
+        );
+    } else {
+        assert_eq!(call.headers[header::IF_MATCH], format!("\"{version}\""));
+    }
+}
+
 #[tokio::test]
-#[ignore = "foundation Rename requires an identity across key changes that object stores cannot prove"]
-async fn foundation_conformance() {
+async fn foundation_conformance_azure_blob() {
+    foundation_conformance(Kind::AzBlob).await;
+}
+
+#[tokio::test]
+async fn foundation_conformance_s3() {
+    foundation_conformance(Kind::S3).await;
+}
+
+#[tokio::test]
+async fn foundation_conformance_gcs() {
+    foundation_conformance(Kind::Gcs).await;
+}
+
+async fn foundation_conformance(kind: Kind) {
     assert_conformance(&mut Foundation {
+        kind,
         fake: None,
         scenario: Scenario::Pagination,
     })

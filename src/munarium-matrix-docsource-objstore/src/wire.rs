@@ -804,12 +804,16 @@ fn list_entry(
         }
     };
     let rel = item.key.strip_prefix(prefix).ok_or(DocError::OutOfScope)?;
+    if !prefix.is_empty() && rel.is_empty() {
+        // A key equal to the configured directory marker is outside its descendants.
+        return Ok(None);
+    }
     if logical_path(rel).is_err()
         || !object_store::path::Path::parse(&item.key)
             .is_ok_and(|parsed| parsed.as_ref() == item.key)
     {
         skipped.push(DocSkip {
-            id: None,
+            id: (!rel.is_empty()).then(|| rel.to_owned()),
             reason: DocError::Invalid,
         });
         return Ok(None);
