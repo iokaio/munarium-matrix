@@ -86,6 +86,7 @@ ALLOWED_FEATURES: set[str] = set()
 
 # Ground rule 3: rustls with ring. Named exactly, never by prefix.
 TLS_BANNED = [
+    "aws-lc-fips-sys",
     "aws-lc-rs",
     "aws-lc-sys",
     "openssl",

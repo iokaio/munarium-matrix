@@ -70,8 +70,9 @@ separately.** The server is a separate product with its own release cadence;
 Matrix asks nothing of it that is not already on its REST surface.
 
 **Ground rule 3: rustls with ring.** Both musl shipping graphs exclude
-OpenSSL, `aws-lc-rs` and `aws-lc-sys`. The check matches exact crate names
-so `rustls-native-certs` can use `openssl-probe` to find the CA bundle.
+OpenSSL, `aws-lc-rs`, `aws-lc-sys` and `aws-lc-fips-sys`. The check matches
+exact crate names so `rustls-native-certs` can use `openssl-probe` to find the
+CA bundle.
 
 **Ground rule 4: a claim that cannot fail is not a claim.** A property
 demonstrated once by hand and then left as a paragraph is not evidence; it
