@@ -391,6 +391,65 @@ struct Fixture {
     http: Option<FakeHttp>,
     expected: Vec<Expected>,
     during: Option<Scenario>,
+    inventory: Arc<AppliedItems>,
+}
+
+#[derive(Default)]
+struct AppliedItems(Mutex<BTreeMap<(String, String), DocumentRef>>);
+
+impl AppliedItems {
+    async fn apply(&self, page: &ChangePage) {
+        let mut items = self.0.lock().await;
+        for change in &page.changes {
+            match change {
+                DocChange::Upsert { item }
+                | DocChange::Moved { item, .. }
+                | DocChange::AccessChanged { item } => {
+                    items.insert((item.scope.clone(), item.id.clone()), item.clone());
+                }
+                DocChange::Delete { scope, id } => {
+                    items.remove(&(scope.clone(), id.clone()));
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl KnownDriveItems for AppliedItems {
+    async fn get(&self, scope: &str, id: &str) -> Result<Option<DocumentRef>> {
+        Ok(self.0.lock().await.get(&(scope.into(), id.into())).cloned())
+    }
+}
+
+struct FixtureSource {
+    source: GoogleDrive,
+    inventory: Arc<AppliedItems>,
+}
+
+#[async_trait]
+impl DocumentSource for FixtureSource {
+    fn kind(&self) -> &'static str {
+        self.source.kind()
+    }
+    fn connector_version(&self) -> &'static str {
+        self.source.connector_version()
+    }
+    fn capabilities(&self) -> DocCapabilities {
+        self.source.capabilities()
+    }
+    async fn probe(&self) -> Result<DocPosture> {
+        self.source.probe().await
+    }
+    async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
+        self.source.fetch(item, limits).await
+    }
+
+    async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
+        let page = self.source.list_changes(cursor, limits).await?;
+        self.inventory.apply(&page).await;
+        Ok(page)
+    }
 }
 
 impl Fixture {
@@ -569,15 +628,21 @@ impl ConnectorFixture for Fixture {
         self.http = Some(FakeHttp::start(script.responses).await);
         self.expected = script.requests;
         self.during = Some(scenario);
+        self.inventory = Arc::default();
         self.reopen().await
     }
 
     async fn reopen(&mut self) -> Box<dyn DocumentSource> {
-        Box::new(source(
+        let connector = source(
             self.http.as_ref().unwrap(),
             false,
             self.during != Some(Scenario::WrongHost),
-        ))
+        )
+        .with_known_items(self.inventory.clone());
+        Box::new(FixtureSource {
+            source: connector,
+            inventory: self.inventory.clone(),
+        })
     }
 
     fn verify_requests(&self, scenario: Scenario) {
@@ -649,8 +714,10 @@ async fn shared_drive_uses_drive_corpus_and_preserves_effective_permission_kinds
     s.token(MARKER);
     s.change("change-next", "change-final", false, vec![entry(file)]);
     let fake = FakeHttp::start(s.responses).await;
-    let drive = source(&fake, true, true);
+    let inventory = Arc::new(AppliedItems::default());
+    let drive = source(&fake, true, true).with_known_items(inventory.clone());
     let initial = drive.list_changes(None, LIMITS).await.unwrap();
+    inventory.apply(&initial).await;
     let item = first_item(&initial);
     use munarium_matrix_docsource::PrincipalKind::*;
     for (kind, id) in [
@@ -675,7 +742,7 @@ async fn shared_drive_uses_drive_corpus_and_preserves_effective_permission_kinds
         .await
         .unwrap();
     assert!(next.more);
-    let reopened = source(&fake, true, true);
+    let reopened = source(&fake, true, true).with_known_items(inventory);
     let wrong_scope = source(&fake, false, true);
     assert_eq!(
         wrong_scope
@@ -699,18 +766,21 @@ async fn shared_drive_uses_drive_corpus_and_preserves_effective_permission_kinds
 }
 
 #[tokio::test]
-async fn removed_folder_reconciles_descendants_after_a_verified_scan() {
+async fn removed_folder_starts_an_enumeration_without_synthesizing_deletions() {
     let mut s = Script::default();
     let folder_id = "child-folder";
     let child = folder(folder_id, "child", &[ROOT]);
-    let file = report(folder_id, "1", FIRST);
+    let descendant = report(folder_id, "1", FIRST);
+    let surviving = file("surviving-file", "consent.txt", ROOT, "1", FIRST);
     s.token(MARKER);
     s.start_position();
     s.root();
-    s.snapshot(ROOT, None, None, vec![child.clone()]);
+    s.snapshot(ROOT, None, None, vec![child.clone(), surviving.clone()]);
+    s.root();
+    s.permissions("surviving-file", vec![]);
     s.metadata(folder_id, child.clone());
     s.root();
-    s.snapshot(folder_id, None, None, vec![file.clone()]);
+    s.snapshot(folder_id, None, None, vec![descendant]);
     s.metadata(folder_id, child);
     s.root();
     s.permissions(DOC, vec![grant("reader-one", "user")]);
@@ -723,19 +793,23 @@ async fn removed_folder_reconciles_descendants_after_a_verified_scan() {
         })],
     );
     s.root();
-    s.snapshot(ROOT, None, None, vec![]);
-    s.metadata(DOC, file);
-    s.push(
-        &format!("/drive/v3/files/{folder_id}"),
-        &[("supportsAllDrives", "true"), ("fields", FILE_FIELDS)],
-        error(StatusCode::NOT_FOUND, "notFound"),
-    );
+    s.snapshot(ROOT, None, None, vec![surviving]);
+    s.root();
+    s.permissions("surviving-file", vec![]);
     let fake = FakeHttp::start(s.responses).await;
-    let drive = source(&fake, false, true);
+    let inventory = Arc::new(AppliedItems::default());
+    let drive = source(&fake, false, true).with_known_items(inventory.clone());
     let first = drive.list_changes(None, LIMITS).await.unwrap();
-    let item = first_item(&first);
-    let trigger = drive
+    assert!(first.more);
+    inventory.apply(&first).await;
+    let descendant_page = drive
         .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let item = first_item(&descendant_page);
+    inventory.apply(&descendant_page).await;
+    let trigger = drive
+        .list_changes(descendant_page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
     assert!(trigger.more && trigger.changes.is_empty());
@@ -743,19 +817,13 @@ async fn removed_folder_reconciles_descendants_after_a_verified_scan() {
         .list_changes(trigger.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert!(scan.more && scan.changes.is_empty());
-    let audit = drive
-        .list_changes(scan.next_cursor.as_ref(), LIMITS)
-        .await
-        .unwrap();
+    assert!(!scan.more);
+    assert_eq!(scan.changes.len(), 1);
+    assert_eq!(first_item(&scan), first_item(&first));
     assert_eq!(
-        audit.changes,
-        vec![DocChange::Delete {
-            id: DOC.into(),
-            scope: item.scope.clone()
-        }]
+        inventory.get(&item.scope, DOC).await.unwrap().as_ref(),
+        Some(item)
     );
-    assert!(!audit.more);
     assert_requests(&fake, &s.requests);
 }
 
@@ -873,9 +941,12 @@ async fn permission_removal_and_replacement_survive_a_one_item_page_and_restart(
     s.root();
     s.permissions(DOC, vec![]);
     s.token(MARKER);
+    s.change("change-2", "change-3", false, vec![]);
     let fake = FakeHttp::start(s.responses).await;
-    let drive = source(&fake, false, true);
+    let inventory = Arc::new(AppliedItems::default());
+    let drive = source(&fake, false, true).with_known_items(inventory.clone());
     let first = drive.list_changes(None, LIMITS).await.unwrap();
+    inventory.apply(&first).await;
     let limits = DocLimits {
         max_items: 1,
         ..LIMITS
@@ -884,17 +955,26 @@ async fn permission_removal_and_replacement_survive_a_one_item_page_and_restart(
         .list_changes(first.next_cursor.as_ref(), limits)
         .await
         .unwrap();
+    let [DocChange::AccessChanged { item }] = acl.changes.as_slice() else {
+        panic!("expected one complete access change");
+    };
+    assert!(item.read_principals.is_empty());
+    assert_ne!(first_item(&first).version, item.version);
+    let encoded = acl.next_cursor.as_ref().unwrap().as_str();
     assert!(
-        matches!(acl.changes.as_slice(),[DocChange::AccessChanged { item }] if item.read_principals.is_empty())
+        !encoded.contains("reader-one")
+            && !encoded.contains("report.txt")
+            && !encoded.contains(DOC)
     );
-    assert!(acl.more);
-    let reopened = source(&fake, false, true);
-    let replacement = reopened
-        .list_changes(acl.next_cursor.as_ref(), limits)
+    assert!(!acl.more);
+    inventory.apply(&acl).await;
+    let reopened = source(&fake, false, true).with_known_items(inventory);
+    let follow_up = reopened
+        .list_changes(acl.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
-    assert_ne!(first_item(&first).version, first_item(&replacement).version);
-    assert!(!replacement.more);
+    assert!(follow_up.changes.is_empty());
+    assert!(!follow_up.more);
     assert_requests(&fake, &s.requests);
 }
 
@@ -1279,7 +1359,7 @@ async fn rejected_or_ambiguous_positions_do_not_advance_the_cursor() {
     );
     assert_eq!(
         drive
-            .list_changes(Some(&Cursor::new("x".repeat(16 * 1024 * 1024 + 1))), LIMITS)
+            .list_changes(Some(&Cursor::new("x".repeat(64 * 1024 + 1))), LIMITS)
             .await,
         Err(DocError::TooLarge)
     );
@@ -1295,6 +1375,17 @@ async fn rejected_or_ambiguous_positions_do_not_advance_the_cursor() {
             .await,
         Err(DocError::Invalid)
     );
+    for cursor in [
+        json!({"format":1,"scope":drive.scope,"feed":"change-1","feed_has_more":false,"phase":"Feed"}),
+        json!({"format":2,"scope":drive.scope,"feed":"change-1","feed_has_more":false,"phase":"Feed","items":{}}),
+    ] {
+        assert_eq!(
+            drive
+                .list_changes(Some(&Cursor::new(cursor.to_string())), LIMITS)
+                .await,
+            Err(DocError::Invalid)
+        );
+    }
     let first = drive.list_changes(None, LIMITS).await.unwrap();
     for _ in 0..3 {
         assert_eq!(
@@ -1307,6 +1398,25 @@ async fn rejected_or_ambiguous_positions_do_not_advance_the_cursor() {
         .await
         .unwrap();
     assert_ne!(first_item(&first).version, first_item(&next).version);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn refuses_an_outgoing_cursor_over_the_byte_limit() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_token(ScriptedResponse::json(json!({
+        "startPageToken": "x".repeat(64 * 1024)
+    })));
+    s.root();
+    s.snapshot(ROOT, None, None, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    assert_eq!(drive.capabilities().change_detection, ChangeDetection::None);
+    assert_eq!(
+        drive.list_changes(None, LIMITS).await,
+        Err(DocError::TooLarge)
+    );
     assert_requests(&fake, &s.requests);
 }
 

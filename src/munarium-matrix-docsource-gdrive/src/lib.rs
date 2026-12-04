@@ -8,7 +8,7 @@ mod http;
 mod model;
 mod sync;
 
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -69,12 +69,20 @@ pub struct DriveConfig {
     pub allow_hosts: Vec<String>,
 }
 
+/// Read the last applied document for a Drive file, scoped to the same source
+/// as the checkpoint. The caller updates its inventory when it applies a page.
+#[async_trait]
+pub trait KnownDriveItems: Send + Sync {
+    async fn get(&self, scope: &str, id: &str) -> Result<Option<DocumentRef>>;
+}
+
 pub struct GoogleDrive {
     config: DriveConfig,
     scope: String,
     http: Http,
     endpoints: Endpoints,
     token: Mutex<Option<Token>>,
+    known_items: Option<Arc<dyn KnownDriveItems>>,
 }
 
 enum ScopePath {
@@ -104,6 +112,12 @@ impl GoogleDrive {
         Self::with_endpoints(config, Endpoints::google())
     }
 
+    /// Connect the worker's applied inventory for move, removal and ACL deltas.
+    pub fn with_known_items(mut self, known_items: Arc<dyn KnownDriveItems>) -> Self {
+        self.known_items = Some(known_items);
+        self
+    }
+
     fn with_endpoints(config: DriveConfig, endpoints: Endpoints) -> Result<Self> {
         check_id(config.root.id())?;
         check_id(&config.expected_permission_id)?;
@@ -124,6 +138,7 @@ impl GoogleDrive {
             http,
             endpoints,
             token: Mutex::new(None),
+            known_items: None,
         })
     }
 
@@ -432,7 +447,11 @@ impl DocumentSource for GoogleDrive {
 
     fn capabilities(&self) -> DocCapabilities {
         DocCapabilities {
-            change_detection: ChangeDetection::FeedWithDeletions,
+            change_detection: if self.known_items.is_some() {
+                ChangeDetection::FeedWithDeletions
+            } else {
+                ChangeDetection::None
+            },
             acl_support: AclSupport::Inherited,
             native_export: false,
             version_pinning: self.config.access == DriveAccess::Content,

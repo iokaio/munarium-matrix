@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use munarium_matrix_docsource::{
     ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentRef, Result,
@@ -14,90 +14,69 @@ use crate::{
     segment, GoogleDrive, ScopePath,
 };
 
-const CURSOR_LIMIT: usize = 16 * 1024 * 1024;
+const CURSOR_LIMIT: usize = 64 * 1024;
+const CURSOR_FORMAT: u8 = 2;
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Position {
     format: u8,
     scope: String,
     feed: String,
     feed_has_more: bool,
     phase: Phase,
-    items: BTreeMap<String, Known>,
-    pending: VecDeque<DocChange>,
 }
 
 #[derive(Deserialize, Serialize)]
 enum Phase {
     Scan(VecDeque<Folder>),
-    Audit { after: Option<String> },
     Feed,
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Folder {
     id: String,
     page: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Known {
-    seen: bool,
-    item: DocumentRef,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observation {
+    Enumeration,
+    Feed,
 }
 
 impl Position {
     fn begin_scan(&mut self, root: &str) {
-        self.items.values_mut().for_each(|known| known.seen = false);
         self.phase = Phase::Scan(VecDeque::from([Folder {
             id: root.to_owned(),
             page: None,
         }]));
     }
-
-    fn delete(&mut self, id: &str, page: &mut ChangePage) -> bool {
-        if self.items.remove(id).is_some() {
-            page.changes.push(DocChange::Delete {
-                id: id.to_owned(),
-                scope: self.scope.clone(),
-            });
-            return true;
-        }
-        false
-    }
-
-    fn observe(&mut self, item: DocumentRef, page: &mut ChangePage) {
-        if let Some(old) = self.items.get(&item.id).map(|known| &known.item) {
-            let access_removed = old
-                .read_principals
-                .iter()
-                .any(|principal| !item.read_principals.contains(principal));
-            if access_removed {
-                page.changes
-                    .push(DocChange::AccessChanged { item: item.clone() });
-            }
-            if old.path != item.path {
-                page.changes.push(DocChange::Moved {
-                    item: item.clone(),
-                    old_path: old.path.clone(),
-                });
-            }
-            if old.version != item.version
-                || old.media_type != item.media_type
-                || old.export_media_type != item.export_media_type
-                || (old.path == item.path && !access_removed && old != &item)
-            {
-                page.changes.push(DocChange::Upsert { item: item.clone() });
-            }
-        } else {
-            page.changes.push(DocChange::Upsert { item: item.clone() });
-        }
-        self.items
-            .insert(item.id.clone(), Known { seen: true, item });
-    }
 }
 
 impl GoogleDrive {
+    async fn known_item(&self, id: &str) -> Result<Option<DocumentRef>> {
+        let Some(lookup) = &self.known_items else {
+            return Ok(None);
+        };
+        let item = lookup.get(&self.scope, id).await?;
+        if item
+            .as_ref()
+            .is_some_and(|item| item.scope != self.scope || item.id != id)
+        {
+            return Err(DocError::OutOfScope);
+        }
+        Ok(item)
+    }
+
+    fn delete(&self, id: &str) -> DocChange {
+        DocChange::Delete {
+            id: id.to_owned(),
+            scope: self.scope.clone(),
+        }
+    }
+
     pub(crate) async fn advance(
         &self,
         previous: Option<&Cursor>,
@@ -114,7 +93,7 @@ impl GoogleDrive {
                 }
                 let position: Position =
                     serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
-                if position.format != 1 {
+                if position.format != CURSOR_FORMAT {
                     return Err(DocError::Invalid);
                 }
                 if position.scope != self.scope {
@@ -135,13 +114,11 @@ impl GoogleDrive {
                     return Err(DocError::Invalid);
                 }
                 let mut position = Position {
-                    format: 1,
+                    format: CURSOR_FORMAT,
                     scope: self.scope.clone(),
                     feed: token,
                     feed_has_more: false,
                     phase: Phase::Feed,
-                    items: BTreeMap::new(),
-                    pending: VecDeque::new(),
                 };
                 position.begin_scan(self.config.root.id());
                 position
@@ -154,15 +131,6 @@ impl GoogleDrive {
             more: false,
         };
         let count = max_items.min(100);
-        if !position.pending.is_empty() {
-            let _ = self.authorization(deadline, None).await?;
-            let count = count.min(position.pending.len());
-            page.changes.extend(position.pending.drain(..count));
-            page.more = !position.pending.is_empty()
-                || !matches!(position.phase, Phase::Feed)
-                || position.feed_has_more;
-            return finish(position, page, previous, max_items);
-        }
         let phase = std::mem::replace(&mut position.phase, Phase::Feed);
         match phase {
             Phase::Scan(mut folders) => {
@@ -183,16 +151,7 @@ impl GoogleDrive {
                     }
                 }
             }
-            Phase::Audit { after } => {
-                self.audit(after.as_deref(), &mut position, &mut page, count, deadline)
-                    .await?
-            }
             Phase::Feed => self.feed(&mut position, &mut page, count, deadline).await?,
-        }
-        let budget = max_items.saturating_sub(page.skipped.len());
-        if page.changes.len() > budget {
-            position.pending.extend(page.changes.drain(budget..));
-            page.more = true;
         }
         finish(position, page, previous, max_items)
     }
@@ -288,7 +247,8 @@ impl GoogleDrive {
                         });
                     }
                 } else {
-                    self.observe(&file, position, result, deadline).await?;
+                    self.observe(&file, Observation::Enumeration, result, deadline)
+                        .await?;
                 }
             }
             if let Some(next) = page.next_page_token {
@@ -298,52 +258,13 @@ impl GoogleDrive {
                 folder.page = Some(next);
                 folders.push_front(folder);
             }
-        } else if root && position.items.is_empty() {
+        } else if root {
             return Err(DocError::OutOfScope);
         }
-        // A folder can leave the source while its snapshot is in flight.
-        // Audit every missing document before inferring a deletion.
+        // Keep enumeration separate from the change feed. Absence from a
+        // scan is for the worker to reconcile once it can track a full pass.
         if !folders.is_empty() {
             position.phase = Phase::Scan(folders);
-            result.more = true;
-        } else if position.items.values().any(|known| !known.seen) {
-            position.phase = Phase::Audit { after: None };
-            result.more = true;
-        } else {
-            result.more = position.feed_has_more;
-        }
-        Ok(())
-    }
-
-    async fn audit(
-        &self,
-        after: Option<&str>,
-        position: &mut Position,
-        result: &mut ChangePage,
-        count: usize,
-        deadline: Instant,
-    ) -> Result<()> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let mut remaining = position
-            .items
-            .range::<str, _>((after.map_or(Unbounded, Excluded), Unbounded))
-            .filter(|(_, known)| !known.seen)
-            .map(|(id, _)| id.clone());
-        let ids: Vec<_> = remaining.by_ref().take(count).collect();
-        let more = remaining.next().is_some();
-        for id in &ids {
-            match self.file(id, deadline).await {
-                Ok(file) => self.observe(&file, position, result, deadline).await?,
-                Err(Failure::Missing) => {
-                    position.delete(id, result);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if more {
-            position.phase = Phase::Audit {
-                after: ids.into_iter().last(),
-            };
             result.more = true;
         } else {
             result.more = position.feed_has_more;
@@ -405,8 +326,11 @@ impl GoogleDrive {
                     let id = change.file_id.ok_or(DocError::Invalid)?;
                     check_id(&id)?;
                     if change.removed {
-                        if !position.delete(&id, result) {
-                            rescan |= !position.items.is_empty() || id == self.config.root.id();
+                        if self.known_item(&id).await?.is_some() {
+                            result.changes.push(self.delete(&id));
+                        } else {
+                            // Drive can omit the removed item's MIME type.
+                            rescan = true;
                         }
                         continue;
                     }
@@ -417,12 +341,15 @@ impl GoogleDrive {
                     if file.mime_type == FOLDER {
                         // Moves and permission changes can affect descendants even
                         // when Drive emits an entry only for the folder.
-                        rescan |= position.items.contains_key(&id)
-                            || id == self.config.root.id()
-                            || self.config.root.contains(&file);
-                        position.delete(&id, result);
+                        if self.known_item(&id).await?.is_some() {
+                            result.changes.push(self.delete(&id));
+                        }
+                        // A folder can move out of the corpus along with all
+                        // its descendants. The pass will recheck membership.
+                        rescan = true;
                     } else {
-                        self.observe(&file, position, result, deadline).await?;
+                        self.observe(&file, Observation::Feed, result, deadline)
+                            .await?;
                     }
                 }
                 _ => return Err(DocError::Invalid),
@@ -440,14 +367,16 @@ impl GoogleDrive {
     async fn observe(
         &self,
         file: &File,
-        position: &mut Position,
+        observation: Observation,
         page: &mut ChangePage,
         deadline: Instant,
     ) -> Result<()> {
         let item = match self.path(file, deadline).await? {
             ScopePath::Present(path) => self.make_ref(file, path),
             ScopePath::Absent => {
-                position.delete(&file.id, page);
+                if observation == Observation::Feed && self.known_item(&file.id).await?.is_some() {
+                    page.changes.push(self.delete(&file.id));
+                }
                 return Ok(());
             }
             ScopePath::Unrepresentable => Err(DocError::Invalid),
@@ -455,13 +384,17 @@ impl GoogleDrive {
         match item {
             Ok(mut item) => {
                 item.read_principals = self.principals(&file.id, deadline).await?;
-                position.observe(item, page);
+                let previous = self.known_item(&file.id).await?;
+                page.changes
+                    .extend(compare_item(previous.as_ref(), item, observation));
             }
             Err(
                 reason
                 @ (DocError::Invalid | DocError::UnsupportedMedia | DocError::VersionChanged),
             ) => {
-                if !position.delete(&file.id, page) {
+                if observation == Observation::Feed && self.known_item(&file.id).await?.is_some() {
+                    page.changes.push(self.delete(&file.id));
+                } else {
                     page.skipped.push(DocSkip {
                         id: Some(file.id.clone()),
                         reason,
@@ -472,6 +405,34 @@ impl GoogleDrive {
         }
         Ok(())
     }
+}
+
+fn compare_item(
+    old: Option<&DocumentRef>,
+    item: DocumentRef,
+    observation: Observation,
+) -> Option<DocChange> {
+    if let Some(old) = old {
+        // Each event carries the complete replacement, even when its kind
+        // prioritizes a revoked grant or a changed path.
+        if old
+            .read_principals
+            .iter()
+            .any(|principal| !item.read_principals.contains(principal))
+        {
+            return Some(DocChange::AccessChanged { item });
+        }
+        if old.path != item.path {
+            return Some(DocChange::Moved {
+                item,
+                old_path: old.path.clone(),
+            });
+        }
+        if observation == Observation::Feed && old == &item {
+            return None;
+        }
+    }
+    Some(DocChange::Upsert { item })
 }
 
 fn finish(

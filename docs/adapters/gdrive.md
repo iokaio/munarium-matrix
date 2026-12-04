@@ -40,20 +40,22 @@ impersonate a reader go only to the IAM Credentials API.
 
 - **Scope and checkpoints.** The connector obtains a start page token before
   listing the folder tree. It then polls the user or shared-drive change log
-  and persists each returned page token with the prior paths and grants. Save
-  the cursor only after applying the whole page. The cursor includes source
-  paths and permission IDs, and its serialized size is capped at 16 MiB.
-  Store it with the same access controls as other connector state. An
-  interrupted page can be replayed from its preceding cursor. A rejected
-  vendor token requires operator recovery against the last applied inventory.
+  from the checkpoint. The cursor stores the source binding, Drive page tokens
+  and folder paging positions. Its serialized size is capped at 64 KiB. Save
+  the cursor only after applying the whole page. Keep prior paths and grants
+  in the applied inventory and supply that inventory through
+  `with_known_items` for change comparison. An interrupted page can be replayed
+  from its preceding cursor. A rejected cursor requires operator recovery
+  against the last applied inventory.
 - **Deletion and moves.** Removed, trashed and out-of-scope items previously
-  seen by the connector produce deletions. A removal can mean loss of access
-  for the reader. Folder changes can trigger a subtree reconciliation. The
-  connector checks currently missing items individually before deleting prior
-  records. The polling interval, vendor delay, page backlog and reconciliation
-  determine when changes arrive. A reader that loses the feed itself cannot
-  confirm further removals until access is restored or an operator reconciles
-  the source.
+  applied to the inventory produce deletions. A removal can mean loss of access
+  for the reader. Folder changes can trigger a fresh enumeration. Deletions
+  inferred from items absent from that enumeration require worker full-pass
+  support. Feed deletions, moves and ACL removals require a known-item lookup
+  to correlate affected files to the source inventory. The polling interval,
+  vendor delay and page backlog determine when changes arrive. A reader that
+  loses the feed itself cannot confirm further removals until access is
+  restored or an operator reconciles the source.
 - **Permissions.** The connector reads `permissions.list` per item and uses
   the shared-drive details supplied by Drive for direct and inherited
   grants. It distinguishes users, groups, discoverable `anyone` grants,
@@ -62,9 +64,11 @@ impersonate a reader go only to the IAM Credentials API.
   principal kind in the document-source interface. Group membership and changes
   in external identity directories are outside this feed. Expired, deleted
   and view-only grants are omitted on observation. A removal takes precedence
-  when the same record also changed path or version. ACL observations depend
-  on the reader's visibility, Drive's propagation, and the same polling and
-  backlog as deletions. There is no measured bound for denial or ACL lag.
+  when the same record also changed path or version. Its event carries the
+  complete new reference so the worker can apply both changes. ACL
+  observations depend on the reader's visibility, Drive's propagation, and the
+  same polling and backlog as deletions. There is no measured bound for
+  denial or ACL lag.
 - **Folders and shortcuts.** Folders establish the relative path. Shortcut
   targets are never traversed. Other unsupported native media and invalid
   path components are reported as coverage gaps. Drive allows siblings with
