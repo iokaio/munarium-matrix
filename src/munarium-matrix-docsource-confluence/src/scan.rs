@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, TimeDelta, Utc};
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
-    DocumentRef, EnumerationPass, KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
+    DocumentListingWithProvenance, DocumentProvenance, DocumentRef, DocumentSyncPage,
+    EnumerationPass, KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -106,22 +107,13 @@ struct SearchContent {
 impl Confluence {
     fn read_checkpoint(&self, cursor: &Cursor) -> Result<Checkpoint> {
         cursor.validate()?;
-        let mut checkpoint: Checkpoint =
+        let checkpoint: Checkpoint =
             serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
         if checkpoint.binding != self.binding {
             return Err(DocError::OutOfScope);
         }
-        match checkpoint.format {
-            CURSOR_FORMAT => {}
-            3..=5 => {
-                // Older passes may have skipped a parent's attachment listing
-                // without marking the traversal incomplete. Supersede their visits.
-                checkpoint.format = CURSOR_FORMAT;
-                checkpoint.pass = None;
-                checkpoint.full_at = None;
-                checkpoint.watermark = None;
-            }
-            _ => return Err(DocError::OutOfScope),
+        if !(3..=CURSOR_FORMAT).contains(&checkpoint.format) {
+            return Err(DocError::OutOfScope);
         }
         Ok(checkpoint)
     }
@@ -131,7 +123,7 @@ impl Confluence {
         cursor: Option<&Cursor>,
         max_items: usize,
         known: &mut dyn KnownDocumentLookup,
-    ) -> Result<DocumentListing> {
+    ) -> Result<DocumentSyncPage> {
         if max_items == 0 {
             return Err(DocError::Invalid);
         }
@@ -149,6 +141,19 @@ impl Confluence {
         });
         if state.space_id != space.id {
             return Err(DocError::OutOfScope);
+        }
+        let active_pass = state
+            .pass
+            .as_ref()
+            .filter(|pass| pass.phase != Phase::Incremental)
+            .map(|pass| pass.id);
+        if state.format != CURSOR_FORMAT {
+            // Older cursors could leave attachment listings unvisited without
+            // marking the pass incomplete. Start a fresh visit epoch.
+            state.format = CURSOR_FORMAT;
+            state.pass = None;
+            state.full_at = None;
+            state.watermark = None;
         }
         let scope = self.scope(&space.id);
         if space.status.is_deleted()? {
@@ -168,6 +173,7 @@ impl Confluence {
                 state,
                 cursor,
                 Some(enumeration),
+                active_pass,
             );
         }
         let grants = self.space_grants(&space).await?;
@@ -281,7 +287,7 @@ impl Confluence {
                 state.watermark = Some(pass.started);
             }
         }
-        output.finish(state, cursor, enumeration)
+        output.finish(state, cursor, enumeration, active_pass)
     }
 
     async fn parent_page(
@@ -567,6 +573,7 @@ enum Observed {
     Present(DocumentRef),
     Delete(String),
     Skip(DocSkip),
+    Retire(DocSkip),
 }
 
 fn record<T: DeserializeOwned>(kind: Kind, row: Value) -> std::result::Result<T, DocSkip> {
@@ -606,18 +613,20 @@ fn segment(title: &str) -> String {
 
 fn parent_item(scope: &str, kind: Kind, parent: &Content, grants: Vec<ReadPrincipal>) -> Observed {
     let id = kind.document_id(&parent.id);
-    let title = parent.title.as_deref().unwrap_or_default();
-    let path = valid_title(title).and_then(|()| {
+    let Some(title) = parent.title.as_deref() else {
+        return Observed::Skip(invalid(Some(id)));
+    };
+    let Ok(path) = valid_title(title).and_then(|()| {
         LogicalPath::new(format!(
             "{}/{}/{}.md",
             kind.collection(),
             parent.id,
             segment(title)
         ))
-    });
-    let (Ok(path), Some((version, modified_at))) =
-        (path, parent.version.as_ref().and_then(Version::listing))
-    else {
+    }) else {
+        return Observed::Retire(invalid(Some(id)));
+    };
+    let Some((version, modified_at)) = parent.version.as_ref().and_then(Version::listing) else {
         return Observed::Skip(invalid(Some(id)));
     };
     Observed::Present(DocumentRef {
@@ -650,8 +659,21 @@ fn attachment_item(
     if parent_deleted || item_deleted {
         return Ok(Observed::Delete(id));
     }
-    let parent_title = parent.title.as_deref().unwrap_or_default();
-    let title = item.title.as_deref().unwrap_or_default();
+    let Some(media_type) = item.media_type.as_deref() else {
+        return Ok(Observed::Skip(DocSkip {
+            id: Some(id),
+            reason: DocError::UnsupportedMedia,
+        }));
+    };
+    if !valid_media(media_type) {
+        return Ok(Observed::Retire(DocSkip {
+            id: Some(id),
+            reason: DocError::UnsupportedMedia,
+        }));
+    }
+    let (Some(parent_title), Some(title)) = (parent.title.as_deref(), item.title.as_deref()) else {
+        return Ok(Observed::Skip(invalid(Some(id))));
+    };
     let path = valid_title(parent_title)
         .and_then(|()| valid_title(title))
         .and_then(|()| {
@@ -666,15 +688,10 @@ fn attachment_item(
                 segment(title),
             ))
         });
-    let Some(media_type) = item.media_type.filter(|media| valid_media(media)) else {
-        return Ok(Observed::Skip(DocSkip {
-            id: Some(id),
-            reason: DocError::UnsupportedMedia,
-        }));
+    let Ok(path) = path else {
+        return Ok(Observed::Retire(invalid(Some(id))));
     };
-    let (Ok(path), Some((version, modified_at))) =
-        (path, item.version.as_ref().and_then(Version::listing))
-    else {
+    let Some((version, modified_at)) = item.version.as_ref().and_then(Version::listing) else {
         return Ok(Observed::Skip(invalid(Some(id))));
     };
     Ok(Observed::Present(DocumentRef {
@@ -683,7 +700,7 @@ fn attachment_item(
         path,
         version,
         size: item.file_size,
-        media_type,
+        media_type: media_type.to_owned(),
         modified_at,
         read_principals: grants,
         export_media_type: None,
@@ -698,6 +715,7 @@ struct Output<'a> {
     incomplete: bool,
     changes: Vec<DocChange>,
     skipped: Vec<DocSkip>,
+    retirements: Vec<usize>,
     seen: Vec<String>,
     visited: BTreeSet<String>,
 }
@@ -717,6 +735,7 @@ impl<'a> Output<'a> {
             incomplete: false,
             changes: Vec::new(),
             skipped: Vec::new(),
+            retirements: Vec::new(),
             seen: Vec::new(),
             visited: BTreeSet::new(),
         }
@@ -733,6 +752,7 @@ impl<'a> Output<'a> {
     }
 
     async fn emit(&mut self, observed: Observed) -> Result<()> {
+        let retire = matches!(observed, Observed::Retire(_));
         let event = match observed {
             Observed::Present(item) => {
                 if self.full_scan && !self.visited.insert(item.id.clone()) {
@@ -767,7 +787,7 @@ impl<'a> Output<'a> {
                 id,
                 scope: self.scope.clone(),
             },
-            Observed::Skip(skip) => {
+            Observed::Skip(skip) | Observed::Retire(skip) => {
                 if self.full_scan {
                     let Some(id) = &skip.id else {
                         // A skip without an identity cannot act as a visit mark.
@@ -777,6 +797,9 @@ impl<'a> Output<'a> {
                     if !self.visited.insert(id.clone()) {
                         return Ok(());
                     }
+                }
+                if retire {
+                    self.retirements.push(self.skipped.len());
                 }
                 self.skipped.push(skip);
                 return Ok(());
@@ -791,7 +814,8 @@ impl<'a> Output<'a> {
         state: Checkpoint,
         previous: Option<&Cursor>,
         enumeration: Option<EnumerationPass>,
-    ) -> Result<DocumentListing> {
+        active_pass: Option<uuid::Uuid>,
+    ) -> Result<DocumentSyncPage> {
         let checkpoint = serde_json::to_string(&state).map_err(|_| DocError::Invalid)?;
         let page = ChangePage {
             changes: self.changes,
@@ -799,8 +823,43 @@ impl<'a> Output<'a> {
             next_cursor: Some(Cursor::try_new(checkpoint)?),
             more: state.pass.is_some(),
         };
-        let listing = DocumentListing { page, enumeration };
-        listing.validate(previous, self.max_items)?;
-        Ok(listing)
+        let provenance = page
+            .changes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, change)| {
+                let item = match change {
+                    DocChange::Upsert { item }
+                    | DocChange::Moved { item, .. }
+                    | DocChange::AccessChanged { item } => item,
+                    DocChange::Delete { .. } => return None,
+                };
+                Some((
+                    index,
+                    DocumentProvenance {
+                        source_item_id: item.id.clone(),
+                        source_version: item.version.clone(),
+                        source_media_type: item.media_type.clone(),
+                        export_media_type: item.export_media_type.clone()?,
+                        exporter_version: "confluence-adf-markdown@1".into(),
+                        attributes: Default::default(),
+                    },
+                ))
+            })
+            .collect();
+        let superseded =
+            active_pass.filter(|_| enumeration.as_ref().is_some_and(|pass| pass.first));
+        let mut result = DocumentSyncPage::from(DocumentListingWithProvenance {
+            listing: DocumentListing { page, enumeration },
+            provenance,
+        });
+        if let Some(id) = superseded {
+            result = result.superseding(id.to_string());
+        }
+        for index in self.retirements {
+            result = result.retiring_skip(index, self.scope.as_str());
+        }
+        result.validate(previous, self.max_items)?;
+        Ok(result)
     }
 }

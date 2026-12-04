@@ -61,7 +61,9 @@ scopes verified in both the token grant and the configured site's entry.
 ## Content and change coverage
 
 - Pages and blogs export as `text/markdown` from the versioned `atlas_doc_format`
-  body. The export preserves headings, paragraph boundaries, fenced code and
+  body. Matrix records the source item and version, source and export media
+  types, and the `confluence-adf-markdown@1` exporter version. The export
+  preserves headings, paragraph boundaries, fenced code and
   table row and column order. Legacy-editor items that return only `storage`
   are refused as unsupported media. A merged cell contributes its text at its first coordinate,
   with blank placeholders in the remaining coordinates. ADF formatting marks,
@@ -90,8 +92,13 @@ scopes verified in both the token grant and the configured site's entry.
   attachment listings finish and withdraws missing items, including attachments
   under archived or trashed parents. Items with unusable metadata and a known
   ID count as observed skips. A missing ID or a skipped parent whose attachments
-  were not listed makes the pass incomplete for deletion comparison. Matrix can
-  still apply other readable records and skips attachments on custom content.
+  were not listed makes the pass incomplete for deletion comparison. A parent
+  that keeps getting skipped blocks deletion reconciliation for the entire
+  space until its attachments can be listed or its removal is verified. Matrix
+  can still apply other readable records. For an item verified in scope, an
+  invalid path or unsupported media type can retire a prior upload and queue an
+  ACL denial. Ambiguous skips keep the prior upload binding. Attachments on
+  custom content are skipped.
   A disappearance can mean a move outside the configured space, reduced account
   visibility, or a purge. When the order or membership changes on a page Matrix
   resumes partway through, it ends the pass without comparing sets. A later
@@ -117,8 +124,8 @@ when the known read set changes, including when the set becomes empty.
 Without admin visibility, space-level permission information can be incomplete.
 Denied permission reads and an unverifiable ancestor chain leave the affected
 item with no proved grants. Confluence can return a 404 to conceal an ACL denial.
-The shared transport combines 404 with other unclassified client errors. On
-ACL requests, Matrix handles that ambiguous result by proving no grants. Matrix
+Matrix uses the HTTP status to recognize masked denials on ACL routes. Other
+client errors are reported as request failures. Matrix
 requires an explicit space `read` assignment on `space`. The API example shows
 legacy `use` on `page`, whose effect on space-wide access remains open for live
 qualification. A space that provides only those assignments yields no proved
@@ -137,17 +144,13 @@ successful ACL observation gives the worker and Server the new read set.
 
 ## Throttling and validation
 
-The shared HTTP transport honors `Retry-After` on 429 and 503 responses and
-returns `Throttled` when a retry would exceed its budget. The connector also
-defers API requests when a successful response reports zero remaining quota
-and a future reset through `RateLimit` or the legacy `X-RateLimit-Remaining`
-and `X-RateLimit-Reset` headers. The connector caps its cached deferral and
-reported retry delay at 15 minutes. `RateLimit-Policy`
-describes the quota and window. Atlassian recommends jitter and published quota
-reset times for retry scheduling. The shared transport owns retry backoff and
-consumes 429 responses before the connector can read their quota headers, so
-it uses deterministic backoff when `Retry-After` is absent. The OAuth refresh
-exchange may rotate the credential and is sent once per refresh attempt.
+The shared HTTP transport gives `Retry-After` precedence on 429 and 503
+responses. On 429 it falls back to the longest usable reset hint from `RateLimit`
+or `X-RateLimit-Reset`. It adds jitter within its retry budget and reports a
+maximum delay of 15 minutes. The connector also defers requests when a
+successful response reports zero remaining quota and a future reset, with the
+same 15-minute cap. `RateLimit-Policy` describes the quota and window. The OAuth
+refresh exchange may rotate the credential and is sent once per refresh attempt.
 
 The local axum fake checks pagination, request methods and scopes, retries and
 auth failures, version and tenant checks, Markdown, attachment downloads, ACL
@@ -172,7 +175,7 @@ downloads.
 | `GET /wiki/api/v2/pages`, `GET /wiki/api/v2/pages/{id}` with `version` and `body-format` | [Pages](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-page/) |
 | `GET /wiki/api/v2/blogposts`, `GET /wiki/api/v2/blogposts/{id}` | [Blog posts](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-blog-post/) |
 | `GET /wiki/api/v2/pages/{id}/attachments`, `GET /wiki/api/v2/blogposts/{id}/attachments`, `GET /wiki/api/v2/attachments/{id}` | [Attachments](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-attachment/) |
-| `GET /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download?version=…` and the documented 302. Matrix also accepts other download redirects, including 303 and 307, after checking the destination. | [Original attachment download](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content---attachments/#api-wiki-rest-api-content-id-child-attachment-attachmentid-download-get) |
+| `GET /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download?version=…` and the documented 302. Matrix follows 301, 302, 303, 307 and 308 with an egress check on every hop. | [Original attachment download](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content---attachments/#api-wiki-rest-api-content-id-child-attachment-attachmentid-download-get) |
 | `GET /wiki/api/v2/spaces/{id}/permissions` | [Space permissions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-space-permissions/) |
 | `GET …/{id}/restriction-state` and `GET …/{id}/permissions` for pages, blogs, folders, databases and whiteboards | [Content permissions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-content-permissions/) |
 | `GET …/{id}/ancestors` and continuation through the highest returned ancestor | [Ancestors](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-ancestors/) |

@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use munarium_matrix_docsource::{
     http::{EgressPolicy, HttpClient, RetryPolicy},
     AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError, DocLimits,
-    DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument, KnownDocument,
-    KnownDocumentLookup, Result,
+    DocPosture, DocumentListing, DocumentListingWithProvenance, DocumentRef, DocumentSource,
+    DocumentSyncPage, FetchedDocument, KnownDocument, KnownDocumentLookup, Result,
 };
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -245,6 +245,27 @@ impl DocumentSource for Confluence {
         limits: DocLimits,
         known: &mut dyn KnownDocumentLookup,
     ) -> Result<DocumentListing> {
+        Ok(self
+            .list_page_with_provenance(cursor, limits, known)
+            .await?
+            .listing)
+    }
+
+    async fn list_page_with_provenance(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListingWithProvenance> {
+        Ok(self.list_sync_page(cursor, limits, known).await?.listing)
+    }
+
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
         within(limits.timeout, self.scan(cursor, limits.max_items, known)).await
     }
 

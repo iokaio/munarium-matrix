@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, time::Duration};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use munarium_matrix_docsource::{
     http::HttpResponse, verify_version, DocError, DocumentRef, FetchedDocument, Result,
+    MAX_RETRY_AFTER,
 };
 use reqwest::{header, Method, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
@@ -13,7 +14,6 @@ use crate::{auth::basic, markdown, request_timeout, Confluence, RequestAuth, Spa
 
 const JSON_LIMIT: u64 = 16 * 1024 * 1024;
 const REDIRECTS: usize = 4;
-const MAX_QUOTA_DELAY: Duration = Duration::from_secs(15 * 60);
 pub(crate) const MARKDOWN: &str = "text/markdown";
 pub(crate) const ADF: &str = "application/json";
 
@@ -228,7 +228,7 @@ impl Confluence {
             .await
             .and_then(|reset| reset.checked_duration_since(Instant::now()))
         {
-            return Err(cap_throttle(DocError::Throttled { retry_after }));
+            return Err(DocError::Throttled { retry_after });
         }
         let mut request = self.http.request(Method::GET, url);
         if read != Read::Download {
@@ -240,18 +240,23 @@ impl Confluence {
         if let RequestAuth::Basic { email, token } = &self.auth {
             request = request.header(header::AUTHORIZATION, basic(email, token)?);
         }
-        let response = match self.http.send(request, request_timeout()).await {
-            // Atlassian masks permission denials as 404. The shared transport
-            // collapses 404 and other unclassified 4xx statuses to Invalid.
-            // On these validated ACL routes an ambiguous denial can grant nothing.
-            Err(DocError::Invalid) if read == Read::Permissions => return Err(DocError::Denied),
-            result => result.map_err(cap_throttle)?,
-        };
+        let response = self
+            .http
+            .send_with_status(request, request_timeout())
+            .await
+            .map_err(|error| {
+                // Atlassian masks permission denials as 404 on these ACL routes.
+                if read == Read::Permissions && error.status == Some(StatusCode::NOT_FOUND) {
+                    DocError::Denied
+                } else {
+                    error.reason
+                }
+            })?;
         let now = Utc::now();
-        if let Some(delay) =
-            quota_reset(response.headers(), now).and_then(|reset| (reset - now).to_std().ok())
+        if let Some(delay) = successful_quota_reset(response.headers(), now)
+            .and_then(|reset| (reset - now).to_std().ok())
         {
-            let reset = Instant::now() + delay.min(MAX_QUOTA_DELAY);
+            let reset = Instant::now() + delay.min(MAX_RETRY_AFTER);
             let mut blocked = self.quota_reset.lock().await;
             *blocked = Some(blocked.map_or(reset, |previous| previous.max(reset)));
         }
@@ -605,7 +610,7 @@ impl Confluence {
         let path = format!("rest/api/content/{parent}/child/attachment/{id}/download");
         let mut url = self.url(&path, &[("version", version)])?;
         let mut response = self.get(url.clone(), Read::Download).await?;
-        if !response.status().is_redirection() {
+        if !download_redirect(response.status()) {
             return Err(DocError::VersionChanged);
         }
         for _ in 0..REDIRECTS {
@@ -621,9 +626,8 @@ impl Confluence {
                     self.http.request(Method::GET, url.clone()),
                     request_timeout(),
                 )
-                .await
-                .map_err(cap_throttle)?;
-            if response.status().is_redirection() {
+                .await?;
+            if download_redirect(response.status()) {
                 continue;
             }
             if response.status() != StatusCode::OK
@@ -657,16 +661,23 @@ impl Confluence {
     }
 }
 
-fn cap_throttle(error: DocError) -> DocError {
-    match error {
-        DocError::Throttled { retry_after } => DocError::Throttled {
-            retry_after: retry_after.min(MAX_QUOTA_DELAY),
-        },
-        error => error,
-    }
+fn download_redirect(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
 }
 
-fn quota_reset(headers: &header::HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+// Proactive deferral on successful reads. The transport owns throttle/retry
+// responses. Only exhausted policies in a successful response delay new reads.
+fn successful_quota_reset(
+    headers: &header::HeaderMap,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
     let legacy = headers
         .get("x-ratelimit-remaining")
         .filter(|value| *value == "0")
@@ -703,7 +714,7 @@ fn quota_reset(headers: &header::HeaderMap, now: DateTime<Utc>) -> Option<DateTi
             if remaining != Some(0) {
                 return None;
             }
-            let delay = Duration::from_secs(seconds?.min(MAX_QUOTA_DELAY.as_secs()));
+            let delay = Duration::from_secs(seconds?.min(MAX_RETRY_AFTER.as_secs()));
             now.checked_add_signed(TimeDelta::from_std(delay).ok()?)
         });
     legacy

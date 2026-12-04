@@ -1306,13 +1306,15 @@ async fn legacy_cursor_offsets_restart_with_a_fresh_full_pass() {
         pass.remove("incomplete");
         pass.insert("unidentified".into(), json!(false));
         let last = source
-            .list_page(
+            .list_sync_page(
                 Some(&Cursor::new(saved.to_string())),
                 LIMITS,
                 &mut NoKnownDocuments,
             )
             .await
             .unwrap();
+        assert_eq!(last.superseded_pass_id(), Some(old_id.as_str()));
+        let last = last.listing.listing;
         let pass = last.enumeration.unwrap();
         assert!(pass.first && pass.complete);
         assert_ne!(pass.id, old_id);
@@ -2055,18 +2057,163 @@ async fn archiving_a_space_supersedes_earlier_visit_marks() {
     assert!(first.page.more);
     let earlier = first.enumeration.unwrap();
     let archived = source
-        .list_page(
+        .list_sync_page(
             first.page.next_cursor.as_ref(),
             LIMITS,
             &mut NoKnownDocuments,
         )
         .await
         .unwrap();
+    assert_eq!(archived.superseded_pass_id(), Some(earlier.id.as_str()));
+    let archived = archived.listing.listing;
     assert!(archived.page.changes.is_empty() && !archived.page.more);
     let empty = archived.enumeration.unwrap();
     assert_eq!(empty.scope, earlier.scope);
     assert_ne!(empty.id, earlier.id);
     assert!(empty.first && empty.complete && empty.seen.is_empty());
+    site.verify();
+}
+
+#[tokio::test]
+async fn retirement_requires_a_verified_item_with_a_known_invalid_path_or_media() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    let mut malformed = content("50", "Unverified", 1);
+    malformed["title"] = json!({"unexpected":true});
+    let parent = content("51", "Parent", 1);
+    s.parents(
+        "pages",
+        None,
+        vec![malformed, parent, content("52", ".", 1)],
+        None,
+    );
+    s.restriction("pages", "51", "OPEN");
+    let mut unsupported = attachment("unsupported.txt", 1);
+    unsupported["mediaType"] = json!("invalid");
+    let mut missing_version = attachment("unversioned.txt", 1);
+    missing_version["id"] = json!("att82");
+    missing_version["version"] = Value::Null;
+    s.children("pages", "51", vec![unsupported, missing_version]);
+    s.restriction("pages", "52", "OPEN");
+    s.children("pages", "52", vec![]);
+    s.blogs();
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let result = source
+        .list_sync_page(None, LIMITS, &mut NoKnownDocuments)
+        .await
+        .unwrap();
+    result.validate(None, LIMITS.max_items).unwrap();
+    let pass = result.listing.listing.enumeration.as_ref().unwrap();
+    assert!(!pass.complete && !result.listing.listing.page.more);
+    let skips = &result.listing.listing.page.skipped;
+    assert_eq!(
+        skips
+            .iter()
+            .map(|skip| skip.id.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("pages:50"),
+            Some("attachments:81"),
+            Some("attachments:82"),
+            Some("pages:52")
+        ]
+    );
+    assert_eq!(
+        result.skip_retirements(),
+        &BTreeMap::from([(1, pass.scope.clone()), (3, pass.scope.clone())])
+    );
+    site.verify();
+}
+
+#[tokio::test]
+async fn markdown_provenance_follows_upserts_moves_and_acl_changes() {
+    use munarium_matrix_docsource::principal_digest;
+
+    let mut s = Script::default();
+    s.begin(vec![grant("user", "reader")]);
+    s.parents(
+        "pages",
+        None,
+        vec![content("51", "Page", 1), content("52", "New", 3)],
+        None,
+    );
+    s.restriction("pages", "51", "OPEN");
+    s.children("pages", "51", vec![attachment("report.txt", 1)]);
+    s.restriction("pages", "52", "OPEN");
+    s.children("pages", "52", vec![]);
+    s.parents("blogposts", None, vec![content("61", "Blog", 2)], None);
+    s.restriction("blogposts", "61", "OPEN");
+    s.children("blogposts", "61", vec![]);
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let mut known = KnownFixture(BTreeMap::from([
+        (
+            "pages:51".into(),
+            KnownDocument {
+                path: LogicalPath::new("pages/51/Old.md").unwrap(),
+                version: "1".into(),
+                principal_digest: None,
+            },
+        ),
+        (
+            "blogposts:61".into(),
+            KnownDocument {
+                path: LogicalPath::new("blogposts/61/Blog.md").unwrap(),
+                version: "2".into(),
+                principal_digest: Some(principal_digest(&[])),
+            },
+        ),
+    ]));
+    let listed = source
+        .list_page_with_provenance(None, LIMITS, &mut known)
+        .await
+        .unwrap();
+    listed.validate(None, LIMITS.max_items).unwrap();
+    assert!(matches!(
+        &listed.listing.page.changes[..],
+        [
+            DocChange::Upsert { .. },
+            DocChange::Moved { .. },
+            DocChange::Upsert { .. },
+            DocChange::AccessChanged { .. }
+        ]
+    ));
+    assert_eq!(
+        listed.provenance.keys().copied().collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    for (index, id, version) in [
+        (1, "pages:51", "1"),
+        (2, "pages:52", "3"),
+        (3, "blogposts:61", "2"),
+    ] {
+        let provenance = &listed.provenance[&index];
+        assert_eq!(provenance.source_item_id, id);
+        assert_eq!(provenance.source_version, version);
+        assert_eq!(provenance.source_media_type, "application/json");
+        assert_eq!(provenance.export_media_type, "text/markdown");
+        assert_eq!(provenance.exporter_version, "confluence-adf-markdown@1");
+    }
+    site.verify();
+}
+
+#[tokio::test]
+async fn bad_acl_request_is_not_a_masked_permission_denial() {
+    let mut s = Script::default();
+    s.begin(vec![grant("user", "reader")]);
+    s.parents("pages", None, vec![content("51", "Page", 1)], None);
+    s.call(
+        "/wiki/api/v2/pages/51/restriction-state",
+        &[],
+        problem(StatusCode::BAD_REQUEST),
+    );
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    assert_eq!(
+        source.list_changes(None, LIMITS).await,
+        Err(DocError::Invalid)
+    );
     site.verify();
 }
 
@@ -2464,8 +2611,14 @@ async fn attachment_download_preserves_typed_throttling_and_outages_on_each_hop(
 }
 
 #[tokio::test]
-async fn first_download_hop_accepts_303_and_307_and_checks_the_destination() {
-    for status in [StatusCode::SEE_OTHER, StatusCode::TEMPORARY_REDIRECT] {
+async fn first_download_hop_accepts_redirects_and_checks_the_destination() {
+    for status in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::SEE_OTHER,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
         let mut s = Script::default();
         s.begin(vec![]);
         s.parent(
@@ -2486,6 +2639,77 @@ async fn first_download_hop_accepts_303_and_307_and_checks_the_destination() {
         let item = upsert(&page);
         assert_eq!(source.fetch(item, LIMITS).await.unwrap().bytes, b"abc");
         assert_eq!(source.fetch(item, LIMITS).await, Err(DocError::OutOfScope));
+        site.verify();
+    }
+}
+
+#[tokio::test]
+async fn download_ignores_location_on_304_at_either_hop() {
+    let mut s = Script::default();
+    s.begin(vec![]);
+    s.parent(
+        "51",
+        "Parent",
+        vec![attachment("report.txt", 1)],
+        None,
+        None,
+    );
+    s.fetch_attachment("1", "", "/ignored");
+    s.replies.last_mut().unwrap().status = StatusCode::NOT_MODIFIED;
+    s.fetch_attachment("1", "", "/chain");
+    let mut response = ScriptedResponse::new(StatusCode::NOT_MODIFIED, "");
+    response
+        .headers
+        .insert(header::LOCATION, "/ignored".parse().unwrap());
+    s.call("/chain", &[], response);
+    s.calls.last_mut().unwrap().auth = ExpectedAuth::None;
+    let site = s.start().await;
+    let source = site.open(None, true, Duration::ZERO).unwrap();
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            source.fetch(upsert(&page), LIMITS).await,
+            Err(DocError::VersionChanged)
+        );
+    }
+    site.verify();
+}
+
+#[tokio::test]
+async fn shared_client_honors_quota_hints_and_retry_after_precedence_on_429() {
+    let reset = (Utc::now() + chrono::TimeDelta::minutes(5))
+        .timestamp()
+        .to_string();
+    for (retry_after, rate, legacy, expected) in [
+        (None, Some(r#""tenant";r=0;t=19"#), None, 19..=19),
+        (None, None, Some(reset.as_str()), 290..=300),
+        (
+            Some("3"),
+            Some(r#""tenant";r=0;t=999999"#),
+            Some(reset.as_str()),
+            3..=3,
+        ),
+        (None, Some(r#""tenant";r=0;t=999999"#), None, 900..=900),
+    ] {
+        let mut s = Script::default();
+        let mut response = problem(StatusCode::TOO_MANY_REQUESTS);
+        for (name, value) in [
+            ("retry-after", retry_after),
+            ("ratelimit", rate),
+            ("x-ratelimit-reset", legacy),
+        ] {
+            if let Some(value) = value {
+                response.headers.insert(name, value.parse().unwrap());
+            }
+        }
+        s.call("/wiki/api/v2/spaces/42", &[], response);
+        let site = s.start().await;
+        let source = site.open(None, true, Duration::ZERO).unwrap();
+        let result = source.probe().await;
+        assert!(
+            matches!(result, Err(DocError::Throttled { retry_after }) if expected.contains(&retry_after.as_secs())),
+            "{result:?}"
+        );
         site.verify();
     }
 }
