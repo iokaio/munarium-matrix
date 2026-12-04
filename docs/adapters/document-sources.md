@@ -143,6 +143,22 @@ document only when the connector proves grants and every grant maps to one
 class. Empty ACLs, link or anyone grants, unknown principals and mixed-class
 ACLs cause a skip. Connector coverage determines which ACLs Matrix can observe.
 
+For a connector that declares no item ACL support, set `sourceClass` to a key
+in `serverTargets` and omit `aclMapping`. Azure Blob, S3 and Google Cloud
+Storage require this binding. Every eligible document in that asset's
+configured scope uses the same class. To bind different prefixes to different
+classes, use separate assets with separately scoped targets. The worker
+refuses to sync an ACL-free connector without a valid `sourceClass`. For
+connectors with per-item or inherited ACLs, an empty ACL still skips the item
+and `sourceClass` has no effect on that decision.
+
+To change `sourceClass`, apply a higher asset version and sync it. The first
+committed sync page queues `acl_removed` denials for older uploads of that
+source under a different class in the same tenant. Apply waits for an
+in-flight page to finish, and a superseded worker cannot start another page.
+The new version syncs into its own namespace. The operator still applies the
+queued denials in Server.
+
 Provision a dedicated Server principal and an ingest-scoped capability
 credential for each class. Give it clearance for only its intended
 destination. Configure a distinct `serverTargets.<class>.pathPrefix` of at
@@ -162,8 +178,9 @@ class replaces the previous bytes. A move creates a new Server path and
 queues the old path for denial. If a grant is restored after a removal,
 Matrix uses a new generation because Server path denial is permanent.
 Each applied asset version has a separate cursor and upload namespace.
-Completing a new version's first pass leaves earlier versions' uploads
-in place, including items absent from the new scope. Comparing those versions
+Outside the `sourceClass` transition above, completing a new version's first
+pass leaves earlier versions' uploads in place, including items absent from
+the new scope. Comparing those versions
 requires a cutover that fences in-flight older workers and accounts for changes
 to vendor scope, Server paths and authorization mappings. Inventory and deny
 superseded Server paths separately when rolling out a new asset version.

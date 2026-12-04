@@ -43,6 +43,8 @@ spec:
 type PathLookupResult = Result<Option<(String, KnownDocument)>>;
 
 struct Source {
+    kind: &'static str,
+    acl_support: AclSupport,
     pages: BTreeMap<String, DocumentListing>,
     change_detection: ChangeDetection,
     expected_known: Vec<(&'static str, Option<KnownDocument>)>,
@@ -53,7 +55,7 @@ struct Source {
 #[async_trait::async_trait]
 impl DocumentSource for Source {
     fn kind(&self) -> &'static str {
-        "box"
+        self.kind
     }
     fn connector_version(&self) -> &'static str {
         "test"
@@ -61,7 +63,7 @@ impl DocumentSource for Source {
     fn capabilities(&self) -> DocCapabilities {
         DocCapabilities {
             change_detection: self.change_detection,
-            acl_support: AclSupport::PerItem,
+            acl_support: self.acl_support,
             native_export: false,
             version_pinning: true,
         }
@@ -148,6 +150,8 @@ fn setup(pages: &[(&str, ChangePage)]) -> Source {
 
 fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection) -> Source {
     Source {
+        kind: "box",
+        acl_support: AclSupport::PerItem,
         pages: pages
             .iter()
             .map(|(cursor, page)| (cursor.to_string(), page.clone()))
@@ -228,6 +232,161 @@ async fn cursor(store: &MatrixStore, key: &DocumentSourceKey) -> Option<String> 
         .unwrap()
         .cursor()
         .map(str::to_owned)
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn source_class_uploads_and_class_changes_retire_only_the_tenants_old_upload() {
+    let store = store().await;
+    let key = key();
+    let neighbor = DocumentSourceKey {
+        tenant: new_id("docsrc-test"),
+        ..key.clone()
+    };
+    let original = ASSET.replace("connector: box", "connector: s3").replace(
+        "aclMapping: { \"group:reader-group\": readers }",
+        "sourceClass: readers",
+    );
+    let newer = original
+        .replace("version: 1", "version: 2")
+        .replace("readers", "editors")
+        .replace("env:MANUAL_INGEST", "env:EDITOR_INGEST");
+    let asset = parse_asset(&original).unwrap();
+    let replacement = parse_asset(&newer).unwrap();
+    assert!(asset.validate().is_empty());
+    assert!(replacement.validate().is_empty());
+    let Asset::DocumentSource(doc) = &asset else {
+        unreachable!()
+    };
+    let Asset::DocumentSource(revised) = &replacement else {
+        unreachable!()
+    };
+    let readers = MockServer::new();
+    let editors = MockServer::new();
+    let mut clients = client(&readers);
+    clients.insert("editors".into(), Box::new(editors.clone()));
+    let cancel = AtomicBool::new(false);
+    let mut reference = item("key", true);
+    reference.read_principals.clear();
+    let mut source = setup(&[
+        (
+            "",
+            page(vec![DocChange::Upsert { item: reference }], "saved", false),
+        ),
+        ("saved", page(vec![], "saved", false)),
+    ]);
+    source.kind = "s3";
+    source.acl_support = AclSupport::None;
+
+    for partition in [&key, &neighbor] {
+        store
+            .apply_asset(&partition.tenant, &asset, &original)
+            .await
+            .unwrap();
+        run_document_sync(&store, partition, &source, &doc.spec, &clients, &cancel)
+            .await
+            .unwrap();
+    }
+    assert_eq!(readers.document_count(), 2);
+    let original_path = store
+        .begin_document_page(&key)
+        .await
+        .unwrap()
+        .item("key")
+        .await
+        .unwrap()
+        .unwrap()
+        .server_path
+        .unwrap();
+    for _ in 0..2 {
+        store
+            .apply_asset(&key.tenant, &replacement, &newer)
+            .await
+            .unwrap();
+    }
+    let stale = run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, "source_stale");
+    let next = DocumentSourceKey {
+        tenant: key.tenant.clone(),
+        asset_ref: revised.metadata.asset_ref(),
+    };
+    for _ in 0..2 {
+        run_document_sync(&store, &next, &source, &revised.spec, &clients, &cancel)
+            .await
+            .unwrap();
+    }
+    let denials = store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(denials.len(), 1);
+    assert_eq!(denials[0].reason, "acl_removed");
+    assert_eq!(denials[0].mapped_class.as_deref(), Some("readers"));
+    assert_eq!(
+        denials[0].server_path.as_deref(),
+        Some(original_path.as_str())
+    );
+    assert!(store
+        .list_document_denials(&neighbor.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .begin_document_page(&neighbor)
+        .await
+        .unwrap()
+        .item("key")
+        .await
+        .unwrap()
+        .unwrap()
+        .server_path
+        .is_some());
+
+    assert_eq!(editors.document_count(), 1);
+    let moved = store
+        .begin_document_page(&next)
+        .await
+        .unwrap()
+        .item("key")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.mapped_class.as_deref(), Some("editors"));
+    assert_ne!(moved.server_path.as_deref(), Some(original_path.as_str()));
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn source_class_is_required_without_acls_and_never_fills_an_empty_acl() {
+    let store = store().await;
+    let key = key();
+    let mut spec = spec().spec;
+    spec.acl_mapping.clear();
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let mut source = setup(&[]);
+    source.acl_support = AclSupport::None;
+    let missing = run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, "invalid_asset");
+    assert_eq!(cursor(&store, &key).await, None);
+
+    spec.source_class = Some("readers".into());
+    let mut reference = item("missing-acl", true);
+    reference.read_principals.clear();
+    let source = setup(&[(
+        "",
+        page(vec![DocChange::Upsert { item: reference }], "passed", false),
+    )]);
+    let result = run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(result.meter.skips.get("unmapped"), Some(&1));
+    assert_eq!(server.document_count(), 0);
 }
 
 #[tokio::test]

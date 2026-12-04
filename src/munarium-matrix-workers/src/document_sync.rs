@@ -60,6 +60,18 @@ pub async fn run_document_sync(
             "document connector cannot provide a version-pinned read",
         ));
     }
+    if caps.acl_support == AclSupport::None
+        && (!spec.acl_mapping.is_empty()
+            || !spec
+                .source_class
+                .as_ref()
+                .is_some_and(|class| spec.server_targets.contains_key(class)))
+    {
+        return Err(Refusal::invalid(
+            "invalid_asset",
+            "document sources without ACL support require a configured sourceClass",
+        ));
+    }
     // Bound aggregate staging memory as well as each object.
     let limits = DocLimits {
         max_items: (MAX_DOCUMENT_BYTES / spec.max_bytes).clamp(1, 64) as usize,
@@ -72,10 +84,15 @@ pub async fn run_document_sync(
             outcome.cancelled = true;
             break;
         }
-        let mut tx = store
-            .begin_document_page(key)
+        let Some(mut tx) = store
+            .begin_document_sync_page(key)
             .await
-            .map_err(store_refusal)?;
+            .map_err(store_refusal)?
+        else {
+            return Err(Refusal::source_stale(
+                "the queued document source asset was superseded",
+            ));
+        };
         if cancelled(cancel) {
             outcome.cancelled = true;
             break;
@@ -246,6 +263,13 @@ pub async fn run_document_sync(
             }
         }
 
+        if outcome.pages == 0 && caps.acl_support == AclSupport::None {
+            if let Some(class) = spec.source_class.as_deref() {
+                tx.retire_superseded_classes(class)
+                    .await
+                    .map_err(store_refusal)?;
+            }
+        }
         let commit = tx
             .commit_listing(
                 page.next_cursor.as_ref().map(Cursor::as_str),
@@ -403,7 +427,7 @@ fn mapped_class<'a>(
     acl: AclSupport,
 ) -> Option<&'a str> {
     if acl == AclSupport::None {
-        return None;
+        return spec.source_class.as_deref();
     }
     let mut class = None;
     for principal in &item.read_principals {

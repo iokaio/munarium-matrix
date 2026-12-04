@@ -19,6 +19,20 @@ pub struct DocumentSourceKey {
     pub asset_ref: String,
 }
 
+impl DocumentSourceKey {
+    fn name_and_version(&self) -> Result<(&str, i32)> {
+        self.asset_ref
+            .rsplit_once('@')
+            .and_then(|(name, version)| {
+                version
+                    .parse::<u32>()
+                    .ok()
+                    .map(|version| (name, version as i32))
+            })
+            .ok_or_else(|| StoreError::Conflict("invalid document source asset reference".into()))
+    }
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DocumentItemState {
     pub path: String,
@@ -89,7 +103,36 @@ impl MatrixStore {
     }
 
     pub async fn begin_document_page(&self, key: &DocumentSourceKey) -> Result<DocumentPage> {
+        Self::lock_document_page(self.pool().begin().await?, key).await
+    }
+
+    /// Serialize uploads with source class changes. Return no page for an
+    /// asset version that was superseded before this page could start.
+    pub async fn begin_document_sync_page(
+        &self,
+        key: &DocumentSourceKey,
+    ) -> Result<Option<DocumentPage>> {
+        let (name, version) = key.name_and_version()?;
         let mut tx = self.pool().begin().await?;
+        lock_document_asset(&mut tx, &key.tenant, name).await?;
+        let newest: Option<i32> = sqlx::query_scalar(
+            "SELECT max(version) FROM matrix.assets
+             WHERE tenant_id = $1 AND kind = 'DocumentSource' AND name = $2",
+        )
+        .bind(&key.tenant)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if newest.is_some_and(|newest| newest != version) {
+            return Ok(None);
+        }
+        Ok(Some(Self::lock_document_page(tx, key).await?))
+    }
+
+    async fn lock_document_page(
+        mut tx: Transaction<'static, Postgres>,
+        key: &DocumentSourceKey,
+    ) -> Result<DocumentPage> {
         sqlx::query(
             "INSERT INTO matrix.document_source_cursors (tenant_id, asset_ref)
              VALUES ($1, $2) ON CONFLICT DO NOTHING",
@@ -183,7 +226,85 @@ impl MatrixStore {
     }
 }
 
+pub(crate) async fn lock_document_asset(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    name: &str,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text, $2::text)::text, 7278))")
+        .bind(tenant)
+        .bind(name)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn retire_superseded_document_classes(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    name: &str,
+    version: i32,
+    class: &str,
+) -> Result<()> {
+    loop {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "WITH previous AS (
+                 SELECT item.asset_ref, item.item_id, item.mapped_class, item.server_path
+                 FROM matrix.assets AS asset
+                 JOIN matrix.document_source_items AS item
+                     ON item.tenant_id = asset.tenant_id AND item.asset_ref = asset.name || '@' || asset.version
+                 WHERE asset.tenant_id = $1 AND asset.kind = 'DocumentSource'
+                   AND asset.name = $2 AND asset.version < $3
+                   AND item.server_path IS NOT NULL AND item.mapped_class <> $4
+                 LIMIT 256
+             )
+             UPDATE matrix.document_source_items AS item
+             SET server_path = NULL, mapped_class = NULL, content_hash = NULL, generation = generation + 1
+             FROM previous
+             WHERE item.tenant_id = $1 AND item.asset_ref = previous.asset_ref AND item.item_id = previous.item_id
+             RETURNING previous.asset_ref, previous.item_id, previous.mapped_class, previous.server_path",
+        )
+        .bind(tenant)
+        .bind(name)
+        .bind(version)
+        .bind(class)
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut denials = BTreeMap::<_, Vec<_>>::new();
+        for (asset_ref, item_id, class, path) in rows {
+            denials.entry(asset_ref).or_default().push(DocumentDenial {
+                item_id,
+                reason: "acl_removed",
+                mapped_class: Some(class),
+                server_path: Some(path),
+            });
+        }
+        for (asset_ref, batch) in denials {
+            insert_denials(
+                tx,
+                &DocumentSourceKey {
+                    tenant: tenant.into(),
+                    asset_ref,
+                },
+                &batch,
+            )
+            .await?;
+        }
+    }
+}
+
 impl DocumentPage {
+    /// Queue denials for uploads of this source under a superseded class.
+    /// The worker must have opened the page with `begin_document_sync_page`.
+    pub async fn retire_superseded_classes(&mut self, class: &str) -> Result<()> {
+        let (name, version) = self.key.name_and_version()?;
+        retire_superseded_document_classes(&mut self.tx, &self.key.tenant, name, version, class)
+            .await
+    }
+
     pub fn cursor(&self) -> Option<&str> {
         self.cursor.as_deref()
     }
