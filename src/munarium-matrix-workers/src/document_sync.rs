@@ -87,6 +87,9 @@ pub async fn run_document_sync(
         timeout: Duration::from_secs(30),
     };
 
+    // A pass can end normally only on a terminal page, which ends this run.
+    // Once this run opens a pass, it cannot supersede any further pass.
+    let mut opened_pass = false;
     loop {
         if cancelled(cancel) {
             outcome.cancelled = true;
@@ -131,11 +134,13 @@ pub async fn run_document_sync(
                 return Err(DocError::OutOfScope.to_refusal());
             }
             if pass.first {
-                if tx.enumeration_id() != listed.superseded_pass_id() {
+                let superseded = listed.superseded_pass_id();
+                if tx.enumeration_id() != superseded || (opened_pass && superseded.is_some()) {
                     return Err(DocError::Invalid.to_refusal());
                 }
                 tx.start_enumeration(pass.id.clone())
                     .map_err(store_refusal)?;
+                opened_pass = true;
             } else if tx.enumeration_id() != Some(pass.id.as_str()) {
                 return Err(DocError::Invalid.to_refusal());
             }
