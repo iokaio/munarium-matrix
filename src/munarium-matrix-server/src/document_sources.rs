@@ -14,6 +14,7 @@ use axum::{
 };
 use munarium_matrix_core::Refusal;
 use munarium_matrix_docsource::{DocError, DocumentSource};
+use munarium_matrix_docsource_objstore::ObjectDocumentSource;
 use munarium_matrix_server_client::{HttpServerClient, ServerClient};
 use munarium_matrix_store::{
     document_sources::DocumentSourceKey, journal::JournalRecord, queue::ClaimedJob,
@@ -35,6 +36,15 @@ pub trait DocumentConnectorFactory: Send + Sync {
     async fn open(&self, asset: &DocumentSourceDoc) -> Result<Box<dyn DocumentSource>, DocError>;
 }
 
+struct ObjectStoreFactory;
+
+#[async_trait::async_trait]
+impl DocumentConnectorFactory for ObjectStoreFactory {
+    async fn open(&self, asset: &DocumentSourceDoc) -> Result<Box<dyn DocumentSource>, DocError> {
+        Ok(Box::new(ObjectDocumentSource::from_asset(asset)?))
+    }
+}
+
 /// Resolve a source credential by key with the same environment and file
 /// conventions as the rest of Matrix and a redacted error.
 pub fn resolve_credential(asset: &DocumentSourceDoc, key: &str) -> Result<String, DocError> {
@@ -54,18 +64,16 @@ pub struct DocumentConnectorRegistry {
 
 impl DocumentConnectorRegistry {
     pub fn builtins() -> Self {
-        let registry = Self::default();
-        // When adding the first factory, make registry mutable. Replace each
-        // slot with one call, e.g. registry.register(DocumentConnector::Sharepoint, Arc::new(factory)).
+        let mut registry = Self::default();
         // DocumentConnector::Sharepoint — SharePoint Online (Microsoft Graph)
         // DocumentConnector::Onedrive — OneDrive (Microsoft Graph)
         // DocumentConnector::Gdrive — Google Drive
         // DocumentConnector::Box — Box
         // DocumentConnector::Dropbox — Dropbox
         // DocumentConnector::Confluence — Confluence Cloud
-        // DocumentConnector::Azblob — Azure Blob Storage
-        // DocumentConnector::S3 — Amazon S3
-        // DocumentConnector::Gcs — Google Cloud Storage
+        registry.register(DocumentConnector::Azblob, Arc::new(ObjectStoreFactory));
+        registry.register(DocumentConnector::S3, Arc::new(ObjectStoreFactory));
+        registry.register(DocumentConnector::Gcs, Arc::new(ObjectStoreFactory));
         registry
     }
 
@@ -350,6 +358,17 @@ mod tests {
                 .expect("test needs an unregistered connector");
             assert_eq!(refusal.code, "adapter_not_available");
             assert!(refusal.message.contains(kind.as_str()));
+        }
+    }
+    #[test]
+    fn builtins_register_all_three_object_stores() {
+        let registry = DocumentConnectorRegistry::builtins();
+        for kind in [
+            DocumentConnector::Azblob,
+            DocumentConnector::S3,
+            DocumentConnector::Gcs,
+        ] {
+            assert!(registry.factory(kind).is_ok(), "{}", kind.as_str());
         }
     }
 }

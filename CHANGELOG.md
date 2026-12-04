@@ -57,6 +57,12 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   Negotiation depends on the server and TDS protocol in use.
 - The release image size gate was removed by maintainer decision. The image
   builds both static binaries with Cargo's standard release profile.
+- Add the document-source connector library for Azure Blob Storage, Amazon S3
+  and Google Cloud Storage. It lists a configured prefix and pins original
+  bytes by ETag or GCS generation. Matrix tracks observed keys and detects
+  deletions after a completed pass. Each prefix has one configured
+  authorization class. The built-in connectors use the Server target selected
+  by `spec.sourceClass`.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future

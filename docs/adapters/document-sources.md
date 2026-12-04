@@ -23,9 +23,9 @@ must declare no deletion detection.
 | `box` | Box | — | — | — | — | — | Not run |
 | `dropbox` | Dropbox | — | — | — | — | — | Not run |
 | `confluence` | Confluence Cloud | — | — | — | — | — | Not run |
-| `azblob` | Azure Blob Storage | — | — | — | — | No | Not run |
-| `s3` | Amazon S3 | — | — | — | — | No | Not run |
-| `gcs` | Google Cloud Storage | — | — | — | — | No | Not run |
+| `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, Azurite |
+| `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, MinIO |
+| `gcs` | [Google Cloud Storage](document-object-stores.md) | Full prefix enumeration | None | No | Object generation | No | Foundation conformance, fake-gcs-server fetch and listing refusal |
 
 A dash leaves a capability open for the connector's qualification. Record the
 connector's declared capabilities and the tests that exercised them in its row
