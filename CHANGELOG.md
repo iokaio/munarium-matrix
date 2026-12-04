@@ -25,7 +25,18 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - Add `KnownDocumentLookup::lookup_path` and `has_present_descendants` so
   connectors can handle path-only file and folder deletions.
 - Persist bounded provenance for derived documents and expose it through
-  the Matrix management status API.
+  the Matrix management status API. Reject secret-shaped fields and cap each
+  serialized provenance record at 8 KiB.
+- Add `DocumentSyncPage` and `DocumentSource::list_sync_page`. An incomplete
+  terminal pass closes without inferring deletions. A sync run can supersede
+  one previously active pass using `superseding` and its pass ID.
+- Add `DocumentSyncPage::retiring_skip` so a verified, present item that
+  cannot be ingested can queue an operator denial for its prior upload.
+- Add `HttpError`, `send_with_status` and `send_without_token_with_status`
+  to expose the source HTTP status. Shared 429 retries honor
+  `X-RateLimit-Reset` or `RateLimit` intervals when `Retry-After` is absent,
+  and accept connector fallbacks through `with_throttle_delay`. Retry waits
+  add bounded jitter, and `MAX_RETRY_AFTER` caps reported delays.
 - Unreleased migration 0009 changed in place for the document path index and
   provenance storage.
   Recreate disposable developer databases that applied an earlier 0009
