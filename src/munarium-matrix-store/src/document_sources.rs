@@ -27,7 +27,9 @@ impl DocumentSourceKey {
                 version
                     .parse::<u32>()
                     .ok()
-                    .map(|version| (name, version as i32))
+                    .and_then(|version| i32::try_from(version).ok())
+                    .filter(|&version| version > 0)
+                    .map(|version| (name, version))
             })
             .ok_or_else(|| StoreError::Conflict("invalid document source asset reference".into()))
     }
@@ -679,4 +681,30 @@ async fn delete_unseen(
         insert_denials(tx, key, &denials).await?;
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_source_versions_must_fit_a_positive_postgres_integer() {
+        for version in ["0", "-1", "2147483648", "4294967295", "4294967296"] {
+            let key = DocumentSourceKey {
+                tenant: "fixture".into(),
+                asset_ref: format!("manuals@{version}"),
+            };
+            assert!(
+                matches!(key.name_and_version(), Err(StoreError::Conflict(_))),
+                "{version}"
+            );
+        }
+        for version in [1, i32::MAX] {
+            let key = DocumentSourceKey {
+                tenant: "fixture".into(),
+                asset_ref: format!("manuals@{version}"),
+            };
+            assert_eq!(key.name_and_version().unwrap(), ("manuals", version));
+        }
+    }
 }
