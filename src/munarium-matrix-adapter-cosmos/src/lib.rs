@@ -327,6 +327,7 @@ impl CosmosAdapter {
         let mut query = Query {
             query: format!("SELECT {fields} FROM c"),
             parameters: vec![],
+            composite_index: None,
         };
         if let Some(position) = &position {
             position.apply(&mut query);

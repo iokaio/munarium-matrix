@@ -164,10 +164,20 @@ impl<'a> Position<'a> {
             query.parameters.push(anchor.parameter("@watermark"));
         }
         if self.ordered {
-            write!(query.query, " ORDER BY {field} ASC").expect("write to String");
-            if let Some(tie) = tie {
-                write!(query.query, ", {tie} ASC").expect("write to String");
-            }
+            let tie = self
+                .tie_break
+                .as_ref()
+                .expect("ordered reads have a tie-break");
+            write!(
+                query.query,
+                " ORDER BY {field} ASC, {} ASC",
+                tie.expression()
+            )
+            .expect("write to String");
+            query.composite_index = Some(format!(
+                "/{} ASC, /{} ASC",
+                self.watermark.column.name, tie.column.name
+            ));
         }
     }
 

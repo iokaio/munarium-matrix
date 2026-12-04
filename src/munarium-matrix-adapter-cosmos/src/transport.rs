@@ -175,6 +175,11 @@ impl Auth {
                             && url.fragment().is_none()
                     })
                     .ok_or_else(|| credential("invalid managed identity endpoint"))?;
+                if endpoint.scheme() == "http" && !is_loopback_host(&endpoint) {
+                    return Err(credential(
+                        "IDENTITY_ENDPOINT must use HTTPS or a loopback HTTP host",
+                    ));
+                }
                 let mut header = secret
                     .to_str()
                     .filter(|value| !value.trim().is_empty())
@@ -280,6 +285,16 @@ impl Auth {
     }
 }
 
+fn is_loopback_host(endpoint: &Url) -> bool {
+    endpoint.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 fn managed_request(
     client: &Client,
     endpoint: &Url,
@@ -353,6 +368,8 @@ pub(crate) struct Transport {
 pub(crate) struct Query {
     pub(crate) query: String,
     pub(crate) parameters: Vec<Parameter>,
+    #[serde(skip)]
+    pub(crate) composite_index: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -473,6 +490,14 @@ impl Transport {
                     ));
                 }
                 status => {
+                    let index = query_page.and_then(|(query, ..)| query.composite_index.as_deref());
+                    if let Some(index) = index.filter(|_| status == StatusCode::BAD_REQUEST) {
+                        if missing_composite_index(response).await {
+                            return Err(Refusal::not_covered(format!(
+                                "Cosmos DB requires the composite index ({index}) for this watermark read"
+                            )));
+                        }
+                    }
                     // Upstream bodies may contain queries, values and credentials.
                     return Err(Refusal::source_unavailable(format!(
                         "Cosmos DB returned HTTP {} for the read",
@@ -483,6 +508,23 @@ impl Transport {
         }
         unreachable!("bounded retries return on their final attempt")
     }
+}
+
+async fn missing_composite_index(response: Response) -> bool {
+    #[derive(Deserialize)]
+    struct BadRequest {
+        code: String,
+        message: String,
+    }
+    let Ok(bytes) = limited_body(response, 64 * 1024).await else {
+        return false;
+    };
+    serde_json::from_slice::<BadRequest>(&bytes).is_ok_and(|error| {
+        error.code == "BadRequest"
+            && error
+                .message
+                .contains("The order by query does not have a corresponding composite index")
+    })
 }
 
 fn sensitive(value: &HeaderValue) -> HeaderValue {
@@ -663,6 +705,35 @@ mod tests {
             assert!(!public_address(address.parse().unwrap()), "{address}");
         }
         assert!(public_address("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_hosted_identity_secret_requires_https_or_loopback_even_if_allowlisted() {
+        for host in ["example.com", "169.254.169.254"] {
+            let refusal = Auth::managed_identity(
+                &[host.into()],
+                Some(format!("http://{host}/identity/token").into()),
+                Some("fictional-header".into()),
+            )
+            .err()
+            .expect("cleartext off loopback must be refused");
+            assert_eq!(refusal.code, "credential_unresolved");
+            assert!(refusal.message.contains("HTTPS or a loopback HTTP host"));
+            assert!(!format!("{refusal:?}").contains("fictional-header"));
+        }
+        for (scheme, host) in [
+            ("https", "example.com"),
+            ("http", "127.0.0.2"),
+            ("http", "[::1]"),
+            ("http", "localhost"),
+        ] {
+            assert!(Auth::managed_identity(
+                &[host.into()],
+                Some(format!("{scheme}://{host}/identity/token").into()),
+                Some("fictional-header".into()),
+            )
+            .is_ok());
+        }
     }
 
     #[test]

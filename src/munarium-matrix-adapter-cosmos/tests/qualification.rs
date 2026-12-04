@@ -640,6 +640,70 @@ async fn partition_read_uses_declared_order_and_binds_hostile_checkpoint_text() 
 }
 
 #[tokio::test]
+async fn missing_composite_index_is_a_typed_refusal_with_the_declared_index_paths() {
+    let bad_request = |message: &str| Reply {
+        status: StatusCode::BAD_REQUEST,
+        body: json!({"code":"BadRequest","message":message}).to_string(),
+        continuation: None,
+        retry_after: None,
+    };
+    let missing = "The order by query does not have a corresponding composite index that it can be served from. Fixture upstream details.";
+    let fixture = Fixture::open(vec![
+        bad_request(missing),
+        bad_request("Invalid query syntax"),
+        bad_request(missing),
+    ])
+    .await;
+    let mut doc = source(&fixture.origin, true);
+    doc.spec
+        .sync
+        .as_mut()
+        .unwrap()
+        .watermark
+        .as_mut()
+        .unwrap()
+        .column = "units".into();
+    let adapter = CosmosAdapter::from_source(&doc, |_| Ok::<_, ()>(fictional_key())).unwrap();
+    let sync = doc.spec.sync.unwrap();
+    let watermark = ReadMode::watermark(sync.watermark.as_ref().unwrap());
+    let refusal = adapter
+        .read_batch(
+            CONTAINER,
+            &sync.projection,
+            &start(),
+            watermark,
+            &identity(),
+            limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "not_covered");
+    assert!(refusal
+        .message
+        .contains("composite index (/units ASC, /id ASC)"));
+    assert!(!format!("{refusal:?}").contains("upstream details"));
+
+    for read in [watermark, ReadMode::of(SyncMode::Snapshot)] {
+        let refusal = adapter
+            .read_batch(
+                CONTAINER,
+                &sync.projection,
+                &start(),
+                read,
+                &identity(),
+                limits(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "source_unavailable");
+        assert!(refusal.message.contains("HTTP 400"));
+    }
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].body.as_object().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn names_missing_and_mismatched_attributes_and_refuses_mode_b() {
     let fixture = Fixture::open(vec![
         Reply::page(

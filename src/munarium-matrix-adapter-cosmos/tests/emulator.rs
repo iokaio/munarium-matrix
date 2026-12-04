@@ -8,7 +8,7 @@ use munarium_matrix_adapter::{ReadMode, SourceAdapter};
 use munarium_matrix_adapter_cosmos::CosmosAdapter;
 use munarium_matrix_core::checkpoint::SyncMode;
 use reqwest::{Client, StatusCode};
-use serde_json::json;
+use serde_json::{json, Value};
 use support::{fictional_key, identity, limits, source, start, CONTAINER, DATABASE};
 
 const MCR: &str = "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator";
@@ -116,7 +116,8 @@ async fn official_emulator_snapshot_and_watermark() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let container_url = format!("{origin}/dbs/{DATABASE}/colls");
-    let response = client.post(&container_url)
+    let response = client
+        .post(&container_url)
         .header("x-ms-version", "2018-12-31")
         .header("x-ms-offer-throughput", "400")
         .json(&json!({
@@ -125,26 +126,25 @@ async fn official_emulator_snapshot_and_watermark() {
             "indexingPolicy":{
                 "automatic":true,"indexingMode":"consistent",
                 "includedPaths":[{"path":"/*"}],"excludedPaths":[],
-                "compositeIndexes":[[{"path":"/_ts","order":"ascending"},{"path":"/id","order":"ascending"}]]
+                "compositeIndexes":[
+                    [{"path":"/_ts","order":"ascending"},{"path":"/id","order":"ascending"}],
+                    [{"path":"/units","order":"ascending"},{"path":"/sequence","order":"ascending"}]
+                ]
             }
         }))
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     assert_eq!(
         response.status(),
         StatusCode::CREATED,
         "emulator collection fixture"
     );
+    let docs_url = format!("{container_url}/{CONTAINER}/docs");
     for (id, region) in [("a", "west"), ("b", "west"), ("a", "east")] {
-        let response = client.post(format!("{container_url}/{CONTAINER}/docs"))
-            .header("x-ms-version", "2018-12-31")
-            .header("x-ms-documentdb-partitionkey", json!([region]).to_string())
-            .json(&json!({"id":id,"region":region,"units":5,"amount":0.125,"active":null,"undeclared":"ignored"}))
-            .send().await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::CREATED,
-            "emulator document fixture"
-        );
+        insert_fixture(&client, &docs_url, region,
+            &json!({"id":id,"region":region,"units":5,"amount":0.125,"active":null,"undeclared":"ignored"}),
+        ).await;
     }
 
     let cross = source(&origin, false);
@@ -222,4 +222,125 @@ async fn official_emulator_snapshot_and_watermark() {
         .unwrap();
     assert!(resumed.records.is_empty());
     assert!(resumed.next_checkpoint.is_none());
+
+    check_undefined_composite_positions(&client, &origin, &docs_url).await;
+}
+
+async fn insert_fixture(client: &Client, docs_url: &str, partition: &str, document: &Value) {
+    let response = client
+        .post(docs_url)
+        .header("x-ms-version", "2018-12-31")
+        .header(
+            "x-ms-documentdb-partitionkey",
+            json!([partition]).to_string(),
+        )
+        .json(document)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "emulator document fixture"
+    );
+}
+
+async fn check_undefined_composite_positions(client: &Client, origin: &str, docs_url: &str) {
+    let mut unexpected = Vec::new();
+    for (partition, missing) in [
+        ("missing-watermark", "units"),
+        ("missing-tie-break", "sequence"),
+    ] {
+        let complete = json!({"id":"complete","region":partition,"units":12,"sequence":2,"amount":1,"active":true});
+        insert_fixture(client, docs_url, partition, &complete).await;
+        let mut incomplete = complete;
+        incomplete["id"] = json!("incomplete");
+        incomplete.as_object_mut().unwrap().remove(missing);
+        insert_fixture(client, docs_url, partition, &incomplete).await;
+
+        let request = client.post(docs_url)
+            .header("x-ms-version", "2018-12-31")
+            .header("x-ms-documentdb-isquery", "true")
+            .header("x-ms-documentdb-partitionkey", json!([partition]).to_string())
+            .header("content-type", "application/query+json")
+            .json(&json!({"query":r#"SELECT c["id"] AS id FROM c ORDER BY c["units"] ASC, c["sequence"] ASC"#,"parameters":[]}));
+        let mut documents = Vec::new();
+        let mut continuation = None;
+        for _ in 0..8 {
+            let mut page = request.try_clone().unwrap();
+            if let Some(token) = continuation.take() {
+                page = page.header("x-ms-continuation", token);
+            }
+            let response = page.send().await.unwrap().error_for_status().unwrap();
+            continuation = response
+                .headers()
+                .get("x-ms-continuation")
+                .filter(|token| !token.is_empty())
+                .cloned();
+            let response = response.json::<Value>().await.unwrap();
+            documents.extend_from_slice(response["Documents"].as_array().unwrap());
+            if continuation.is_none() {
+                break;
+            }
+        }
+        assert!(
+            continuation.is_none(),
+            "emulator fixture did not finish paging"
+        );
+        assert!(documents
+            .iter()
+            .any(|document| document["id"] == "complete"));
+        let included = documents
+            .iter()
+            .any(|document| document["id"] == "incomplete");
+        println!("Composite ORDER BY returned the document missing {missing}: {included}");
+        if !included {
+            unexpected.push(format!(
+                "ordered query omitted the document missing {missing}"
+            ));
+        }
+
+        let mut doc = source(origin, true);
+        doc.spec
+            .connection
+            .insert("partitionKey".into(), json!([partition]));
+        doc.spec.connection["columns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"sequence","type":"int64"}));
+        let sync = doc.spec.sync.as_mut().unwrap();
+        sync.projection.push("sequence".into());
+        let spec = sync.watermark.as_mut().unwrap();
+        spec.column = "units".into();
+        spec.tie_break = Some("sequence".into());
+        let adapter = CosmosAdapter::from_source(&doc, |_| Ok::<_, ()>(fictional_key())).unwrap();
+        let sync = doc.spec.sync.unwrap();
+        let read = ReadMode::watermark(sync.watermark.as_ref().unwrap());
+        let mut checkpoint = start();
+        checkpoint.watermark = Some("10".into());
+        checkpoint.tie_break = Some("1".into());
+        for (phase, checkpoint) in [("initial", start()), ("resumed", checkpoint)] {
+            let result = adapter
+                .read_batch(
+                    CONTAINER,
+                    &sync.projection,
+                    &checkpoint,
+                    read,
+                    &identity(),
+                    limits(),
+                )
+                .await;
+            match result {
+                Err(refusal)
+                    if refusal.code == "not_covered"
+                        && refusal
+                            .message
+                            .contains(&format!("attribute '{missing}' is missing")) => {}
+                result => {
+                    unexpected.push(format!("{phase} read with missing {missing}: {result:?}"))
+                }
+            }
+        }
+    }
+    assert!(unexpected.is_empty(), "{}", unexpected.join("\n"));
 }
