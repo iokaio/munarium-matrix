@@ -122,6 +122,9 @@ returned cursors before a page publishes or advances its checkpoint. An
 oversized cursor returns `DocError::TooLarge`, mapped to `result_too_large`.
 Migration 0009 adds durable visit marks and principal digests to the existing
 PostgreSQL state. Cursor size stays independent of the number of documents.
+Unreleased migration 0009 changed in place to add and update the path index.
+Recreate disposable developer databases that applied an earlier version of
+0009 before running migrations again. Matrix rejects the old checksum.
 
 ## Configure an asset
 

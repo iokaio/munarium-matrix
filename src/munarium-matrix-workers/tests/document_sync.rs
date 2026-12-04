@@ -245,6 +245,29 @@ async fn cursor(store: &MatrixStore, key: &DocumentSourceKey) -> Option<String> 
         .map(str::to_owned)
 }
 
+fn class_assets() -> [(String, Asset); 2] {
+    let original = ASSET.replace("connector: box", "connector: s3").replace(
+        "aclMapping: { \"group:reader-group\": readers }",
+        "sourceClass: readers",
+    );
+    let newer = original
+        .replace("version: 1", "version: 2")
+        .replace("readers", "editors")
+        .replace("env:MANUAL_INGEST", "env:EDITOR_INGEST");
+    [original, newer].map(|yaml| {
+        let asset = parse_asset(&yaml).unwrap();
+        assert!(asset.validate().is_empty());
+        (yaml, asset)
+    })
+}
+
+fn object_feed(pages: &[(&str, ChangePage)]) -> Source {
+    let mut source = setup(pages);
+    source.kind = "s3";
+    source.acl_support = AclSupport::None;
+    source
+}
+
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn source_class_uploads_and_class_changes_retire_only_the_tenants_old_upload() {
@@ -254,18 +277,7 @@ async fn source_class_uploads_and_class_changes_retire_only_the_tenants_old_uplo
         tenant: new_id("docsrc-test"),
         ..key.clone()
     };
-    let original = ASSET.replace("connector: box", "connector: s3").replace(
-        "aclMapping: { \"group:reader-group\": readers }",
-        "sourceClass: readers",
-    );
-    let newer = original
-        .replace("version: 1", "version: 2")
-        .replace("readers", "editors")
-        .replace("env:MANUAL_INGEST", "env:EDITOR_INGEST");
-    let asset = parse_asset(&original).unwrap();
-    let replacement = parse_asset(&newer).unwrap();
-    assert!(asset.validate().is_empty());
-    assert!(replacement.validate().is_empty());
+    let [(original, asset), (newer, replacement)] = class_assets();
     let Asset::DocumentSource(doc) = &asset else {
         unreachable!()
     };
@@ -279,15 +291,13 @@ async fn source_class_uploads_and_class_changes_retire_only_the_tenants_old_uplo
     let cancel = AtomicBool::new(false);
     let mut reference = item("key", true);
     reference.read_principals.clear();
-    let mut source = setup(&[
+    let source = object_feed(&[
         (
             "",
             page(vec![DocChange::Upsert { item: reference }], "saved", false),
         ),
         ("saved", page(vec![], "saved", false)),
     ]);
-    source.kind = "s3";
-    source.acl_support = AclSupport::None;
 
     for partition in [&key, &neighbor] {
         store
@@ -366,6 +376,92 @@ async fn source_class_uploads_and_class_changes_retire_only_the_tenants_old_uplo
         .unwrap();
     assert_eq!(moved.mapped_class.as_deref(), Some("editors"));
     assert_ne!(moved.server_path.as_deref(), Some(original_path.as_str()));
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn class_change_retirement_retries_after_the_first_checkpoint_fails() {
+    let store = store().await;
+    let key = key();
+    let [(original, asset), (newer, replacement)] = class_assets();
+    let (Asset::DocumentSource(doc), Asset::DocumentSource(revised)) = (&asset, &replacement)
+    else {
+        unreachable!()
+    };
+    let readers = MockServer::new();
+    let editors = MockServer::new();
+    let mut clients = client(&readers);
+    clients.insert("editors".into(), Box::new(editors.clone()));
+    let cancel = AtomicBool::new(false);
+    let mut reference = item("key", true);
+    reference.read_principals.clear();
+    let report = DocChange::Upsert { item: reference };
+    let listing = object_feed(&[("", page(vec![report.clone()], "saved", false))]);
+    store
+        .apply_asset(&key.tenant, &asset, &original)
+        .await
+        .unwrap();
+    run_document_sync(&store, &key, &listing, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let old_path = store
+        .begin_document_page(&key)
+        .await
+        .unwrap()
+        .item("key")
+        .await
+        .unwrap()
+        .unwrap()
+        .server_path
+        .unwrap();
+
+    store
+        .apply_asset(&key.tenant, &replacement, &newer)
+        .await
+        .unwrap();
+    let next = DocumentSourceKey {
+        tenant: key.tenant.clone(),
+        asset_ref: revised.metadata.asset_ref(),
+    };
+    // PostgreSQL rejects NUL in the cursor's text column. This fails after
+    // the Server upload and the transactional retirement have been attempted.
+    let failing = object_feed(&[("", page(vec![report], "cannot\0store", false))]);
+    let error = run_document_sync(&store, &next, &failing, &revised.spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "source_unavailable");
+    assert_eq!(editors.document_count(), 1);
+    assert_eq!(cursor(&store, &next).await, None);
+    assert!(store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let still_uploaded = store
+        .begin_document_page(&key)
+        .await
+        .unwrap()
+        .item("key")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_uploaded.server_path.as_deref(),
+        Some(old_path.as_str())
+    );
+
+    run_document_sync(&store, &next, &listing, &revised.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(cursor(&store, &next).await.as_deref(), Some("saved"));
+    assert_eq!(editors.document_count(), 1);
+    let denials = store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(denials.len(), 1);
+    assert_eq!(denials[0].reason, "acl_removed");
+    assert_eq!(denials[0].server_path.as_deref(), Some(old_path.as_str()));
 }
 
 #[tokio::test]

@@ -102,6 +102,8 @@ impl MatrixStore {
         Ok(affected != 0)
     }
 
+    /// Lock one asset version's checkpoint. This does not serialize against
+    /// `sourceClass` changes. Sync workers use `begin_document_sync_page`.
     pub async fn begin_document_page(&self, key: &DocumentSourceKey) -> Result<DocumentPage> {
         Self::lock_document_page(self.pool().begin().await?, key).await
     }
