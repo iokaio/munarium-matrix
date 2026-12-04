@@ -213,6 +213,7 @@ fn upsert(change: &DocChange) -> &DocumentRef {
 struct KnownItems {
     items: BTreeMap<String, (String, KnownDocument)>,
     active: Option<ActivePass>,
+    opened_pass: bool,
 }
 
 struct ActivePass {
@@ -258,15 +259,40 @@ impl KnownItems {
         cursor: Option<&Cursor>,
         limits: DocLimits,
     ) -> Result<DocumentListing> {
-        let listing = source.list_page(cursor, limits, self).await?;
-        listing.validate(cursor, limits.max_items)?;
+        let result = self.list_in_run(source, cursor, limits).await;
+        if !result.as_ref().is_ok_and(|listing| listing.page.more) {
+            self.opened_pass = false;
+        }
+        result
+    }
+
+    async fn list_in_run(
+        &mut self,
+        source: &dyn DocumentSource,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+    ) -> Result<DocumentListing> {
+        let listed = source.list_sync_page(cursor, limits, self).await?;
+        listed.validate(cursor, limits.max_items)?;
+        let superseded = listed.superseded_pass_id();
+        if self.opened_pass && superseded.is_some() {
+            return Err(DocError::Invalid);
+        }
+        let listing = &listed.listing.listing;
         match (&listing.enumeration, &self.active) {
-            (Some(pass), None) if pass.first => {
+            (Some(pass), active)
+                if pass.first
+                    && active.as_ref().map(|active| active.id.as_str()) == superseded
+                    && active
+                        .as_ref()
+                        .is_none_or(|active| active.scope == pass.scope) =>
+            {
                 self.active = Some(ActivePass {
                     id: pass.id.clone(),
                     scope: pass.scope.clone(),
                     seen: BTreeSet::new(),
                 });
+                self.opened_pass = true;
             }
             (Some(pass), Some(active))
                 if !pass.first && pass.id == active.id && pass.scope == active.scope => {}
@@ -300,6 +326,17 @@ impl KnownItems {
                 }
             }
         }
+        for (index, scope) in listed.skip_retirements() {
+            let id = listing.page.skipped[*index]
+                .id
+                .as_ref()
+                .expect("validated retirement ID");
+            if let Some((known_scope, item)) = self.items.get_mut(id) {
+                if known_scope == scope {
+                    item.principal_digest = None;
+                }
+            }
+        }
         if let (Some(pass), Some(active)) = (&listing.enumeration, self.active.as_mut()) {
             active.seen.extend(pass.seen.iter().cloned());
             active.seen.extend(
@@ -313,11 +350,11 @@ impl KnownItems {
                 self.items
                     .retain(|id, (scope, _)| *scope != pass.scope || active.seen.contains(id));
             }
-            if pass.complete || listing.page.next_cursor.is_none() {
+            if !listing.page.more {
                 self.active = None;
             }
         }
-        Ok(listing)
+        Ok(listed.listing.listing)
     }
 }
 
@@ -496,6 +533,7 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                     let persisted = serde_json::to_vec(&page.next_cursor).unwrap();
                     cursor = serde_json::from_slice(&persisted).unwrap();
                     drop(source);
+                    known.opened_pass = false;
                     source = fixture.reopen().await;
                 }
                 assert!(pages >= 3);
@@ -681,6 +719,7 @@ mod tests {
     struct RenameSource {
         stable: bool,
         pages: Vec<DocumentListing>,
+        supersedes: BTreeMap<usize, &'static str>,
         different_bytes: bool,
         change_detection: ChangeDetection,
     }
@@ -723,6 +762,20 @@ mod tests {
             _: &mut dyn KnownDocumentLookup,
         ) -> Result<DocumentListing> {
             Ok(self.scripted_page(cursor))
+        }
+
+        async fn list_sync_page(
+            &self,
+            cursor: Option<&Cursor>,
+            _: DocLimits,
+            _: &mut dyn KnownDocumentLookup,
+        ) -> Result<crate::DocumentSyncPage> {
+            let index = cursor.map_or(0, |cursor| cursor.as_str().parse::<usize>().unwrap());
+            let page = crate::DocumentSyncPage::from(self.pages[index].clone());
+            Ok(match self.supersedes.get(&index) {
+                Some(&id) => page.superseding(id),
+                None => page,
+            })
         }
 
         async fn fetch(&self, item: &DocumentRef, _: DocLimits) -> Result<FetchedDocument> {
@@ -784,6 +837,7 @@ mod tests {
                 rename_page(vec![removed], 2, true),
                 rename_page(vec![DocChange::Upsert { item: new }], 3, false),
             ],
+            supersedes: BTreeMap::new(),
             different_bytes: false,
             change_detection: ChangeDetection::FeedWithDeletions,
         }
@@ -827,6 +881,55 @@ mod tests {
     #[tokio::test]
     async fn key_rename_removes_and_adds_across_pages() {
         check_rename(&feed_rename()).await;
+    }
+
+    #[tokio::test]
+    async fn known_items_refuse_chained_and_ping_pong_supersessions() {
+        let limits = DocLimits {
+            max_items: 32,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(1),
+        };
+        for (prior_pass, replacement) in
+            [(None, "next"), (Some("old"), "next"), (Some("old"), "old")]
+        {
+            let mut source = feed_rename();
+            source.pages = ["current", replacement]
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    let mut page = rename_page(vec![], index + 1, index == 0);
+                    page.enumeration = Some(EnumerationPass {
+                        id: id.into(),
+                        scope: "fixture-scope".into(),
+                        first: true,
+                        complete: index == 1,
+                        seen: vec![],
+                    });
+                    page
+                })
+                .collect();
+            source.supersedes.insert(1, "current");
+            if let Some(id) = prior_pass {
+                source.supersedes.insert(0, id);
+            }
+            let mut known = KnownItems {
+                active: prior_pass.map(|id| ActivePass {
+                    id: id.into(),
+                    scope: "fixture-scope".into(),
+                    seen: BTreeSet::new(),
+                }),
+                ..KnownItems::default()
+            };
+            let first = known.list(&source, None, limits).await.unwrap();
+            let cursor = first.page.next_cursor.as_ref();
+            assert_eq!(
+                known.list(&source, cursor, limits).await,
+                Err(DocError::Invalid)
+            );
+            assert_eq!(known.active.as_ref().unwrap().id, "current");
+            assert!(known.list(&source, cursor, limits).await.is_ok());
+        }
     }
 
     #[tokio::test]

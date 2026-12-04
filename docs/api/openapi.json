@@ -104,6 +104,27 @@
         ],
         "type": "object"
       },
+      "DocumentSourceItemStatus": {
+        "description": "Matrix's last committed publication of a document-source item.",
+        "properties": {
+          "assetRef": {
+            "type": "string"
+          },
+          "itemId": {
+            "type": "string"
+          },
+          "provenance": {},
+          "serverPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetRef",
+          "itemId",
+          "serverPath"
+        ],
+        "type": "object"
+      },
       "Finding": {
         "description": "A validation finding. `code` is the stable identity; the message is for a\nhuman and may be reworded without breaking a test.",
         "properties": {
@@ -1476,6 +1497,47 @@
           }
         },
         "summary": "Reset an active document enumeration pass (mgmt)"
+      }
+    },
+    "/v1/document-sources/{name}/status": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "itemId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentSourceItemStatus"
+                }
+              }
+            },
+            "description": "document upload status"
+          },
+          "403": {
+            "description": "management role required"
+          },
+          "404": {
+            "description": "document upload not found"
+          }
+        },
+        "summary": "Read a committed document upload and its Matrix provenance (mgmt)"
       }
     },
     "/v1/document-sources/{name}/sync": {

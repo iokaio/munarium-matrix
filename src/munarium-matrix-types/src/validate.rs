@@ -9,6 +9,7 @@
 use crate::assets::*;
 use munarium_matrix_core::checkpoint::validate_sync;
 use munarium_matrix_core::result::{Column, ResultSchema, RowIdRule};
+use munarium_matrix_core::secret_shape::{carries_userinfo, normalize_key, sensitive_key};
 use munarium_matrix_core::value::ColumnType;
 use serde::{Deserialize, Serialize};
 
@@ -41,25 +42,9 @@ pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> 
     }
 
     fn non_secret_setting(key: &str, value: &str) -> bool {
-        let key: String = key
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect();
-        let sensitive = [
-            "password",
-            "secret",
-            "token",
-            "authorization",
-            "apikey",
-            "privatekey",
-            "credential",
-            "signature",
-        ];
+        let key = normalize_key(key);
         !key.is_empty()
-            && key != "sas"
-            && (matches!(key.as_str(), "tokenendpoint" | "tokenurl")
-                || !sensitive.iter().any(|part| key.contains(part)))
+            && (matches!(key.as_str(), "tokenendpoint" | "tokenurl") || !sensitive_key(&key))
             && !carries_userinfo(value)
             && !value.starts_with("eyJ")
             && !value.starts_with("sk-")
@@ -164,15 +149,31 @@ pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> 
         "spec.aclMapping",
         "map stable user: or group: IDs to configured Server classes",
     );
-    require(
-        match spec.source_class.as_deref() {
-            Some(class) => spec.server_targets.contains_key(class) && spec.acl_mapping.is_empty(),
-            None => !spec.connector.requires_source_class(),
-        },
-        "document-source.source-class",
-        "spec.sourceClass",
-        "sources without ACL support need a configured Server class and no ACL mapping",
-    );
+    if spec.connector.requires_source_class() {
+        require(
+            spec.source_class
+                .as_ref()
+                .is_some_and(|class| spec.server_targets.contains_key(class))
+                && spec.acl_mapping.is_empty(),
+            "document-source.source-class",
+            "spec.sourceClass",
+            "sources without ACL support need a configured Server class and no ACL mapping",
+        );
+    } else {
+        let connector = spec.connector.as_str();
+        require(
+            spec.source_class.is_none(),
+            "document-source.source-class",
+            "spec.sourceClass",
+            &format!("connector '{connector}' supports ACLs and does not accept sourceClass"),
+        );
+        require(
+            !spec.acl_mapping.is_empty(),
+            "document-source.acl-mapping",
+            "spec.aclMapping",
+            &format!("connector '{connector}' requires a non-empty aclMapping"),
+        );
+    }
 
     let mut principals = BTreeSet::new();
     let mut credentials = BTreeSet::new();
@@ -237,27 +238,6 @@ fn looks_like_a_literal_secret(s: &str) -> bool {
         || carries_userinfo(t)             // a connection string WITH credentials
         || t.contains("password=")
         || t.contains("BEGIN PRIVATE KEY")
-}
-
-/// A URL whose authority carries credentials — `scheme://user:pass@host`.
-///
-/// `contains("://")` was the rule until 2026-08-30, and it refused every
-/// plain URL: a Cube or dbt Semantic Layer source is REACHED at a base URL
-/// (`http://cube:4000`), so no semantic provider could have been registered
-/// at all — the same shape of false positive as the 40-character hostname
-/// rule above, found the same way, by a source that could not be applied.
-/// What actually matters is userinfo, which is a credential in a field that
-/// is not `credentialRef`.
-fn carries_userinfo(t: &str) -> bool {
-    let Some((_scheme, rest)) = t.split_once("://") else {
-        // No scheme: a bare `user:pass@host` is still a credential in a
-        // connection value, and a bare `host:port` is not.
-        return t
-            .split_once('@')
-            .is_some_and(|(userinfo, _)| userinfo.contains(':') && !userinfo.contains('/'));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.contains('@')
 }
 
 /// The RFC shape of a DNS name: two or more labels of 1..=63 characters from

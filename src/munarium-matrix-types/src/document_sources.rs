@@ -249,6 +249,35 @@ spec:
     }
 
     #[test]
+    fn acl_connectors_require_a_mapping_and_refuse_source_class() {
+        const MAPPING: &str = "  aclMapping: {\"group:example-readers\": readers}\n";
+        for connector in [
+            "sharepoint",
+            "onedrive",
+            "gdrive",
+            "box",
+            "dropbox",
+            "confluence",
+        ] {
+            let yaml = SOURCE.replace("onedrive", connector);
+            for (replacement, expected) in [
+                ("  sourceClass: readers\n", "document-source.source-class"),
+                ("", "document-source.acl-mapping"),
+                ("  aclMapping: {}\n", "document-source.acl-mapping"),
+            ] {
+                let asset = parse_asset(&yaml.replace(MAPPING, replacement)).unwrap();
+                let findings = asset.validate();
+                assert!(
+                    findings.iter().any(|finding| {
+                        finding.code == expected && finding.message.contains(connector)
+                    }),
+                    "{findings:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rejects_bad_scope_media_limits_targets_and_credentials() {
         for (original, replacement, code) in [
             ("maxBytes: 1000", "maxBytes: 0", "document-source.max-bytes"),

@@ -3,10 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::{fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use munarium_matrix_core::secret_shape::{carries_userinfo, normalize_key, sensitive_key};
 use munarium_matrix_core::Refusal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,9 @@ pub type Result<T> = std::result::Result<T, DocError>;
 
 /// Maximum size of the opaque cursor in UTF-8 bytes before serialization.
 pub const MAX_CURSOR_BYTES: usize = 64 * 1024;
+
+/// Maximum throttle delay Matrix reports to a caller or scheduler.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -287,6 +291,227 @@ impl From<ChangePage> for DocumentListing {
     }
 }
 
+pub const MAX_PROVENANCE_FIELDS: usize = 16;
+pub const MAX_PROVENANCE_FIELD_BYTES: usize = 256;
+const MAX_PROVENANCE_JSON_BYTES: usize = 8 * 1024;
+
+/// Provenance supplied by the connector for derived document bytes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentProvenance {
+    pub source_item_id: String,
+    pub source_version: String,
+    pub source_media_type: String,
+    pub export_media_type: String,
+    pub exporter_version: String,
+    /// Bounded, non-secret exporter details.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for DocumentProvenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DocumentProvenance([redacted])")
+    }
+}
+
+fn unsafe_provenance_field(field: &str) -> bool {
+    let value = field.trim();
+    if field.chars().any(char::is_control)
+        || value
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("bearer"))
+        || ["eyJ", "sk-", "xox"]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+        || value.contains("-----BEGIN ")
+        || value.contains("BEGIN PRIVATE KEY")
+        || value.to_ascii_lowercase().contains("password=")
+        || carries_userinfo(value)
+    {
+        return true;
+    }
+    if (value.starts_with('/') || value.contains("://")) && value.contains(['?', '#']) {
+        return true;
+    }
+    if value
+        .strip_prefix("//")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|authority| authority.contains('@'))
+    {
+        return true;
+    }
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+    })
+}
+
+impl DocumentProvenance {
+    pub fn validate_for(&self, item: &DocumentRef) -> Result<()> {
+        let required = [
+            self.source_item_id.as_str(),
+            self.source_version.as_str(),
+            self.source_media_type.as_str(),
+            self.export_media_type.as_str(),
+            self.exporter_version.as_str(),
+        ];
+        let fields = || {
+            required.into_iter().chain(
+                self.attributes
+                    .iter()
+                    .flat_map(|(key, value)| [key.as_str(), value.as_str()]),
+            )
+        };
+        if self.attributes.len() > MAX_PROVENANCE_FIELDS
+            || fields().any(|field| field.len() > MAX_PROVENANCE_FIELD_BYTES)
+        {
+            return Err(DocError::TooLarge);
+        }
+        if required.contains(&"")
+            || self.attributes.contains_key("")
+            || self
+                .attributes
+                .keys()
+                .any(|key| sensitive_key(&normalize_key(key)))
+            || fields().any(unsafe_provenance_field)
+            || self.source_item_id != item.id
+            || self.source_version != item.version
+            || self.source_media_type != item.media_type
+            || self.export_media_type != item.fetch_media_type()
+        {
+            return Err(DocError::Invalid);
+        }
+        let json = serde_json::to_vec(self).map_err(|_| DocError::Invalid)?;
+        if json.len() > MAX_PROVENANCE_JSON_BYTES {
+            return Err(DocError::TooLarge);
+        }
+        Ok(())
+    }
+}
+
+/// An ordinary listing with optional provenance keyed by the zero-based
+/// index of an `Upsert`, `Moved`, or `AccessChanged` in `page.changes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentListingWithProvenance {
+    pub listing: DocumentListing,
+    pub provenance: BTreeMap<usize, DocumentProvenance>,
+}
+
+impl From<DocumentListing> for DocumentListingWithProvenance {
+    fn from(listing: DocumentListing) -> Self {
+        Self {
+            listing,
+            provenance: Default::default(),
+        }
+    }
+}
+
+impl DocumentListingWithProvenance {
+    pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
+        self.listing.validate(previous, max_items)?;
+        for (&index, provenance) in &self.provenance {
+            let item = match self.listing.page.changes.get(index) {
+                Some(
+                    DocChange::Upsert { item }
+                    | DocChange::Moved { item, .. }
+                    | DocChange::AccessChanged { item },
+                ) => item,
+                _ => return Err(DocError::Invalid),
+            };
+            provenance.validate_for(item)?;
+        }
+        Ok(())
+    }
+}
+
+/// A listing and its coordination instructions for the sync worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSyncPage {
+    pub listing: DocumentListingWithProvenance,
+    superseded_pass_id: Option<String>,
+    skip_retirements: BTreeMap<usize, String>,
+}
+
+impl From<DocumentListingWithProvenance> for DocumentSyncPage {
+    fn from(listing: DocumentListingWithProvenance) -> Self {
+        Self {
+            listing,
+            superseded_pass_id: None,
+            skip_retirements: BTreeMap::new(),
+        }
+    }
+}
+
+impl From<DocumentListing> for DocumentSyncPage {
+    fn from(listing: DocumentListing) -> Self {
+        DocumentListingWithProvenance::from(listing).into()
+    }
+}
+
+impl DocumentSyncPage {
+    /// Replace a still-active pass on the opening page of a new pass.
+    pub fn superseding(mut self, pass_id: impl Into<String>) -> Self {
+        self.superseded_pass_id = Some(pass_id.into());
+        self
+    }
+
+    pub fn superseded_pass_id(&self) -> Option<&str> {
+        self.superseded_pass_id.as_deref()
+    }
+
+    /// Retire the prior upload for a verified, present item that cannot be
+    /// ingested. Index the existing `page.skipped` list and name the verified
+    /// scope. The skip must name the stable source item ID.
+    pub fn retiring_skip(mut self, skip_index: usize, scope: impl Into<String>) -> Self {
+        self.skip_retirements.insert(skip_index, scope.into());
+        self
+    }
+
+    pub fn skip_retirements(&self) -> &BTreeMap<usize, String> {
+        &self.skip_retirements
+    }
+
+    pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
+        self.listing.validate(previous, max_items)?;
+        if let Some(id) = self.superseded_pass_id() {
+            if id.is_empty()
+                || id.len() > 256
+                || !self
+                    .listing
+                    .listing
+                    .enumeration
+                    .as_ref()
+                    .is_some_and(|pass| pass.first && pass.id != id)
+            {
+                return Err(DocError::Invalid);
+            }
+        }
+        for (index, scope) in &self.skip_retirements {
+            let skip = self
+                .listing
+                .listing
+                .page
+                .skipped
+                .get(*index)
+                .ok_or(DocError::Invalid)?;
+            if scope.is_empty()
+                || skip.id.as_deref().is_none_or(str::is_empty)
+                || !matches!(
+                    skip.reason,
+                    DocError::Invalid | DocError::UnsupportedMedia | DocError::TooLarge
+                )
+            {
+                return Err(DocError::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl DocumentListing {
     pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
         self.page.validate(previous, max_items)?;
@@ -328,8 +553,8 @@ pub struct EnumerationPass {
     pub id: String,
     /// Independently verified scope ID, matching the asset and its documents.
     pub scope: String,
-    /// True only on the first page. Starting another pass abandons any prior
-    /// incomplete pass.
+    /// True only on the first page. To replace an active pass, use
+    /// `DocumentSyncPage::superseding` with that pass's ID.
     pub first: bool,
     /// True only on the terminal page of an authoritative traversal, for
     /// which `ChangePage::more` must be false.
@@ -433,6 +658,15 @@ pub enum DocError {
 }
 
 impl DocError {
+    fn cap_retry_after(self) -> Self {
+        match self {
+            Self::Throttled { retry_after } => Self::Throttled {
+                retry_after: retry_after.min(MAX_RETRY_AFTER),
+            },
+            error => error,
+        }
+    }
+
     pub fn reason(self) -> &'static str {
         match self {
             Self::Denied => "denied",
@@ -448,13 +682,11 @@ impl DocError {
 
     pub fn to_refusal(self) -> Refusal {
         let message = self.to_string();
-        match self {
+        match self.cap_retry_after() {
             Self::Denied | Self::OutOfScope => Refusal::policy_denied(message),
             Self::Throttled { retry_after } => Refusal::source_unavailable(message)
                 .with_retry_after(
-                    retry_after
-                        .as_secs()
-                        .saturating_add(u64::from(retry_after.subsec_nanos() > 0)),
+                    retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0),
                 ),
             Self::Unavailable => Refusal::source_unavailable(message),
             Self::Invalid => Refusal::invalid("invalid_asset", message),
@@ -501,6 +733,30 @@ pub trait DocumentSource: Send + Sync {
         Ok(page.into())
     }
 
+    /// Worker entry point for listings with optional derived-content
+    /// provenance. The default delegates to `list_page` with no provenance.
+    async fn list_page_with_provenance(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListingWithProvenance> {
+        self.list_page(cursor, limits, known).await.map(Into::into)
+    }
+
+    /// List with optional worker coordination instructions. Legacy listing
+    /// implementations are called through `list_page_with_provenance`.
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
+        self.list_page_with_provenance(cursor, limits, known)
+            .await
+            .map(Into::into)
+    }
+
     /// Enforce scope, version, media and byte ceilings before returning bytes.
     /// Check the complete stream, including when Content-Length is absent.
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument>;
@@ -509,6 +765,255 @@ pub trait DocumentSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_refusals_cap_connector_supplied_throttle_delays() {
+        let error = DocError::Throttled {
+            retry_after: Duration::MAX,
+        }
+        .to_refusal();
+        assert_eq!(error.retry_after_seconds, Some(MAX_RETRY_AFTER.as_secs()));
+    }
+
+    fn provenance_fixture() -> (DocumentRef, DocumentProvenance) {
+        let item = DocumentRef {
+            id: "document-1".into(),
+            scope: "test-site".into(),
+            path: LogicalPath::new("report.md").unwrap(),
+            version: "rev-1".into(),
+            size: None,
+            media_type: "text/html".into(),
+            modified_at: Utc::now(),
+            read_principals: vec![],
+            export_media_type: Some("text/markdown".into()),
+        };
+        let provenance = DocumentProvenance {
+            source_item_id: item.id.clone(),
+            source_version: item.version.clone(),
+            source_media_type: item.media_type.clone(),
+            export_media_type: item.fetch_media_type().into(),
+            exporter_version: "exporter-1".into(),
+            attributes: BTreeMap::new(),
+        };
+        (item, provenance)
+    }
+
+    #[test]
+    fn provenance_is_bound_to_a_listed_document_and_limits_utf8_bytes() {
+        let (item, mut provenance) = provenance_fixture();
+        provenance.attributes = (0..MAX_PROVENANCE_FIELDS)
+            .map(|n| (format!("key-{n}"), "é".repeat(128)))
+            .collect();
+        assert_eq!(provenance.validate_for(&item), Ok(()));
+        provenance.attributes.insert("extra".into(), "value".into());
+        assert_eq!(provenance.validate_for(&item), Err(DocError::TooLarge));
+        provenance.attributes = BTreeMap::from([("é".repeat(129), "value".into())]);
+        assert_eq!(provenance.validate_for(&item), Err(DocError::TooLarge));
+        provenance.attributes = BTreeMap::from([("key".into(), "é".repeat(129))]);
+        assert_eq!(provenance.validate_for(&item), Err(DocError::TooLarge));
+        provenance.attributes.clear();
+        let mut listing = DocumentListingWithProvenance {
+            listing: ChangePage {
+                changes: vec![DocChange::Upsert { item: item.clone() }],
+                skipped: vec![],
+                next_cursor: None,
+                more: false,
+            }
+            .into(),
+            provenance: BTreeMap::from([(0, provenance.clone())]),
+        };
+        assert_eq!(listing.validate(None, 1), Ok(()));
+        listing.provenance = BTreeMap::from([(1, provenance.clone())]);
+        assert_eq!(listing.validate(None, 1), Err(DocError::Invalid));
+        provenance.source_version = "wrong-revision".into();
+        listing.provenance = BTreeMap::from([(0, provenance)]);
+        assert_eq!(listing.validate(None, 1), Err(DocError::Invalid));
+    }
+
+    fn check_provenance_attribute(key: &str, value: &str) -> Result<()> {
+        let (item, mut provenance) = provenance_fixture();
+        provenance.attributes.insert(key.into(), value.into());
+        provenance.validate_for(&item)
+    }
+
+    macro_rules! rejects_provenance_attribute {
+        ($name:ident, $key:expr, $value:expr) => {
+            #[test]
+            fn $name() {
+                assert_eq!(
+                    check_provenance_attribute($key, $value),
+                    Err(DocError::Invalid)
+                );
+            }
+        };
+    }
+
+    rejects_provenance_attribute!(
+        provenance_refuses_url_query,
+        "locator",
+        "https://example.com/doc?view=1"
+    );
+    rejects_provenance_attribute!(
+        provenance_refuses_url_fragment,
+        "locator",
+        "https://example.com/doc#part"
+    );
+    rejects_provenance_attribute!(
+        provenance_refuses_url_userinfo,
+        "locator",
+        "https://fictional@example.com/doc"
+    );
+    rejects_provenance_attribute!(provenance_refuses_token_key, "Export-Token", "fixture");
+    rejects_provenance_attribute!(provenance_refuses_secret_key, "SECRET", "fixture");
+    rejects_provenance_attribute!(
+        provenance_refuses_authorization_key,
+        "AUTHORIZATION",
+        "fixture"
+    );
+    rejects_provenance_attribute!(provenance_refuses_signature_key, "Signature", "fixture");
+    rejects_provenance_attribute!(provenance_refuses_sas_key, "SaS", "fixture");
+    rejects_provenance_attribute!(provenance_refuses_password_key, "Password", "fixture");
+    rejects_provenance_attribute!(provenance_refuses_credential_key, "Credential", "fixture");
+    rejects_provenance_attribute!(provenance_refuses_api_key, "API_Key", "fixture");
+    rejects_provenance_attribute!(provenance_refuses_private_key, "Private-Key", "fixture");
+    rejects_provenance_attribute!(
+        provenance_refuses_bearer_value,
+        "export",
+        concat!("bEaReR", " fixture")
+    );
+    rejects_provenance_attribute!(
+        provenance_refuses_jwt_value,
+        "export",
+        concat!("ey", "J", ".test")
+    );
+    rejects_provenance_attribute!(
+        provenance_refuses_sk_value,
+        "export",
+        concat!("sk", "-fixture")
+    );
+    rejects_provenance_attribute!(
+        provenance_refuses_xox_value,
+        "export",
+        concat!("xox", "p-fixture")
+    );
+    rejects_provenance_attribute!(
+        provenance_refuses_pem_value,
+        "export",
+        concat!("-----", "BEGIN RSA PRIVATE KEY-----")
+    );
+    rejects_provenance_attribute!(
+        provenance_refuses_control_value,
+        "export",
+        "fixture\u{0085}"
+    );
+    rejects_provenance_attribute!(provenance_refuses_control_key, "ex\tport", "fixture");
+
+    #[test]
+    fn provenance_rejects_secret_shaped_required_values() {
+        let (mut item, mut provenance) = provenance_fixture();
+        item.id = "https://example.com/doc?view=1".into();
+        provenance.source_item_id = item.id.clone();
+        assert_eq!(provenance.validate_for(&item), Err(DocError::Invalid));
+    }
+
+    #[test]
+    fn provenance_accepts_plain_urls_and_opaque_punctuation() {
+        assert_eq!(
+            check_provenance_attribute("locator", "https://example.com/doc/@fixture"),
+            Ok(())
+        );
+        assert_eq!(check_provenance_attribute("etag", "fixture?#"), Ok(()));
+    }
+
+    #[test]
+    fn provenance_refuses_oversized_serialized_json() {
+        let (item, mut provenance) = provenance_fixture();
+        provenance.attributes = (0..MAX_PROVENANCE_FIELDS)
+            .map(|n| {
+                (
+                    format!("detail-{n}"),
+                    "\\".repeat(MAX_PROVENANCE_FIELD_BYTES),
+                )
+            })
+            .collect();
+        assert_eq!(provenance.validate_for(&item), Err(DocError::TooLarge));
+    }
+
+    fn sync_page() -> DocumentSyncPage {
+        DocumentListing {
+            page: ChangePage {
+                changes: vec![],
+                skipped: vec![DocSkip {
+                    id: Some("doc-1".into()),
+                    reason: DocError::UnsupportedMedia,
+                }],
+                next_cursor: None,
+                more: false,
+            },
+            enumeration: None,
+        }
+        .into()
+    }
+
+    #[test]
+    fn supersession_rejects_invalid_ids_and_pass_metadata() {
+        let without_pass = sync_page();
+        assert_eq!(
+            without_pass
+                .clone()
+                .superseding("previous")
+                .validate(None, 1),
+            Err(DocError::Invalid)
+        );
+        let mut opening = without_pass;
+        opening.listing.listing.enumeration = Some(EnumerationPass {
+            id: "new".into(),
+            scope: "scope".into(),
+            first: true,
+            complete: true,
+            seen: vec![],
+        });
+        for id in ["", &"é".repeat(129), "new"] {
+            assert_eq!(
+                opening.clone().superseding(id).validate(None, 1),
+                Err(DocError::Invalid)
+            );
+        }
+        assert_eq!(
+            opening.clone().superseding("previous").validate(None, 1),
+            Ok(())
+        );
+        opening.listing.listing.enumeration.as_mut().unwrap().first = false;
+        assert_eq!(
+            opening.superseding("previous").validate(None, 1),
+            Err(DocError::Invalid)
+        );
+    }
+
+    #[test]
+    fn retiring_skip_requires_a_valid_index_scope_id_and_reason() {
+        let page = sync_page();
+        assert_eq!(
+            page.clone().retiring_skip(0, "scope").validate(None, 1),
+            Ok(())
+        );
+        for (index, scope) in [(1, "scope"), (0, "")] {
+            assert_eq!(
+                page.clone().retiring_skip(index, scope).validate(None, 1),
+                Err(DocError::Invalid)
+            );
+        }
+        for id in [None, Some(String::new())] {
+            let mut page = page.clone().retiring_skip(0, "scope");
+            page.listing.listing.page.skipped[0].id = id;
+            assert_eq!(page.validate(None, 1), Err(DocError::Invalid));
+        }
+        for reason in [DocError::Denied, DocError::Unavailable] {
+            let mut page = page.clone().retiring_skip(0, "scope");
+            page.listing.listing.page.skipped[0].reason = reason;
+            assert_eq!(page.validate(None, 1), Err(DocError::Invalid));
+        }
+    }
 
     #[tokio::test]
     async fn existing_id_only_lookups_use_conservative_path_defaults() {
