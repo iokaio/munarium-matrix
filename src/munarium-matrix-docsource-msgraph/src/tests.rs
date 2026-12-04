@@ -1359,6 +1359,14 @@ async fn inconsistent_restart_recovery_is_refused_before_a_graph_request() {
             active.clone(),
             json!({"restarts":1,"confirmed_gone":[markers[0],markers[1]]}),
         ),
+        (
+            active.clone(),
+            json!({"restarts":1,"confirmed_gone":[],"moved_out":[markers[0],markers[1]]}),
+        ),
+        (
+            active.clone(),
+            json!({"restarts":1,"confirmed_gone":[markers[0]],"moved_out":[markers[1]]}),
+        ),
         (active, json!({"restarts":3,"confirmed_gone":markers})),
     ];
     for (pass, recovery) in cases {
@@ -1372,6 +1380,45 @@ async fn inconsistent_restart_recovery_is_refused_before_a_graph_request() {
         );
     }
     s.verify();
+}
+
+#[tokio::test]
+async fn inspecting_move_requires_an_active_folder_scoped_pass_and_a_stack() {
+    for folder_id in [None, Some("selected".into())] {
+        let folder_scoped = folder_id.is_some();
+        let mut s = Script::start().await;
+        s.token("initial");
+        s.page(DELTA, vec![], &format!("{DELTA}?$skipToken=next"), true);
+        let source = managed(
+            &s.fake,
+            Scope::Drive {
+                drive_id: "drive".into(),
+                folder_id,
+            },
+        );
+        let first = source.list_changes(None, LIMITS).await.unwrap();
+        let mut state: Value = serde_json::from_str(first.next_cursor.unwrap().as_str()).unwrap();
+        state["work"]["inspecting_move"] = json!(true);
+        let stack = json!([{
+            "id":"branch","next":null,"offset":{"index":0,"fingerprint":null},
+            "cycle":{"anchor":"","span":0,"limit":0}
+        }]);
+        let invalid_states = if folder_scoped {
+            vec![(state["pass"].clone(), json!([])), (Value::Null, stack)]
+        } else {
+            vec![(state["pass"].clone(), stack)]
+        };
+        for (pass, folders) in invalid_states {
+            state["pass"] = pass;
+            state["work"]["folders"] = folders;
+            let cursor = Cursor::try_new(state.to_string()).unwrap();
+            assert_eq!(
+                source.list_changes(Some(&cursor), LIMITS).await,
+                Err(DocError::Invalid)
+            );
+        }
+        s.verify();
+    }
 }
 
 #[tokio::test]
@@ -1394,6 +1441,55 @@ async fn an_enumeration_restarts_when_a_known_file_moves_out() {
     s.item(folder("root-id", "root", None));
 
     verify_move_out_recovery(s, "report.txt", false).await;
+}
+
+#[tokio::test]
+async fn a_file_that_moves_back_into_scope_can_move_out_again() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    for _ in 0..2 {
+        s.page(DELTA, vec![feed("a")], &next, true);
+        s.item(tagged("a", "selected", "report.txt", "\"first\""));
+        s.item(folder("selected", "Selected", Some("root-id")));
+        s.item(folder("root-id", "root", None));
+        s.acl("a", vec![]);
+        s.page(&next, vec![feed("a")], &done, false);
+        s.item(tagged("a", "root-id", "report.txt", "\"second\""));
+        s.item(folder("root-id", "root", None));
+    }
+    s.page(DELTA, vec![], &done, false);
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let original = first.enumeration.unwrap();
+    let restored = known
+        .sync(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(restored.superseded_pass_id(), Some(original.id.as_str()));
+    let listing = restored.listing.listing;
+    let replacement = listing.enumeration.unwrap();
+    assert!(replacement.first && !replacement.complete);
+    assert_eq!(replacement.seen, ["drive:a"]);
+    let removed = known
+        .sync(&source, listing.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(removed.superseded_pass_id(), Some(replacement.id.as_str()));
+    let last = removed.listing.listing;
+    let complete = last.enumeration.unwrap();
+    assert!(complete.first && complete.complete && !last.page.more);
+    assert!(complete.seen.is_empty() && last.page.changes.is_empty());
+    s.verify();
 }
 
 #[tokio::test]
@@ -1429,6 +1525,106 @@ async fn an_enumeration_restarts_when_a_folder_moves_out() {
     s.item(folder("root-id", "root", None));
 
     verify_move_out_recovery(s, "Branch/report.txt", true).await;
+}
+
+#[tokio::test]
+async fn a_folder_that_moves_back_into_scope_can_move_out_again() {
+    verify_folder_reentry(true).await;
+}
+
+#[tokio::test]
+async fn a_folder_seen_via_a_descendant_can_move_out_of_scope_again() {
+    verify_folder_reentry(false).await;
+}
+
+async fn verify_folder_reentry(restore_via_folder: bool) {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skipToken=next");
+    let revisit = format!("{DELTA}?$skipToken=revisit");
+    let again = format!("{DELTA}?$skipToken=again");
+    let done = format!("{DELTA}?token=done");
+    let inside = folder("branch", "Branch", Some("selected"));
+    let outside = folder("branch", "Branch", Some("root-id"));
+    let report = tagged("a", "branch", "report.txt", "\"first\"");
+    let observe_inside = |s: &mut Script| {
+        s.item(report.clone());
+        s.item(inside.clone());
+        s.item(folder("selected", "Selected", Some("root-id")));
+        s.item(folder("root-id", "root", None));
+        s.acl("a", vec![]);
+    };
+    let confirm_move_out = |s: &mut Script, page: &str| {
+        s.page(page, vec![outside.clone()], &done, false);
+        s.item(outside.clone());
+        s.item(folder("root-id", "root", None));
+        s.json(
+            "/v1.0/drives/drive/items/branch/children",
+            json!({"value":[feed("a")]}),
+        );
+        s.item(report.clone());
+        s.item(outside.clone());
+    };
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &next, true);
+    observe_inside(&mut s);
+    confirm_move_out(&mut s, &next);
+    s.page(DELTA, vec![], &next, true);
+    if restore_via_folder {
+        s.page(&next, vec![inside.clone()], &revisit, true);
+        s.item(inside.clone());
+        s.item(folder("selected", "Selected", Some("root-id")));
+        s.item(folder("root-id", "root", None));
+        s.page(&revisit, vec![feed("a")], &again, true);
+    } else {
+        s.page(&next, vec![feed("a")], &again, true);
+    }
+    observe_inside(&mut s);
+    confirm_move_out(&mut s, &again);
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let mut known = WorkerState::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let removed = known
+        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let replacement = removed.enumeration.unwrap();
+    assert!(replacement.first && !replacement.complete);
+    let empty = known
+        .list(&source, removed.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let restored = known
+        .list(&source, empty.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let cursor = restored.page.next_cursor.as_ref().unwrap();
+    let state: Value = serde_json::from_str(cursor.as_str()).unwrap();
+    assert_eq!(state["recovery"], json!({"restarts":1,"confirmed_gone":[]}));
+    let visited = if restore_via_folder {
+        known.list(&source, Some(cursor), LIMITS).await.unwrap()
+    } else {
+        restored
+    };
+    assert_eq!(visited.enumeration.unwrap().seen, ["drive:a"]);
+    let removed_again = known
+        .sync(&source, visited.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(
+        removed_again.superseded_pass_id(),
+        Some(replacement.id.as_str())
+    );
+    let second = removed_again.listing.listing;
+    assert!(second.enumeration.unwrap().first && second.page.more);
+    assert!(second.page.changes.is_empty());
+    s.verify();
 }
 
 #[tokio::test]
