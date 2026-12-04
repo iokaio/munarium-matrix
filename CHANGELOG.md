@@ -1,15 +1,16 @@
 # Munarium Matrix — release notes
 
-## 1.2.0 — unreleased, the standalone repository
+## 1.5.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
 `clients/matrix-*`) to their own repository, `iokaio/munarium-matrix`, and the
-service, its container image and its clients take one version number, 1.2.0.
-Matrix 1.1 was never released; the number follows the clients' 1.1.1.
+service, container image, Helm app version and clients share version 1.5.0
+to align with Munarium Server 1.5.0. Matrix 1.1 through 1.4 were never released.
 
-- **Client wire compatibility.** Existing REST, gRPC and MCP operations
-  and refusal codes remain compatible with 1.0.0. The clients' existing API
-  is unchanged.
+- **Client wire compatibility.** The 1.5 clients support the REST operations
+  they expose on Matrix 1.5 and 1.0. Matrix 1.5 adds document-source REST
+  operations, asset types and refusal behavior. See the
+  [client compatibility notes](clients/README.md#compatibility).
 - Add an [Azure Cosmos DB for NoSQL source adapter](docs/adapters/cosmos.md) for
   snapshot and watermark materialization with `adapter: cosmos`. It reports read
   coverage and cannot detect deletions or execute Matrix query contracts.
@@ -90,7 +91,7 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   provenance. Matrix reconciles omissions after a completed Drive baseline
   or recovery pass. Both scope types run periodic reconciliation at a fixed
   24-hour interval in the default connector configuration.
-- The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
+- The workspace, the Helm chart (`0.3.0`, app `1.5.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future
   contract version is re-vendored there from a published cut.

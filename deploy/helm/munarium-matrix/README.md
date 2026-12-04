@@ -2,8 +2,8 @@
 
 The structured-evidence plane as a Kubernetes release: **one Deployment per
 runtime role** (`control`, `query`, `sync`, `reconcile` — or a single `all`),
-a Service per role, and nothing else. Chart `0.2.0`, app `1.2.0`. The Server version Matrix checks at
-boot is separate: `server.lockstepVersion`.
+a Service per role, and nothing else. Chart `0.3.0` deploys Matrix `1.5.0` and
+targets Munarium Server `1.5.0` by default (`server.lockstepVersion`).
 
 **Status: installed and probed on a real cluster, 2026-08-30** (kind, one
 node, a Postgres carrying the fixture's own `matrix_owner` posture). Five pods
@@ -68,7 +68,7 @@ helm upgrade --install munarium server/deploy/helm/munarium \
 
 # matrix release: where Matrix seals evidence and reads the ledger.
 helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
-  --set image.repository=<your-matrix-image> --set image.tag=1.2.0 \
+  --set image.repository=<your-matrix-image> --set image.tag=1.5.0 \
   --set server.url=http://munarium-server:8080 \
   --set database.secretName=munarium-matrix-db \
   --set server.tokenSecretName=munarium-matrix-server-token
@@ -78,15 +78,18 @@ helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
 and nothing else, and a server that could reach the registry would be a server
 that could rewrite its own contracts.
 
+The example's Server 1.1.1 image reports `minor_behind` in Matrix's `/version`.
+Use a Server 1.5.x image for `exact` lockstep with the default target.
+
 ## Values
 
 | Key | Default | What it does |
 |---|---|---|
-| `image.repository` / `image.tag` | _(required)_ / `"1.2.0"` | the image; `helm install` refuses without a repository, and the tag is the update lever |
+| `image.repository` / `image.tag` | _(required)_ / `"1.5.0"` | Matrix image repository and tag |
 | `roles[]` | control 1 · query 2 (grpc) · sync 1 · reconcile 1 | one Deployment + Service each; `grpc: true` exposes 50151 on that role |
 | `database.secretName` / `.key` | `munarium-matrix-db` / `url` | `MUNARIUM_MATRIX_DATABASE_URL` from an existing Secret |
 | `server.url` | `http://munarium-server:8080` | `MUNARIUM_MATRIX_SERVER_URL` |
-| `server.lockstepVersion` | `"1.0.0"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
+| `server.lockstepVersion` | `"1.5.0"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
 | `server.tokenSecretName` / `.tokenKey` | `munarium-matrix-server-token` / `token` | the server token Matrix seals with |
 | `staticTokens` | demo literals | `MUNARIUM_MATRIX_STATIC_TOKENS`; replace them |
 | `credentials[]` | `[]` | `{ref, secretName, key}` → `MUNARIUM_MATRIX_SECRET_<REF>` |

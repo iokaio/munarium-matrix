@@ -15,31 +15,34 @@ An interrupted or partial enumeration provides no deletion evidence. A
 connector with snapshot or watermark reads and no authoritative set comparison
 must declare no deletion detection.
 
-| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Stable rename identity | Verification |
-|---|---|---|---|---|---|---|---|
-| `sharepoint` | [SharePoint Online](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake |
-| `onedrive` | [OneDrive](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake |
-| `gdrive` | [Google Drive](gdrive.md) | Drive changes feed and worker-managed baseline enumeration | Per-item grants, including shared-drive inheritance | Docs, Sheets and Slides to Office | Binary revision and checksum. Native version checked before and after export | Yes | Local Drive HTTP fake and foundation conformance, including Rename |
-| `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | None | Box version ID and SHA-1 | Yes | Axum fixture and foundation conformance, including Rename. Live Box qualification pending. |
-| `dropbox` | [Dropbox](dropbox.md) | Cursor feed with stable-ID file deletes and re-baselines for folder tombstones | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Axum fake and document-source conformance, including Rename |
-| [`confluence`](confluence.md) | Confluence Cloud | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Local axum fake and foundation conformance |
-| `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, Azurite |
-| `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Foundation conformance, MinIO |
-| `gcs` | [Google Cloud Storage](document-object-stores.md) | Full prefix enumeration | None | No | Object generation | No | Foundation conformance, fake-gcs-server fetch and listing refusal |
+| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Stable rename identity | Local validation | Live validation |
+|---|---|---|---|---|---|---|---|---|
+| `sharepoint` | [SharePoint Online](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake | To be validated |
+| `onedrive` | [OneDrive](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake | To be validated |
+| `gdrive` | [Google Drive](gdrive.md) | Drive changes feed and worker-managed baseline enumeration | Per-item grants, including shared-drive inheritance | Docs, Sheets and Slides to Office | Binary revision and checksum. Native version checked before and after export | Yes | Local Drive HTTP fake and foundation conformance, including Rename | To be validated |
+| `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | None | Box version ID and SHA-1 | Yes | Local Box HTTP fake and foundation conformance, including Rename | To be validated |
+| `dropbox` | [Dropbox](dropbox.md) | Cursor feed with stable-ID file deletes and re-baselines for folder tombstones | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Local Dropbox HTTP fake and foundation conformance, including Rename | To be validated |
+| `confluence` | [Confluence Cloud](confluence.md) | Full enumeration with worker reconciliation and incremental CQL | Inherited user and group grants, limited visibility | Markdown | Yes | Yes | Local Confluence HTTP fake and foundation conformance | To be validated |
+| `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Local Azure Blob HTTP fake, foundation conformance and Azurite | To be validated |
+| `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Local S3 HTTP fake, foundation conformance and MinIO | To be validated |
+| `gcs` | [Google Cloud Storage](document-object-stores.md) | Full prefix enumeration | None | No | Object generation | No | Local GCS HTTP fake, foundation conformance and fake-gcs-server fetch and listing refusal | To be validated |
 
-A dash leaves a capability open for the connector's qualification. Record the
-connector's declared capabilities and the tests that exercised them in its row
-when registering it.
+## Registration in 1.5
+
+[`DocumentConnectorRegistry::builtins()`](../../src/munarium-matrix-server/src/document_sources.rs)
+registers `dropbox`, `azblob`, `s3` and `gcs` in this checkout. A parallel
+change is adding `confluence` to the 1.5 built-ins.
+
+Box, Google Drive, SharePoint and OneDrive ship as reviewed libraries.
+Their built-in registration is deferred beyond 1.5 until live validation with
+dedicated test tenants.
 
 Core accepts the grammar for every listed connector. Scheduling a sync for a
 connector that the build lacks returns `adapter_not_available` and names the
 connector. Each connector's documentation specifies vendor calls, permission
 scopes, and tested coverage.
 
-Implement `DocumentConnectorFactory` and add one registration call in the
-matching slot. For SharePoint, make `registry` mutable and add
-`registry.register(DocumentConnector::Sharepoint, Arc::new(factory));`
-in [`DocumentConnectorRegistry::builtins`](../../src/munarium-matrix-server/src/document_sources.rs).
+## Connector test requirements
 
 Connector crates enable the `munarium-matrix-docsource/testkit` feature in
 dev-dependencies. A fixture implements `ConnectorFixture` with vendor-shaped

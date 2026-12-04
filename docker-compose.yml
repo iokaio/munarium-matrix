@@ -74,7 +74,7 @@ services:
       # The live-test token (mxserver-rw / matrix-live) is a different tenant
       # on purpose, so the two tiers cannot read each other's evidence.
       MUNARIUM_MATRIX_COMPOSE_SEAL_TOKEN: mxseal-rw
-      MUNARIUM_MATRIX_TARGET_SERVER_VERSION: "1.0.0"
+      MUNARIUM_MATRIX_TARGET_SERVER_VERSION: "1.5.0"
       # The `crm` source's credential, resolved by `credentialRef: matrix-crm`
       # (a bare name reads MUNARIUM_MATRIX_SECRET_<NAME>). `matrix_reader` is
       # the row-level-secured role the fixture defines: it sees EMEA only, so

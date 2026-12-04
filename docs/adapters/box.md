@@ -146,7 +146,7 @@ queues an `acl_removed` denial if the file had a prior upload. Unverified
 records produce ordinary skips. An operator applies pending denials in Server.
 [Apply pending denials](document-sources.md#sync-and-apply-pending-denials)
 
-## Throttling and qualification
+## Throttling
 
 Box's general API limit is 1,000 requests per minute per user. HTTP 429,
 server errors and unready downloads honor `Retry-After` in seconds or
@@ -157,10 +157,17 @@ when it cannot wait on a throttled request. Each download
 enforces the caller's byte limit and verifies the Box version and checksum
 even when the response omits `Content-Length` or `Content-Type`.
 
-The Axum fixture exercises the foundation conformance scenarios with Box
-request and response shapes. Live Box qualification remains pending. Box
-offers hosted developer sandboxes. No official local Box Platform API
-emulator was found. [Box developer sandboxes](https://developer.box.com/guides/getting-started/sandbox)
+## Live validation and registration
+
+**To be validated.** Foundation conformance ran against a local Box HTTP
+fake. Box ships as a reviewed library in 1.5. Built-in registration waits for
+live validation.
+
+Use a dedicated Box enterprise test tenant or developer sandbox and an
+administrator-authorized Platform App with Client Credentials Grant. Start
+with `root_readonly` and confirm the download requirements described above.
+Run a first sync, incremental changes, rename and move, permission changes,
+deletion and throttling. [Box developer sandboxes](https://developer.box.com/guides/getting-started/sandbox)
 
 ## Documentation basis
 

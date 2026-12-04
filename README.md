@@ -12,7 +12,7 @@ provider, never writes a server table, and never issues DDL or DML against a
 customer source.
 
 
-> **Status.** Munarium Matrix source version **1.2.0** includes the runtime
+> **Status.** Unreleased Munarium Matrix **1.5.0** includes the runtime
 > and its four roles (`control`, `query`, `sync`, `reconcile`), the asset grammar, the refusal registry, the query compiler, materialization,
 > reconcile, and the adapters for the databases most applications already run. It is validated by a
 > conformance registry of scenarios that run on every push, and by a compose tier that exercises the
@@ -39,13 +39,12 @@ customer source.
 ## About this repository
 
 This repository holds Matrix, its contract, and its Python, .NET and Java
-clients ([clients/](clients/README.md)). Until 1.2.0 they lived in
+clients ([clients/](clients/README.md)). They moved from
 [iokaio/munarium](https://github.com/iokaio/munarium) beside Munarium Server,
-which stays there. The service, its container image and its clients share one
-version number from 1.2.0.
+which stays there. The service, container image, Helm app version and clients
+share version 1.5.0.
 
-Matrix versions independently of Server (see
-[Server versions and verification](https://github.com/iokaio/munarium/blob/main/server/CONTAINER.md#versions-and-verification)).
+This Matrix release aligns with Munarium Server 1.5.0.
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
 Server's `iokaio/munarium` image contains Server and `mmctl`; it does not contain
 Matrix or `mxctl`. Matrix's compatibility check distinguishes an exact version
@@ -66,7 +65,7 @@ denied columns and typed refusals are the precedent for the narrow tools Gate
 will mediate.
 
 Three platform integrations are planned for Matrix and tracked in the hub, not
-capabilities of 1.2.0: registering its approved query capabilities with
+capabilities of 1.5.0: registering its approved query capabilities with
 Registry, accepting the platform's verified identity context, and assembling
 evidence packets for Council. A read's consequence will be classified by what it
 discloses, what it costs and where its output goes, not by the fact that the
@@ -149,8 +148,8 @@ evidence fail without that peer. The optional Server publishes port 18080. To bu
 instead, clone [iokaio/munarium](https://github.com/iokaio/munarium) beside this
 repository and use the `server-source` profile (`MUNARIUM_SERVER_SOURCE` names
 another `server/` directory).
-This example retains its explicit 1.1.1 pin; updating the current-release field
-above does not qualify this example against another Server image.
+This example uses the older Server 1.1.1 image. Matrix 1.5.0 reports
+`minor_behind` for that peer and `exact` for a Server 1.5.x peer.
 
 ## The five ideas worth knowing
 
@@ -258,7 +257,7 @@ Live analytics tiers belong to Munarium Matrix Enterprise.
 | `MUNARIUM_MATRIX_STATIC_TOKENS` | `token:tenant:role,...` where role is `rw` \| `ro` \| `mgmt` |
 | `MUNARIUM_MATRIX_SERVER_URL` | munarium-server base URL |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | reference to the server token; resolved at call time |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | lockstep target; a **major** mismatch refuses to start |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Lockstep target (default `1.5.0`). A major mismatch refuses to start. |
 | `MUNARIUM_MATRIX_SECRET_<NAME>` | a `credentialRef` resolves here (also `env:` / `file:`) |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | per-role ceiling |
 | `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | default `true` |
