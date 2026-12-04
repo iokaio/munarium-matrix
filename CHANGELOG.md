@@ -16,6 +16,7 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - Use `ring` for SQL Server TLS and reject AWS-LC in both musl release
   dependency graphs.
+- Optimize both static container binaries for size with fat LTO.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future

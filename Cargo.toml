@@ -99,12 +99,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [profile.release]
-# The core image target is <= 30 MB, enforced by a CI size gate. `fat` rather
-# than the server's `thin`: with the adapters, tonic and the admin console
-# linked in, thin did not fit under the ceiling and fat does. It costs build
-# time, which the Dockerfile says out loud. A raised ceiling was the
-# alternative, and a ceiling that moves whenever it is reached is not a
-# ceiling.
 strip = true
 lto = "fat"
 codegen-units = 1
+
+[profile.container]
+# The distroless image has a 30 MB size gate.
+inherits = "release"
+opt-level = "s"

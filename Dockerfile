@@ -3,14 +3,9 @@
 # linux/arm64. Target <= 30 MB, the same ceiling the server holds itself to,
 # and the size gate in CI fails the job on a regression.
 #
-# `lto = "fat"` in the workspace profile is LOAD-BEARING for that ceiling, and
-# is the reason this build is slow. Measured with the full adapter
-# set, tonic and the admin console in the binary: thin LTO produced
-# 31.8 MB and failed the gate; fat produced 28.6 MB (munarium-matrix 22.5 ->
-# ~20 MB, mxctl 7.2 -> ~6 MB, distroless base ~2 MB). Raising the ceiling was
-# the alternative, and a ceiling that moves whenever it is reached is not a
-# ceiling. `panic = "abort"` would save more and was rejected: a panic in one
-# request would take the process down instead of the connection.
+# The workspace's `container` profile optimizes for size and inherits
+# stripping and fat LTO from `release`. Unwinding isolates panics to the
+# affected task.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -53,11 +48,11 @@ RUN --mount=type=cache,id=matrix-cargo-registry,target=/usr/local/cargo/registry
       arm64) target=aarch64-unknown-linux-musl ;; \
       *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
- && xx-cargo build --locked --release \
+ && xx-cargo build --locked --profile container \
         -p munarium-matrix-server -p munarium-matrix-cli \
  && mkdir -p /out \
- && cp "target/$target/release/munarium-matrix" \
-       "target/$target/release/mxctl" /out/ \
+ && cp "target/$target/container/munarium-matrix" \
+       "target/$target/container/mxctl" /out/ \
  && xx-verify --static /out/munarium-matrix /out/mxctl
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
