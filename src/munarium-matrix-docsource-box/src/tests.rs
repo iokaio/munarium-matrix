@@ -2226,7 +2226,7 @@ async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incom
         "203",
         vec![collab("file", "203", ("user", "401"), "viewer", "accepted")],
     );
-    let source = script.open();
+    let source = script.open_with(script.config(), Duration::from_secs(900), 0);
     let mut known = KnownBoxItems::default();
     let first = known.list(&source, None, LIMITS).await.unwrap().page;
     assert!(first.more);
@@ -2254,10 +2254,22 @@ async fn preserves_opaque_continuations_and_reconciles_valid_records_on_an_incom
     assert!(!incomplete.page.more);
     let abandoned = incomplete.enumeration.unwrap();
     assert!(abandoned.first && !abandoned.complete);
-    let complete = known
-        .list(&source, incomplete.page.next_cursor.as_ref(), LIMITS)
-        .await
-        .unwrap();
+    let checkpoint = incomplete.page.next_cursor.unwrap();
+    for _ in 0..2 {
+        let idle = known
+            .list(&source, Some(&checkpoint), LIMITS)
+            .await
+            .unwrap();
+        let pass = idle.enumeration.unwrap();
+        assert_eq!(pass.id, abandoned.id);
+        assert!(!pass.first && !pass.complete && !idle.page.more);
+        assert!(
+            pass.seen.is_empty() && idle.page.changes.is_empty() && idle.page.skipped.is_empty()
+        );
+        assert_eq!(idle.page.next_cursor.as_ref(), Some(&checkpoint));
+    }
+    let expired = past_reconciliation_interval(&checkpoint);
+    let complete = known.list(&source, Some(&expired), LIMITS).await.unwrap();
     assert!(complete.page.changes.is_empty() && complete.page.skipped.is_empty());
     let pass = complete.enumeration.unwrap();
     assert_ne!(pass.id, abandoned.id);
@@ -2287,22 +2299,77 @@ async fn checks_the_incoming_cursor_limit_in_bytes_before_authentication() {
     script.verify();
 }
 
+fn past_reconciliation_interval(checkpoint: &Cursor) -> Cursor {
+    let mut expired: Value = serde_json::from_str(checkpoint.as_str()).unwrap();
+    expired["reconciled_at"] = json!(chrono::Utc::now() - chrono::Duration::seconds(901));
+    Cursor::try_new(expired.to_string()).unwrap()
+}
+
 #[tokio::test]
-async fn refuses_an_oversized_outgoing_cursor_without_returning_a_partial_page() {
+async fn drops_an_oversized_advisory_position_without_losing_the_baseline() {
     let mut script = Script::new().await;
     script.login();
     script.events("now", &"1".repeat(MAX_CURSOR_BYTES), &[]);
     script.root_file("201", "601", CONTENT, Vec::new());
-    script.events("now", "10", &[]);
+    script.events("now", "20", &[]);
     script.root_file("201", "601", CONTENT, Vec::new());
+    let source = script.open_with(script.config(), Duration::from_secs(900), 0);
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    assert_eq!(listed(&first.page).id, "201");
+    assert!(first.enumeration.unwrap().complete);
+    let cursor = first.page.next_cursor.unwrap();
+    assert!(cursor.as_str().len() <= MAX_CURSOR_BYTES);
+    let idle = known.list(&source, Some(&cursor), LIMITS).await.unwrap();
+    assert!(idle.enumeration.is_none() && idle.page.changes.is_empty() && !idle.page.more);
+    let expired = past_reconciliation_interval(&cursor);
+    let next = known.list(&source, Some(&expired), LIMITS).await.unwrap();
+    let pass = next.enumeration.unwrap();
+    assert!(pass.first && pass.complete && !next.page.more);
+    assert_eq!(pass.seen, ["201"]);
+    script.verify();
+}
 
-    let source = script.open();
-    assert_eq!(
-        source.list_changes(None, LIMITS).await,
-        Err(DocError::TooLarge)
+#[tokio::test]
+async fn restarts_an_overlong_folder_marker_once_then_continues_to_other_roots() {
+    let mut script = Script::new().await;
+    script.login();
+    script.events("now", "10", &[]);
+    // The UTF-8 bytes fit the per-marker budget, but JSON escaping does not.
+    let oversized = "\u{1}".repeat(1500);
+    for _ in 0..2 {
+        script.folder_page(
+            root(None, Some(&oversized)),
+            vec![file("201", "601", CONTENT, "report.txt", ROOT_PATH)],
+        );
+        script.collabs("file", "201", Vec::new());
+    }
+    let next_root = &[ROOT_PATH[0], ("104", "Other")];
+    script.folder_page(
+        FolderFixture {
+            chain: next_root,
+            ..root(None, None)
+        },
+        vec![file("208", "601", CONTENT, "other.txt", next_root)],
     );
-    let replayed = source.list_changes(None, LIMITS).await.unwrap();
-    assert_eq!(listed(&replayed).id, "201");
-    assert!(replayed.next_cursor.unwrap().as_str().len() <= MAX_CURSOR_BYTES);
+    script.collabs("file", "208", Vec::new());
+    let mut config = script.config();
+    config.folder_ids.push("104".into());
+    let source = script.open_with(config, Duration::from_secs(900), 0);
+    let mut known = KnownBoxItems::default();
+    let first = known.list(&source, None, LIMITS).await.unwrap();
+    assert_eq!(listed(&first.page).id, "201");
+    assert!(first.page.more && !first.enumeration.unwrap().complete);
+    let cursor = first.page.next_cursor.unwrap();
+    assert!(cursor.as_str().len() <= MAX_CURSOR_BYTES);
+    let second = known.list(&source, Some(&cursor), LIMITS).await.unwrap();
+    assert_eq!(second.enumeration.unwrap().seen, ["201"]);
+    assert!(second.page.more && second.page.changes.is_empty());
+    let third = known
+        .list(&source, second.page.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(listed(&third.page).id, "208");
+    assert!(!third.page.more && !third.enumeration.unwrap().complete);
     script.verify();
 }

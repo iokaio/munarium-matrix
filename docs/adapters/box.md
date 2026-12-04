@@ -68,6 +68,10 @@ still counts toward a complete pass. An unverified record or an unvisited
 folder prevents the pass from establishing deletions by omission. A denied or
 failed request leaves the page uncommitted. A root that becomes unreadable
 requires operator attention. Box exposes no atomic tree snapshot.
+After an incomplete pass, Matrix waits the reconciliation interval of 15
+minutes before retrying. During that back-off it preserves the pass checkpoint
+and defers event polling, including trash confirmation. The next eligible poll
+captures the stream tip and starts a fresh pass.
 Concurrent changes can affect observations across API pages and are revisited
 on a later scan. The `changes` stream excludes shared-link revocations.
 When no scan is in progress, the next scheduled reconciliation detects a
@@ -79,12 +83,19 @@ Persist the cursor after applying its whole page. Continue while `more` is
 true, including pages that contain no changes. A cursor binds the events
 position, reconciliation time and active pass to the configured source. The
 pass keeps a depth-first stack of up to 100 folder frames and resumes at the
-saved position. The running connector reuses unfinished Box pages within an
-8 MiB response-payload budget. On reopen or a cache miss it rereads the page.
+saved position. The running connector caches up to 8 MiB of raw listing
+responses and parses each cached response when it resumes that page. On
+reopen or a cache miss it rereads the page.
 If the item order has changed, it restarts that folder and withholds omission
 deletions for the interrupted pass. Matrix keeps prior paths, versions and
 grant digests in its worker inventory. Renames within scope retain the Box file
-ID and surface as `Moved`. The connector returns `TooLarge` if a cursor exceeds 64 KiB.
+ID and surface as `Moved`. Matrix caps cursors at 64 KiB and allocates up to
+8 KiB per opaque marker, including JSON escaping. When a marker or the
+combined paging state exceeds its budget, Box listing restarts the affected
+folder once. A second overflow leaves the folder's remaining entries for the
+next pass. Either case blocks deletion by omission for the interrupted pass.
+An advisory event position that exceeds the marker budget is discarded and
+the next scheduled pass starts from the stream tip.
 [How Matrix commits enumeration passes](document-sources.md#full-enumeration-and-cursor-state)
 
 The connector pins `GET /files/{id}/content` to the listed
@@ -127,6 +138,11 @@ Box policies such as hidden collaborators, group membership, external sharing
 restrictions and Box Shield can further limit effective access. A connector
 change reports an observation to Matrix. Retention and retrieval enforcement
 for earlier copies depend on the receiving integration.
+
+A previously synced file that now returns an `Invalid` skip keeps its last
+stored content and grants. The worker records its presence and queues no
+denial for that skip. Retiring the prior grants on this observation requires
+a worker change.
 
 ## Throttling and qualification
 

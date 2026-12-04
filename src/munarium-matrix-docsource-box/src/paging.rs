@@ -5,6 +5,13 @@ use munarium_matrix_docsource::{DocError, Result};
 use serde::{Deserialize, Serialize};
 
 const MAX_FOLDER_DEPTH: usize = 100;
+const MAX_MARKER_BYTES: usize = 8 * 1024;
+
+/// Connector checkpoint budget. Box markers are opaque strings.
+pub(crate) fn marker_fits(marker: &str) -> bool {
+    marker.len() <= MAX_MARKER_BYTES
+        && serde_json::to_string(marker).is_ok_and(|encoded| encoded.len() <= MAX_MARKER_BYTES)
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Traversal {
@@ -16,6 +23,8 @@ pub(crate) struct Traversal {
 pub(crate) struct FolderFrame {
     pub(crate) id: String,
     pub(crate) marker: Marker,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restarted_for_size: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -33,6 +42,13 @@ pub(crate) enum Marker {
 }
 
 impl Marker {
+    fn token(&self) -> Option<&str> {
+        match self {
+            Self::Page(token) | Self::Within { token, .. } => token.as_deref(),
+            Self::Complete => None,
+        }
+    }
+
     pub(crate) fn next(token: Option<String>, next: Option<String>) -> Result<Self> {
         match next.filter(|next| !next.is_empty()) {
             Some(next) if token.as_ref() == Some(&next) => Err(DocError::Invalid),
@@ -90,10 +106,37 @@ impl Traversal {
             self.stack.push(FolderFrame {
                 id,
                 marker: Marker::Page(None),
+                restarted_for_size: false,
             });
         }
         self.settle(roots);
         Ok(())
+    }
+
+    /// Restart the deepest folder with a matching token. If this folder has
+    /// already restarted for size, abandon its remaining entries this pass.
+    pub(crate) fn recover_marker(
+        &mut self,
+        roots: &[String],
+        matches: impl Fn(&str) -> bool,
+    ) -> bool {
+        let Some(index) = self
+            .stack
+            .iter()
+            .rposition(|frame| frame.marker.token().is_some_and(&matches))
+        else {
+            return false;
+        };
+        self.stack.truncate(index + 1);
+        let frame = &mut self.stack[index];
+        if frame.restarted_for_size {
+            frame.marker = Marker::Complete;
+            self.settle(roots);
+        } else {
+            frame.restarted_for_size = true;
+            frame.marker = Marker::Page(None);
+        }
+        true
     }
 
     fn settle(&mut self, roots: &[String]) {
@@ -110,6 +153,7 @@ impl Traversal {
                 self.stack.push(FolderFrame {
                     id: id.clone(),
                     marker: Marker::Page(None),
+                    restarted_for_size: false,
                 });
             }
         }
@@ -150,6 +194,7 @@ mod tests {
         resumed.stack.push(FolderFrame {
             id: "200".into(),
             marker: Marker::Page(None),
+            restarted_for_size: false,
         });
         assert!(matches!(resumed.current(), Err(DocError::TooLarge)));
     }

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use munarium_matrix_docsource::{
@@ -17,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     acl::{normalize, Grantee, SharedLink},
     media_type,
-    paging::{Marker, Traversal},
+    paging::{marker_fits, Marker, Traversal},
     transport, valid_id, valid_sha1, BoxSource, METADATA_LIMIT,
 };
 
@@ -191,6 +194,46 @@ impl State {
         let encoded = serde_json::to_string(self).map_err(|_| DocError::Invalid)?;
         Cursor::try_new(encoded)
     }
+
+    fn due(&self, interval: Duration) -> bool {
+        self.reconciled_at
+            .is_none_or(|last| (Utc::now() - last).to_std().unwrap_or_default() >= interval)
+    }
+
+    fn traversing(&self) -> bool {
+        self.scan
+            .as_ref()
+            .is_some_and(|scan| !scan.traversal.is_empty())
+    }
+
+    fn fit_markers(&mut self, roots: &[String]) -> Result<()> {
+        if self
+            .position
+            .as_deref()
+            .is_some_and(|position| !marker_fits(position))
+        {
+            self.position = None;
+        }
+        if let Some(scan) = &mut self.scan {
+            while scan
+                .traversal
+                .recover_marker(roots, |marker| !marker_fits(marker))
+            {
+                scan.incomplete = true;
+            }
+        }
+        while let Err(error) = self.cursor() {
+            if error != DocError::TooLarge {
+                return Err(error);
+            }
+            let scan = self.scan.as_mut().ok_or(DocError::TooLarge)?;
+            if !scan.traversal.recover_marker(roots, |_| true) {
+                return Err(error);
+            }
+            scan.incomplete = true;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -234,8 +277,8 @@ impl FolderCache {
     }
 
     fn keep_page(&mut self, id: String, page: CachedPage) {
-        let already_cached: usize = self.pages.values().map(|page| page.listing.bytes).sum();
-        if already_cached + page.listing.bytes <= MAX_CACHED_PAGE_BYTES {
+        let already_cached: usize = self.pages.values().map(|page| page.body.len()).sum();
+        if already_cached + page.body.len() <= MAX_CACHED_PAGE_BYTES {
             self.pages.insert(id, page);
         }
     }
@@ -244,13 +287,24 @@ impl FolderCache {
 struct FolderPage {
     entries: Vec<Value>,
     next_marker: Option<String>,
-    bytes: usize,
+}
+
+impl FolderPage {
+    fn parse(body: &[u8]) -> Result<Self> {
+        let page: MarkerPage<Value> =
+            serde_json::from_slice(body).map_err(|_| DocError::Invalid)?;
+        let (entries, next_marker) = page.into_parts()?;
+        Ok(Self {
+            entries,
+            next_marker,
+        })
+    }
 }
 
 struct CachedPage {
     token: Option<String>,
     limit: usize,
-    listing: FolderPage,
+    body: Box<[u8]>,
 }
 
 enum Observation {
@@ -319,6 +373,7 @@ impl BoxSource {
         deadline: Instant,
     ) -> Result<DocumentListing> {
         let mut state = State::from_cursor(&self.scope, cursor)?;
+        state.fit_markers(&self.config.folder_ids)?;
         let mut changes = Vec::new();
         let mut skipped = Vec::new();
         let mut enumeration = None;
@@ -326,31 +381,33 @@ impl BoxSource {
             changes = self
                 .poll_events(&mut state, max_items, known, deadline)
                 .await?;
+        } else if !state.traversing() && state.due(self.reconcile_interval) {
+            self.start_baseline(&mut state, deadline).await?;
         }
         // A feed page with confirmed removals commits before the pass opens.
-        if changes.is_empty() {
-            if let Some(scan) = &mut state.scan {
-                let (pass, observed, skips) = self
-                    .scan_pass_page(scan, max_items, known, deadline)
-                    .await?;
-                changes = observed;
-                skipped = skips;
-                if scan.traversal.is_empty() {
-                    // After an incomplete pass, open a new pass on the next
-                    // poll instead of returning feed pages while Matrix still
-                    // holds the interrupted pass ID.
-                    state.reconciled_at = pass.complete.then(Utc::now);
+        if changes.is_empty() && state.scan.is_some() {
+            let traversing = state.traversing();
+            let (pass, observed, skips) = self
+                .scan_pass_page(&mut state, max_items, known, deadline)
+                .await?;
+            changes = observed;
+            skipped = skips;
+            if traversing && !state.traversing() {
+                // Matrix retains an incomplete pass ID. Keep returning an
+                // empty page for that pass until its retry interval elapses.
+                state.reconciled_at = Some(Utc::now());
+                if pass.complete {
                     state.scan = None;
                 }
-                enumeration = Some(pass);
             }
+            enumeration = Some(pass);
         }
         let listing = DocumentListing {
             page: ChangePage {
                 changes,
                 skipped,
                 next_cursor: Some(state.cursor()?),
-                more: state.scan.is_some(),
+                more: state.traversing(),
             },
             enumeration,
         };
@@ -360,7 +417,7 @@ impl BoxSource {
 
     async fn scan_pass_page(
         &self,
-        scan: &mut Scan,
+        state: &mut State,
         max_items: usize,
         known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
@@ -369,13 +426,16 @@ impl BoxSource {
         let mut skipped = Vec::new();
         let mut seen = Vec::new();
         let mut ids = BTreeSet::new();
+        let scan = state.scan.as_mut().ok_or(DocError::Invalid)?;
+        let first = std::mem::replace(&mut scan.first, false);
         let mut cache = self.folder_cache.lock().await;
         cache.select_pass(scan.pass_id);
         // Folder-only pages can advance the stack without producing an item.
         for _ in 0..8 {
-            if scan.traversal.is_empty() || !ids.is_empty() {
+            if !state.traversing() || !ids.is_empty() {
                 break;
             }
+            let scan = state.scan.as_mut().ok_or(DocError::Invalid)?;
             let observations = self
                 .scan_page(&mut scan.traversal, &mut cache, max_items, deadline)
                 .await?;
@@ -415,11 +475,13 @@ impl BoxSource {
                     }
                 }
             }
+            state.fit_markers(&self.config.folder_ids)?;
         }
+        let scan = state.scan.as_mut().ok_or(DocError::Invalid)?;
         let pass = EnumerationPass {
             id: scan.pass_id.to_string(),
             scope: self.scope.clone(),
-            first: std::mem::replace(&mut scan.first, false),
+            first,
             complete: scan.traversal.is_empty() && !scan.incomplete,
             seen,
         };
@@ -434,7 +496,7 @@ impl BoxSource {
         deadline: Instant,
     ) -> Result<Vec<DocChange>> {
         let mut changes = Vec::new();
-        if let (Some(position), Some(last)) = (&state.position, state.reconciled_at) {
+        if let (Some(position), Some(_)) = (&state.position, state.reconciled_at) {
             let limit = max_items.min(100);
             if let Some(events) = self.events(position, limit, deadline).await? {
                 let entries = events.entries.unwrap_or_default();
@@ -443,27 +505,35 @@ impl BoxSource {
                 }
                 let activity =
                     !entries.is_empty() || events.chunk_size.is_some_and(|size| size > 0);
-                let due =
-                    (Utc::now() - last).to_std().unwrap_or_default() >= self.reconcile_interval;
                 if !activity {
                     if let Some(position) = events.next_stream_position {
                         state.position = Some(position.into());
                     }
-                    if due {
+                    if state.due(self.reconcile_interval) {
                         state.scan = Some(Scan::start(&self.config.folder_ids));
                     }
+                    state.fit_markers(&self.config.folder_ids)?;
                     return Ok(changes);
                 }
                 changes = self
                     .confirmed_trash_events(entries, known, deadline)
                     .await?;
             }
+        } else if !state.due(self.reconcile_interval) {
+            // A missing or over-budget advisory position needs a new baseline
+            // on schedule, even when the source cannot safely poll the feed.
+            return Ok(changes);
         }
         // Start a new baseline after activity or a rejected stream position.
         // The baseline covers the backlog beyond the sampled event chunk.
+        self.start_baseline(state, deadline).await?;
+        Ok(changes)
+    }
+
+    async fn start_baseline(&self, state: &mut State, deadline: Instant) -> Result<()> {
         state.position = self.events_tip(deadline).await?;
         state.scan = Some(Scan::start(&self.config.folder_ids));
-        Ok(changes)
+        state.fit_markers(&self.config.folder_ids)
     }
 
     async fn confirmed_trash_events(
@@ -575,17 +645,18 @@ impl BoxSource {
             } => (token, offset, limit, Some(signature)),
             Marker::Complete => return Err(DocError::Invalid),
         };
-        let mut page = match cache.take_page(&chain, &frame.id) {
+        let mut body = match cache.take_page(&chain, &frame.id) {
             Some(cached)
                 if replay_signature.is_some() && cached.token == token && cached.limit == limit =>
             {
-                Some(cached.listing)
+                Some(cached.body)
             }
             _ => {
                 self.folder_page(&frame.id, token.as_deref(), limit, deadline)
                     .await?
             }
         };
+        let mut page = body.as_deref().map(FolderPage::parse).transpose()?;
         let mut observations = Vec::new();
         let changed = match (&page, replay_signature) {
             (Some(page), Some(signature)) => listing_signature(&page.entries)? != signature,
@@ -593,7 +664,8 @@ impl BoxSource {
         };
         if changed || page.is_none() {
             if token.take().is_some() {
-                page = self.folder_page(&frame.id, None, limit, deadline).await?;
+                body = self.folder_page(&frame.id, None, limit, deadline).await?;
+                page = body.as_deref().map(FolderPage::parse).transpose()?;
             }
             offset = 0;
             observations.push(Observation::FolderRestarted);
@@ -678,7 +750,7 @@ impl BoxSource {
                 CachedPage {
                     token,
                     limit,
-                    listing: page,
+                    body: body.ok_or(DocError::Invalid)?,
                 },
             );
             marker
@@ -696,7 +768,7 @@ impl BoxSource {
         marker: Option<&str>,
         limit: usize,
         deadline: Instant,
-    ) -> Result<Option<FolderPage>> {
+    ) -> Result<Option<Box<[u8]>>> {
         let page_size = limit.to_string();
         let mut query = vec![
             ("usemarker", "true"),
@@ -720,14 +792,7 @@ impl BoxSource {
             return Err(transport::status_error(response.status()));
         }
         let body = transport::bytes(response, METADATA_LIMIT).await?;
-        let page: MarkerPage<Value> =
-            serde_json::from_slice(&body).map_err(|_| DocError::Invalid)?;
-        let (entries, next_marker) = page.into_parts()?;
-        Ok(Some(FolderPage {
-            entries,
-            next_marker,
-            bytes: body.len(),
-        }))
+        Ok(Some(body.into_boxed_slice()))
     }
 
     async fn folder_grants(
@@ -894,5 +959,72 @@ async fn change_for(
         }
         Some(_) if previous.version == item.version => Ok(None),
         _ => Ok(Some(DocChange::Upsert { item })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use munarium_matrix_docsource::MAX_CURSOR_BYTES;
+
+    #[test]
+    fn state_recovers_when_deep_markers_exceed_the_cursor_budget() {
+        let roots = vec!["100".into()];
+        let mut state = State::from_cursor("box-test", None).unwrap();
+        state.position = Some("position".into());
+        let mut scan = Scan::start(&roots);
+        for id in 101..200 {
+            let token = format!("opaque/{}=", "a".repeat(700));
+            assert!(marker_fits(&token));
+            scan.traversal
+                .advance(
+                    Marker::Within {
+                        token: Some(token),
+                        offset: 1,
+                        limit: 1000,
+                        signature: "a".repeat(64),
+                    },
+                    Some(id.to_string()),
+                    &roots,
+                )
+                .unwrap();
+        }
+        state.scan = Some(scan);
+        assert_eq!(state.cursor(), Err(DocError::TooLarge));
+        state.fit_markers(&roots).unwrap();
+        let cursor = state.cursor().unwrap();
+        assert!(cursor.as_str().len() <= MAX_CURSOR_BYTES);
+        let resumed = State::from_cursor("box-test", Some(&cursor)).unwrap();
+        let scan = resumed.scan.unwrap();
+        assert!(scan.incomplete && scan.traversal.chain().len() < 100);
+        assert!(matches!(
+            scan.traversal.current().unwrap().marker,
+            Marker::Page(None)
+        ));
+        assert_eq!(resumed.position.as_deref(), Some("position"));
+    }
+
+    #[test]
+    fn cache_caps_retained_raw_pages_and_reuses_freed_space() {
+        let mut cache = FolderCache::default();
+        let page = |size| CachedPage {
+            token: None,
+            limit: 1000,
+            body: vec![b' '; size].into_boxed_slice(),
+        };
+        let page_size = METADATA_LIMIT as usize;
+        cache.keep_page("100".into(), page(page_size));
+        cache.keep_page("101".into(), page(page_size));
+        cache.keep_page("102".into(), page(1));
+        assert_eq!(cache.pages.len(), 2);
+        assert!(!cache.pages.contains_key("102"));
+        let chain = ["100".into(), "101".into(), "102".into()];
+        assert_eq!(
+            cache.take_page(&chain, "100").unwrap().body.len(),
+            page_size
+        );
+        cache.keep_page("102".into(), page(1));
+        assert_eq!(cache.pages.len(), 2);
+        assert_eq!(cache.take_page(&chain, "102").unwrap().body.len(), 1);
     }
 }
