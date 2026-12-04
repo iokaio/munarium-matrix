@@ -12,9 +12,10 @@ asset to use it.
    authorization-code flow and `token_access_type=offline`. Exchange the
    authorization code for a refresh token at setup time. [Dropbox authorization reference](https://docs.dropboxapi.com/dropbox-api/docs/get-started/authorization)
 2. Set `appKey`, `appSecret` and `refreshToken` under
-   `connection.credentialRefs`. Use `env:VARIABLE` or
-   `file:/path/to/credential` references to values in the Matrix process
-   environment or protected files. The connector
+   `connection.credentialRefs`. Use `env:VARIABLE`,
+   `file:/path/to/credential`, or a Matrix secret name. A name such as
+   `dropbox-refresh` reads `MUNARIUM_MATRIX_SECRET_DROPBOX_REFRESH` in the
+   Matrix process environment. The connector
    resolves them on refresh. It refreshes the cached access token up to 30
    seconds before expiry, with the margin capped at half of the token's
    lifetime. A 401 triggers one refresh and retry.
@@ -37,10 +38,41 @@ asset to use it.
    `egress.allowHosts`. The constructor checks both HTTPS origins.
    The clients use fixed endpoints and refuse redirects.
 
-Use `DropboxConfig::from_asset` and `DropboxSource::new` to read the bound
-`DropboxSource::scope_id` for the asset's `scope.id`. A successful probe
-verifies the identity and namespace and checks that the folder can be
-listed. Asset path filters are relative to the configured Dropbox folder.
+The connector rejects unknown keys in `connection.settings` and
+`connection.credentialRefs`. A successful probe verifies the identity
+and namespace and checks that the folder can be listed. Asset path
+filters are relative to the configured Dropbox folder.
+
+### Compute the scope ID
+
+Set `scope.id` to `dropbox:` followed by the lowercase SHA-256 hex digest
+of the following JSON array. Encode it as UTF-8 without extra whitespace
+or a trailing newline. Keep this order.
+
+1. `accountId`.
+2. `teamId`, or JSON `null`.
+3. `["user","<member-id>"]` for `selectUser`,
+   `["admin","<member-id>"]` for `selectAdmin`, or JSON `null`.
+4. `rootMode`.
+5. `namespaceId`.
+6. Lowercase `folderPath`. Use the empty string for an omitted path or `/`.
+7. `https://api.dropboxapi.com`.
+8. `https://content.dropboxapi.com`.
+
+This Python example computes the scope for a fictional team folder.
+
+```python
+import hashlib
+import json
+
+binding = [
+    "dbid:operator", "dbtid:fixture", ["admin", "dbmid:operator"],
+    "namespace_id", "12345", "/projects",
+    "https://api.dropboxapi.com", "https://content.dropboxapi.com",
+]
+canonical = json.dumps(binding, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+print("dropbox:" + hashlib.sha256(canonical).hexdigest())
+```
 
 Authorize only the scopes in this table. The connector requests this exact
 subset at refresh and verifies the scopes Dropbox returns.
@@ -78,7 +110,11 @@ subset at refresh and verifies the scopes Dropbox returns.
   during an active enumeration, or a split-page replay no longer matches
   its recorded prefix, the connector names the old pass when opening its
   replacement. Matrix uses a fresh set of observations for deletion
-  reconciliation. [Enumeration and recovery](document-sources.md#full-enumeration-and-cursor-state)
+  reconciliation. A connector instance allows one consecutive mid-pass
+  restart. A successful normal or terminal page restores that allowance.
+  A second consecutive restart returns a source-unavailable refusal before
+  another re-list. The next scheduled sync can retry the saved checkpoint.
+  [Enumeration and recovery](document-sources.md#full-enumeration-and-cursor-state)
   A feed tombstone at the configured folder re-lists that folder. If
   Dropbox reports the folder missing, Matrix returns a source unavailable
   refusal and retains its checkpoint. File deletion lag depends on polling
@@ -110,9 +146,10 @@ subset at refresh and verifies the scopes Dropbox returns.
   When Dropbox refuses a file's link listing, reports the file missing, or
   leaves a path-scoped link result incomplete, Matrix receives no grants for
   that item and continues processing the page. A link reset retries the same
-  path once. Matrix withholds all grants when the folder listing fails to
-  corroborate any inherited file grant. The connector allows up to 64
-  ACL requests per item across folder and file member pages and link
+  path once. Matrix withholds all grants when the named parent folder's
+  membership is unavailable or the folder listing fails to corroborate
+  an inherited file grant. The connector allows up to 64 ACL requests per
+  item across folder and file member pages and link
   lookups. If that budget is exhausted, Matrix withholds the item's grants.
   Dropbox's file feed omits sharing-only changes. Budget a full traversal
   and per-file ACL requests for each completed feed cycle. An idle feed

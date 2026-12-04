@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::PathBuf, sync::atomic::AtomicBool};
 
 use async_trait::async_trait;
 use munarium_matrix_docsource::{
@@ -44,15 +44,34 @@ impl fmt::Debug for SecretRef {
 
 impl SecretRef {
     pub fn parse(reference: &str) -> Result<Self> {
-        let (kind, value) = reference.split_once(':').ok_or(DocError::Invalid)?;
-        if value.is_empty() {
+        let reference = reference.trim();
+        if let Some(path) = reference.strip_prefix("file:") {
+            if path.is_empty() || path.contains(['\0', '\n', '\r', '=', '?', '#']) {
+                return Err(DocError::Invalid);
+            }
+            return Ok(Self::File(path.into()));
+        }
+
+        let explicit_env = reference.strip_prefix("env:");
+        let name = explicit_env.unwrap_or(reference);
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || name.starts_with("eyJ")
+            || name.starts_with("sk-")
+        {
             return Err(DocError::Invalid);
         }
-        match kind {
-            "env" => Ok(Self::Env(value.into())),
-            "file" => Ok(Self::File(value.into())),
-            _ => Err(DocError::Invalid),
-        }
+        let variable = match explicit_env {
+            Some(name) => name.to_owned(),
+            None => format!(
+                "MUNARIUM_MATRIX_SECRET_{}",
+                name.to_ascii_uppercase().replace('-', "_")
+            ),
+        };
+        Ok(Self::Env(variable))
     }
 
     async fn resolve(&self) -> Result<String> {
@@ -132,13 +151,27 @@ impl DropboxConfig {
             return Err(DocError::Invalid);
         }
         let settings = &spec.connection.settings;
+        let credentials = &spec.connection.credential_refs;
+        if settings.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "accountId"
+                    | "teamId"
+                    | "selectUser"
+                    | "selectAdmin"
+                    | "rootMode"
+                    | "namespaceId"
+                    | "folderPath"
+            )
+        }) || credentials
+            .keys()
+            .any(|key| !matches!(key.as_str(), "appKey" | "appSecret" | "refreshToken"))
+        {
+            return Err(DocError::Invalid);
+        }
         let required = |key| settings.get(key).cloned().ok_or(DocError::Invalid);
         let secret = |key| {
-            let reference = spec
-                .connection
-                .credential_refs
-                .get(key)
-                .ok_or(DocError::Denied)?;
+            let reference = credentials.get(key).ok_or(DocError::Denied)?;
             SecretRef::parse(reference)
         };
         let namespace = required("namespaceId")?;
@@ -175,6 +208,7 @@ pub struct DropboxSource {
     folder_path: String,
     scope: String,
     account_id: String,
+    pass_restarted: AtomicBool,
 }
 
 impl fmt::Debug for DropboxSource {
@@ -261,6 +295,7 @@ impl DropboxSource {
             folder_path,
             scope,
             account_id,
+            pass_restarted: AtomicBool::new(false),
         })
     }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
@@ -75,6 +75,11 @@ impl DropboxSource {
             Scan::Reset(pass_id) => pass_id.clone(),
             _ => None,
         };
+        if superseded.is_some() && self.pass_restarted.swap(true, Ordering::Relaxed) {
+            // Leave the input cursor intact. A scheduled sync opens a new
+            // source instance with a fresh restart allowance.
+            return Err(DocError::Unavailable);
+        }
         if matches!(scan, Scan::Reset(_))
             || matches!(
                 &scan,
@@ -172,6 +177,9 @@ impl DropboxSource {
             sync_page = sync_page.superseding(pass_id);
         }
         sync_page.validate(cursor, max_items)?;
+        if !more || sync_page.superseded_pass_id().is_none() {
+            self.pass_restarted.store(false, Ordering::Relaxed);
+        }
         Ok(sync_page)
     }
 

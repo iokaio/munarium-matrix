@@ -161,14 +161,21 @@ impl DropboxSource {
             if !parent.is_empty() {
                 args["path"] = json!(parent);
             }
-            self.members(
-                Route::FolderMembers,
-                Route::FolderMembersContinue,
-                args,
-                deadline,
-                &mut pages_left,
-            )
-            .await?
+            let Some(members) = self
+                .members(
+                    Route::FolderMembers,
+                    Route::FolderMembersContinue,
+                    args,
+                    deadline,
+                    &mut pages_left,
+                )
+                .await?
+            else {
+                // A direct-only file response cannot prove that an unreadable
+                // parent folder has no inherited grants.
+                return Ok(Vec::new());
+            };
+            Some(members)
         } else {
             None
         };

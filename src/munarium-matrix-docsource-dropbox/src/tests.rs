@@ -53,9 +53,8 @@ fn source(fake: &FakeHttp, config: DropboxConfig) -> Result<DropboxSource> {
     )
 }
 
-#[test]
-fn asset_settings_bind_the_connector_to_its_scope_and_credential_references() {
-    let mut asset: DocumentSourceDoc = serde_json::from_value(json!({
+fn asset_fixture() -> DocumentSourceDoc {
+    serde_json::from_value(json!({
         "apiVersion": "matrix.ioka.io/v1", "kind": "DocumentSource",
         "metadata": {"name": "dropbox-fixture", "version": 1},
         "spec": {
@@ -71,14 +70,21 @@ fn asset_settings_bind_the_connector_to_its_scope_and_credential_references() {
             "scope": {"id": "pending", "mediaTypes": ["text/plain"]}, "maxBytes": 1024,
             "serverTargets": {}, "unmapped": "skip"
         }
-    })).unwrap();
+    })).unwrap()
+}
+
+#[test]
+fn asset_settings_bind_the_connector_to_its_scope_and_credential_references() {
+    let mut asset = asset_fixture();
     let config = DropboxConfig::from_asset(&asset).unwrap();
     assert!(
         matches!(config.selection, Some(DropboxSelection::Admin(ref id)) if id == "dbmid:operator")
     );
     assert!(matches!(config.root, DropboxRoot::Namespace(ref id) if id == "12345"));
     let source = DropboxSource::new(config).unwrap();
-    asset.spec.scope.id = source.scope_id().to_owned();
+    asset.spec.scope.id =
+        "dropbox:399ce24df255962d64f16bd128b2ef3571a5c48585354bd8fba8d7a29b901e9c".into();
+    assert_eq!(source.scope_id(), asset.spec.scope.id);
     let opened = DropboxSource::from_asset(&asset).unwrap();
     assert_eq!(opened.scope_id(), source.scope_id());
     assert_eq!(opened.folder_path, "/projects");
@@ -111,7 +117,15 @@ fn asset_settings_bind_the_connector_to_its_scope_and_credential_references() {
     bad.spec
         .connection
         .credential_refs
-        .insert("refreshToken".into(), "bare-value".into());
+        .insert("refreshToken".into(), "fixture-refresh".into());
+    assert_eq!(
+        DropboxSource::from_asset(&bad).unwrap().scope_id(),
+        source.scope_id()
+    );
+    bad.spec
+        .connection
+        .credential_refs
+        .insert("refreshToken".into(), "literal:fixture".into());
     assert_eq!(
         DropboxSource::from_asset(&bad).unwrap_err(),
         DocError::Invalid
@@ -121,6 +135,53 @@ fn asset_settings_bind_the_connector_to_its_scope_and_credential_references() {
         DropboxSource::from_asset(&asset).unwrap_err(),
         DocError::Denied
     );
+}
+
+#[test]
+fn asset_rejects_unknown_settings_and_credential_keys() {
+    let mut typo = asset_fixture();
+    typo.spec.connection.settings.remove("folderPath");
+    typo.spec
+        .connection
+        .settings
+        .insert("folder_path".into(), "/Projects".into());
+    assert_eq!(
+        DropboxConfig::from_asset(&typo).unwrap_err(),
+        DocError::Invalid
+    );
+
+    let mut typo = asset_fixture();
+    typo.spec
+        .connection
+        .credential_refs
+        .insert("refresh_token".into(), "env:FIXTURE_TOKEN".into());
+    assert_eq!(
+        DropboxConfig::from_asset(&typo).unwrap_err(),
+        DocError::Invalid
+    );
+}
+
+#[test]
+fn secret_references_use_matrix_environment_names() {
+    assert!(matches!(SecretRef::parse(" fixture-refresh "),
+        Ok(SecretRef::Env(name)) if name == "MUNARIUM_MATRIX_SECRET_FIXTURE_REFRESH"));
+    assert!(matches!(SecretRef::parse("env:FIXTURE_REFRESH"),
+        Ok(SecretRef::Env(name)) if name == "FIXTURE_REFRESH"));
+    assert!(matches!(SecretRef::parse("file:/fixture/refresh"),
+        Ok(SecretRef::File(path)) if path == std::path::Path::new("/fixture/refresh")));
+    for reference in [
+        "",
+        "env:",
+        "file:",
+        "other:fixture",
+        "env:NAME=value",
+        "bad ref",
+    ] {
+        assert!(matches!(
+            SecretRef::parse(reference),
+            Err(DocError::Invalid)
+        ));
+    }
 }
 
 fn oauth(token: &str, team: bool) -> ScriptedResponse {
@@ -1119,6 +1180,186 @@ async fn a_changed_replay_prefix_supersedes_only_the_active_pass() {
     assert_eq!(fake.remaining(), 0);
 }
 
+#[tokio::test]
+async fn repeated_mid_pass_cursor_resets_stop_and_leave_a_resumable_cursor() {
+    let mut replies = auth(TOKEN);
+    ok_file(&mut replies, ID, PATH, OLD, "first", true);
+    replies.push(conflict("reset"));
+    ok_file(&mut replies, ID, PATH, OLD, "replacement", true);
+    replies.push(conflict("reset"));
+    replies.extend(auth(TOKEN));
+    ok_file(&mut replies, ID, PATH, NEW, "completed", false);
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let mut known = NoKnownDocuments;
+
+    let first = connector
+        .list_sync_page(None, LIMITS, &mut known)
+        .await
+        .unwrap();
+    let replaced = connector
+        .list_sync_page(
+            first.listing.listing.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut known,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replaced.superseded_pass_id(),
+        Some(first.listing.listing.enumeration.unwrap().id.as_str())
+    );
+    assert!(replaced.listing.listing.page.more);
+    let active = replaced.listing.listing.enumeration.unwrap();
+    let saved = replaced.listing.listing.page.next_cursor.unwrap();
+    assert_eq!(
+        connector
+            .list_sync_page(Some(&saved), LIMITS, &mut known)
+            .await,
+        Err(DocError::Unavailable)
+    );
+    assert_eq!(
+        fake.requests().last().unwrap().path_and_query,
+        "/2/files/list_folder/continue"
+    );
+    assert_eq!(fake.remaining(), 5);
+
+    let reopened = source(&fake, config()).unwrap();
+    let completed = reopened
+        .list_sync_page(Some(&saved), LIMITS, &mut known)
+        .await
+        .unwrap();
+    let pass = completed.listing.listing.enumeration.unwrap();
+    assert_eq!(pass.id, active.id);
+    assert!(!pass.first && pass.complete);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn repeated_split_page_mismatches_stop_and_leave_a_resumable_cursor() {
+    let limits = DocLimits {
+        max_items: 1,
+        ..LIMITS
+    };
+    let old_page = vec![file(ID, PATH, OLD), file("id:tail", "/tail.txt", OLD)];
+    let mut new_page = old_page.clone();
+    new_page[0]["rev"] = json!(NEW);
+    let mut replies = auth(TOKEN);
+    replies.push(list(old_page.clone(), "first", false));
+    replies.extend(acl(&[]));
+    replies.push(list(new_page.clone(), "first-replay", false));
+    replies.push(list(new_page.clone(), "replacement", false));
+    replies.extend(acl(&[]));
+    replies.push(list(old_page, "replacement-replay", false));
+    replies.extend(auth(TOKEN));
+    replies.push(list(new_page, "completed", false));
+    replies.extend(acl(&[]));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let mut known = NoKnownDocuments;
+
+    let first = connector
+        .list_sync_page(None, limits, &mut known)
+        .await
+        .unwrap();
+    let replaced = connector
+        .list_sync_page(
+            first.listing.listing.page.next_cursor.as_ref(),
+            limits,
+            &mut known,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replaced.superseded_pass_id(),
+        Some(first.listing.listing.enumeration.unwrap().id.as_str())
+    );
+    assert!(replaced.listing.listing.page.more);
+    let active = replaced.listing.listing.enumeration.unwrap();
+    let saved = replaced.listing.listing.page.next_cursor.unwrap();
+    assert_eq!(
+        connector
+            .list_sync_page(Some(&saved), limits, &mut known)
+            .await,
+        Err(DocError::Unavailable)
+    );
+    assert_eq!(
+        fake.requests().last().unwrap().path_and_query,
+        "/2/files/list_folder"
+    );
+    assert_eq!(fake.remaining(), 5);
+
+    let reopened = source(&fake, config()).unwrap();
+    let completed = reopened
+        .list_sync_page(Some(&saved), limits, &mut known)
+        .await
+        .unwrap();
+    let pass = completed.listing.listing.enumeration.unwrap();
+    assert_eq!(pass.id, active.id);
+    assert!(!pass.first && pass.complete);
+    assert_eq!(item(&completed.listing.listing.page).id, "id:tail");
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_normal_page_restores_the_mid_pass_restart_allowance() {
+    let mut replies = auth(TOKEN);
+    ok_file(&mut replies, ID, PATH, OLD, "first", true);
+    replies.push(conflict("reset"));
+    ok_file(&mut replies, ID, PATH, OLD, "replacement", true);
+    ok_file(
+        &mut replies,
+        "id:middle",
+        "/middle.txt",
+        OLD,
+        "normal",
+        true,
+    );
+    replies.push(conflict("reset"));
+    ok_file(&mut replies, ID, PATH, NEW, "completed-replacement", false);
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let mut known = NoKnownDocuments;
+
+    let first = connector
+        .list_sync_page(None, LIMITS, &mut known)
+        .await
+        .unwrap();
+    let replaced = connector
+        .list_sync_page(
+            first.listing.listing.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut known,
+        )
+        .await
+        .unwrap();
+    let active = replaced.listing.listing.enumeration.as_ref().unwrap();
+    let normal = connector
+        .list_sync_page(
+            replaced.listing.listing.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut known,
+        )
+        .await
+        .unwrap();
+    assert_eq!(normal.superseded_pass_id(), None);
+    assert_eq!(
+        normal.listing.listing.enumeration.as_ref().unwrap().id,
+        active.id
+    );
+    let completed = connector
+        .list_sync_page(
+            normal.listing.listing.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut known,
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed.superseded_pass_id(), Some(active.id.as_str()));
+    assert!(completed.listing.listing.enumeration.unwrap().complete);
+    assert_eq!(fake.remaining(), 0);
+}
+
 struct TombstoneInventory(KnownDocument);
 
 #[async_trait]
@@ -1744,7 +1985,10 @@ async fn credential_files_resolve_asynchronously_and_errors_are_redacted() {
     let error = missing.resolve().await.unwrap_err();
     assert_eq!(error, DocError::Denied);
     assert!(!format!("{missing:?} {error}").contains(TOKEN));
-    assert!(matches!(SecretRef::parse(TOKEN), Err(DocError::Invalid)));
+    assert!(matches!(
+        SecretRef::parse(&format!("literal:{TOKEN}")),
+        Err(DocError::Invalid)
+    ));
 }
 
 #[tokio::test]
@@ -2069,11 +2313,6 @@ async fn unavailable_inheritance_denies_the_item_even_when_direct_grants_exist()
         } else {
             replies.push(conflict(tag));
         }
-        replies.push(members(
-            vec![user("dbid:direct", false, "viewer")],
-            vec![groups("g:inherited")],
-            None,
-        ));
         replies.extend(acl(&["dbid:reader"]));
         let fake = FakeHttp::start(replies).await;
         let connector = source(&fake, config()).unwrap();
@@ -2088,6 +2327,33 @@ async fn unavailable_inheritance_denies_the_item_even_when_direct_grants_exist()
             if denied.id == ID && denied.read_principals.is_empty() && healthy.id == "id:healthy" && healthy.read_principals.len() == 1));
         assert!(listing.enumeration.unwrap().complete);
         assert_eq!(fake.remaining(), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_parent_folder_withholds_even_a_direct_only_file_acl() {
+    for (tag, continuation) in [
+        ("no_permission", true),
+        ("not_a_member", false),
+        ("unmounted", false),
+        ("invalid_file", true),
+    ] {
+        let mut replies = auth(TOKEN);
+        if continuation {
+            replies.push(members(vec![], vec![], Some("folder-cursor")));
+            replies.push(nested_conflict("access_error", tag));
+        } else {
+            replies.push(conflict(tag));
+        }
+        replies.extend(acl(&["dbid:direct"]));
+        let fake = FakeHttp::start(replies).await;
+        let connector = source(&fake, config()).unwrap();
+        let grants = connector
+            .read_acl(PATH, Some("99887"), Instant::now() + LIMITS.timeout)
+            .await
+            .unwrap();
+        assert!(grants.is_empty(), "{tag} left a direct file grant");
+        assert_eq!(fake.remaining(), 2);
     }
 }
 
