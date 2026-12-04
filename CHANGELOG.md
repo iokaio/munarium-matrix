@@ -1,5 +1,12 @@
 # Munarium Matrix — release notes
 
+## Unreleased
+
+- Add the document-source interface, asset and sync worker for binary
+  documents. Document sync uses class-specific Server ingest targets and
+  records source deletions and ACL removals for operator denial in Server.
+  See [document sources](docs/adapters/document-sources.md).
+
 ## 1.2.0 — unreleased, the standalone repository
 
 Matrix and its three clients move from `iokaio/munarium` (`matrix/` and

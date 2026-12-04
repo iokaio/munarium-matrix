@@ -17,9 +17,9 @@ USAGE
   mxctl <command> [args]
 
 COMMANDS
-  apply -f <file>            Apply an asset (DataSource | QueryContract | ClaimMapping)
+  apply -f <file>            Apply an asset (including DataSource and DocumentSource)
   validate -f <file>         Validate without applying (local when no server is set)
-  list <kind> [--all]        kind: datasources | contracts | mappings
+  list <kind> [--all]        kind: datasources | document-sources | contracts | mappings
   info <kind> <name>         Print the applied YAML, verbatim
   journal [--limit N]        Recent journal entries (mgmt token)
   health                     Per-source health
@@ -28,6 +28,9 @@ COMMANDS
   verify <contract>          Run a contract's verified questions (exit 3 if any fail)
   verify-view <view>         Run a metric view's questions and record its fingerprint (exit 3 if any fail)
   sync <source>              Enqueue a sync run, one job per authorization class
+  sync-documents <source>    Enqueue a document-source sync
+  document-denials list [--after <id>]  List pending denials (Matrix mgmt token)
+  document-denials acknowledge <id>    Acknowledge a denial applied in Server
   reconcile <mapping>        Enqueue a reconcile pass
 
   mappings status <name>                       Promotion state and gate numbers
@@ -79,6 +82,7 @@ fn client() -> MatrixClient {
 fn kind_path(kind: &str) -> Option<&'static str> {
     match kind {
         "datasources" | "datasource" | "ds" => Some("datasources"),
+        "document-sources" | "document-source" => Some("document-sources"),
         "contracts" | "contract" => Some("contracts"),
         "mappings" | "mapping" => Some("mappings"),
         "metricviews" | "metricview" | "mv" => Some("metricviews"),
@@ -94,6 +98,53 @@ async fn run(args: &[String]) -> i32 {
     };
 
     match cmd {
+        "sync-documents" => {
+            let Some(source) = args.get(1) else {
+                eprintln!("sync-documents needs a document source name");
+                return 2;
+            };
+            match client().sync_documents(source).await {
+                Ok(result) => {
+                    println!("{}", result.jobs.join("\n"));
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
+
+        "document-denials" => {
+            let client = client();
+            let result = match args.get(1).map(String::as_str) {
+                Some("list") => client
+                    .document_denials(flag(args, "--after"), 100)
+                    .await
+                    .map(|page| serde_json::to_value(page).expect("denial page serializes")),
+                Some("acknowledge") if args.len() == 3 => {
+                    client.acknowledge_document_denial(&args[2]).await
+                }
+                _ => {
+                    eprintln!("document-denials requires list or acknowledge <id>");
+                    return 2;
+                }
+            };
+            match result {
+                Ok(value) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&value).expect("JSON serializes")
+                    );
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
+
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             0
@@ -426,7 +477,9 @@ this command to see which past runs                              the new number 
 
         "list" => {
             let Some(kind) = args.get(1).and_then(|k| kind_path(k)) else {
-                eprintln!("list needs a kind: datasources | contracts | mappings");
+                eprintln!(
+                    "list needs a kind: datasources | document-sources | contracts | mappings"
+                );
                 return 2;
             };
             match client().list(kind, has(args, "--all")).await {

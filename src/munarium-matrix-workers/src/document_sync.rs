@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Sync binary documents with a versioned cursor and explicit denial events.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use chrono::Utc;
+use munarium_matrix_core::Refusal;
+use munarium_matrix_docsource::{
+    principal_digest, AclSupport, ChangeDetection, Cursor, DocCapabilities, DocChange, DocError,
+    DocLimits, DocumentRef, DocumentSource, KnownDocument, KnownDocumentLookup, LogicalPath,
+    PrincipalKind,
+};
+use munarium_matrix_server_client::{ServerClient, UploadDocument};
+use munarium_matrix_store::{
+    document_sources::{
+        DocumentDenial, DocumentEnumerationPage, DocumentItemState, DocumentMeter, DocumentPage,
+        DocumentSourceKey,
+    },
+    MatrixStore,
+};
+use munarium_matrix_types::document_sources::{
+    compile_document_glob, DocumentSourceSpec, DocumentUploadTarget, MAX_DOCUMENT_BYTES,
+};
+use regex::Regex;
+use sha2::{Digest, Sha256};
+
+type ClientMap = BTreeMap<String, Box<dyn ServerClient>>;
+
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSyncOutcome {
+    pub meter: DocumentMeter,
+    pub pages: u64,
+    pub lag_seconds: Option<i64>,
+    pub cancelled: bool,
+}
+
+/// Cancellation is observed before reads, between reads and before starting
+/// external publication. Once publication starts, record the resulting
+/// positive changes. A cancelled enumeration completion retains its input
+/// cursor and leaves pending deletions for a later, completed traversal.
+pub async fn run_document_sync(
+    store: &MatrixStore,
+    key: &DocumentSourceKey,
+    source: &dyn DocumentSource,
+    spec: &DocumentSourceSpec,
+    clients: &ClientMap,
+    cancel: &AtomicBool,
+) -> Result<DocumentSyncOutcome, Refusal> {
+    let mut outcome = DocumentSyncOutcome::default();
+    let policy = ScopePolicy::new(spec)?;
+    let caps = source.capabilities();
+    if source.kind() != spec.connector.as_str() || !caps.version_pinning {
+        return Err(Refusal::not_covered(
+            "document connector cannot provide a version-pinned read",
+        ));
+    }
+    // Bound aggregate staging memory as well as each object.
+    let limits = DocLimits {
+        max_items: (MAX_DOCUMENT_BYTES / spec.max_bytes).clamp(1, 64) as usize,
+        max_bytes: spec.max_bytes,
+        timeout: Duration::from_secs(30),
+    };
+
+    loop {
+        if cancelled(cancel) {
+            outcome.cancelled = true;
+            break;
+        }
+        let mut tx = store
+            .begin_document_page(key)
+            .await
+            .map_err(store_refusal)?;
+        if cancelled(cancel) {
+            outcome.cancelled = true;
+            break;
+        }
+        if !tx.bind_scope(&spec.scope.id).await.map_err(store_refusal)? {
+            return Err(DocError::OutOfScope.to_refusal());
+        }
+        let cursor = tx
+            .cursor()
+            .map(Cursor::try_new)
+            .transpose()
+            .map_err(DocError::to_refusal)?;
+        let listing = tokio::time::timeout(
+            limits.timeout,
+            source.list_page(cursor.as_ref(), limits, &mut StoredKnownDocuments(&mut tx)),
+        )
+        .await
+        .map_err(|_| DocError::Unavailable.to_refusal())?
+        .map_err(DocError::to_refusal)?;
+        listing
+            .validate(cursor.as_ref(), limits.max_items)
+            .map_err(DocError::to_refusal)?;
+        let enumeration = listing.enumeration;
+        if let Some(pass) = &enumeration {
+            if caps.change_detection != ChangeDetection::FullEnumeration {
+                return Err(DocError::Invalid.to_refusal());
+            }
+            if pass.scope != spec.scope.id {
+                return Err(DocError::OutOfScope.to_refusal());
+            }
+            if pass.first {
+                tx.start_enumeration(pass.id.clone())
+                    .map_err(store_refusal)?;
+            } else if tx.enumeration_id() != Some(pass.id.as_str()) {
+                return Err(DocError::Invalid.to_refusal());
+            }
+        } else if tx.enumeration_id().is_some() {
+            return Err(DocError::Invalid.to_refusal());
+        }
+        let page = listing.page;
+        if caps.change_detection == ChangeDetection::FeedWithDeletions && page.next_cursor.is_none()
+        {
+            return Err(DocError::Invalid.to_refusal());
+        }
+        let mut plan = PagePlan::default();
+        let mut skipped_ids = Vec::new();
+        for change in page.changes {
+            plan.observe(&mut tx, change, spec, &policy, caps).await?;
+        }
+        for skip in page.skipped {
+            match skip.reason {
+                DocError::UnsupportedMedia | DocError::TooLarge | DocError::Invalid => {
+                    plan.meter.items += 1;
+                    plan.skip(skip.reason.reason());
+                    if enumeration.is_some() {
+                        skipped_ids.extend(skip.id);
+                    }
+                }
+                reason => return Err(reason.to_refusal()),
+            }
+        }
+        let seen = if let Some(pass) = &enumeration {
+            let unchanged: BTreeSet<_> = pass.seen.iter().map(String::as_str).collect();
+            let ids: Vec<_> = unchanged.iter().copied().collect();
+            if ids.len() != pass.seen.len()
+                || ids.iter().any(|id| plan.items.contains_key(*id))
+                || skipped_ids.iter().any(|id| unchanged.contains(id.as_str()))
+                || tx.count_present(&ids).await.map_err(store_refusal)? != ids.len() as i64
+            {
+                return Err(DocError::Invalid.to_refusal());
+            }
+            plan.meter.items += ids.len() as u64;
+            if !ids.is_empty() {
+                *plan.meter.skips.entry("unchanged").or_default() += ids.len() as u64;
+            }
+            plan.items
+                .keys()
+                .chain(&skipped_ids)
+                .chain(&pass.seen)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut uploads = BTreeMap::<String, Vec<UploadDocument>>::new();
+        for (id, (item, class)) in plan.fetches {
+            if cancelled(cancel) {
+                outcome.cancelled = true;
+                return Ok(outcome.with_lag());
+            }
+            let fetched = tokio::time::timeout(limits.timeout, source.fetch(&item, limits))
+                .await
+                .map_err(|_| DocError::Unavailable.to_refusal())?
+                .and_then(|fetched| {
+                    fetched.validate(&item, limits.max_bytes)?;
+                    Ok(fetched)
+                });
+            let fetched = match fetched {
+                Ok(fetched) => fetched,
+                Err(error @ (DocError::TooLarge | DocError::UnsupportedMedia)) => {
+                    *plan.meter.skips.entry(error.reason()).or_default() += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.to_refusal()),
+            };
+            let state = plan.items.get_mut(&id).expect("planned items have state");
+            let target = spec
+                .server_targets
+                .get(&class)
+                .ok_or_else(|| DocError::Invalid.to_refusal())?;
+            let path = server_path(key, target, &id, state.generation, &item.path)?;
+            plan.meter.bytes += fetched.bytes.len() as u64;
+            let document = UploadDocument {
+                path,
+                bytes: fetched.bytes,
+                media_type: fetched.media_type,
+                metadata: vec![
+                    ("matrix_source_item_id".into(), id),
+                    ("matrix_source_path".into(), item.path.into()),
+                ],
+            };
+            let hash = document.content_hash();
+            let already_synced = state.content_hash.as_ref() == Some(&hash)
+                && state.server_path.as_ref() == Some(&document.path)
+                && state.mapped_class.as_ref() == Some(&class);
+            state.content_hash = Some(hash);
+            state.mapped_class = Some(class.clone());
+            state.server_path = Some(document.path.clone());
+            if already_synced {
+                *plan.meter.skips.entry("unchanged").or_default() += 1;
+            } else {
+                uploads.entry(class).or_default().push(document);
+            }
+        }
+
+        if cancelled(cancel) {
+            outcome.cancelled = true;
+            break;
+        }
+        // Check all target wiring before the first external effect.
+        if uploads.keys().any(|class| !clients.contains_key(class)) {
+            return Err(Refusal::policy_delegation_unavailable(
+                "missing document upload principal",
+            ));
+        }
+        for (class, documents) in uploads {
+            let target = &spec.server_targets[&class];
+            let result = clients[&class]
+                .bulk_upload(&target.label, &documents)
+                .await
+                .map_err(|error| {
+                    use munarium_matrix_server_client::ServerError::Problem;
+                    match error {
+                        Problem {
+                            status: 401 | 403, ..
+                        } => Refusal::policy_denied("Server refused the document upload"),
+                        _ => Refusal::seal_failed("Server could not verify the document upload"),
+                    }
+                })?;
+            if result.failed != 0
+                || result.stored.saturating_add(result.skipped_existing) != documents.len() as u64
+            {
+                return Err(Refusal::seal_failed(
+                    "Server did not complete the document upload",
+                ));
+            }
+        }
+
+        let commit = tx
+            .commit_listing(
+                page.next_cursor.as_ref().map(Cursor::as_str),
+                &plan.items,
+                &plan.denials,
+                &plan.meter,
+                enumeration.as_ref().map(|pass| DocumentEnumerationPage {
+                    seen: &seen,
+                    complete: pass.complete,
+                }),
+                cancel,
+            )
+            .await
+            .map_err(store_refusal)?;
+        outcome.pages += 1;
+        outcome.meter.items += plan.meter.items + commit.deletions;
+        outcome.meter.bytes += plan.meter.bytes;
+        for (reason, count) in plan.meter.skips {
+            *outcome.meter.skips.entry(reason).or_default() += count;
+        }
+        outcome.meter.latest_modified_at = outcome
+            .meter
+            .latest_modified_at
+            .max(plan.meter.latest_modified_at);
+        if commit.cancelled {
+            outcome.cancelled = true;
+            break;
+        }
+        if !page.more {
+            break;
+        }
+    }
+    Ok(outcome.with_lag())
+}
+
+struct StoredKnownDocuments<'a>(&'a mut DocumentPage);
+
+#[async_trait::async_trait]
+impl KnownDocumentLookup for StoredKnownDocuments<'_> {
+    async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>, DocError> {
+        self.0
+            .item(item_id)
+            .await
+            .map_err(|_| DocError::Unavailable)?
+            .filter(|item| item.present)
+            .map(|item| {
+                Ok(KnownDocument {
+                    path: LogicalPath::new(item.path)?,
+                    version: item.version,
+                    principal_digest: item.principal_digest,
+                })
+            })
+            .transpose()
+    }
+}
+
+impl DocumentSyncOutcome {
+    fn with_lag(mut self) -> Self {
+        self.lag_seconds = self
+            .meter
+            .latest_modified_at
+            .map(|at| (Utc::now() - at).num_seconds().max(0));
+        self
+    }
+}
+
+fn cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Acquire)
+}
+
+fn store_refusal(_: munarium_matrix_store::StoreError) -> Refusal {
+    Refusal::source_unavailable("could not load or commit the document sync checkpoint")
+}
+
+fn server_path(
+    key: &DocumentSourceKey,
+    target: &DocumentUploadTarget,
+    id: &str,
+    generation: i64,
+    path: &LogicalPath,
+) -> Result<String, Refusal> {
+    // The base identifier is deliberately independent of the vendor's path.
+    // A new grant after denial uses a new generation because Server denial
+    // applies permanently to the old path.
+    let encoded =
+        serde_json::to_vec(&(&key.tenant, &key.asset_ref, id)).expect("strings serialize");
+    let digest = hex::encode(Sha256::digest(encoded));
+    let namespace = format!("{}/{digest}/{generation}", target.path_prefix);
+    LogicalPath::new(format!("{namespace}/{}", path.as_str()))
+        // The validated source path can itself use the entire Server path
+        // limit. Keep it in item state when the upload needs a short suffix.
+        .or_else(|_| LogicalPath::new(format!("{namespace}/document")))
+        .map(Into::into)
+        .map_err(DocError::to_refusal)
+}
+
+struct ScopePolicy {
+    include: Vec<Regex>,
+    exclude: Vec<Regex>,
+}
+
+impl ScopePolicy {
+    fn new(spec: &DocumentSourceSpec) -> Result<Self, Refusal> {
+        if !(1..=MAX_DOCUMENT_BYTES).contains(&spec.max_bytes) {
+            return Err(DocError::Invalid.to_refusal());
+        }
+        let compile = |patterns: &[String]| {
+            patterns
+                .iter()
+                .map(|pattern| {
+                    compile_document_glob(pattern).ok_or_else(|| DocError::Invalid.to_refusal())
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Self {
+            include: compile(&spec.scope.include)?,
+            exclude: compile(&spec.scope.exclude)?,
+        })
+    }
+
+    fn includes(&self, path: &str) -> bool {
+        (self.include.is_empty() || self.include.iter().any(|glob| glob.is_match(path)))
+            && !self.exclude.iter().any(|glob| glob.is_match(path))
+    }
+}
+
+fn mapped_class<'a>(
+    spec: &'a DocumentSourceSpec,
+    item: &DocumentRef,
+    acl: AclSupport,
+) -> Option<&'a str> {
+    if acl == AclSupport::None {
+        return None;
+    }
+    let mut class = None;
+    for principal in &item.read_principals {
+        let kind = match principal.kind {
+            PrincipalKind::User => "user",
+            PrincipalKind::Group => "group",
+            PrincipalKind::Anyone | PrincipalKind::Link => return None,
+        };
+        let name = spec.acl_mapping.get(&format!("{kind}:{}", principal.id))?;
+        if class.is_some_and(|previous| previous != name) {
+            return None;
+        }
+        class = Some(name.as_str());
+    }
+    class
+}
+
+#[derive(Default)]
+struct PagePlan {
+    items: BTreeMap<String, DocumentItemState>,
+    fetches: BTreeMap<String, (DocumentRef, String)>,
+    denials: Vec<DocumentDenial>,
+    meter: DocumentMeter,
+}
+
+impl PagePlan {
+    fn skip(&mut self, reason: &'static str) {
+        *self.meter.skips.entry(reason).or_default() += 1;
+    }
+
+    async fn observe(
+        &mut self,
+        tx: &mut DocumentPage,
+        change: DocChange,
+        spec: &DocumentSourceSpec,
+        policy: &ScopePolicy,
+        caps: DocCapabilities,
+    ) -> Result<(), Refusal> {
+        self.meter.items += 1;
+        let (id, scope, item) = match change {
+            DocChange::Delete { id, scope } => {
+                if caps.change_detection == ChangeDetection::None {
+                    return Err(DocError::Invalid.to_refusal());
+                }
+                (id, scope, None)
+            }
+            DocChange::Upsert { item }
+            | DocChange::Moved { item, .. }
+            | DocChange::AccessChanged { item } => {
+                (item.id.clone(), item.scope.clone(), Some(item))
+            }
+        };
+        if id.is_empty() || scope != spec.scope.id {
+            return Err(DocError::OutOfScope.to_refusal());
+        }
+        let mut previous = match self.items.remove(&id) {
+            Some(item) => Some(item),
+            None => tx.item(&id).await.map_err(store_refusal)?,
+        };
+        self.fetches.remove(&id);
+        let Some(item) = item else {
+            self.retire(&id, previous.as_mut(), "deleted")?;
+            if let Some(mut state) = previous {
+                state.present = false;
+                state.principal_digest = None;
+                self.items.insert(id, state);
+            }
+            return Ok(());
+        };
+        if item.version.is_empty() {
+            return Err(DocError::Invalid.to_refusal());
+        }
+        self.meter.latest_modified_at = self.meter.latest_modified_at.max(Some(item.modified_at));
+        let class = mapped_class(spec, &item, caps.acl_support);
+        let path = item.path.as_str();
+        if let Some(prefix) = spec.scope.path_prefix.as_deref() {
+            if path != prefix
+                && !path
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.starts_with('/'))
+            {
+                return Err(DocError::OutOfScope.to_refusal());
+            }
+        }
+        if let Some(state) = previous.as_mut() {
+            let removed = state
+                .mapped_class
+                .as_deref()
+                .is_some_and(|old| Some(old) != class);
+            let moved = state.server_path.is_some() && state.path != item.path.as_str();
+            if removed || moved {
+                self.retire(
+                    &id,
+                    Some(state),
+                    if removed { "acl_removed" } else { "moved" },
+                )?;
+            }
+        }
+        let mut state = previous.unwrap_or(DocumentItemState {
+            path: String::new(),
+            version: String::new(),
+            content_hash: None,
+            mapped_class: None,
+            server_path: None,
+            generation: 0,
+            principal_digest: None,
+            present: true,
+        });
+        state.path = item.path.as_str().to_owned();
+        state.version.clone_from(&item.version);
+        state.principal_digest = Some(principal_digest(&item.read_principals));
+        state.present = true;
+        self.items.insert(id.clone(), state);
+        if !policy.includes(path) {
+            self.skip("excluded_path");
+        } else if !spec
+            .scope
+            .media_types
+            .iter()
+            .any(|media| media == item.fetch_media_type())
+        {
+            self.skip("unsupported_media");
+        } else if item.export_media_type.is_none()
+            && item.size.is_some_and(|size| size > spec.max_bytes)
+        {
+            self.skip("too_large");
+        } else if let Some(class) = class {
+            self.fetches.insert(id, (item, class.into()));
+        } else {
+            self.skip("unmapped");
+        }
+        Ok(())
+    }
+
+    fn retire(
+        &mut self,
+        id: &str,
+        state: Option<&mut DocumentItemState>,
+        reason: &'static str,
+    ) -> Result<(), Refusal> {
+        let (mapped_class, server_path) = match state {
+            Some(state) => {
+                if state.server_path.is_some() {
+                    state.generation = state
+                        .generation
+                        .checked_add(1)
+                        .ok_or_else(|| DocError::Invalid.to_refusal())?;
+                }
+                state.content_hash = None;
+                (state.mapped_class.take(), state.server_path.take())
+            }
+            None => (None, None),
+        };
+        self.denials.push(DocumentDenial {
+            item_id: id.into(),
+            reason,
+            mapped_class,
+            server_path,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_source_paths_keep_a_stable_locator_in_the_class_namespace() {
+        let key = DocumentSourceKey {
+            tenant: "test-tenant".into(),
+            asset_ref: "manuals@1".into(),
+        };
+        let target = DocumentUploadTarget {
+            label: "manuals".into(),
+            path_prefix: "uploads/readers".into(),
+            principal: "ingest-reader".into(),
+            credential_ref: "env:DOCSRC_INGEST".into(),
+        };
+        let path = LogicalPath::new("x".repeat(1024)).unwrap();
+        let first = server_path(&key, &target, "example-item", 0, &path).unwrap();
+        assert!(first.starts_with("uploads/readers/"));
+        assert!(first.ends_with("/0/document"));
+        assert_eq!(
+            first,
+            server_path(&key, &target, "example-item", 0, &path).unwrap()
+        );
+        assert_ne!(
+            first,
+            server_path(&key, &target, "example-item", 1, &path).unwrap()
+        );
+    }
+}
