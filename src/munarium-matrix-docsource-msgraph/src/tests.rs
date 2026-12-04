@@ -495,13 +495,27 @@ impl WorkerState {
         cursor: Option<&Cursor>,
         limits: DocLimits,
     ) -> Result<DocumentSyncPage> {
+        self.sync_in_run(source, cursor, limits, &mut false).await
+    }
+
+    async fn sync_in_run(
+        &mut self,
+        source: &GraphSource,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        opened_pass: &mut bool,
+    ) -> Result<DocumentSyncPage> {
         let sync = source.list_sync_page(cursor, limits, self).await?;
         sync.validate(cursor, limits.max_items)?;
+        if *opened_pass && sync.superseded_pass_id().is_some() {
+            return Err(DocError::Invalid);
+        }
         let listing = &sync.listing.listing;
         match &listing.enumeration {
             Some(pass) if pass.first => {
                 assert_eq!(sync.superseded_pass_id(), self.active_pass.as_deref());
                 self.active_pass = Some(pass.id.clone());
+                *opened_pass = true;
             }
             Some(pass) => {
                 assert_eq!(sync.superseded_pass_id(), None);
@@ -816,6 +830,68 @@ async fn repeated_page_two_tombstone_completes_the_replacement_pass() {
     assert_eq!(state["recovery"]["confirmed_gone"], json!([]));
     let resumed = known.list(&source, Some(cursor), LIMITS).await.unwrap();
     assert!(resumed.enumeration.is_none());
+    s.verify();
+}
+
+#[tokio::test]
+async fn an_expired_replacement_can_be_superseded_from_its_saved_cursor_in_the_next_run() {
+    let mut s = Script::start().await;
+    let earlier_next = format!("{DELTA}?$skipToken=earlier");
+    let replacement_next = format!("{DELTA}?$skipToken=replacement");
+    let uncommitted = format!("{DELTA}?$skipToken=uncommitted");
+    let done = format!("{DELTA}?token=done");
+    s.token("initial");
+    s.page(DELTA, vec![], &earlier_next, true);
+    s.graph(&earlier_next, error(StatusCode::GONE, "resyncRequired"));
+    s.page(DELTA, vec![], &replacement_next, true);
+    s.graph(&replacement_next, error(StatusCode::GONE, "resyncRequired"));
+    s.page(DELTA, vec![], &uncommitted, true);
+    // The worker rejects the preceding page before committing it. The next
+    // run reads the previously committed replacement cursor again.
+    s.graph(&replacement_next, error(StatusCode::GONE, "resyncRequired"));
+    s.page(DELTA, vec![], &done, false);
+
+    let source = s.source();
+    let mut known = WorkerState::default();
+    let earlier = known.list(&source, None, LIMITS).await.unwrap();
+    let earlier_pass = earlier.enumeration.unwrap();
+    let mut opened_pass = false;
+    let replacement = known
+        .sync_in_run(
+            &source,
+            earlier.page.next_cursor.as_ref(),
+            LIMITS,
+            &mut opened_pass,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replacement.superseded_pass_id(),
+        Some(earlier_pass.id.as_str())
+    );
+    let replacement = replacement.listing.listing;
+    let replacement_pass = replacement.enumeration.unwrap();
+    assert!(opened_pass && replacement_pass.first && !replacement_pass.complete);
+    let saved = replacement.page.next_cursor.as_ref();
+    assert_eq!(
+        known
+            .sync_in_run(&source, saved, LIMITS, &mut opened_pass)
+            .await,
+        Err(DocError::Invalid)
+    );
+    assert_eq!(
+        known.active_pass.as_deref(),
+        Some(replacement_pass.id.as_str())
+    );
+    let retry = known.sync(&source, saved, LIMITS).await.unwrap();
+    assert_eq!(
+        retry.superseded_pass_id(),
+        Some(replacement_pass.id.as_str())
+    );
+    let final_page = retry.listing.listing;
+    let completed = final_page.enumeration.unwrap();
+    assert!(completed.first && completed.complete && !final_page.page.more);
+    assert!(completed.seen.is_empty() && final_page.page.changes.is_empty());
     s.verify();
 }
 
@@ -2313,8 +2389,12 @@ async fn office_content_is_unchanged_and_download_redirect_must_pass_egress() {
         ),
     );
     let source = s.source();
-    let first = source.list_changes(None, LIMITS).await.unwrap();
-    let document = upsert(&first);
+    let first = source
+        .list_sync_page(None, LIMITS, &mut WorkerState::default())
+        .await
+        .unwrap();
+    assert!(first.listing.provenance.is_empty());
+    let document = upsert(&first.listing.listing.page);
     assert_eq!(document.export_media_type, None);
     let outcome = source.fetch(document, LIMITS).await.unwrap();
     assert_eq!(outcome.bytes, b"PK\0");

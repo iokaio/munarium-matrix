@@ -95,7 +95,10 @@ for known items outside the selected folder and restarts the pass when it
 confirms a move out. This check can add paged Graph reads for those folders.
 When a restart replaces an active pass, the connector names that pass as
 superseded on the replacement's opening page. Matrix drops the old pass and
-starts a fresh visit epoch automatically.
+starts a fresh visit epoch automatically. Each sync run can replace one pass
+carried over from an earlier run. If Graph requests another replacement
+after the current run opened a pass, Matrix keeps the saved cursor so the
+next sync run can replace it.
 Matrix can infer deletions only after every drive in that pass has supplied a
 terminal delta link. Changed items and skips count as observations. Unchanged
 items contribute only their IDs. On incremental feed pages, the connector
