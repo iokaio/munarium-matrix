@@ -1060,6 +1060,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn known_items_refuse_supersession_after_a_continuation_page() {
+        let limits = DocLimits {
+            max_items: 32,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(1),
+        };
+        let mut source = feed_rename();
+        source.pages = [("current", true), ("current", false), ("replacement", true)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, first))| {
+                let more = index < 2;
+                let mut page = rename_page(vec![], index + 1, more);
+                page.enumeration = Some(EnumerationPass {
+                    id: id.into(),
+                    scope: "fixture-scope".into(),
+                    first,
+                    complete: !more,
+                    seen: vec![],
+                });
+                page
+            })
+            .collect();
+        source.supersedes.insert(2, "current");
+
+        let mut known = KnownItems::default();
+        let opening = known.list(&source, None, limits).await.unwrap();
+        let continuation = known
+            .list(&source, opening.page.next_cursor.as_ref(), limits)
+            .await
+            .unwrap();
+        assert_eq!(
+            known
+                .list(&source, continuation.page.next_cursor.as_ref(), limits)
+                .await,
+            Err(DocError::Invalid)
+        );
+    }
+
+    #[tokio::test]
     async fn key_rename_detects_removal_from_completed_enumeration() {
         let mut source = feed_rename();
         source.pages[1].page.changes.clear();
