@@ -19,7 +19,7 @@ must declare no deletion detection.
 |---|---|---|---|---|---|---|---|
 | `sharepoint` | SharePoint Online | — | — | — | — | — | Not run |
 | `onedrive` | OneDrive | — | — | — | — | — | Not run |
-| `gdrive` | Google Drive | — | — | — | — | — | Not run |
+| `gdrive` | [Google Drive](gdrive.md) | Drive changes feed and worker-managed baseline enumeration | Per-item grants, including shared-drive inheritance | Docs, Sheets and Slides to Office | Binary revision and checksum. Native version checked before and after export | Yes | Local Drive HTTP fake and foundation conformance, including Rename |
 | `box` | Box | — | — | — | — | — | Not run |
 | `dropbox` | Dropbox | — | — | — | — | — | Not run |
 | `confluence` | Confluence Cloud | — | — | — | — | — | Not run |

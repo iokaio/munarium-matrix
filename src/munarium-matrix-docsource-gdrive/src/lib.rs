@@ -8,14 +8,14 @@ mod http;
 mod model;
 mod sync;
 
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use munarium_matrix_docsource::{
     verify_version, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError,
-    DocLimits, DocPosture, DocumentRef, DocumentSource, FetchedDocument, LogicalPath,
-    ReadPrincipal, Result,
+    DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument,
+    KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
 };
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION, CACHE_CONTROL},
@@ -69,20 +69,12 @@ pub struct DriveConfig {
     pub allow_hosts: Vec<String>,
 }
 
-/// Read the last applied document for a Drive file, scoped to the same source
-/// as the checkpoint. The caller updates its inventory when it applies a page.
-#[async_trait]
-pub trait KnownDriveItems: Send + Sync {
-    async fn get(&self, scope: &str, id: &str) -> Result<Option<DocumentRef>>;
-}
-
 pub struct GoogleDrive {
     config: DriveConfig,
     scope: String,
     http: Http,
     endpoints: Endpoints,
     token: Mutex<Option<Token>>,
-    known_items: Option<Arc<dyn KnownDriveItems>>,
 }
 
 /// Provenance for bytes obtained through Drive's native export endpoint.
@@ -121,12 +113,6 @@ impl GoogleDrive {
         Self::with_endpoints(config, Endpoints::google())
     }
 
-    /// Connect the worker's applied inventory for move, removal and ACL deltas.
-    pub fn with_known_items(mut self, known_items: Arc<dyn KnownDriveItems>) -> Self {
-        self.known_items = Some(known_items);
-        self
-    }
-
     fn with_endpoints(config: DriveConfig, endpoints: Endpoints) -> Result<Self> {
         check_id(config.root.id())?;
         check_opaque_id(&config.expected_permission_id)?;
@@ -147,7 +133,6 @@ impl GoogleDrive {
             http,
             endpoints,
             token: Mutex::new(None),
-            known_items: None,
         })
     }
 
@@ -522,11 +507,7 @@ impl DocumentSource for GoogleDrive {
 
     fn capabilities(&self) -> DocCapabilities {
         DocCapabilities {
-            change_detection: if self.known_items.is_some() {
-                ChangeDetection::FeedWithDeletions
-            } else {
-                ChangeDetection::None
-            },
+            change_detection: ChangeDetection::FullEnumeration,
             acl_support: AclSupport::Inherited,
             native_export: self.config.access == DriveAccess::Content,
             version_pinning: self.config.access == DriveAccess::Content,
@@ -551,9 +532,28 @@ impl DocumentSource for GoogleDrive {
 
     async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
         let deadline = deadline(limits)?;
-        tokio::time::timeout_at(deadline, self.advance(cursor, limits.max_items, deadline))
-            .await
-            .map_err(|_| DocError::Unavailable)?
+        let listing = tokio::time::timeout_at(
+            deadline,
+            self.advance(cursor, limits.max_items, deadline, None),
+        )
+        .await
+        .map_err(|_| DocError::Unavailable)??;
+        Ok(listing.page)
+    }
+
+    async fn list_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
+        let deadline = deadline(limits)?;
+        tokio::time::timeout_at(
+            deadline,
+            self.advance(cursor, limits.max_items, deadline, Some(known)),
+        )
+        .await
+        .map_err(|_| DocError::Unavailable)?
     }
 
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {

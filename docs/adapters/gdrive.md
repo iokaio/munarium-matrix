@@ -47,25 +47,26 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
 
 - **Scope and checkpoints.** The connector obtains a start page token before
   listing the folder tree. It then polls the user or shared-drive change log
-  from the checkpoint. The cursor stores the source binding, Drive page tokens
-  and a depth-first stack of folder paging positions. Drive page tokens are
-  passed back intact as parameter values. The serialized cursor is capped at
-  64 KiB. The scan supports 32 folder levels including the root. It reports
-  deeper branches as `too_large` coverage gaps. Save
-  the cursor only after applying the whole page. Keep prior paths and grants
-  in the applied inventory and supply that inventory through
-  `with_known_items` for change comparison. An interrupted page can be replayed
-  from its preceding cursor. If Drive rejects a change token with HTTP 404
-  or 410, the connector gets a fresh start token and starts a full enumeration.
+  from the checkpoint. The 64 KiB cursor stores the source binding, Drive page
+  tokens, the enumeration pass ID and a depth-first stack of folder paging
+  positions. Drive page tokens are passed back intact as parameter values.
+  Matrix commits the cursor with each applied page and supplies the prior
+  path, version and grant digest through its known-document lookup. A pass
+  resumes with the same ID after interruption. If Drive rejects a change
+  token with HTTP 404 or 410, the connector gets a new start token and begins
+  a new pass. Polling resumes from the saved feed position on the next sync
+  after a pass completes.
 - **Deletion and moves.** Removed, trashed and out-of-scope items previously
   applied to the inventory produce deletions. A removal can mean loss of access
-  for the reader. Folder changes can trigger a fresh enumeration. Deletions
-  inferred from items absent from that enumeration require worker full-pass
-  support. Feed deletions, moves and ACL removals require a known-item lookup
-  to correlate affected files to the source inventory. The polling interval,
-  vendor delay and page backlog determine when changes arrive. A reader that
-  loses the feed itself cannot confirm further removals until access is
-  restored or an operator reconciles the source.
+  for the reader. Scoped folder changes can trigger a fresh enumeration.
+  During a pass the connector reports changed items, skips with stable IDs
+  and the IDs of unchanged items. Matrix queues deletion denials for omitted
+  items only after completing the pass. A rename retains the Drive file ID.
+  Folder listings reflect the live tree, and the feed catches changes from
+  the token captured before the baseline. Polling, vendor delay and page
+  backlog determine when changes arrive. If the reader loses feed access,
+  restoring access or operator reconciliation is needed to confirm removals.
+  See [full enumeration and cursor state](document-sources.md#full-enumeration-and-cursor-state).
 - **Permissions.** The connector reads `permissions.list` per item and uses
   the shared-drive details supplied by Drive for direct and inherited
   grants. It distinguishes users, groups, discoverable `anyone` grants,
@@ -76,25 +77,29 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   grants are omitted pending a domain
   principal kind in the document-source interface. Group membership and changes
   in external identity directories are outside this feed. Expired, deleted
-  and view-only grants are omitted on observation. A removal takes precedence
-  when the same record also changed path or version. Its event carries the
-  complete new reference so the worker can apply both changes. ACL
+  and view-only grants are omitted on observation. A changed grant digest
+  produces an access change on the feed. When the path also changes, the
+  move carries the current grants. During enumeration a fresh observation
+  carries the current grants for worker reconciliation. ACL
   observations depend on the reader's visibility, Drive's propagation, and the
   same polling and backlog as deletions. There is no measured bound for
   denial or ACL lag. Unusable permission rows are omitted and counted by
   reason. A pending owner contributes only a confirmed read-capable
   non-owner grant. A denied permission request records a `denied` coverage
-  gap and supplies no document to authorize. Transient permission failures
-  fail the page for replay.
-- **Sparse records.** A file or change record with unusable metadata is
-  reported as skipped. Other records on the page remain eligible, and a
-  sparse record alone supplies no evidence of a deletion.
+  gap and supplies no document to authorize. The worker refuses that page.
+  Transient permission failures fail the page for replay.
+- **Sparse records.** A sparse feed record or an unusable document with
+  a verified ID can be skipped. A row that cannot identify the observed
+  item or establish whether there is a subtree prevents the worker's
+  enumeration from completing.
 - **Folders and shortcuts.** Folders establish the relative path. Shortcut
   targets are never traversed. Other unsupported native media and invalid
-  path components are reported as coverage gaps. A folder the reader cannot
-  list, including a limited-access folder, is reported as `denied`. Drive
-  allows siblings with the same name, so the file ID is the stable key when
-  display paths collide.
+  document path components are reported as coverage gaps. The scan supports
+  32 folder levels including the root. A deeper tree returns `too_large`
+  before Matrix can infer any deletion. A folder the reader cannot list,
+  including a limited-access folder, reports `denied` and prevents completion.
+  Drive allows siblings with the same name, so the file ID is the stable key
+  when display paths collide.
 - **Content and version.** For binary files, `files.get?alt=media` returns
   bytes that must match Drive's SHA-256 checksum or MD5 fallback. Binary
   versions use that checksum and the head revision when Drive supplies one.

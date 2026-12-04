@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use munarium_matrix_docsource::{
-    ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentRef, Result,
+    principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
+    DocumentRef, EnumerationPass, KnownDocument, KnownDocumentLookup, Result,
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -14,8 +16,7 @@ use crate::{
     segment, GoogleDrive, ScopePath,
 };
 
-const CURSOR_LIMIT: usize = 64 * 1024;
-const CURSOR_FORMAT: u8 = 3;
+const CURSOR_FORMAT: u8 = 4;
 const MAX_SCAN_DEPTH: u8 = 32;
 
 #[derive(Deserialize, Serialize)]
@@ -24,13 +25,13 @@ struct Position {
     format: u8,
     scope: String,
     feed: String,
-    feed_has_more: bool,
     phase: Phase,
 }
 
 #[derive(Deserialize, Serialize)]
 enum Phase {
     Scan {
+        pass_id: String,
         stack: Vec<Folder>,
         page_size: usize,
     },
@@ -47,18 +48,18 @@ struct Folder {
     after_id: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Observation {
-    Enumeration,
-    Feed,
-}
-
 impl Position {
-    fn begin_scan(&mut self, root: &str, page_size: usize) {
+    fn begin_scan(&mut self, root: &str, page_size: usize) -> Result<()> {
+        let mut pass_id = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut pass_id)
+            .map_err(|_| DocError::Unavailable)?;
         self.phase = Phase::Scan {
+            pass_id: hex::encode(pass_id),
             stack: vec![Folder::new(root.to_owned(), 1)],
             page_size,
         };
+        Ok(())
     }
 }
 
@@ -75,20 +76,6 @@ impl Folder {
 }
 
 impl GoogleDrive {
-    async fn known_item(&self, id: &str) -> Result<Option<DocumentRef>> {
-        let Some(lookup) = &self.known_items else {
-            return Ok(None);
-        };
-        let item = lookup.get(&self.scope, id).await?;
-        if item
-            .as_ref()
-            .is_some_and(|item| item.scope != self.scope || item.id != id)
-        {
-            return Err(DocError::OutOfScope);
-        }
-        Ok(item)
-    }
-
     fn delete(&self, id: &str) -> DocChange {
         DocChange::Delete {
             id: id.to_owned(),
@@ -114,16 +101,15 @@ impl GoogleDrive {
         previous: Option<&Cursor>,
         max_items: usize,
         deadline: Instant,
-    ) -> Result<ChangePage> {
+        mut known: Option<&mut dyn KnownDocumentLookup>,
+    ) -> Result<DocumentListing> {
         if max_items == 0 {
             return Err(DocError::Invalid);
         }
         let count = max_items.min(100);
         let mut position = match previous {
             Some(cursor) => {
-                if cursor.as_str().len() > CURSOR_LIMIT {
-                    return Err(DocError::TooLarge);
-                }
+                cursor.validate()?;
                 let position: Position =
                     serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
                 if position.format != CURSOR_FORMAT {
@@ -139,22 +125,22 @@ impl GoogleDrive {
                     format: CURSOR_FORMAT,
                     scope: self.scope.clone(),
                     feed: self.start_token(deadline).await?,
-                    feed_has_more: false,
                     phase: Phase::Feed,
                 };
-                position.begin_scan(self.config.root.id(), count);
+                position.begin_scan(self.config.root.id(), count)?;
                 position
             }
         };
-        let mut page = ChangePage {
+        let mut result = DocumentListing::from(ChangePage {
             changes: Vec::new(),
             skipped: Vec::new(),
             next_cursor: None,
             more: false,
-        };
+        });
         let phase = std::mem::replace(&mut position.phase, Phase::Feed);
         match phase {
             Phase::Scan {
+                pass_id,
                 mut stack,
                 page_size,
             } => {
@@ -164,25 +150,60 @@ impl GoogleDrive {
                 {
                     return Err(DocError::Invalid);
                 }
+                if !(1..=256).contains(&pass_id.len()) {
+                    return Err(DocError::Invalid);
+                }
+                if known.is_some() {
+                    let first = matches!(stack.as_slice(), [root]
+                        if root.id == self.config.root.id()
+                            && root.depth == 1 && root.page.is_none() && root.offset == 0);
+                    result.enumeration = Some(EnumerationPass {
+                        id: pass_id.clone(),
+                        scope: self.scope.clone(),
+                        first,
+                        complete: false,
+                        seen: Vec::new(),
+                    });
+                }
                 // A folder-only page can lead straight to a document page.
                 // Bound the work even when the tree contains no documents.
                 for _ in 0..16 {
-                    self.scan(&mut stack, &mut page, page_size, count, deadline)
-                        .await?;
-                    if !page.changes.is_empty() || !page.skipped.is_empty() || stack.is_empty() {
+                    self.scan(
+                        &mut stack,
+                        &mut result,
+                        page_size,
+                        count,
+                        deadline,
+                        &mut known,
+                    )
+                    .await?;
+                    if observations(&result) > 0 || stack.is_empty() {
                         break;
                     }
                 }
-                // Enumeration is separate from the feed so the worker can
-                // reconcile absence once it can track a full pass.
-                page.more = !stack.is_empty() || position.feed_has_more;
-                if !stack.is_empty() {
-                    position.phase = Phase::Scan { stack, page_size };
+                result.page.more = !stack.is_empty();
+                if result.page.more {
+                    position.phase = Phase::Scan {
+                        pass_id,
+                        stack,
+                        page_size,
+                    };
+                } else if let Some(pass) = &mut result.enumeration {
+                    // The worker refuses denied coverage. Never offer a
+                    // terminal pass that could infer absence from denial.
+                    pass.complete = !result
+                        .page
+                        .skipped
+                        .iter()
+                        .any(|skip| skip.reason == DocError::Denied);
                 }
             }
-            Phase::Feed => self.feed(&mut position, &mut page, count, deadline).await?,
+            Phase::Feed => {
+                self.feed(&mut position, &mut result, count, deadline, &mut known)
+                    .await?
+            }
         }
-        finish(position, page, previous, max_items)
+        finish(position, result, previous, max_items)
     }
 
     fn add_drive<'a>(&'a self, query: &mut Vec<(&'a str, &'a str)>) {
@@ -194,10 +215,11 @@ impl GoogleDrive {
     async fn scan(
         &self,
         stack: &mut Vec<Folder>,
-        result: &mut ChangePage,
+        result: &mut DocumentListing,
         page_size: usize,
         count: usize,
         deadline: Instant,
+        known: &mut Option<&mut dyn KnownDocumentLookup>,
     ) -> Result<()> {
         let mut folder = stack.pop().ok_or(DocError::Invalid)?;
         let root = folder.id == self.config.root.id();
@@ -211,7 +233,7 @@ impl GoogleDrive {
                 .await?
                 .ok_or(DocError::OutOfScope)?;
             if file.listing_denied() {
-                result.skipped.push(DocSkip {
+                result.page.skipped.push(DocSkip {
                     id: Some(folder.id),
                     reason: DocError::Denied,
                 });
@@ -223,15 +245,18 @@ impl GoogleDrive {
                 Ok(file) if file.mime_type == FOLDER => match self.path(&file, deadline).await? {
                     ScopePath::Present(_) if !file.listing_denied() => Ok(true),
                     ScopePath::Present(_) => {
-                        result.skipped.push(DocSkip {
+                        result.page.skipped.push(DocSkip {
                             id: Some(folder.id.clone()),
                             reason: DocError::Denied,
                         });
                         Ok(false)
                     }
                     ScopePath::Absent => Ok(false),
+                    ScopePath::Unrepresentable if result.enumeration.is_some() => {
+                        Err(DocError::Invalid)
+                    }
                     ScopePath::Unrepresentable => {
-                        result.skipped.push(DocSkip {
+                        result.page.skipped.push(DocSkip {
                             id: Some(folder.id.clone()),
                             reason: DocError::Invalid,
                         });
@@ -291,7 +316,7 @@ impl GoogleDrive {
             folder.offset = offset;
             let mut child = None;
             for (index, row) in page.files.into_iter().enumerate().skip(offset) {
-                if result.changes.len() + result.skipped.len() == count {
+                if observations(result) >= count {
                     break;
                 }
                 folder.offset = index + 1;
@@ -300,15 +325,23 @@ impl GoogleDrive {
                     .and_then(serde_json::Value::as_str)
                     .filter(|id| check_id(id).is_ok())
                     .map(str::to_owned);
+                let mime = row.get("mimeType").and_then(serde_json::Value::as_str);
+                let could_be_folder = mime.is_none_or(|mime| mime == FOLDER);
                 let file = match decode_row::<File>(row, "id") {
                     Ok(file) => file,
                     Err(skip) => {
-                        result.skipped.push(skip);
+                        if result.enumeration.is_some() && (skip.id.is_none() || could_be_folder) {
+                            return Err(DocError::Invalid);
+                        }
+                        result.page.skipped.push(skip);
                         continue;
                     }
                 };
                 if check_id(&file.id).is_err() {
-                    result.skipped.push(DocSkip {
+                    if result.enumeration.is_some() {
+                        return Err(DocError::Invalid);
+                    }
+                    result.page.skipped.push(DocSkip {
                         id: None,
                         reason: DocError::Invalid,
                     });
@@ -318,7 +351,10 @@ impl GoogleDrive {
                     || !self.config.root.contains(&file)
                     || file.trashed
                 {
-                    result.skipped.push(DocSkip {
+                    if result.enumeration.is_some() {
+                        return Err(DocError::OutOfScope);
+                    }
+                    result.page.skipped.push(DocSkip {
                         id: None,
                         reason: DocError::OutOfScope,
                     });
@@ -330,17 +366,23 @@ impl GoogleDrive {
                         || file.id == self.config.root.id()
                         || segment(&file.name).is_err()
                     {
-                        result.skipped.push(DocSkip {
+                        if result.enumeration.is_some() {
+                            return Err(DocError::Invalid);
+                        }
+                        result.page.skipped.push(DocSkip {
                             id: Some(file.id),
                             reason: DocError::Invalid,
                         });
                     } else if file.listing_denied() {
-                        result.skipped.push(DocSkip {
+                        result.page.skipped.push(DocSkip {
                             id: Some(file.id),
                             reason: DocError::Denied,
                         });
                     } else if folder.depth == MAX_SCAN_DEPTH {
-                        result.skipped.push(DocSkip {
+                        if result.enumeration.is_some() {
+                            return Err(DocError::TooLarge);
+                        }
+                        result.page.skipped.push(DocSkip {
                             id: Some(file.id),
                             reason: DocError::TooLarge,
                         });
@@ -349,8 +391,10 @@ impl GoogleDrive {
                         break;
                     }
                 } else {
-                    self.observe(&file, Observation::Enumeration, result, deadline)
-                        .await?;
+                    if file.mime_type.is_empty() && result.enumeration.is_some() {
+                        return Err(DocError::Invalid);
+                    }
+                    self.observe(&file, result, deadline, known).await?;
                 }
             }
             if folder.offset < length {
@@ -374,9 +418,10 @@ impl GoogleDrive {
     async fn feed(
         &self,
         position: &mut Position,
-        result: &mut ChangePage,
+        result: &mut DocumentListing,
         count: usize,
         deadline: Instant,
+        known: &mut Option<&mut dyn KnownDocumentLookup>,
     ) -> Result<()> {
         let size = count.to_string();
         let fields = format!("nextPageToken,newStartPageToken,changes(changeType,fileId,driveId,removed,file({FILE_FIELDS}))");
@@ -402,9 +447,8 @@ impl GoogleDrive {
             Ok(response) => response,
             Err(Failure::Missing | Failure::Gone) => {
                 position.feed = self.start_token(deadline).await?;
-                position.feed_has_more = false;
-                position.begin_scan(self.config.root.id(), count);
-                result.more = true;
+                position.begin_scan(self.config.root.id(), count)?;
+                result.page.more = true;
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -426,7 +470,7 @@ impl GoogleDrive {
             let change = match decode_row::<Change>(row, "fileId") {
                 Ok(change) => change,
                 Err(skip) => {
-                    result.skipped.push(skip);
+                    result.page.skipped.push(skip);
                     continue;
                 }
             };
@@ -436,7 +480,7 @@ impl GoogleDrive {
                         && change.drive_id.is_some() =>
                 {
                     if change.removed {
-                        result.skipped.push(DocSkip {
+                        result.page.skipped.push(DocSkip {
                             id: change.drive_id,
                             reason: DocError::Denied,
                         });
@@ -447,7 +491,7 @@ impl GoogleDrive {
                 "drive" => {}
                 "file" => {
                     let Some(id) = change.file_id.filter(|id| check_id(id).is_ok()) else {
-                        result.skipped.push(DocSkip {
+                        result.page.skipped.push(DocSkip {
                             id: None,
                             reason: DocError::Invalid,
                         });
@@ -455,9 +499,8 @@ impl GoogleDrive {
                     };
                     let file = change.file.filter(|file| file.id == id);
                     if change.removed {
-                        let known = self.known_item(&id).await?.is_some();
-                        if known {
-                            result.changes.push(self.delete(&id));
+                        if lookup(known, &id).await?.is_some() {
+                            result.page.changes.push(self.delete(&id));
                         }
                         if id == self.config.root.id() {
                             rescan = true;
@@ -467,7 +510,7 @@ impl GoogleDrive {
                         continue;
                     }
                     let Some(file) = file else {
-                        result.skipped.push(DocSkip {
+                        result.page.skipped.push(DocSkip {
                             id: Some(id),
                             reason: DocError::Invalid,
                         });
@@ -476,28 +519,26 @@ impl GoogleDrive {
                     if file.mime_type == FOLDER {
                         // Moves and permission changes can affect descendants even
                         // when Drive emits an entry only for the folder.
-                        let known = self.known_item(&id).await?.is_some();
-                        if known {
-                            result.changes.push(self.delete(&id));
+                        let was_document = lookup(known, &id).await?.is_some();
+                        if was_document {
+                            result.page.changes.push(self.delete(&id));
                         }
-                        rescan |= known || self.folder_in_scope(file, deadline).await?;
+                        rescan |= was_document || self.folder_in_scope(file, deadline).await?;
                     } else {
-                        self.observe(&file, Observation::Feed, result, deadline)
-                            .await?;
+                        self.observe(&file, result, deadline, known).await?;
                     }
                 }
-                _ => result.skipped.push(DocSkip {
+                _ => result.page.skipped.push(DocSkip {
                     id: change.file_id.filter(|id| check_id(id).is_ok()),
                     reason: DocError::Invalid,
                 }),
             }
         }
         position.feed = next;
-        position.feed_has_more = more;
         if rescan {
-            position.begin_scan(self.config.root.id(), count);
+            position.begin_scan(self.config.root.id(), count)?;
         }
-        result.more = more || rescan;
+        result.page.more = more || rescan;
         Ok(())
     }
 
@@ -516,15 +557,15 @@ impl GoogleDrive {
     async fn observe(
         &self,
         file: &File,
-        observation: Observation,
-        page: &mut ChangePage,
+        result: &mut DocumentListing,
         deadline: Instant,
+        known: &mut Option<&mut dyn KnownDocumentLookup>,
     ) -> Result<()> {
         let item = match self.path(file, deadline).await? {
             ScopePath::Present(path) => self.make_ref(file, path),
             ScopePath::Absent => {
-                if observation == Observation::Feed && self.known_item(&file.id).await?.is_some() {
-                    page.changes.push(self.delete(&file.id));
+                if result.enumeration.is_none() && lookup(known, &file.id).await?.is_some() {
+                    result.page.changes.push(self.delete(&file.id));
                 }
                 return Ok(());
             }
@@ -535,7 +576,7 @@ impl GoogleDrive {
                 match self.principals(&file.id, deadline).await {
                     Ok(principals) => item.read_principals = principals,
                     Err(DocError::Denied) => {
-                        page.skipped.push(DocSkip {
+                        result.page.skipped.push(DocSkip {
                             id: Some(file.id.clone()),
                             reason: DocError::Denied,
                         });
@@ -543,9 +584,8 @@ impl GoogleDrive {
                     }
                     Err(error) => return Err(error),
                 }
-                let previous = self.known_item(&file.id).await?;
-                page.changes
-                    .extend(compare_item(previous.as_ref(), item, observation));
+                let previous = lookup(known, &file.id).await?;
+                compare_item(previous, item, result);
             }
             Err(
                 reason @ (DocError::Invalid
@@ -553,7 +593,7 @@ impl GoogleDrive {
                 | DocError::VersionChanged
                 | DocError::TooLarge),
             ) => {
-                page.skipped.push(DocSkip {
+                result.page.skipped.push(DocSkip {
                     id: Some(file.id.clone()),
                     reason,
                 });
@@ -564,45 +604,61 @@ impl GoogleDrive {
     }
 }
 
-fn compare_item(
-    old: Option<&DocumentRef>,
-    item: DocumentRef,
-    observation: Observation,
-) -> Option<DocChange> {
-    if let Some(old) = old {
-        // Each event carries the complete replacement, even when its kind
-        // prioritizes a revoked grant or a changed path.
-        if old
-            .read_principals
-            .iter()
-            .any(|principal| !item.read_principals.contains(principal))
-        {
-            return Some(DocChange::AccessChanged { item });
-        }
-        if old.path != item.path {
-            return Some(DocChange::Moved {
-                item,
-                old_path: old.path.clone(),
-            });
-        }
-        if observation == Observation::Feed && old == &item {
-            return None;
-        }
+async fn lookup(
+    known: &mut Option<&mut dyn KnownDocumentLookup>,
+    id: &str,
+) -> Result<Option<KnownDocument>> {
+    match known {
+        Some(known) => known.lookup(id).await,
+        None => Ok(None),
     }
-    Some(DocChange::Upsert { item })
+}
+
+fn compare_item(old: Option<KnownDocument>, item: DocumentRef, result: &mut DocumentListing) {
+    let change = match old {
+        Some(old) if old.path != item.path => DocChange::Moved {
+            item,
+            old_path: old.path,
+        },
+        Some(old) if old.principal_digest.is_some() => {
+            let digest = principal_digest(&item.read_principals);
+            let same_grants = old.principal_digest.as_deref() == Some(digest.as_str());
+            if same_grants && old.version == item.version {
+                if let Some(pass) = &mut result.enumeration {
+                    pass.seen.push(item.id);
+                }
+                return;
+            }
+            if !same_grants && result.enumeration.is_none() {
+                // A digest change can include revocations. Carry the full
+                // current grants so the worker can reconcile authorization.
+                DocChange::AccessChanged { item }
+            } else {
+                DocChange::Upsert { item }
+            }
+        }
+        _ => DocChange::Upsert { item },
+    };
+    result.page.changes.push(change);
+}
+
+fn observations(result: &DocumentListing) -> usize {
+    result.page.changes.len()
+        + result.page.skipped.len()
+        + result
+            .enumeration
+            .as_ref()
+            .map_or(0, |pass| pass.seen.len())
 }
 
 fn finish(
     position: Position,
-    mut page: ChangePage,
+    mut result: DocumentListing,
     previous: Option<&Cursor>,
     max_items: usize,
-) -> Result<ChangePage> {
+) -> Result<DocumentListing> {
     let encoded = serde_json::to_string(&position).map_err(|_| DocError::Invalid)?;
-    if encoded.len() > CURSOR_LIMIT {
-        return Err(DocError::TooLarge);
-    }
-    page.next_cursor = Some(Cursor::new(encoded));
-    page.validate(previous, max_items)?;
-    Ok(page)
+    result.page.next_cursor = Some(Cursor::try_new(encoded)?);
+    result.validate(previous, max_items)?;
+    Ok(result)
 }
