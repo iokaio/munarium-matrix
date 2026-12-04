@@ -240,6 +240,15 @@ impl KnownDocumentLookup for KnownItems {
         }
         Ok(found)
     }
+
+    async fn has_present_descendants(&mut self, prefix: &LogicalPath) -> Result<bool> {
+        Ok(self.items.values().any(|(_, item)| {
+            item.path
+                .as_str()
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+        }))
+    }
 }
 
 impl KnownItems {
@@ -848,6 +857,10 @@ mod tests {
                 known.lookup_path(&new).await.unwrap().unwrap().0,
                 "new/report.txt"
             );
+            let old_dir = LogicalPath::new("old").unwrap();
+            let new_dir = LogicalPath::new("new").unwrap();
+            assert!(!known.has_present_descendants(&old_dir).await.unwrap());
+            assert!(known.has_present_descendants(&new_dir).await.unwrap());
         }
     }
 

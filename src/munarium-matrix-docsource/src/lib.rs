@@ -364,6 +364,13 @@ pub trait KnownDocumentLookup: Send {
     ) -> Result<Option<(String, KnownDocument)>> {
         Ok(None)
     }
+
+    /// Check for a present item below the prefix in this source scope. An
+    /// item at the prefix itself is not a descendant. The default is
+    /// conservative so a path-only folder tombstone can trigger a re-baseline.
+    async fn has_present_descendants(&mut self, _prefix: &LogicalPath) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -504,7 +511,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn existing_id_only_lookups_default_to_no_path_match() {
+    async fn existing_id_only_lookups_use_conservative_path_defaults() {
         struct IdOnly;
 
         #[async_trait]
@@ -516,6 +523,7 @@ mod tests {
 
         let path = LogicalPath::new("manuals/report.txt").unwrap();
         assert_eq!(IdOnly.lookup_path(&path).await, Ok(None));
+        assert_eq!(IdOnly.has_present_descendants(&path).await, Ok(true));
     }
 
     #[test]

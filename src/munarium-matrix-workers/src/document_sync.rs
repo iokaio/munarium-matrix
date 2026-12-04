@@ -349,6 +349,13 @@ impl KnownDocumentLookup for StoredKnownDocuments<'_> {
             )
         }))
     }
+
+    async fn has_present_descendants(&mut self, prefix: &LogicalPath) -> Result<bool, DocError> {
+        self.0
+            .has_present_descendants(prefix.as_str())
+            .await
+            .map_err(|_| DocError::Unavailable)
+    }
 }
 
 impl DocumentSyncOutcome {

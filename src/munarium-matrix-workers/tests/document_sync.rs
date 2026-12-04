@@ -49,6 +49,7 @@ struct Source {
     change_detection: ChangeDetection,
     expected_known: Vec<(&'static str, Option<KnownDocument>)>,
     expected_paths: Vec<(&'static str, PathLookupResult)>,
+    expected_descendants: Vec<(&'static str, bool)>,
     cancel_on_fetch: Option<(String, Arc<AtomicBool>)>,
 }
 
@@ -87,6 +88,15 @@ impl DocumentSource for Source {
             assert_eq!(
                 known.lookup_path(&LogicalPath::new(*path)?).await,
                 *expected
+            );
+        }
+        for (prefix, expected) in &self.expected_descendants {
+            assert_eq!(
+                known
+                    .has_present_descendants(&LogicalPath::new(*prefix)?)
+                    .await?,
+                *expected,
+                "{prefix}"
             );
         }
         Ok(self.pages[cursor.map_or("", Cursor::as_str)].clone())
@@ -159,6 +169,7 @@ fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection
         change_detection,
         expected_known: Vec::new(),
         expected_paths: Vec::new(),
+        expected_descendants: Vec::new(),
         cancel_on_fetch: None,
     }
 }
@@ -489,6 +500,90 @@ async fn path_lookup_refuses_ambiguous_present_items() {
     source = setup(&[("listed", page(vec![], "after-lookup", false))]);
     source.expected_paths = vec![(path, Err(munarium_matrix_docsource::DocError::Invalid))];
     run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn folder_tombstones_find_only_present_descendants_at_a_segment_boundary() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let clients = client(&MockServer::new());
+    let cancel = AtomicBool::new(false);
+    let opening = |scope: &str, entries: &[(&str, &str)]| {
+        let changes = entries
+            .iter()
+            .map(|(id, path)| DocChange::Upsert {
+                item: DocumentRef {
+                    path: LogicalPath::new(*path).unwrap(),
+                    scope: scope.into(),
+                    ..item(id, true)
+                },
+            })
+            .collect();
+        setup(&[("", page(changes, "listed", false))])
+    };
+    let other_tenant = DocumentSourceKey {
+        tenant: new_id("docsrc-test"),
+        ..key.clone()
+    };
+    let other_asset = DocumentSourceKey {
+        asset_ref: "other-manuals@1".into(),
+        ..key.clone()
+    };
+    let mut other_scope = spec.clone();
+    other_scope.scope.id = "example-tenant/site-2".into();
+    for (partition, config, entries) in [
+        (
+            &key,
+            &spec,
+            &[
+                ("self", "manuals/a"),
+                ("child", "manuals/a/nested/report.txt"),
+                ("sibling", "manuals/ab/report.txt"),
+            ][..],
+        ),
+        (
+            &other_tenant,
+            &spec,
+            &[("other-tenant", "manuals/a/tenant.txt")][..],
+        ),
+        (
+            &other_asset,
+            &other_scope,
+            &[("other-scope", "manuals/a/scope.txt")][..],
+        ),
+    ] {
+        let source = opening(&config.scope.id, entries);
+        run_document_sync(&store, partition, &source, config, &clients, &cancel)
+            .await
+            .unwrap();
+    }
+    let mut deletion = setup(&[(
+        "listed",
+        page(
+            vec![DocChange::Delete {
+                id: "child".into(),
+                scope: spec.scope.id.clone(),
+            }],
+            "deleted",
+            false,
+        ),
+    )]);
+    deletion.expected_descendants = vec![("manuals/a", true), ("manuals/a/nested", true)];
+    run_document_sync(&store, &key, &deletion, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+
+    let mut after = setup(&[("deleted", page(vec![], "checked", false))]);
+    after.expected_descendants = vec![
+        ("manuals/a", false),
+        ("manuals/a/nested", false),
+        ("manuals/ab", true),
+    ];
+    run_document_sync(&store, &key, &after, &spec, &clients, &cancel)
         .await
         .unwrap();
 }

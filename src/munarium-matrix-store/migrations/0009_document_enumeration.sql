@@ -16,6 +16,6 @@ ALTER TABLE matrix.document_source_items
     ADD COLUMN seen_epoch BIGINT,
     ADD COLUMN present BOOLEAN NOT NULL DEFAULT true;
 
--- A path-only deletion can resolve a present item without scanning its scope.
+-- Use byte order for exact paths and ranges of slash-separated descendants.
 CREATE INDEX document_source_present_path
-    ON matrix.document_source_items (tenant_id, asset_ref, path) WHERE present;
+    ON matrix.document_source_items (tenant_id, asset_ref, path COLLATE "C") WHERE present;

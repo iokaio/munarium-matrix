@@ -108,6 +108,14 @@ normalization for listing and deletion notices. Unknown and deleted paths
 return `None`. An ambiguous path returns `DocError::Invalid`. Existing lookup
 implementations can use the default `Ok(None)` response.
 
+For a path-only folder tombstone, call
+`KnownDocumentLookup::has_present_descendants(&mut self, prefix: &LogicalPath)`.
+It checks for present items below that prefix in the same tenant, asset
+version and scope. For example, `a` matches `a/report.txt`. The path `a`
+itself and paths below `ab` do not count. If the result is `true`, re-baseline
+the source so the completed enumeration can account for removed descendants.
+The default is `Ok(true)` for implementations without a descendant check.
+
 The cursor limit is 65,536 UTF-8 bytes before JSON serialization. Use
 `Cursor::try_new` to check it during construction. Matrix checks incoming and
 returned cursors before a page publishes or advances its checkpoint. An

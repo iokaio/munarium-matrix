@@ -375,8 +375,8 @@ impl DocumentPage {
             return Ok(None);
         }
         let mut matches = sqlx::query_as(
-            "SELECT item_id, version, principal_digest FROM matrix.document_source_items
-             WHERE tenant_id = $1 AND asset_ref = $2 AND path = $3 AND present LIMIT 2",
+            r#"SELECT item_id, version, principal_digest FROM matrix.document_source_items
+               WHERE tenant_id = $1 AND asset_ref = $2 AND path COLLATE "C" = $3 AND present LIMIT 2"#,
         )
         .bind(&self.key.tenant)
         .bind(&self.key.asset_ref)
@@ -389,6 +389,27 @@ impl DocumentPage {
             ));
         }
         Ok(matches.pop())
+    }
+
+    pub async fn has_present_descendants(&mut self, prefix: &str) -> Result<bool> {
+        if self.scope_id.is_none() {
+            return Ok(true);
+        }
+        // In byte order '/' and '0' are adjacent. [prefix/, prefix0) covers
+        // only descendants, without treating '_' or '%' as wildcards.
+        Ok(sqlx::query_scalar(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM matrix.document_source_items
+                   WHERE tenant_id = $1 AND asset_ref = $2 AND present
+                     AND path COLLATE "C" >= $3 AND path COLLATE "C" < $4
+               )"#,
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(format!("{prefix}/"))
+        .bind(format!("{prefix}0"))
+        .fetch_one(&mut *self.tx)
+        .await?)
     }
 
     pub async fn commit(
