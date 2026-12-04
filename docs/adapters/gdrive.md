@@ -10,7 +10,11 @@ integration.
 
 1. Enable Drive API v3. Give a dedicated reader access to the My Drive folder
    or shared drive and verify that it can list the permissions and download the
-   files you expect Matrix to read. Scope and Drive sharing are separate grants.
+   files you expect Matrix to read. Listing detailed permissions requires a
+   Drive `writer`, `fileOrganizer`, `organizer`, or `owner` role. Pair that
+   role with the connector's read-only OAuth scope. A shared-drive feed requires
+   membership in that drive. For coverage of limited-access folders across a
+   shared drive, use an `organizer` identity.
 2. Configure `DriveRoot::MyDriveFolder` with the concrete folder ID or
    `DriveRoot::SharedDrive` with the shared drive ID. Set
    `expected_permission_id` to the reader's `user.permissionId` from Drive
@@ -23,8 +27,8 @@ integration.
 | Authentication | Configuration | Additional allowed hosts |
 | --- | --- | --- |
 | Service account | Provide the service account email and a PKCS#8 PEM key through `env:NAME`, `file:PATH` or a named `MUNARIUM_MATRIX_SECRET_<NAME>` reference. The connector signs an RS256 bearer assertion. An optional delegated subject requires a Google Workspace administrator to authorize domain-wide delegation for that account and scope. | `oauth2.googleapis.com` |
-| Compute Engine metadata | Attach a service account with the chosen Drive scope available to the VM. The connector requests a downscoped token with `enforce_scopes=true`. | `169.254.169.254` |
-| GKE metadata | Run with Workload Identity Federation and an IAM service account identity. Grant that identity `iam.serviceAccounts.getAccessToken` on the named Drive reader and enable the IAM Service Account Credentials API. The metadata token goes to the IAM Credentials API, which issues a token with the chosen Drive scope. | `169.254.169.254`, `iamcredentials.googleapis.com` |
+| Compute Engine metadata | Attach a service account with the chosen Drive scope available to the VM. The connector requests a downscoped token with `enforce_scopes=true`. | `metadata.google.internal`, optionally `169.254.169.254` |
+| GKE metadata | Run with Workload Identity Federation and an IAM service account identity. Grant that identity `iam.serviceAccounts.getAccessToken` on the named Drive reader and enable the IAM Service Account Credentials API. The metadata token goes to the IAM Credentials API, which issues a token with the chosen Drive scope. | `metadata.google.internal`, optionally `169.254.169.254`, and `iamcredentials.googleapis.com` |
 | Cloud Run metadata | Assign a Cloud Run service identity and grant it `iam.serviceAccounts.getAccessToken` on the named Drive reader. Enable the IAM Service Account Credentials API. The connector exchanges the metadata token for a token scoped to Drive. | `metadata.google.internal`, `iamcredentials.googleapis.com` |
 | Workload Identity Federation | Configure an OIDC workload identity pool provider and grant its principal `roles/iam.workloadIdentityUser` on the Drive reader. Enable the Security Token Service and IAM Service Account Credentials APIs. Provide the full provider resource name and a secret reference to a projected JWT. The connector reads the current token on refresh, exchanges it for an IAM-scoped token, and uses that token to obtain the chosen Drive scope. | `sts.googleapis.com`, `iamcredentials.googleapis.com` |
 
@@ -33,21 +37,26 @@ for metadata, permissions and content. Use
 `https://www.googleapis.com/auth/drive.metadata.readonly` (`MetadataOnly`)
 to list changes and permissions without content fetches. Google classifies both
 as restricted scopes. Metadata authentication uses fixed token routes with
-`Metadata-Flavor: Google`. Metadata and federated credentials used to
-impersonate a reader go only to the IAM Credentials API.
+`Metadata-Flavor: Google`. Compute Engine and GKE can fall back to the IPv4
+address when the hostname is unreachable and the address is allowed.
+Metadata and federated credentials used to impersonate a reader go only to
+the IAM Credentials API. The connector refreshes cached Drive tokens with
+60 seconds or less remaining.
 
 ## Coverage and lag
 
 - **Scope and checkpoints.** The connector obtains a start page token before
   listing the folder tree. It then polls the user or shared-drive change log
   from the checkpoint. The cursor stores the source binding, Drive page tokens
-  and folder paging positions. Drive page tokens are passed back intact as
-  parameter values. The serialized cursor is capped at 64 KiB. Save
+  and a depth-first stack of folder paging positions. Drive page tokens are
+  passed back intact as parameter values. The serialized cursor is capped at
+  64 KiB. The scan supports 32 folder levels including the root. It reports
+  deeper branches as `too_large` coverage gaps. Save
   the cursor only after applying the whole page. Keep prior paths and grants
   in the applied inventory and supply that inventory through
   `with_known_items` for change comparison. An interrupted page can be replayed
-  from its preceding cursor. A rejected cursor requires operator recovery
-  against the last applied inventory.
+  from its preceding cursor. If Drive rejects a change token with HTTP 404
+  or 410, the connector gets a fresh start token and starts a full enumeration.
 - **Deletion and moves.** Removed, trashed and out-of-scope items previously
   applied to the inventory produce deletions. A removal can mean loss of access
   for the reader. Folder changes can trigger a fresh enumeration. Deletions
@@ -60,8 +69,11 @@ impersonate a reader go only to the IAM Credentials API.
 - **Permissions.** The connector reads `permissions.list` per item and uses
   the shared-drive details supplied by Drive for direct and inherited
   grants. It distinguishes users, groups, discoverable `anyone` grants,
-  public links and domain links. Link IDs identify the grant and carry no
-  sharing URL. Discoverable domain grants are omitted pending a domain
+  public links and domain links. User and group IDs use the email address
+  when Drive supplies it and the opaque permission ID otherwise. Domain
+  links use the domain name and include grants where Drive omits
+  `allowFileDiscovery`. Link IDs carry no sharing URL. Discoverable domain
+  grants are omitted pending a domain
   principal kind in the document-source interface. Group membership and changes
   in external identity directories are outside this feed. Expired, deleted
   and view-only grants are omitted on observation. A removal takes precedence
@@ -69,24 +81,34 @@ impersonate a reader go only to the IAM Credentials API.
   complete new reference so the worker can apply both changes. ACL
   observations depend on the reader's visibility, Drive's propagation, and the
   same polling and backlog as deletions. There is no measured bound for
-  denial or ACL lag. Permission rows that cannot establish a grant are
-  omitted individually. A failed permission request still fails the page.
+  denial or ACL lag. Unusable permission rows are omitted and counted by
+  reason. A pending owner contributes only a confirmed read-capable
+  non-owner grant. A denied permission request records a `denied` coverage
+  gap and supplies no document to authorize. Transient permission failures
+  fail the page for replay.
 - **Sparse records.** A file or change record with unusable metadata is
   reported as skipped. Other records on the page remain eligible, and a
   sparse record alone supplies no evidence of a deletion.
 - **Folders and shortcuts.** Folders establish the relative path. Shortcut
   targets are never traversed. Other unsupported native media and invalid
-  path components are reported as coverage gaps. Drive allows siblings with
-  the same name, so the file ID is the stable key when display paths collide.
+  path components are reported as coverage gaps. A folder the reader cannot
+  list, including a limited-access folder, is reported as `denied`. Drive
+  allows siblings with the same name, so the file ID is the stable key when
+  display paths collide.
 - **Content and version.** For binary files, `files.get?alt=media` returns
-  bytes that must match Drive's SHA-256 checksum or MD5 fallback. Metadata and
-  ancestry are checked before and after the read. Native Docs, Sheets and Slides
-  carry their DOCX, XLSX and PPTX export media types in the listing. Drive
-  limits `files.export` to 10 MB. The connector applies that limit and the
-  caller's byte limit. Successful native responses currently return
-  `version_changed` because `files.export` supplies no documented revision
-  selector or response version marker. Native export coverage remains
-  unavailable for retrieval.
+  bytes that must match Drive's SHA-256 checksum or MD5 fallback. Binary
+  versions use that checksum and the head revision when Drive supplies one.
+  The connector checks ancestry and version before and after the read.
+  `files.export` serves Docs as DOCX, Sheets as XLSX and Slides as PPTX.
+  The connector checks the native file version before and after exporting
+  and refuses a changed version. This is a check around the export because
+  Drive supplies no revision selector in `files.export`.
+  `fetch_with_provenance` returns the native file ID, observed version,
+  and export media type together with the bytes. The connector skips native
+  files whose reported source size exceeds 10 MiB before making an export
+  request. The final export length can differ from the source size. The
+  response remains subject to the 10 MiB connector ceiling and caller's byte
+  limit.
 - **Retries.** The connector retries HTTP 429, Drive's HTTP 403
   `rateLimitExceeded` and `userRateLimitExceeded`, and HTTP 500, 502, 503
   and 504. It uses bounded exponential backoff with jitter, respects longer
@@ -103,14 +125,14 @@ Google's official sources were checked on 3 December 2026.
 
 | API or behavior | Official source |
 | --- | --- |
-| Drive reader identity and the fields mask | [about.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/about/get) |
-| Folder listing, corpus, paging and shared-drive flags | [files.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list), [Shared drive support](https://developers.google.com/workspace/drive/api/guides/enable-shareddrives) |
+| Drive reader identity and the fields mask | [about.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/about/get), [About resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/about) |
+| Folder listing, filtering, paging and shared-drive flags | [files.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list), [Search files](https://developers.google.com/workspace/drive/api/guides/search-files), [Query terms](https://developers.google.com/workspace/drive/api/guides/ref-search-terms), [Shared drive support](https://developers.google.com/workspace/drive/api/guides/enable-shareddrives) |
 | File metadata, version, digests and blob content | [files.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get), [File resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/files), [Download and export](https://developers.google.com/workspace/drive/api/guides/manage-downloads) |
 | Native Office formats, bytes and export ceiling | [files.export](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/export), [Export formats](https://developers.google.com/workspace/drive/api/guides/ref-export-formats) |
 | Start token, incremental pages and removals | [changes.getStartPageToken](https://developers.google.com/workspace/drive/api/reference/rest/v3/changes/getStartPageToken), [changes.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/changes/list), [Change resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/changes), [Track changes](https://developers.google.com/workspace/drive/api/guides/about-changes) |
-| Per-item permissions, inherited details and read roles | [permissions.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions/list), [Permission resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions), [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles) |
+| Per-item permissions, inherited details and read roles | [permissions.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions/list), [Permission resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions), [Roles and permissions](https://developers.google.com/workspace/drive/api/guides/ref-roles), [Shared drives](https://developers.google.com/workspace/drive/api/guides/about-shareddrives), [Limited-access folders](https://developers.google.com/workspace/drive/api/guides/limited-expansive-access) |
 | Service account JWT exchange and Drive scopes | [OAuth service accounts](https://developers.google.com/identity/protocols/oauth2/service-account), [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) |
-| Compute Engine, GKE and Cloud Run token paths | [VM metadata](https://docs.cloud.google.com/compute/docs/metadata/querying-metadata), [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), [Cloud Run service identity](https://docs.cloud.google.com/run/docs/securing/service-identity) |
+| Compute Engine, GKE and Cloud Run token paths | [VM metadata](https://docs.cloud.google.com/compute/docs/metadata/querying-metadata), [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), [Cloud Run runtime contract](https://docs.cloud.google.com/run/docs/container-contract), [Cloud Run service identity](https://docs.cloud.google.com/run/docs/securing/service-identity) |
 | OIDC token exchange and the IAM scope exchange | [Workload Identity Federation](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-other-providers), [Security Token Service token](https://docs.cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token), [generateAccessToken](https://docs.cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken) |
 | Drive error bodies, transient statuses and backoff | [Resolve errors](https://developers.google.com/workspace/drive/api/guides/handle-errors), [Drive API quotas](https://developers.google.com/workspace/drive/api/guides/quotas) |
 

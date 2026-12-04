@@ -254,6 +254,14 @@ impl Script {
         );
     }
 
+    fn export(&mut self, media: &str, response: ScriptedResponse) {
+        self.push(
+            &format!("/drive/v3/files/{DOC}/export"),
+            &[("mimeType", media)],
+            response,
+        );
+    }
+
     fn fetch(&mut self, file: Value, body: &'static str) {
         self.metadata(DOC, file.clone());
         self.root();
@@ -267,6 +275,7 @@ fn endpoints(fake: &FakeHttp) -> Endpoints {
     Endpoints {
         drive: fake.base_url.join("drive/v3/").unwrap(),
         metadata: fake.base_url.join(TOKEN_PATH).unwrap(),
+        metadata_fallback: fake.base_url.join(TOKEN_PATH).unwrap(),
         cloud_run_metadata: fake.base_url.join(TOKEN_PATH).unwrap(),
         oauth: fake.base_url.join("token").unwrap(),
         iam: fake.base_url.join("v1/").unwrap(),
@@ -340,6 +349,15 @@ fn file(id: &str, name: &str, parent: &str, version: &str, contents: &str) -> Va
 
 fn report(parent: &str, version: &str, body: &str) -> Value {
     file(DOC, "report.txt", parent, version, body)
+}
+
+fn native_file(kind: &str, version: &str) -> Value {
+    let mut file = report(ROOT, version, FIRST);
+    file["mimeType"] = json!(format!("application/vnd.google-apps.{kind}"));
+    let fields = file.as_object_mut().unwrap();
+    fields.remove("headRevisionId");
+    fields.remove("md5Checksum");
+    file
 }
 
 fn grant(id: &str, kind: &str) -> Value {
@@ -614,8 +632,6 @@ impl Fixture {
                     file["name"] = json!("../report");
                 } else {
                     file["mimeType"] = json!("application/vnd.google-apps.shortcut");
-                    file["shortcutDetails"] =
-                        json!({"targetId":"unrelated-target","targetMimeType":TEXT});
                 }
                 s.root();
                 s.snapshot(ROOT, None, None, vec![file]);
@@ -708,7 +724,7 @@ async fn shared_drive_uses_drive_corpus_and_preserves_effective_permission_kinds
         json!({"id":"published","type":"anyone","role":"reader","allowFileDiscovery":true,"view":"published"}),
     ]);
     s.permission_page(DOC, Some(ACL_NEXT), None, vec![
-        json!({"id":"org-link","type":"domain","domain":"example.com","role":"reader","allowFileDiscovery":false}),
+        json!({"id":"org.link","type":"domain","domain":"example.com","role":"reader"}),
         json!({"id":"domain-grant","type":"domain","domain":"example.com","role":"reader","allowFileDiscovery":true}),
         json!({"id":"public-link","type":"anyone","role":"reader","allowFileDiscovery":false}),
         json!({"id":"old-account","type":"user","role":"reader","deleted":true}),
@@ -731,7 +747,7 @@ async fn shared_drive_uses_drive_corpus_and_preserves_effective_permission_kinds
         (Group, "group-one"),
         (Anyone, "public"),
         (Link, "anyone:public-link"),
-        (Link, "domain:example.com:org-link"),
+        (Link, "domain:example.com"),
     ] {
         assert!(item.read_principals.contains(&ReadPrincipal {
             kind,
@@ -781,13 +797,13 @@ async fn removed_folder_starts_an_enumeration_without_synthesizing_deletions() {
     s.token(MARKER);
     s.start_position();
     s.root();
-    s.snapshot(ROOT, None, None, vec![child.clone(), surviving.clone()]);
+    s.snapshot(ROOT, None, None, vec![surviving.clone(), child.clone()]);
     s.root();
     s.permissions("surviving-file", vec![]);
     s.metadata(folder_id, child.clone());
     s.root();
     s.snapshot(folder_id, None, None, vec![descendant]);
-    s.metadata(folder_id, child);
+    s.metadata(folder_id, child.clone());
     s.root();
     s.permissions(DOC, vec![grant("reader-one", "user")]);
     s.change(
@@ -795,9 +811,10 @@ async fn removed_folder_starts_an_enumeration_without_synthesizing_deletions() {
         "change-2",
         false,
         vec![json!({
-            "changeType":"file","fileId":folder_id,"removed":true
+            "changeType":"file","fileId":folder_id,"removed":true,"file":child
         })],
     );
+    s.root();
     s.root();
     s.snapshot(ROOT, None, None, vec![surviving]);
     s.root();
@@ -831,6 +848,351 @@ async fn removed_folder_starts_an_enumeration_without_synthesizing_deletions() {
         Some(item)
     );
     assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn feed_ignores_unknown_removals_and_folders_outside_the_scope() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    s.direct_document(report(ROOT, "1", FIRST), vec![]);
+    let mut removed = entry(file("unknown-file", "other.txt", "unrelated", "1", FIRST));
+    removed["removed"] = json!(true);
+    s.change(
+        "change-1",
+        "change-2",
+        false,
+        vec![
+            removed,
+            json!({"changeType":"file","fileId":"unknown-removal","removed":true}),
+            entry(folder("unrelated-folder", "Unrelated", &["other-parent"])),
+        ],
+    );
+    s.metadata("other-parent", folder("other-parent", "Another tree", &[]));
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let baseline = drive.list_changes(None, LIMITS).await.unwrap();
+    let page = drive
+        .list_changes(baseline.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(!page.more && page.changes.is_empty() && page.skipped.is_empty());
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn expired_change_tokens_obtain_a_fresh_baseline() {
+    for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+        let mut s = Script::default();
+        s.token(MARKER);
+        s.start_position();
+        s.direct_document(report(ROOT, "1", FIRST), vec![]);
+        s.feed_response("change-1", error(status, "notFound"));
+        s.start_token(ScriptedResponse::json(json!({"startPageToken":FEED_NEXT})));
+        s.direct_document(report(ROOT, "2", SECOND), vec![]);
+        s.change(FEED_NEXT, "change-final", false, vec![]);
+        let fake = FakeHttp::start(s.responses).await;
+        let drive = source(&fake, false, true);
+        let baseline = drive.list_changes(None, LIMITS).await.unwrap();
+        let reset = drive
+            .list_changes(baseline.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert!(reset.more && reset.changes.is_empty());
+        let scan = drive
+            .list_changes(reset.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert_ne!(first_item(&scan).version, first_item(&baseline).version);
+        assert!(drive
+            .list_changes(scan.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap()
+            .changes
+            .is_empty());
+        assert_requests(&fake, &s.requests);
+    }
+}
+
+#[tokio::test]
+async fn shared_drive_feed_rescans_its_drive_and_reports_lost_membership() {
+    let mut s = Script {
+        shared: true,
+        ..Script::default()
+    };
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(SHARED, None, None, vec![]);
+    s.change(
+        "change-1",
+        "change-2",
+        false,
+        vec![json!({"changeType":"drive","driveId":"other-drive","removed":false})],
+    );
+    s.change(
+        "change-2",
+        "change-3",
+        false,
+        vec![json!({"changeType":"drive","driveId":SHARED,"removed":false})],
+    );
+    s.root();
+    s.snapshot(SHARED, None, None, vec![]);
+    s.change(
+        "change-3",
+        "change-4",
+        false,
+        vec![json!({"changeType":"drive","driveId":SHARED,"removed":true})],
+    );
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, true, true);
+    let baseline = drive.list_changes(None, LIMITS).await.unwrap();
+    let other = drive
+        .list_changes(baseline.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(!other.more && other.changes.is_empty());
+    let same = drive
+        .list_changes(other.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(same.more && same.changes.is_empty());
+    let scan = drive
+        .list_changes(same.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(!scan.more);
+    let removed = drive
+        .list_changes(scan.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(!removed.more && removed.changes.is_empty());
+    assert_eq!(
+        removed.skipped,
+        vec![munarium_matrix_docsource::DocSkip {
+            id: Some(SHARED.into()),
+            reason: DocError::Denied,
+        }]
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn limited_access_folders_and_denied_permissions_report_coverage_gaps() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut locked = folder("locked-folder", "Limited", &[ROOT]);
+    locked["inheritedPermissionsDisabled"] = json!(true);
+    locked["capabilities"] = json!({"canListChildren":false});
+    s.root();
+    s.snapshot(ROOT, None, None, vec![locked, report(ROOT, "1", FIRST)]);
+    s.root();
+    s.permissions(DOC, vec![]);
+    *s.responses.last_mut().unwrap() = error(StatusCode::FORBIDDEN, "insufficientFilePermissions");
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let page = drive.list_changes(None, LIMITS).await.unwrap();
+    assert!(page.changes.is_empty());
+    for (skip, id) in page.skipped.iter().zip(["locked-folder", DOC]) {
+        assert_eq!(skip.id.as_deref(), Some(id));
+        assert_eq!(skip.reason, DocError::Denied);
+    }
+    assert_eq!(page.skipped.len(), 2);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn lists_usable_permission_identities_only() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    s.direct_document(report(ROOT,"1",FIRST),vec![
+        json!({"id":"person.opaque:/1","type":"user","role":"reader","emailAddress":"Reader@Example.com"}),
+        json!({"id":"group.opaque","type":"group","role":"reader","emailAddress":"Editors@Example.com"}),
+        json!({"type":"user","role":"reader","emailAddress":"Reader@Example.com"}),
+        json!({"id":"fallback:/id.1","type":"group","role":"reader"}),
+        json!({"id":"viewer-pending","type":"user","role":"writer","pendingOwner":true}),
+        json!({"id":"bad-pending","type":"user","role":"owner","pendingOwner":true}),
+        json!({"id":"unsafe-blank id","type":"user","role":"reader"}),
+        json!({"id":"unrecognized-principal","type":"unexpected","role":"reader"}),
+        json!({"id":"link-grant","type":"domain","role":"reader","domain":"Example.com"}),
+    ]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let page = drive.list_changes(None, LIMITS).await.unwrap();
+    let ids: Vec<_> = first_item(&page)
+        .read_principals
+        .iter()
+        .map(|principal| principal.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "domain:example.com",
+            "editors@example.com",
+            "fallback:/id.1",
+            "reader@example.com",
+            "viewer-pending"
+        ]
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn multi_parent_feed_record_is_a_coverage_gap_without_an_inferred_delete() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut item = report(ROOT, "1", FIRST);
+    s.direct_document(item.clone(), vec![]);
+    item["parents"] = json!([ROOT, "other-parent"]);
+    s.change("change-1", "change-2", false, vec![entry(item)]);
+    let fake = FakeHttp::start(s.responses).await;
+    let inventory = Arc::new(AppliedItems::default());
+    let drive = source(&fake, false, true).with_known_items(inventory.clone());
+    let first = drive.list_changes(None, LIMITS).await.unwrap();
+    inventory.apply(&first).await;
+    let page = drive
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(page.changes.is_empty());
+    assert_eq!(
+        page.skipped,
+        vec![munarium_matrix_docsource::DocSkip {
+            id: Some(DOC.into()),
+            reason: DocError::Invalid
+        }]
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn tree_depth_limit_reports_the_folder_that_cannot_be_visited() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.root();
+    s.snapshot(ROOT, None, None, vec![folder("too-deep", "Deep", &[ROOT])]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let position = Cursor::new(json!({
+        "format":3,"scope":drive.scope,"feed":"start","feed_has_more":false,
+        "phase":{"Scan":{"stack":[{"id":ROOT,"page":null,"depth":32,"offset":0,"after_id":null}],"page_size":32}}
+    }).to_string());
+    let page = drive.list_changes(Some(&position), LIMITS).await.unwrap();
+    assert_eq!(
+        page.skipped,
+        vec![munarium_matrix_docsource::DocSkip {
+            id: Some("too-deep".into()),
+            reason: DocError::TooLarge
+        }]
+    );
+    assert!(!page.more);
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn five_thousand_siblings_fit_in_a_depth_first_cursor() {
+    use axum::{
+        extract::{OriginalUri, State},
+        Json, Router,
+    };
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    const WIDTH: usize = 5_000;
+    type Seen = StdArc<StdMutex<BTreeSet<String>>>;
+
+    async fn route(State(seen): State<Seen>, OriginalUri(uri): OriginalUri) -> Json<Value> {
+        let path = uri.path();
+        if path == TOKEN_PATH {
+            return Json(json!({"access_token":MARKER,"expires_in":3600,"token_type":"Bearer"}));
+        }
+        if path == "/drive/v3/about" {
+            return Json(json!({"user":{"permissionId":IDENTITY}}));
+        }
+        if path == "/drive/v3/changes/startPageToken" {
+            return Json(json!({"startPageToken":"wide-baseline"}));
+        }
+        if let Some(id) = path.strip_prefix("/drive/v3/files/") {
+            return Json(if id == ROOT {
+                folder(id, "Root", &[])
+            } else {
+                assert!(id.starts_with("wide-"));
+                folder(id, "Child", &[ROOT])
+            });
+        }
+        assert_eq!(path, "/drive/v3/files");
+        let mut url = Url::parse("https://example.com/").unwrap();
+        url.set_query(uri.query());
+        let query: BTreeMap<_, _> = url.query_pairs().collect();
+        let parent = query["q"].split('\'').nth(1).unwrap();
+        if parent != ROOT {
+            assert!(parent.starts_with("wide-"));
+            assert!(seen.lock().unwrap().insert(parent.to_owned()));
+            return Json(json!({"files":[]}));
+        }
+        let offset = query
+            .get("pageToken")
+            .map_or(0, |token| token.parse().unwrap());
+        let size = query["pageSize"].parse::<usize>().unwrap();
+        let end = (offset + size).min(WIDTH);
+        let result: Vec<_> = (offset..end)
+            .map(|i| folder(&format!("wide-{i}"), "Child", &[ROOT]))
+            .collect();
+        let mut page = json!({"files":result});
+        if end < WIDTH {
+            page["nextPageToken"] = json!(end.to_string());
+        }
+        Json(page)
+    }
+
+    let seen: Seen = StdArc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let router = Router::new().fallback(route).with_state(seen.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut endpoints = Endpoints::google();
+    endpoints.drive = base.join("drive/v3/").unwrap();
+    endpoints.metadata = base.join(TOKEN_PATH).unwrap();
+    let drive = GoogleDrive::with_endpoints(
+        DriveConfig {
+            root: DriveRoot::MyDriveFolder {
+                folder_id: ROOT.into(),
+            },
+            expected_permission_id: IDENTITY.into(),
+            access: DriveAccess::Content,
+            auth: DriveAuth::ComputeMetadata,
+            allow_hosts: vec!["127.0.0.1".into()],
+        },
+        endpoints,
+    )
+    .unwrap();
+    let limits = DocLimits {
+        max_items: 100,
+        timeout: Duration::from_secs(60),
+        ..LIMITS
+    };
+    let mut cursor = None;
+    let mut max_cursor = 0;
+    let mut completed = false;
+    for _ in 0..1000 {
+        let page = drive.list_changes(cursor.as_ref(), limits).await.unwrap();
+        assert!(page.changes.is_empty() && page.skipped.is_empty());
+        cursor = page.next_cursor;
+        let encoded = cursor.as_ref().unwrap().as_str();
+        max_cursor = max_cursor.max(encoded.len());
+        if !page.more {
+            completed = true;
+            break;
+        }
+        let state: Value = serde_json::from_str(encoded).unwrap();
+        assert!(state["phase"]["Scan"]["stack"].as_array().unwrap().len() <= 2);
+    }
+    server.abort();
+    assert!(completed);
+    assert_eq!(seen.lock().unwrap().len(), WIDTH);
+    assert!(max_cursor < 64 * 1024);
 }
 
 #[tokio::test]
@@ -986,55 +1348,25 @@ async fn permission_removal_and_replacement_survive_a_one_item_page_and_restart(
 
 #[tokio::test]
 async fn native_exports_record_the_office_format_and_enforce_the_vendor_limit() {
-    use StatusCode as Status;
-    for (native, target, response, expected) in [
-        (
-            "document",
-            "wordprocessingml.document",
-            content(
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "fictional export",
-            ),
-            DocError::VersionChanged,
-        ),
-        (
-            "spreadsheet",
-            "spreadsheetml.sheet",
-            error(Status::FORBIDDEN, "exportSizeLimitExceeded"),
-            DocError::TooLarge,
-        ),
-        (
-            "presentation",
-            "presentationml.presentation",
-            {
-                let mut reply =
-                    ScriptedResponse::new(Status::OK, vec![b'x'; EXPORT_LIMIT as usize + 1]);
-                reply.headers.insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static(
-                        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                    ),
-                );
-                reply
-            },
-            DocError::TooLarge,
-        ),
+    for (native, target, byte_count) in [
+        ("document", "wordprocessingml.document", 32),
+        ("spreadsheet", "spreadsheetml.sheet", 128),
+        ("presentation", "presentationml.presentation", 10_485_760),
     ] {
         let mut s = Script::default();
         s.token(MARKER);
         s.start_position();
-        let mut file = report(ROOT, "1", FIRST);
-        file["mimeType"] = json!(format!("application/vnd.google-apps.{native}"));
-        file.as_object_mut().unwrap().remove("headRevisionId");
+        let file = native_file(native, "1");
         s.direct_document(file.clone(), vec![]);
-        s.metadata(DOC, file);
+        s.metadata(DOC, file.clone());
         s.root();
         let target = format!("application/vnd.openxmlformats-officedocument.{target}");
-        s.push(
-            &format!("/drive/v3/files/{DOC}/export"),
-            &[("mimeType", &target)],
-            response,
+        s.export(
+            &target,
+            ScriptedResponse::new(StatusCode::OK, vec![b'x'; byte_count]),
         );
+        s.metadata(DOC, file);
+        s.root();
         let fake = FakeHttp::start(s.responses).await;
         let drive = source(&fake, false, true);
         let page = drive.list_changes(None, LIMITS).await.unwrap();
@@ -1045,9 +1377,144 @@ async fn native_exports_record_the_office_format_and_enforce_the_vendor_limit() 
             max_bytes: EXPORT_LIMIT * 2,
             ..LIMITS
         };
-        assert_eq!(drive.fetch(item, limits).await, Err(expected));
+        let (fetched, provenance) = drive.fetch_with_provenance(item, limits).await.unwrap();
+        fetched.validate(item, limits.max_bytes).unwrap();
+        assert_eq!(fetched.bytes.len(), byte_count);
+        assert!(fetched.bytes.iter().all(|byte| *byte == b'x'));
+        assert_eq!(
+            provenance.unwrap(),
+            DriveExportProvenance {
+                file_id: DOC.into(),
+                version: "1".into(),
+                media_type: target,
+            }
+        );
+        assert!(drive.capabilities().native_export);
         assert_requests(&fake, &s.requests);
     }
+}
+
+#[tokio::test]
+async fn native_export_refuses_oversize_and_versions_that_move() {
+    const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    for (response, version_after, expected) in [
+        (
+            error(StatusCode::FORBIDDEN, "exportSizeLimitExceeded"),
+            None,
+            DocError::TooLarge,
+        ),
+        (
+            ScriptedResponse::new(StatusCode::OK, vec![b'x'; 10_485_761]),
+            None,
+            DocError::TooLarge,
+        ),
+        (
+            error(StatusCode::PRECONDITION_FAILED, "conditionNotMet"),
+            None,
+            DocError::Invalid,
+        ),
+        (content(DOCX, FIRST), Some("2"), DocError::VersionChanged),
+    ] {
+        let mut s = Script::default();
+        s.token(MARKER);
+        s.start_position();
+        let file = native_file("document", "1");
+        s.direct_document(file.clone(), vec![]);
+        s.metadata(DOC, file);
+        s.root();
+        s.export(DOCX, response);
+        if let Some(version) = version_after {
+            s.metadata(DOC, native_file("document", version));
+        }
+        let fake = FakeHttp::start(s.responses).await;
+        let drive = source(&fake, false, true);
+        let page = drive.list_changes(None, LIMITS).await.unwrap();
+        let limits = DocLimits {
+            max_bytes: 2 * EXPORT_LIMIT,
+            ..LIMITS
+        };
+        assert_eq!(drive.fetch(first_item(&page), limits).await, Err(expected));
+        assert_requests(&fake, &s.requests);
+    }
+}
+
+#[tokio::test]
+async fn native_files_with_known_oversize_are_skipped_before_export() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let file = native_file("spreadsheet", "1");
+    let mut large = file.clone();
+    large["size"] = json!("10485761");
+    large["id"] = json!("large-file");
+    s.root();
+    s.snapshot(ROOT, None, None, vec![large.clone(), file]);
+    s.root();
+    s.root();
+    s.permissions(DOC, vec![]);
+    large["id"] = json!(DOC);
+    s.metadata(DOC, large);
+    s.root();
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let page = drive.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        page.skipped,
+        vec![munarium_matrix_docsource::DocSkip {
+            id: Some("large-file".into()),
+            reason: DocError::TooLarge
+        }]
+    );
+    assert_eq!(
+        drive.fetch(first_item(&page), LIMITS).await,
+        Err(DocError::TooLarge)
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn native_export_checks_an_available_revision_before_downloading() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut file = native_file("document", "1");
+    file["headRevisionId"] = json!("revision.one");
+    s.direct_document(file.clone(), vec![]);
+    file["headRevisionId"] = json!("revision.two");
+    s.metadata(DOC, file);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let page = drive.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        drive.fetch(first_item(&page), LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn binary_download_survives_metadata_only_versions() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    let mut file = report(ROOT, "1", FIRST);
+    file["headRevisionId"] = json!("opaque.revision/one");
+    s.direct_document(file.clone(), vec![]);
+    file["version"] = json!("2");
+    s.metadata(DOC, file.clone());
+    s.root();
+    s.media(FIRST);
+    file["version"] = json!("3");
+    s.metadata(DOC, file);
+    s.root();
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let page = drive.list_changes(None, LIMITS).await.unwrap();
+    let item = first_item(&page);
+    let fetched = drive.fetch(item, LIMITS).await.unwrap();
+    assert_eq!(fetched.version, item.version);
+    assert_eq!(fetched.bytes, FIRST.as_bytes());
+    assert_requests(&fake, &s.requests);
 }
 
 #[tokio::test]
@@ -1157,6 +1624,37 @@ async fn token_identity_mismatch_and_blocked_oauth_egress_fail_before_drive_read
     );
     assert_requests(&fake, &s.requests);
     assert!(!format!("{drive:?} {:?}", drive.config.auth).contains(MARKER));
+}
+
+#[tokio::test]
+async fn metadata_uses_the_ipv4_fallback_when_the_primary_connection_fails() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.root();
+    let fake = FakeHttp::start(s.responses).await;
+    let mut drive = source(&fake, false, true);
+    drive.endpoints.metadata = Url::parse(&format!("http://127.0.0.1:0{TOKEN_PATH}")).unwrap();
+    drive.probe().await.unwrap();
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn refreshes_a_cached_token_before_the_final_minute() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.responses[0] = ScriptedResponse::json(json!({
+        "access_token":MARKER,"expires_in":59,"token_type":"Bearer"
+    }));
+    s.root();
+    s.token("fictional-refreshed-token");
+    s.start_position();
+    s.root();
+    s.snapshot(ROOT, None, None, vec![]);
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    drive.probe().await.unwrap();
+    drive.list_changes(None, LIMITS).await.unwrap();
+    assert_requests(&fake, &s.requests);
 }
 
 #[tokio::test]
@@ -1331,7 +1829,8 @@ async fn every_token_endpoint_requires_its_host_to_be_allowed() {
     assert!(fake.requests().is_empty());
     let production = Endpoints::google();
     for (url, host) in [
-        (&production.metadata, crate::http::METADATA_IP),
+        (&production.metadata, crate::http::METADATA_HOST),
+        (&production.metadata_fallback, crate::http::METADATA_IP),
         (&production.cloud_run_metadata, crate::http::METADATA_HOST),
     ] {
         let allowed = Http::new(vec![host.into()]).unwrap();
@@ -1440,7 +1939,7 @@ async fn rejected_or_ambiguous_positions_do_not_advance_the_cursor() {
     );
     for cursor in [
         json!({"format":1,"scope":drive.scope,"feed":"change-1","feed_has_more":false,"phase":"Feed"}),
-        json!({"format":2,"scope":drive.scope,"feed":"change-1","feed_has_more":false,"phase":"Feed","items":{}}),
+        json!({"format":3,"scope":drive.scope,"feed":"change-1","feed_has_more":false,"phase":"Feed","items":{}}),
     ] {
         assert_eq!(
             drive
@@ -1624,26 +2123,34 @@ async fn fetch_refuses_download_restrictions_media_mismatch_and_post_read_revisi
 }
 
 #[tokio::test]
-#[ignore = "requires Node.js to generate an ephemeral RSA key"]
 async fn service_account_posts_a_signed_assertion_with_optional_delegation() {
-    let generated = std::process::Command::new("node")
-        .args([
-            "-e",
-            r#"
-        const { generateKeyPairSync } = require('node:crypto');
-        const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-        process.stdout.write(JSON.stringify({
-            pem: privateKey.export({type:'pkcs8',format:'pem'}),
-            publicDer: publicKey.export({type:'pkcs1',format:'der'}).toString('base64')
-        }));
-    "#,
-        ])
-        .output()
-        .unwrap();
-    assert!(generated.status.success());
-    let generated: Value = serde_json::from_slice(&generated.stdout).unwrap();
-    let secret = "MATRIX_GDRIVE_EPHEMERAL_JWT_TEST_KEY";
-    std::env::set_var(secret, generated["pem"].as_str().unwrap());
+    use rand::{rngs::StdRng, SeedableRng};
+    use rsa::{
+        pkcs1::EncodeRsaPublicKey,
+        pkcs8::{EncodePrivateKey, LineEnding},
+        RsaPrivateKey,
+    };
+
+    let (directory, path, public) = tokio::task::spawn_blocking(|| {
+        // Deterministic local fixture material with no external account.
+        let mut rng = StdRng::from_seed([42; 32]);
+        let private = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let public = private
+            .to_public_key()
+            .to_pkcs1_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&target).unwrap();
+        let directory = tempfile::tempdir_in(target).unwrap();
+        let path = directory.path().join("fixture");
+        let pem = private.to_pkcs8_pem(LineEnding::LF).unwrap();
+        std::fs::write(&path, pem.as_bytes()).unwrap();
+        (directory, path, public)
+    })
+    .await
+    .unwrap();
     for subject in [None, Some("delegated@example.com")] {
         let mut s = Script::default();
         s.push(
@@ -1665,7 +2172,7 @@ async fn service_account_posts_a_signed_assertion_with_optional_delegation() {
         let mut drive = source(&fake, false, true);
         drive.config.auth = DriveAuth::ServiceAccount {
             client_email: "service@example.com".into(),
-            private_key_ref: format!("env:{secret}"),
+            private_key_ref: format!("file:{}", path.display()),
             delegated_subject: subject.map(str::to_owned),
         };
         drive.probe().await.unwrap();
@@ -1698,17 +2205,16 @@ async fn service_account_posts_a_signed_assertion_with_optional_delegation() {
         let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(signature)
             .unwrap();
-        let public = base64::engine::general_purpose::STANDARD
-            .decode(generated["publicDer"].as_str().unwrap())
-            .unwrap();
         ring::signature::UnparsedPublicKey::new(
             &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-            public,
+            &public,
         )
         .verify(input.as_bytes(), &signature)
         .unwrap();
     }
-    std::env::remove_var(secret);
+    tokio::task::spawn_blocking(move || directory.close().unwrap())
+        .await
+        .unwrap();
 }
 
 fn url_form(body: &[u8]) -> impl Iterator<Item = (String, String)> {

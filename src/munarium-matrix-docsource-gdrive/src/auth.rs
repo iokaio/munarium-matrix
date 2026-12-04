@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use crate::http::{at, bearer, json, Http, METADATA_HOST, METADATA_IP, TOKEN_PATH};
+use crate::http::{at, bearer, json, Failure, Http, METADATA_HOST, METADATA_IP, TOKEN_PATH};
 
 const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const JWT_AUDIENCE: &str = "https://oauth2.googleapis.com/token";
@@ -79,6 +79,7 @@ pub(crate) struct Endpoints {
     pub drive: Url,
     pub oauth: Url,
     pub metadata: Url,
+    pub metadata_fallback: Url,
     pub cloud_run_metadata: Url,
     pub iam: Url,
     pub sts: Url,
@@ -89,7 +90,8 @@ impl Endpoints {
         Self {
             drive: "https://www.googleapis.com/drive/v3/".parse().unwrap(),
             oauth: JWT_AUDIENCE.parse().unwrap(),
-            metadata: metadata_url(METADATA_IP),
+            metadata: metadata_url(METADATA_HOST),
+            metadata_fallback: metadata_url(METADATA_IP),
             cloud_run_metadata: metadata_url(METADATA_HOST),
             iam: "https://iamcredentials.googleapis.com/v1/".parse().unwrap(),
             sts: "https://sts.googleapis.com/v1/token".parse().unwrap(),
@@ -204,15 +206,22 @@ impl DriveAuth {
                     .into_token()
             }
             Self::ComputeMetadata => {
-                metadata_token(http, &endpoints.metadata, Some(access), deadline).await
+                metadata_token(
+                    http,
+                    &endpoints.metadata,
+                    Some(&endpoints.metadata_fallback),
+                    Some(access),
+                    deadline,
+                )
+                .await
             }
             Self::GkeMetadata { service_account } | Self::CloudRunMetadata { service_account } => {
                 let iam = iam_endpoint(http, endpoints, service_account)?;
-                let metadata_url = match self {
-                    Self::CloudRunMetadata { .. } => &endpoints.cloud_run_metadata,
-                    _ => &endpoints.metadata,
+                let (metadata_url, fallback) = match self {
+                    Self::CloudRunMetadata { .. } => (&endpoints.cloud_run_metadata, None),
+                    _ => (&endpoints.metadata, Some(&endpoints.metadata_fallback)),
                 };
-                let metadata = metadata_token(http, metadata_url, None, deadline).await?;
+                let metadata = metadata_token(http, metadata_url, fallback, None, deadline).await?;
                 impersonate(http, iam, metadata.bearer, access, deadline).await
             }
             Self::WorkloadIdentity {
@@ -319,20 +328,32 @@ async fn impersonate(
 async fn metadata_token(
     http: &Http,
     url: &Url,
+    fallback: Option<&Url>,
     access: Option<DriveAccess>,
     deadline: Instant,
 ) -> Result<Token> {
-    let mut request = http
-        .client
-        .get(url.clone())
-        .header("Metadata-Flavor", "Google");
-    if let Some(access) = access {
-        request = request.query(&[("enforce_scopes", "true"), ("scopes", access.scope())]);
+    let request = |url: &Url| {
+        let request = http
+            .client
+            .get(url.clone())
+            .header("Metadata-Flavor", "Google");
+        match access {
+            Some(access) => {
+                request.query(&[("enforce_scopes", "true"), ("scopes", access.scope())])
+            }
+            None => request,
+        }
+    };
+    let response = match (http.send(request(url), deadline, true).await, fallback) {
+        (Err(Failure::Connect), Some(ip)) => http.send(request(ip), deadline, true).await,
+        (Err(Failure::Source(DocError::OutOfScope)), Some(ip))
+            if url.host_str() == Some(METADATA_HOST) =>
+        {
+            http.send(request(ip), deadline, true).await
+        }
+        (result, _) => result,
     }
-    let response = http
-        .send(request, deadline, true)
-        .await
-        .map_err(token_error)?;
+    .map_err(token_error)?;
     json::<OAuthToken>(response, SECRET_LIMIT as u64)
         .await?
         .into_token()

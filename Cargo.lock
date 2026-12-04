@@ -1653,14 +1653,17 @@ dependencies = [
  "httpdate",
  "md-5",
  "munarium-matrix-docsource",
+ "rand 0.8.8",
  "reqwest 0.12.28",
  "ring",
+ "rsa",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tracing",
  "zeroize",
 ]
 

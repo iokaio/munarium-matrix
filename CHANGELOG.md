@@ -7,14 +7,14 @@ Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
 service, its container image and its clients take one version number, 1.2.0.
 Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 
-- Add the Google Drive document-source crate for My Drive folder trees and
-  shared drives. It lists per-file read grants, reports removals from the Drive
-  change feed and verifies binary downloads. Native Office export bytes require
-  a revision-bound read before Matrix can serve them.
 - **No wire change.** The REST, gRPC and MCP surfaces, the contract under
   `contract/` (VERSION unchanged), the asset grammar and the refusal registry
   are the 1.0.0 ones. The clients' API is unchanged.
 - Update rustls to 0.23.45 and refresh third-party notices.
+- Add the Google Drive document-source crate for My Drive folder trees and
+  shared drives. It reads per-file grants, reports removals from the Drive
+  change feed, verifies binary downloads and exports Google Docs, Sheets and
+  Slides to Office formats with version checks.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future

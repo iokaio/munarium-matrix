@@ -26,8 +26,8 @@ use tokio::{sync::Mutex, time::Instant};
 use auth::{Endpoints, Token};
 use http::{at, bytes, json, Failure, Http, META_LIMIT};
 use model::{
-    check_id, export_type, About, File, Permission, PermissionPage, EXPORT_LIMIT, FILE_FIELDS,
-    FOLDER, PERMISSION_FIELDS,
+    check_id, check_opaque_id, export_type, About, File, Permission, PermissionPage, EXPORT_LIMIT,
+    FILE_FIELDS, FOLDER, PERMISSION_FIELDS,
 };
 
 pub use auth::{DriveAccess, DriveAuth};
@@ -85,6 +85,15 @@ pub struct GoogleDrive {
     known_items: Option<Arc<dyn KnownDriveItems>>,
 }
 
+/// Provenance for bytes obtained through Drive's native export endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveExportProvenance {
+    pub file_id: String,
+    pub version: String,
+    pub media_type: String,
+}
+
 enum ScopePath {
     Absent,
     Unrepresentable,
@@ -120,7 +129,7 @@ impl GoogleDrive {
 
     fn with_endpoints(config: DriveConfig, endpoints: Endpoints) -> Result<Self> {
         check_id(config.root.id())?;
-        check_id(&config.expected_permission_id)?;
+        check_opaque_id(&config.expected_permission_id)?;
         let kind = if config.root.drive_id().is_some() {
             "shared"
         } else {
@@ -128,8 +137,8 @@ impl GoogleDrive {
         };
         let scope = format!(
             "gdrive:{kind}:{}:{}",
-            config.expected_permission_id,
-            config.root.id()
+            scope_component(&config.expected_permission_id),
+            scope_component(config.root.id())
         );
         let http = Http::new(config.allow_hosts.clone())?;
         Ok(Self {
@@ -149,7 +158,9 @@ impl GoogleDrive {
     ) -> Result<HeaderValue> {
         let mut cached = self.token.lock().await;
         if let Some(token) = &*cached {
-            if token.expires > Utc::now() && Some(&token.bearer) != rejected {
+            if token.expires > Utc::now() + chrono::Duration::seconds(60)
+                && Some(&token.bearer) != rejected
+            {
                 return Ok(token.bearer.clone());
             }
         }
@@ -235,14 +246,22 @@ impl GoogleDrive {
         Ok(file)
     }
 
-    async fn root_visible(&self, deadline: Instant) -> Result<bool> {
+    async fn root_file(&self, deadline: Instant) -> Result<Option<File>> {
         match self.file(self.config.root.id(), deadline).await {
-            Ok(root) => {
-                Ok(!root.trashed && root.mime_type == FOLDER && self.config.root.contains(&root))
+            Ok(root)
+                if !root.trashed
+                    && root.mime_type == FOLDER
+                    && self.config.root.contains(&root) =>
+            {
+                Ok(Some(root))
             }
-            Err(Failure::Missing) => Ok(false),
+            Ok(_) | Err(Failure::Missing) => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    async fn root_visible(&self, deadline: Instant) -> Result<bool> {
+        Ok(self.root_file(deadline).await?.is_some())
     }
 
     /// Verify every live parent against the configured scope. Never follow a
@@ -316,8 +335,17 @@ impl GoogleDrive {
                 .await?;
             let page: PermissionPage = json(response, META_LIMIT).await?;
             for row in page.permissions {
-                if let Ok(permission) = serde_json::from_value::<Permission>(row) {
-                    principals.extend(permission.principal(now).ok().flatten());
+                match serde_json::from_value::<Permission>(row)
+                    .map_err(|_| DocError::Invalid)
+                    .and_then(|permission| {
+                        permission.principal(now, self.config.root.drive_id().is_some())
+                    }) {
+                    Ok(principal) => principals.extend(principal),
+                    Err(reason) => tracing::warn!(
+                        reason = reason.reason(),
+                        skipped_permission_rows = 1_u64,
+                        "Unusable Drive permission row"
+                    ),
                 }
             }
             let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) else {
@@ -340,7 +368,11 @@ impl GoogleDrive {
     fn make_ref(&self, file: &File, path: LogicalPath) -> Result<DocumentRef> {
         let export = export_type(&file.mime_type)?;
         let version = file.version()?;
-        let size = if export.is_some() { None } else { file.size()? };
+        let source_size = file.size()?;
+        if export.is_some() && source_size.is_some_and(|size| size > EXPORT_LIMIT) {
+            return Err(DocError::TooLarge);
+        }
+        let size = if export.is_some() { None } else { source_size };
         let modified_at = file.modified_time.ok_or(DocError::Invalid)?;
         Ok(DocumentRef {
             id: file.id.clone(),
@@ -367,13 +399,16 @@ impl GoogleDrive {
         if self.config.access == DriveAccess::MetadataOnly {
             return Err(DocError::Denied);
         }
+        if item.version.is_empty() {
+            return Err(DocError::Invalid);
+        }
         if item.size.is_some_and(|size| size > limits.max_bytes) {
             return Err(DocError::TooLarge);
         }
         let file = self.file(&item.id, deadline).await?;
         verify_version(&item.version, &file.version()?)?;
         if self.path(&file, deadline).await?.require()? != item.path {
-            return Err(DocError::VersionChanged);
+            return Err(DocError::Invalid);
         }
         if file.download_denied() {
             return Err(DocError::Denied);
@@ -382,7 +417,10 @@ impl GoogleDrive {
         if item.media_type != file.mime_type || item.export_media_type.as_deref() != export {
             return Err(DocError::UnsupportedMedia);
         }
-        if let Some(target) = export {
+        let content = if let Some(target) = export {
+            if file.size()?.is_some_and(|size| size > EXPORT_LIMIT) {
+                return Err(DocError::TooLarge);
+            }
             let response = self
                 .get(
                     &["files", &item.id, "export"],
@@ -390,37 +428,62 @@ impl GoogleDrive {
                     deadline,
                 )
                 .await?;
-            bytes(response, limits.max_bytes.min(EXPORT_LIMIT)).await?;
-            // files.export has no revision input or documented version marker.
-            // Its bytes cannot satisfy FetchedDocument's proof requirement.
-            return Err(DocError::VersionChanged);
-        }
-        if file.size()?.is_some_and(|size| size > limits.max_bytes) {
-            return Err(DocError::TooLarge);
-        }
-        let response = self
-            .get(
-                &["files", &item.id],
-                &[("alt", "media"), ("supportsAllDrives", "true")],
-                deadline,
-            )
-            .await?;
-        let bytes = bytes(response, limits.max_bytes).await?;
-        file.check_digest(&bytes)?;
+            bytes(response, limits.max_bytes.min(EXPORT_LIMIT)).await?
+        } else {
+            if file.size()?.is_some_and(|size| size > limits.max_bytes) {
+                return Err(DocError::TooLarge);
+            }
+            let response = self
+                .get(
+                    &["files", &item.id],
+                    &[("alt", "media"), ("supportsAllDrives", "true")],
+                    deadline,
+                )
+                .await?;
+            let content = bytes(response, limits.max_bytes).await?;
+            file.check_digest(&content)?;
+            content
+        };
         let after = self.file(&item.id, deadline).await?;
         let version = after.version()?;
         verify_version(&item.version, &version)?;
         if self.path(&after, deadline).await?.require()? != item.path {
-            return Err(DocError::VersionChanged);
+            return Err(DocError::Invalid);
         }
         let fetched = FetchedDocument {
-            bytes,
+            bytes: content,
             version,
-            media_type: file.mime_type,
+            media_type: export.map_or(file.mime_type, str::to_owned),
         };
         fetched.validate(item, limits.max_bytes)?;
         Ok(fetched)
     }
+
+    /// Fetch a document and return explicit provenance for successful native
+    /// exports. The standard trait also carries these values on its reference.
+    pub async fn fetch_with_provenance(
+        &self,
+        item: &DocumentRef,
+        limits: DocLimits,
+    ) -> Result<(FetchedDocument, Option<DriveExportProvenance>)> {
+        let deadline = deadline(limits)?;
+        let fetched = tokio::time::timeout_at(deadline, self.fetch_inner(item, limits, deadline))
+            .await
+            .map_err(|_| DocError::Unavailable)??;
+        let provenance = item
+            .export_media_type
+            .as_ref()
+            .map(|media_type| DriveExportProvenance {
+                file_id: item.id.clone(),
+                version: fetched.version.clone(),
+                media_type: media_type.clone(),
+            });
+        Ok((fetched, provenance))
+    }
+}
+
+fn scope_component(id: &str) -> String {
+    id.replace('%', "%25").replace(':', "%3A")
 }
 
 fn deadline(limits: DocLimits) -> Result<Instant> {
@@ -465,7 +528,7 @@ impl DocumentSource for GoogleDrive {
                 ChangeDetection::None
             },
             acl_support: AclSupport::Inherited,
-            native_export: false,
+            native_export: self.config.access == DriveAccess::Content,
             version_pinning: self.config.access == DriveAccess::Content,
         }
     }
@@ -494,10 +557,9 @@ impl DocumentSource for GoogleDrive {
     }
 
     async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
-        let deadline = deadline(limits)?;
-        tokio::time::timeout_at(deadline, self.fetch_inner(item, limits, deadline))
+        self.fetch_with_provenance(item, limits)
             .await
-            .map_err(|_| DocError::Unavailable)?
+            .map(|(fetched, _)| fetched)
     }
 }
 

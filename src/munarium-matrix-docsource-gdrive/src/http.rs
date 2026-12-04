@@ -40,6 +40,8 @@ pub(crate) struct Http {
 pub(crate) enum Failure {
     Auth,
     Missing,
+    Gone,
+    Connect,
     Source(DocError),
 }
 
@@ -47,7 +49,8 @@ impl From<Failure> for DocError {
     fn from(value: Failure) -> Self {
         match value {
             Failure::Auth => Self::Denied,
-            Failure::Missing => Self::OutOfScope,
+            Failure::Missing | Failure::Gone => Self::OutOfScope,
+            Failure::Connect => Self::Unavailable,
             Failure::Source(error) => error,
         }
     }
@@ -124,6 +127,7 @@ impl Http {
             {
                 Ok(response) if response.status() == StatusCode::OK => return Ok(response),
                 Ok(response) => classify(response, backoff(attempt)).await?,
+                Err(error) if metadata && error.is_connect() => return Err(Failure::Connect),
                 Err(_) => (DocError::Unavailable, backoff(attempt)),
             };
             if attempt == MAX_RETRIES || delay >= deadline.saturating_duration_since(Instant::now())
@@ -183,8 +187,8 @@ async fn classify(
     Err(match status {
         StatusCode::UNAUTHORIZED => Failure::Auth,
         StatusCode::NOT_FOUND => Failure::Missing,
+        StatusCode::GONE => Failure::Gone,
         StatusCode::FORBIDDEN => DocError::Denied.into(),
-        StatusCode::PRECONDITION_FAILED => DocError::VersionChanged.into(),
         StatusCode::PAYLOAD_TOO_LARGE => DocError::TooLarge.into(),
         StatusCode::UNSUPPORTED_MEDIA_TYPE => DocError::UnsupportedMedia.into(),
         StatusCode::TOO_MANY_REQUESTS => {
