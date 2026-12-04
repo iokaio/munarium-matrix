@@ -44,23 +44,25 @@ secret storage. Its `replace` method must persist the rotated refresh token
 before returning success. Use one refresher per grant, including across
 replicas. Matrix checks the access token's scopes and the configured site's entry
 in Atlassian's accessible-resource response before calling the space API. A 401
-on an authenticated read permits one refresh and replay.
+on an authenticated read permits one refresh and replay. Atlassian may return
+additional implied read scopes. Matrix accepts read, read-only and search
+scopes and refuses write or administrative grants.
 
 | Read scope | Used for |
 | --- | --- |
 | `read:space:confluence` | Resolve the space and list its permission assignments. |
-| `read:page:confluence` | List and fetch pages, and read direct page and blog restrictions. |
-| `read:blogpost:confluence` | List and fetch blog posts. |
-| `read:attachment:confluence` | List attachments, read versioned metadata and request original bytes. |
-| `read:content-details:confluence` | Search `lastmodified` by CQL. |
+| `read:page:confluence` | List and fetch pages and blog posts, and read their direct restrictions. |
+| `read:attachment:confluence` | List attachments, read versioned metadata and request original bytes. The v1 download schema marks this granular scope Beta. |
+| `read:content-details:confluence` | Search `lastmodified` by CQL. The v1 search schema marks this granular scope Beta. |
 | `read:content.metadata:confluence` | Walk the page ancestor chain. |
 | `read:folder:confluence`, `read:whiteboard:confluence`, `read:database:confluence` | Read restrictions on those ancestor types. |
 
 ## Content and change coverage
 
 - Pages and blogs export as `text/markdown` from the versioned `atlas_doc_format`
-  body. The export preserves headings, paragraph boundaries and table row and
-  column order. A merged cell contributes its text at its first coordinate,
+  body. The export preserves headings, paragraph boundaries, fenced code and
+  table row and column order. Legacy-editor items that return only `storage`
+  are refused as unsupported media. A merged cell contributes its text at its first coordinate,
   with blank placeholders in the remaining coordinates. ADF formatting marks,
   macros, embedded media and comment content are outside the export. Attachments
   keep their own bytes and source media type, with paths under their parent
@@ -69,11 +71,15 @@ on an authenticated read permits one refresh and replay.
 - `version.number` identifies the listed version. The connector checks the exact
   body response version and requests the pinned attachment version through the
   download endpoint. It verifies the attachment's parent, media and byte count
-  against metadata while enforcing the fetch limit. If a historical version is
-  inaccessible, fetch refuses it.
-- Full scans page through modification-ordered pages, blogs and attachments.
+  against metadata while enforcing the fetch limit. If a download omits
+  `Content-Type`, Matrix requires the versioned metadata to provide the media
+  type and byte count. If a historical version is inaccessible, fetch refuses it.
+- Full scans page through current pages, blogs and attachments in modification
+  order. Matrix prefers the response body's next link and uses the `Link`
+  header when the body omits it. The continued request stays on the verified tenant route.
   Between scans, CQL reads recent changes with a 15-minute overlap to account
-  for minute precision and some search-index delay. Changes outside that overlap
+  for minute precision and some search-index delay. The CQL context requests
+  current and archived records. Changes outside that overlap
   are picked up by reconciliation. Current items may disappear from CQL when
   archived, trashed or purged. Incremental pages emit `Delete` for verified
   tombstones. A full scan excludes tombstones and reports an enumeration pass
@@ -104,7 +110,10 @@ when the known read set changes, including when the set becomes empty.
 
 Without admin visibility, space-level permission information can be incomplete.
 Denied permission reads and an unverifiable ancestor chain leave the affected
-item with no proved grants. Role-derived permissions, anonymous site-wide access,
+item with no proved grants. Confluence can return a 404 to conceal an ACL denial.
+The shared transport combines 404 with other unclassified client errors. On
+ACL requests, Matrix handles that ambiguous result by proving no grants.
+Role-derived permissions, anonymous site-wide access,
 public links and organisation-wide sharing links are outside current ACL coverage.
 The documented content permission API exposes only users and groups. The public
 link setting is separate from those grants, and Matrix cannot infer access from
@@ -115,12 +124,15 @@ already ingested material. [Confluence permission model](https://support.atlassi
 
 ## Throttling and validation
 
-The shared HTTP transport honors `Retry-After` on 429 responses and returns the
-remaining delay as `Throttled` if a retry would exceed its budget. A successful
-response with `X-RateLimit-Remaining: 0` and a future `X-RateLimit-Reset`
-defers the next API request. The common transport consumes 429 responses before
-the connector can read their supplemental rate-limit headers. It also honors
-`Retry-After` on 503 and uses backoff for other 5xx statuses. The OAuth refresh
+The shared HTTP transport honors `Retry-After` on 429 and 503 responses and
+returns the delay as `Throttled` when a retry would exceed its budget. Matrix
+defers the next API request when a successful response reports zero remaining
+quota and a future reset, using either `RateLimit` or the legacy
+`X-RateLimit-Remaining` and `X-RateLimit-Reset` headers. `RateLimit-Policy`
+describes the quota and window. Atlassian recommends jitter and published quota
+reset times for retry scheduling. The shared transport owns retry backoff and
+consumes 429 responses before the connector can read their quota headers, so
+it uses deterministic backoff when `Retry-After` is absent. The OAuth refresh
 exchange may rotate the credential and is sent once per refresh attempt.
 
 The local axum fake checks pagination, request methods and scopes, retries and
@@ -128,10 +140,15 @@ auth failures, version and tenant checks, Markdown, attachment downloads, ACL
 withdrawals and deletion reconciliation. No Confluence Cloud tenant was used.
 An official local Confluence Cloud emulator was not identified.
 
+Live qualification remains open for OAuth scope expansion and resource grants,
+gateway and tenant continuation headers, masked ACL denials for non-admins,
+archived search visibility, legacy-editor body availability, signed download
+responses, and points-based throttling.
+
 ## Documentation basis
 
 Atlassian documentation and the published API schemas were checked on
-2026-12-03. The v2 API provides metadata and ACLs. The v1 endpoints provide
+2026-12-04. The v2 API provides metadata and ACLs. The v1 endpoints provide
 timestamp-filtered content search and version-specific original attachment
 downloads.
 
@@ -145,9 +162,9 @@ downloads.
 | `GET /wiki/api/v2/spaces/{id}/permissions` | [Space permissions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-space-permissions/) |
 | `GET …/{id}/restriction-state` and `GET …/{id}/permissions` for pages, blogs, folders, databases and whiteboards | [Content permissions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-content-permissions/) |
 | `GET …/{id}/ancestors` and continuation through the highest returned ancestor | [Ancestors](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-ancestors/) |
-| `GET /wiki/rest/api/search` with CQL, sort and cursor | [Search](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-search/) · [CQL fields](https://developer.atlassian.com/cloud/confluence/cql-fields/) |
+| `GET /wiki/rest/api/search` with CQL, status context, sort and cursor | [Search](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-search/) · [CQL fields](https://developer.atlassian.com/cloud/confluence/cql-fields/) · [v1 OpenAPI schema](https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json) |
 | `Link` and `_links.next` pagination, status and sort values | [v2 pagination](https://developer.atlassian.com/cloud/confluence/rest/v2/intro/) · [v2 OpenAPI schema](https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json) |
 | JSON body nodes and table cell spans | [Atlassian Document Format](https://developer.atlassian.com/cloud/jira/platform/apis/document/structure/) |
 | Basic authorization with scoped or classic API token | [Basic auth](https://developer.atlassian.com/cloud/confluence/basic-auth-for-rest-apis/) · [Scoped API tokens](https://support.atlassian.com/confluence/kb/scoped-api-tokens-in-confluence-cloud/) |
-| `POST https://auth.atlassian.com/oauth/token`, `GET https://api.atlassian.com/oauth/token/accessible-resources` | [Confluence OAuth 2.0](https://developer.atlassian.com/cloud/confluence/oauth-2-3lo-apps/) |
-| `Retry-After`, remaining quota and reset headers | [Rate limiting](https://developer.atlassian.com/cloud/confluence/rate-limiting/) |
+| `POST https://auth.atlassian.com/oauth/token`, `GET https://api.atlassian.com/oauth/token/accessible-resources` and OAuth scopes | [Confluence OAuth 2.0](https://developer.atlassian.com/cloud/confluence/oauth-2-3lo-apps/) · [Scopes catalog](https://developer.atlassian.com/cloud/confluence/scopes-for-oauth-2-3LO-and-forge-apps/) |
+| `Retry-After`, quota and reset headers, and jitter guidance | [Rate limiting](https://developer.atlassian.com/cloud/confluence/rate-limiting/) |

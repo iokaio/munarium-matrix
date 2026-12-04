@@ -70,11 +70,12 @@ struct Ancestors {
 impl Confluence {
     pub(crate) async fn space_grants(&self, space: &Space) -> Result<Vec<ReadPrincipal>> {
         let path = format!("api/v2/spaces/{}/permissions", space.id);
-        let entries: Vec<SpacePermission> = match self.all(&path, &[("limit", "100")]).await {
-            Ok(entries) => entries,
-            Err(DocError::Denied) => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
+        let entries: Vec<SpacePermission> =
+            match self.all_permissions(&path, &[("limit", "100")]).await {
+                Ok(entries) => entries,
+                Err(DocError::Denied) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
         let mut grants = Vec::new();
         for entry in entries {
             let (Some(operation), Some(subject)) = (entry.operation, entry.principal) else {
@@ -134,7 +135,7 @@ impl Confluence {
         let mut first = true;
         loop {
             let path = format!("api/v2/{child_collection}/{child_id}/ancestors");
-            let Ancestors { results } = self.detail(&path, &[("limit", "100")]).await?;
+            let Ancestors { results } = self.permission_detail(&path, &[("limit", "100")]).await?;
             if first && !results.last().is_some_and(|last| last.id == *parent) {
                 return Ok(Vec::new());
             }
@@ -165,7 +166,7 @@ impl Confluence {
     ) -> Result<()> {
         let prefix = format!("api/v2/{collection}/{id}");
         let restriction: Restriction = self
-            .detail(&format!("{prefix}/restriction-state"), &[])
+            .permission_detail(&format!("{prefix}/restriction-state"), &[])
             .await?;
         if !matches!(restriction.state, RestrictionState::ViewRestricted) {
             return Ok(());
@@ -173,7 +174,7 @@ impl Confluence {
         // An update grant includes read in VIEW_RESTRICTED. Filtering to the
         // read operation would drop editors because each principal has one row.
         let entries: Vec<Permission> = self
-            .all(&format!("{prefix}/permissions"), &[("limit", "100")])
+            .all_permissions(&format!("{prefix}/permissions"), &[("limit", "100")])
             .await?;
         let mut allowed = Vec::new();
         for entry in entries {

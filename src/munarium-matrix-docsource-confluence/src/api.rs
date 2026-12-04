@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use munarium_matrix_docsource::{
     http::HttpResponse, verify_version, DocError, DocumentRef, FetchedDocument, Result,
 };
@@ -67,18 +67,21 @@ pub(crate) struct Space {
 pub(crate) enum Status {
     Current,
     Historical,
+    Draft,
     Trashed,
     Archived,
     Deleted,
-    Purged,
+    Any,
+    #[serde(other)]
+    Unknown,
 }
 
 impl Status {
     pub(crate) fn is_deleted(self) -> Result<bool> {
         match self {
             Self::Current => Ok(false),
-            Self::Trashed | Self::Archived | Self::Deleted | Self::Purged => Ok(true),
-            Self::Historical => Err(DocError::Invalid),
+            Self::Trashed | Self::Archived | Self::Deleted => Ok(true),
+            Self::Historical | Self::Draft | Self::Any | Self::Unknown => Err(DocError::Invalid),
         }
     }
 }
@@ -86,14 +89,17 @@ impl Status {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Version {
-    pub(crate) number: u64,
+    number: Option<u64>,
     pub(crate) created_at: Option<DateTime<Utc>>,
 }
 
 impl Version {
     pub(crate) fn listing(&self) -> Option<(String, DateTime<Utc>)> {
-        let created_at = self.created_at?;
-        (self.number > 0).then(|| (self.number.to_string(), created_at))
+        Some((self.number()?.to_string(), self.created_at?))
+    }
+
+    fn number(&self) -> Option<u64> {
+        self.number.filter(|number| *number > 0)
     }
 }
 
@@ -103,8 +109,7 @@ pub(crate) struct Content {
     pub(crate) id: String,
     pub(crate) space_id: String,
     pub(crate) status: Status,
-    #[serde(default)]
-    pub(crate) title: String,
+    pub(crate) title: Option<String>,
     #[serde(default, deserialize_with = "parent_id")]
     pub(crate) parent_id: ParentId,
     pub(crate) version: Option<Version>,
@@ -143,8 +148,8 @@ struct Body {
 
 #[derive(Deserialize)]
 struct Representation {
-    representation: String,
-    value: String,
+    representation: Option<String>,
+    value: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,8 +157,7 @@ struct Representation {
 pub(crate) struct Attachment {
     pub(crate) id: String,
     pub(crate) status: Status,
-    #[serde(default)]
-    pub(crate) title: String,
+    pub(crate) title: Option<String>,
     page_id: Option<String>,
     blog_post_id: Option<String>,
     custom_content_id: Option<String>,
@@ -200,8 +204,15 @@ pub(crate) struct Slice<T> {
     pub(crate) next: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Json,
+    Permissions,
+    Download,
+}
+
 impl Confluence {
-    async fn get(&self, url: Url) -> Result<HttpResponse> {
+    async fn get(&self, url: Url, read: Read) -> Result<HttpResponse> {
         if url.origin() != self.base.origin() || !url.path().starts_with(self.base.path()) {
             return Err(DocError::OutOfScope);
         }
@@ -210,33 +221,32 @@ impl Confluence {
                 return Err(DocError::Throttled { retry_after });
             }
         }
-        let mut request = self.http.request(Method::GET, url).header(
-            header::ACCEPT,
-            header::HeaderValue::from_static("application/json"),
-        );
+        let mut request = self.http.request(Method::GET, url);
+        if read != Read::Download {
+            request = request.header(
+                header::ACCEPT,
+                header::HeaderValue::from_static("application/json"),
+            );
+        }
         if let RequestAuth::Basic { email, token } = &self.auth {
             request = request.header(header::AUTHORIZATION, basic(email, token)?);
         }
-        let response = self.http.send(request, request_timeout()).await?;
-        let headers = response.headers();
-        if headers
-            .get("x-ratelimit-remaining")
-            .is_some_and(|value| value == "0")
-        {
-            if let Some(reset) = headers
-                .get("x-ratelimit-reset")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<DateTime<Utc>>().ok())
-            {
-                let mut blocked = self.quota_reset.lock().await;
-                *blocked = Some(blocked.map_or(reset, |previous| previous.max(reset)));
-            }
+        let response = match self.http.send(request, request_timeout()).await {
+            // Atlassian masks permission denials as 404. The shared transport
+            // collapses 404 and other unclassified 4xx statuses to Invalid.
+            // On these validated ACL routes an ambiguous denial can grant nothing.
+            Err(DocError::Invalid) if read == Read::Permissions => return Err(DocError::Denied),
+            result => result?,
+        };
+        if let Some(reset) = quota_reset(response.headers(), Utc::now()) {
+            let mut blocked = self.quota_reset.lock().await;
+            *blocked = Some(blocked.map_or(reset, |previous| previous.max(reset)));
         }
         Ok(response)
     }
 
-    async fn json<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
-        let response = self.get(url).await?;
+    async fn json<T: DeserializeOwned>(&self, url: Url, read: Read) -> Result<T> {
+        let response = self.get(url, read).await?;
         if response.status() != StatusCode::OK {
             return Err(DocError::Invalid);
         }
@@ -249,7 +259,15 @@ impl Confluence {
         query: &[(&str, &str)],
     ) -> Result<T> {
         let url = self.url(path, query)?;
-        self.json(url).await
+        self.json(url, Read::Json).await
+    }
+
+    pub(crate) async fn permission_detail<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
+        self.json(self.url(path, query)?, Read::Permissions).await
     }
 
     fn url(&self, path: &str, query: &[(&str, &str)]) -> Result<Url> {
@@ -266,33 +284,36 @@ impl Confluence {
         query: &[(&str, &str)],
         cursor: Option<&str>,
     ) -> Result<Slice<T>> {
+        self.read_slice(path, query, cursor, Read::Json).await
+    }
+
+    async fn read_slice<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        cursor: Option<&str>,
+        read: Read,
+    ) -> Result<Slice<T>> {
         let initial = self.url(path, query)?;
         let url = match cursor {
             Some(link) => self.page_url(&initial, path, link)?,
             None => initial,
         };
-        let response = self.get(url.clone()).await?;
+        let response = self.get(url.clone(), read).await?;
         if response.status() != StatusCode::OK {
             return Err(DocError::Invalid);
         }
-        let mut next = None;
-        for header in response.headers().get_all(header::LINK) {
-            let header = header.to_str().map_err(|_| DocError::Invalid)?;
-            for part in header.split("<").skip(1) {
-                let (link, params) = part.split_once('>').ok_or(DocError::Invalid)?;
-                if params
-                    .trim_end_matches(',')
-                    .split(';')
-                    .any(|param| matches!(param.trim(), "rel=next" | "rel=\"next\""))
-                {
-                    merge_next(&mut next, self.page_url(&url, path, link)?.into())?;
-                }
-            }
-        }
+        let link_headers: Vec<_> = response
+            .headers()
+            .get_all(header::LINK)
+            .iter()
+            .cloned()
+            .collect();
         let envelope: Envelope<T> = response.json(JSON_LIMIT).await?;
-        if let Some(link) = envelope.links.and_then(|links| links.next) {
-            merge_next(&mut next, self.page_url(&url, path, &link)?.into())?;
-        }
+        let next = match envelope.links.and_then(|links| links.next) {
+            Some(link) => Some(self.page_url(&url, path, &link)?.into()),
+            None => self.header_next(&url, path, &link_headers)?,
+        };
         if next.as_deref() == Some(url.as_str()) {
             return Err(DocError::Invalid);
         }
@@ -300,6 +321,30 @@ impl Confluence {
             rows: envelope.results,
             next,
         })
+    }
+
+    fn header_next(
+        &self,
+        url: &Url,
+        path: &str,
+        headers: &[header::HeaderValue],
+    ) -> Result<Option<String>> {
+        let mut next = None;
+        for header in headers {
+            let header = header.to_str().map_err(|_| DocError::Invalid)?;
+            for part in header.split('<').skip(1) {
+                let (link, params) = part.split_once('>').ok_or(DocError::Invalid)?;
+                if params
+                    .trim()
+                    .trim_end_matches(',')
+                    .split(';')
+                    .any(|param| matches!(param.trim(), "rel=next" | "rel=\"next\""))
+                {
+                    merge_next(&mut next, self.page_url(url, path, link)?.into())?;
+                }
+            }
+        }
+        Ok(next)
     }
 
     fn page_url(&self, url: &Url, path: &str, link: &str) -> Result<Url> {
@@ -325,7 +370,7 @@ impl Confluence {
         Ok(next)
     }
 
-    pub(crate) async fn all<T: DeserializeOwned>(
+    pub(crate) async fn all_permissions<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
@@ -334,7 +379,9 @@ impl Confluence {
         let mut seen = BTreeSet::new();
         let mut cursor = None;
         loop {
-            let page: Slice<T> = self.slice(path, query, cursor.as_deref()).await?;
+            let page: Slice<T> = self
+                .read_slice(path, query, cursor.as_deref(), Read::Permissions)
+                .await?;
             rows.extend(page.rows);
             let Some(next) = page.next else {
                 return Ok(rows);
@@ -450,8 +497,9 @@ impl Confluence {
             }
             let version = attachment
                 .version
-                .ok_or(DocError::Invalid)?
-                .number
+                .as_ref()
+                .and_then(Version::number)
+                .ok_or(DocError::VersionChanged)?
                 .to_string();
             verify_version(&item.version, &version)?;
             let media = attachment.media_type.ok_or(DocError::UnsupportedMedia)?;
@@ -464,7 +512,14 @@ impl Confluence {
                 return Err(DocError::TooLarge);
             }
             let bytes = self
-                .download(parent_id, &attachment.id, &version, &media, limit)
+                .download(
+                    parent_id,
+                    &attachment.id,
+                    &version,
+                    &media,
+                    limit,
+                    size.is_some(),
+                )
                 .await?;
             if size
                 .into_iter()
@@ -499,16 +554,22 @@ impl Confluence {
             if !matches!(pinned.status, Status::Current | Status::Historical) {
                 return Err(DocError::VersionChanged);
             }
-            let version = pinned.version.ok_or(DocError::Invalid)?.number.to_string();
+            let version = pinned
+                .version
+                .as_ref()
+                .and_then(Version::number)
+                .ok_or(DocError::VersionChanged)?
+                .to_string();
             verify_version(&item.version, &version)?;
             let body = pinned
                 .body
                 .and_then(|body| body.atlas_doc_format)
                 .ok_or(DocError::UnsupportedMedia)?;
-            if body.representation != "atlas_doc_format" {
+            if body.representation.as_deref() != Some("atlas_doc_format") {
                 return Err(DocError::UnsupportedMedia);
             }
-            let bytes = markdown::render(&body.value, limit)?;
+            let value = body.value.as_deref().ok_or(DocError::UnsupportedMedia)?;
+            let bytes = markdown::render(value, limit)?;
             FetchedDocument {
                 bytes,
                 media_type: MARKDOWN.into(),
@@ -526,10 +587,11 @@ impl Confluence {
         version: &str,
         media: &str,
         limit: u64,
+        size_verified_by_metadata: bool,
     ) -> Result<Vec<u8>> {
         let path = format!("rest/api/content/{parent}/child/attachment/{id}/download");
         let mut url = self.url(&path, &[("version", version)])?;
-        let mut response = self.get(url.clone()).await?;
+        let mut response = self.get(url.clone(), Read::Download).await?;
         if response.status() != StatusCode::FOUND {
             return Err(DocError::VersionChanged);
         }
@@ -555,13 +617,16 @@ impl Confluence {
             {
                 return Err(DocError::VersionChanged);
             }
-            let observed = response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(';').next())
-                .ok_or(DocError::UnsupportedMedia)?
-                .trim();
+            let observed = match response.headers().get(header::CONTENT_TYPE) {
+                Some(value) => value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.split(';').next())
+                    .ok_or(DocError::UnsupportedMedia)?
+                    .trim(),
+                None if size_verified_by_metadata => "application/octet-stream",
+                None => return Err(DocError::UnsupportedMedia),
+            };
             let expected = media
                 .split(';')
                 .next()
@@ -576,6 +641,52 @@ impl Confluence {
         }
         Err(DocError::Invalid)
     }
+}
+
+fn quota_reset(headers: &header::HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let legacy = headers
+        .get("x-ratelimit-remaining")
+        .filter(|value| *value == "0")
+        .and_then(|_| headers.get("x-ratelimit-reset"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .parse::<DateTime<Utc>>()
+                .ok()
+                .or_else(|| {
+                    NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%MZ")
+                        .ok()
+                        .map(|time| time.and_utc())
+                })
+                .or_else(|| DateTime::from_timestamp(value.parse().ok()?, 0))
+        });
+    let quota = headers
+        .get_all("ratelimit")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|header| header.split(','))
+        .filter_map(|policy| {
+            let mut remaining = None;
+            let mut seconds = None;
+            for parameter in policy.split(';').skip(1) {
+                if let Some((key, value)) = parameter.split_once('=') {
+                    match key.trim() {
+                        "r" => remaining = value.trim().parse::<u64>().ok(),
+                        "t" => seconds = value.trim().parse::<i64>().ok(),
+                        _ => {}
+                    }
+                }
+            }
+            if remaining != Some(0) {
+                return None;
+            }
+            now.checked_add_signed(TimeDelta::try_seconds(seconds?)?)
+        });
+    legacy
+        .into_iter()
+        .chain(quota)
+        .filter(|reset| *reset > now)
+        .max()
 }
 
 fn merge_next(next: &mut Option<String>, token: String) -> Result<()> {

@@ -9,7 +9,7 @@ use munarium_matrix_docsource::{
     DocError, Result,
 };
 use reqwest::{
-    header::{HeaderValue, AUTHORIZATION},
+    header::{HeaderValue, ACCEPT, AUTHORIZATION},
     Method, Url,
 };
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,6 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SCOPES: &[&str] = &[
     "read:space:confluence",
     "read:page:confluence",
-    "read:blogpost:confluence",
     "read:attachment:confluence",
     "read:content-details:confluence",
     "read:content.metadata:confluence",
@@ -26,6 +25,15 @@ pub(crate) const SCOPES: &[&str] = &[
     "read:whiteboard:confluence",
     "read:database:confluence",
 ];
+
+fn read_only(scope: &str) -> bool {
+    scope == "offline_access"
+        || ["read:", "readonly:", "search:"].iter().any(|prefix| {
+            scope
+                .strip_prefix(prefix)
+                .is_some_and(|name| !name.is_empty())
+        })
+}
 
 /// A credential supplied by the operator via environment or a mounted file.
 pub enum SecretRef {
@@ -164,9 +172,7 @@ impl TokenProvider for OAuth {
         self.refresh_tokens.replace(&response.refresh_token).await?;
         let granted: Vec<_> = response.scope.split_ascii_whitespace().collect();
         if !SCOPES.iter().all(|scope| granted.contains(scope))
-            || granted
-                .iter()
-                .any(|scope| *scope != "offline_access" && !SCOPES.contains(scope))
+            || !granted.iter().all(|scope| read_only(scope))
         {
             return Err(DocError::Denied);
         }
@@ -182,19 +188,24 @@ impl TokenProvider for OAuth {
         let request = self
             .http
             .request(Method::GET, self.resources_endpoint.clone())
+            .header(ACCEPT, HeaderValue::from_static("application/json"))
             .header(AUTHORIZATION, bearer);
         let resources = self.http.send_without_token(request, TIMEOUT).await?;
         if resources.status() != reqwest::StatusCode::OK {
             return Err(DocError::Denied);
         }
         let resources: Vec<Resource> = resources.json(1024 * 1024).await?;
-        if !resources.iter().any(|resource| {
-            resource.id == self.cloud_id
-                && SCOPES
-                    .iter()
-                    .all(|scope| resource.scopes.iter().any(|granted| granted == scope))
-        }) {
-            return Err(DocError::OutOfScope);
+        let resource = resources
+            .iter()
+            .find(|resource| {
+                resource.id == self.cloud_id
+                    && SCOPES
+                        .iter()
+                        .all(|scope| resource.scopes.iter().any(|granted| granted == scope))
+            })
+            .ok_or(DocError::OutOfScope)?;
+        if !resource.scopes.iter().all(|scope| read_only(scope)) {
+            return Err(DocError::Denied);
         }
         Ok(access)
     }

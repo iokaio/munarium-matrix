@@ -2,26 +2,40 @@
 use std::fmt::Write;
 
 use munarium_matrix_docsource::{DocError, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value};
 
 #[derive(Deserialize)]
 struct Node {
     #[serde(rename = "type")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     content: Vec<Node>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     text: String,
-    #[serde(default)]
-    attrs: Attributes,
+    #[serde(default, deserialize_with = "null_default")]
+    attrs: Map<String, Value>,
 }
 
-#[derive(Default, Deserialize)]
-struct Attributes {
-    level: Option<usize>,
-    colspan: Option<usize>,
-    rowspan: Option<usize>,
-    text: Option<String>,
+fn null_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    input: D,
+) -> std::result::Result<T, D::Error> {
+    Ok(Option::deserialize(input)?.unwrap_or_default())
+}
+
+impl Node {
+    fn integer_attr(&self, key: &str) -> Result<Option<usize>> {
+        self.attrs
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|number| usize::try_from(number).ok())
+                    .ok_or(DocError::UnsupportedMedia)
+            })
+            .transpose()
+    }
 }
 
 pub(crate) fn render(value: &str, limit: u64) -> Result<Vec<u8>> {
@@ -47,8 +61,7 @@ fn render_block(node: &Node, output: &mut String, limit: u64) -> Result<()> {
     match node.kind.as_str() {
         "heading" => {
             let level = node
-                .attrs
-                .level
+                .integer_attr("level")?
                 .filter(|level| (1..=6).contains(level))
                 .ok_or(DocError::UnsupportedMedia)?;
             output.push_str(&"#".repeat(level));
@@ -56,10 +69,11 @@ fn render_block(node: &Node, output: &mut String, limit: u64) -> Result<()> {
             inline(node, output, false, limit)?;
             output.push_str("\n\n");
         }
-        "paragraph" | "text" | "codeBlock" => {
+        "paragraph" | "text" => {
             inline(node, output, false, limit)?;
             output.push_str("\n\n");
         }
+        "codeBlock" => fenced_code(node, output),
         "table" => render_table(node, output, limit)?,
         "bulletList" | "orderedList" => {
             for (index, child) in node.content.iter().enumerate() {
@@ -91,7 +105,14 @@ fn inline(node: &Node, output: &mut String, one_line: bool, limit: u64) -> Resul
         "hardBreak" if one_line => output.push(' '),
         "hardBreak" => output.push_str("  \n"),
         "emoji" | "mention" | "status" => {
-            if let Some(text) = &node.attrs.text {
+            let text = node.attrs.get("text").and_then(Value::as_str).or_else(|| {
+                if node.kind == "emoji" {
+                    node.attrs.get("shortName").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            });
+            if let Some(text) = text {
                 escaped(text, output);
             }
         }
@@ -108,6 +129,29 @@ fn inline(node: &Node, output: &mut String, one_line: bool, limit: u64) -> Resul
         }
     }
     check(output, limit)
+}
+
+fn fenced_code(node: &Node, output: &mut String) {
+    let code: String = node
+        .content
+        .iter()
+        .filter(|child| child.kind == "text")
+        .map(|child| child.text.as_str())
+        .collect();
+    let longest_run = code
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat((longest_run + 1).max(3));
+    output.push_str(&fence);
+    output.push('\n');
+    output.push_str(&code);
+    if !code.is_empty() && !code.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str(&fence);
+    output.push_str("\n\n");
 }
 
 fn escaped(value: &str, output: &mut String) {
@@ -143,8 +187,8 @@ fn render_table(table: &Node, output: &mut String, limit: u64) -> Result<()> {
                 values.push(String::new());
                 column += 1;
             }
-            let columns = cell.attrs.colspan.unwrap_or(1);
-            let rows = cell.attrs.rowspan.unwrap_or(1);
+            let columns = cell.integer_attr("colspan")?.unwrap_or(1);
+            let rows = cell.integer_attr("rowspan")?.unwrap_or(1);
             let end = column
                 .checked_add(columns)
                 .filter(|end| *end <= MAX_COLUMNS)

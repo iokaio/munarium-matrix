@@ -17,7 +17,7 @@ use crate::{
     Confluence,
 };
 
-const CURSOR_FORMAT: u8 = 3;
+const CURSOR_FORMAT: u8 = 4;
 const OVERLAP: TimeDelta = TimeDelta::minutes(15);
 
 #[derive(Serialize, Deserialize)]
@@ -77,10 +77,22 @@ struct SearchContent {
 impl Confluence {
     fn read_checkpoint(&self, cursor: &Cursor) -> Result<Checkpoint> {
         cursor.validate()?;
-        let checkpoint: Checkpoint =
+        let mut checkpoint: Checkpoint =
             serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
-        if checkpoint.format != CURSOR_FORMAT || checkpoint.binding != self.binding {
+        if checkpoint.binding != self.binding {
             return Err(DocError::OutOfScope);
+        }
+        match checkpoint.format {
+            CURSOR_FORMAT => {}
+            3 => {
+                // Old offsets refer to a different listing query. Start a new
+                // full pass so Matrix discards the prior partial visit marks.
+                checkpoint.format = CURSOR_FORMAT;
+                checkpoint.pass = None;
+                checkpoint.full_at = None;
+                checkpoint.watermark = None;
+            }
+            _ => return Err(DocError::OutOfScope),
         }
         Ok(checkpoint)
     }
@@ -178,17 +190,16 @@ impl Confluence {
                         }
                     }
                     Listing::Attachment(attachment) => {
-                        let (kind, id) = attachment.parent()?;
-                        let parent = self.content(kind, id, &[]).await?;
-                        parent.check(&space, Some(id))?;
-                        let principals = self.item_grants(kind, &parent, &grants).await?;
                         output
-                            .emit(attachment_item(
-                                &output.scope,
-                                &parent,
-                                attachment,
-                                principals,
-                            )?)
+                            .emit(
+                                self.incremental_attachment(
+                                    &space,
+                                    &output.scope,
+                                    attachment,
+                                    &grants,
+                                )
+                                .await?,
+                            )
                             .await?;
                     }
                     Listing::Skip(skip) => output.emit(Observed::Skip(skip)).await?,
@@ -247,20 +258,26 @@ impl Confluence {
                 .ok_or(DocError::Invalid)?;
             let cql = format!("space = \"{}\" AND type IN (page, blogpost, attachment) AND lastmodified >= \"{}\" ORDER BY lastmodified ASC", space.key, from.format("%Y-%m-%d %H:%M"));
             return self
-                .slice("rest/api/search", &[("cql", &cql), ("limit", "10")], next)
+                .slice(
+                    "rest/api/search",
+                    &[
+                        ("cql", &cql),
+                        (
+                            "cqlcontext",
+                            r#"{"contentStatuses":["current","archived"]}"#,
+                        ),
+                        ("limit", "10"),
+                    ],
+                    next,
+                )
                 .await;
         }
-        let statuses = if pass.phase == Phase::Pages {
-            &["current", "archived", "trashed", "deleted"][..]
-        } else {
-            &["current", "trashed", "deleted"][..]
-        };
-        let mut query = vec![
+        let query = [
             ("space-id", space.id.as_str()),
             ("sort", "modified-date"),
-            ("limit", "10"),
+            ("limit", "100"),
+            ("status", "current"),
         ];
-        query.extend(statuses.iter().map(|status| ("status", *status)));
         let resource = if pass.phase == Phase::Pages {
             "api/v2/pages"
         } else {
@@ -290,6 +307,11 @@ impl Confluence {
         if !valid_id(kind, &hit.content.id) {
             return Ok(Listing::Skip(invalid(None)));
         }
+        if hit.content.status.is_deleted().is_err() {
+            return Ok(Listing::Skip(invalid(Some(
+                kind.document_id(&hit.content.id),
+            ))));
+        }
         if kind == Kind::Attachment {
             return match self.attachment(&hit.content.id, &[]).await {
                 Ok(attachment) => match attachment.parent() {
@@ -305,21 +327,10 @@ impl Confluence {
                 Err(error) => Err(error),
             };
         }
-        let status = match hit.content.status {
-            Status::Current => &[("status", "current")][..],
-            Status::Archived => &[("status", "current"), ("status", "archived")][..],
-            Status::Trashed | Status::Deleted | Status::Purged => &[
-                ("status", "current"),
-                ("status", "trashed"),
-                ("status", "deleted"),
-            ][..],
-            Status::Historical => {
-                return Ok(Listing::Skip(invalid(Some(
-                    kind.document_id(&hit.content.id),
-                ))))
-            }
-        };
-        let item = match self.content(kind, &hit.content.id, status).await {
+        let item = match self
+            .content(kind, &hit.content.id, searchable_statuses(kind))
+            .await
+        {
             Ok(item) => item,
             Err(DocError::Invalid) => {
                 return Ok(Listing::Skip(invalid(Some(
@@ -330,6 +341,28 @@ impl Confluence {
         };
         item.check(space, Some(&hit.content.id))?;
         Ok(Listing::Parent(kind, item))
+    }
+
+    async fn incremental_attachment(
+        &self,
+        space: &Space,
+        scope: &str,
+        attachment: Attachment,
+        grants: &[ReadPrincipal],
+    ) -> Result<Observed> {
+        let (kind, id) = attachment.parent()?;
+        let parent = match self.content(kind, id, searchable_statuses(kind)).await {
+            Ok(parent) => parent,
+            Err(DocError::Invalid) => {
+                return Ok(Observed::Skip(invalid(Some(
+                    Kind::Attachment.document_id(&attachment.id),
+                ))))
+            }
+            Err(error) => return Err(error),
+        };
+        parent.check(space, Some(id))?;
+        let principals = self.item_grants(kind, &parent, grants).await?;
+        attachment_item(scope, &parent, attachment, principals)
     }
 
     async fn list_parent(
@@ -351,15 +384,14 @@ impl Confluence {
         {
             return Err(DocError::VersionChanged);
         }
-        if item.status == Status::Historical
-            || matches!(&item.parent_id, ParentId::Item(id) if !numeric_id(id))
-        {
+        let deleted = item.status.is_deleted();
+        if deleted.is_err() || matches!(&item.parent_id, ParentId::Item(id) if !numeric_id(id)) {
             children.take();
             return output
                 .emit(Observed::Skip(invalid(Some(kind.document_id(&item.id)))))
                 .await;
         }
-        if item.status.is_deleted()? {
+        if deleted? {
             children.take();
             return output
                 .emit(Observed::Delete(kind.document_id(&item.id)))
@@ -393,18 +425,16 @@ impl Confluence {
         position: &mut ChildrenPosition,
     ) -> Result<()> {
         let path = format!("api/v2/{}/{}/attachments", kind.collection(), parent.id);
+        let mut query = vec![
+            ("status", "current"),
+            ("sort", "modified-date"),
+            ("limit", "100"),
+        ];
+        if !output.full_scan {
+            query.extend([("status", "archived"), ("status", "trashed")]);
+        }
         let page: Slice<Value> = self
-            .slice(
-                &path,
-                &[
-                    ("status", "current"),
-                    ("status", "archived"),
-                    ("status", "trashed"),
-                    ("sort", "modified-date"),
-                    ("limit", "100"),
-                ],
-                position.page.next.as_deref(),
-            )
+            .slice(&path, &query, position.page.next.as_deref())
             .await?;
         let count = page.rows.len();
         if position.page.index > count {
@@ -457,6 +487,23 @@ impl Confluence {
     }
 }
 
+fn searchable_statuses(kind: Kind) -> &'static [(&'static str, &'static str)] {
+    if kind == Kind::Page {
+        &[
+            ("status", "current"),
+            ("status", "archived"),
+            ("status", "trashed"),
+            ("status", "deleted"),
+        ]
+    } else {
+        &[
+            ("status", "current"),
+            ("status", "trashed"),
+            ("status", "deleted"),
+        ]
+    }
+}
+
 enum Listing {
     Parent(Kind, Content),
     Attachment(Attachment),
@@ -506,12 +553,13 @@ fn segment(title: &str) -> String {
 
 fn parent_item(scope: &str, kind: Kind, parent: &Content, grants: Vec<ReadPrincipal>) -> Observed {
     let id = kind.document_id(&parent.id);
-    let path = valid_title(&parent.title).and_then(|()| {
+    let title = parent.title.as_deref().unwrap_or_default();
+    let path = valid_title(title).and_then(|()| {
         LogicalPath::new(format!(
             "{}/{}/{}.md",
             kind.collection(),
             parent.id,
-            segment(&parent.title)
+            segment(title)
         ))
     });
     let (Ok(path), Some((version, modified_at))) =
@@ -539,10 +587,12 @@ fn attachment_item(
     grants: Vec<ReadPrincipal>,
 ) -> Result<Observed> {
     let id = Kind::Attachment.document_id(item.numeric_id()?);
-    if item.status == Status::Historical || parent.status == Status::Historical {
+    let (Ok(parent_deleted), Ok(item_deleted)) =
+        (parent.status.is_deleted(), item.status.is_deleted())
+    else {
         return Ok(Observed::Skip(invalid(Some(id))));
-    }
-    if parent.status.is_deleted()? || item.status.is_deleted()? {
+    };
+    if parent_deleted || item_deleted {
         return Ok(Observed::Delete(id));
     }
     let Some(media_type) = item.media_type.filter(|media| valid_media(media)) else {
@@ -551,17 +601,15 @@ fn attachment_item(
             reason: DocError::UnsupportedMedia,
         }));
     };
-    let path = valid_title(&parent.title)
-        .and_then(|()| valid_title(&item.title))
+    let parent_title = parent.title.as_deref().unwrap_or_default();
+    let title = item.title.as_deref().unwrap_or_default();
+    let path = valid_title(parent_title)
+        .and_then(|()| valid_title(title))
         .and_then(|()| {
-            if item.title.contains(['/', '\\', ':']) {
+            if title.contains(['/', '\\', ':']) {
                 return Err(DocError::Invalid);
             }
-            LogicalPath::new(format!(
-                "{}/{}",
-                segment(&parent.title),
-                segment(&item.title)
-            ))
+            LogicalPath::new(format!("{}/{}", segment(parent_title), segment(title)))
         });
     let (Ok(path), Some((version, modified_at))) =
         (path, item.version.as_ref().and_then(Version::listing))
