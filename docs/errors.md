@@ -72,6 +72,7 @@ scenario, because **an unreachable code is dead vocabulary**.
 | `egress_denied` | denied | The host is not in the source's allowlist. Default-deny is working. |
 | `credential_unresolved` | invalid | `credentialRef` names a secret the deployment does not provide. |
 | `asset_invalid` | invalid | The asset does not satisfy its own grammar. Validation says which rule. |
+| `invalid_asset` | invalid | A document-source request or response failed validation. Check the connector configuration, pagination state and documented response shape. |
 | `invalid_config` | invalid | The adapter's connection block is unusable — a missing host, a scheme where a bare name belongs. |
 | `decision_required` | invalid | A promotion, demotion or rollback needs the operator's decision id. |
 
