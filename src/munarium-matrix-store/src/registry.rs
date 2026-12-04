@@ -54,7 +54,7 @@ fn hash(yaml: &str) -> String {
 /// The source an asset belongs to, denormalized for listing and joins.
 fn source_of(asset: &Asset) -> Option<String> {
     match asset {
-        Asset::DataSource(_) => None,
+        Asset::DataSource(_) | Asset::DocumentSource(_) => None,
         Asset::QueryContract(c) => Some(c.spec.source.clone()),
         Asset::ClaimMapping(m) => Some(m.spec.source.clone()),
         Asset::MetricView(m) => Some(m.spec.source.clone()),
@@ -73,6 +73,10 @@ impl MatrixStore {
         let meta = asset.metadata();
         let kind = asset.kind();
         let h = hash(yaml);
+        let mut tx = self.pool().begin().await?;
+        if matches!(asset, Asset::DocumentSource(_)) {
+            crate::document_sources::lock_document_asset(&mut tx, tenant, &meta.name).await?;
+        }
 
         let existing: Option<(String,)> = sqlx::query_as(
             "SELECT yaml_hash FROM matrix.assets
@@ -82,7 +86,7 @@ impl MatrixStore {
         .bind(kind)
         .bind(&meta.name)
         .bind(meta.version as i32)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *tx)
         .await?;
 
         if let Some((stored,)) = existing {
@@ -119,7 +123,7 @@ impl MatrixStore {
         .bind(yaml)
         .bind(&h)
         .bind(source_of(asset))
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?
         .rows_affected();
         if inserted == 0 {
@@ -131,7 +135,7 @@ impl MatrixStore {
             .bind(kind)
             .bind(&meta.name)
             .bind(meta.version as i32)
-            .fetch_optional(self.pool())
+            .fetch_optional(&mut *tx)
             .await?;
             return match stored {
                 Some((stored,)) if stored == h => Ok(ApplyOutcome {
@@ -155,8 +159,10 @@ impl MatrixStore {
         .bind(kind)
         .bind(&meta.name)
         .bind(meta.version as i32)
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
+
+        tx.commit().await?;
 
         Ok(ApplyOutcome {
             asset_ref: meta.asset_ref(),

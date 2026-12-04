@@ -5,10 +5,11 @@ use munarium_matrix_adapter::Limits;
 use munarium_matrix_adapter_landing::LandingAdapter;
 use munarium_matrix_core::checkpoint::{Checkpoint, DriftPolicy};
 use munarium_matrix_core::RENDER_VERSION;
-use munarium_matrix_server_client::{HttpServerClient, ServerClient, ServerError};
+use munarium_matrix_server_client::{HttpServerClient, ServerClient, ServerError, UploadDocument};
 use munarium_matrix_types::contract::ArtifactKind;
 use munarium_matrix_types::{parse_asset, Asset};
 use munarium_matrix_workers::{run_sync, ResolvedClass, SyncRequest};
+use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 #[tokio::test]
@@ -113,4 +114,65 @@ async fn landing_upload_replay_and_count_evidence_survive_a_real_peer() {
         Some(3)
     );
     assert_eq!(peer.get_evidence(id).await.unwrap(), manifest);
+
+    assert_complete_response(&peer, &url, &token).await;
+}
+
+async fn assert_complete_response(peer: &HttpServerClient, url: &str, token: &str) {
+    let document = UploadDocument {
+        path: "live-landing-complete/report.txt".into(),
+        bytes: b"fictional landing completion fixture".to_vec(),
+        media_type: "text/plain".into(),
+        metadata: Vec::new(),
+    };
+    let outcome = peer
+        .bulk_upload("live-complete", std::slice::from_ref(&document))
+        .await
+        .unwrap();
+    assert_eq!(
+        (outcome.stored, outcome.skipped_existing, outcome.failed),
+        (1, 0, 0)
+    );
+
+    // A second manifest for the same bytes completes without sending a chunk.
+    // Check the raw Complete response for this zero-chunk replay.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let base = url.trim_end_matches('/');
+    let post = |path: &str| {
+        client
+            .post(format!("{base}{path}"))
+            .bearer_auth(token)
+            .header("X-Munarium-Uid", "matrix")
+    };
+    let session: Value = post("/v1/ingest/bulk")
+        .json(&json!({ "label": "live-complete-replay", "files": [{
+            "filename": document.path, "sha256": document.content_hash(),
+            "bytes_len": document.bytes.len(), "media_type": document.media_type
+        }] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session["needed"], json!([]));
+    let id = session["bulk_id"].as_str().expect("bulk session ID");
+    let completed: Value = post(&format!("/v1/ingest/bulk/{id}/complete"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["total"], 1);
+    assert_eq!(completed["stored"], 0);
+    assert_eq!(completed["skipped_existing"], 1);
 }

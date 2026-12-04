@@ -40,7 +40,7 @@ function Start-MatrixValidationPostgres {
         Copy-Item -LiteralPath (Join-Path $script:Validation.Root $path) -Destination $fixture
     }
     $name = 'munarium-matrix-validation-' + $script:Validation.Receipt.run_id
-    $id = (Invoke-ValidationCommand docker @('create','--name',$name,'--label',"munarium.validation=$name",'--publish','127.0.0.1::5432','--mount',"type=bind,source=$fixture,target=/docker-entrypoint-initdb.d,readonly",'-e','POSTGRES_USER=matrix','-e','POSTGRES_PASSWORD=matrix-dev','-e','POSTGRES_DB=matrix',$image,'postgres','-c','wal_level=logical') -Capture) -join ''
+    $id = (Invoke-ValidationCommand docker @('create','--rm','--name',$name,'--label',"munarium.validation=$name",'--publish','127.0.0.1::5432','--mount',"type=bind,source=$fixture,target=/docker-entrypoint-initdb.d,readonly",'-e','POSTGRES_USER=matrix','-e','POSTGRES_PASSWORD=matrix-dev','-e','POSTGRES_DB=matrix',$image,'postgres','-c','wal_level=logical') -Capture) -join ''
     if ($id -notmatch '^[a-f0-9]{64}$') { throw 'malformed_output' }
     $script:Validation.Container = $id
     $script:Validation.Receipt.resources += [ordered]@{kind='container'; id=$id; name=$name; cleanup='pending'}
@@ -122,6 +122,13 @@ function Add-MatrixValidationTiers {
         }
         Add-ValidationStep 'matrix.postgres' { Invoke-MatrixPostgresTests 'scenarios::postgres::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         Add-ValidationStep 'matrix.cdc' { Invoke-MatrixPostgresTests 'scenarios::cdc::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
+        if ($Postgres) {
+            Add-ValidationStep 'matrix.document-sync' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-workers','--test','document_sync','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
+        }
     }
     if ($BlackBox) {
         Add-ValidationStep 'matrix.blackbox.environment' {

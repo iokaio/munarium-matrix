@@ -28,6 +28,7 @@ pub mod admin;
 mod bulk_upload_tests;
 pub mod compat;
 pub mod config;
+pub mod document_sources;
 pub mod execute;
 pub mod grpc;
 pub mod mcp;

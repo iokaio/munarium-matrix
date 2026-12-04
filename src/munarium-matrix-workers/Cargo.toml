@@ -8,6 +8,10 @@ publish = false
 description = "The role workers: sync (mode A), query (mode B), reconcile (mode C)."
 
 [dependencies]
+munarium-matrix-docsource = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 munarium-matrix-core = { workspace = true }
 munarium-matrix-types = { workspace = true }
 munarium-matrix-adapter = { workspace = true }
@@ -24,6 +28,7 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 munarium-matrix-adapter-landing = { workspace = true }
+sqlx = { workspace = true }
 # The live tier seeds a memory version and a document-derived claim through the
 # server's OWN routes. Matrix's client deliberately cannot do either — it may
 # only propose connector claims — so the test reaches for raw HTTP rather than

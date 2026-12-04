@@ -12,6 +12,7 @@
 
 pub mod assets;
 pub mod contract;
+pub mod document_sources;
 pub mod dto;
 pub mod validate;
 
@@ -22,6 +23,7 @@ pub use assets::{
 pub use contract::{
     ArtifactKind, EvidenceBlock, EvidenceManifest, ObservationBatch, QueryIntent, TypedValueDto,
 };
+pub use document_sources::DocumentSourceDoc;
 pub use validate::{is_valid, Finding};
 
 /// Any of the three asset kinds, sniffed by parsing rather than by grepping
@@ -31,6 +33,7 @@ pub use validate::{is_valid, Finding};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Asset {
     DataSource(Box<DataSourceDoc>),
+    DocumentSource(Box<DocumentSourceDoc>),
     QueryContract(Box<QueryContractDoc>),
     ClaimMapping(Box<ClaimMappingDoc>),
     MetricView(Box<MetricViewDoc>),
@@ -41,6 +44,7 @@ impl Asset {
     pub fn kind(&self) -> &'static str {
         match self {
             Asset::DataSource(_) => "DataSource",
+            Asset::DocumentSource(_) => "DocumentSource",
             Asset::QueryContract(_) => "QueryContract",
             Asset::ClaimMapping(_) => "ClaimMapping",
             Asset::MetricView(_) => "MetricView",
@@ -51,6 +55,7 @@ impl Asset {
     pub fn metadata(&self) -> &Metadata {
         match self {
             Asset::DataSource(d) => &d.metadata,
+            Asset::DocumentSource(d) => &d.metadata,
             Asset::QueryContract(d) => &d.metadata,
             Asset::ClaimMapping(d) => &d.metadata,
             Asset::MetricView(d) => &d.metadata,
@@ -65,6 +70,7 @@ impl Asset {
     pub fn validate(&self) -> Vec<Finding> {
         match self {
             Asset::DataSource(d) => validate::validate_data_source(d),
+            Asset::DocumentSource(d) => validate::validate_document_source(d),
             Asset::QueryContract(d) => validate::validate_query_contract(d),
             Asset::ClaimMapping(d) => validate::validate_claim_mapping(d),
             Asset::MetricView(d) => validate::validate_metric_view(d),
@@ -79,8 +85,10 @@ pub enum ParseError {
     Yaml(#[from] serde_saphyr::Error),
     #[error("missing `kind`")]
     NoKind,
-    #[error("unknown kind '{0}' (expected DataSource, QueryContract, ClaimMapping, MetricView or DataView)")]
+    #[error("unknown kind '{0}' (expected DataSource, DocumentSource, QueryContract, ClaimMapping, MetricView or DataView)")]
     UnknownKind(String),
+    #[error("DocumentSource did not parse")]
+    DocumentSource,
     #[error("{kind} did not parse: {source}")]
     Typed {
         kind: String,
@@ -118,6 +126,9 @@ pub fn parse_asset(yaml: &str) -> Result<Asset, ParseError> {
     };
     match kind.as_str() {
         "DataSource" => Ok(Asset::DataSource(Box::new(from_yaml(yaml).map_err(typed)?))),
+        "DocumentSource" => Ok(Asset::DocumentSource(Box::new(
+            from_yaml(yaml).map_err(|_| ParseError::DocumentSource)?,
+        ))),
         "QueryContract" => Ok(Asset::QueryContract(Box::new(
             from_yaml(yaml).map_err(typed)?,
         ))),

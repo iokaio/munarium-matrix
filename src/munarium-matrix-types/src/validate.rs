@@ -9,8 +9,195 @@
 use crate::assets::*;
 use munarium_matrix_core::checkpoint::validate_sync;
 use munarium_matrix_core::result::{Column, ResultSchema, RowIdRule};
+use munarium_matrix_core::secret_shape::{carries_userinfo, normalize_key, sensitive_key};
 use munarium_matrix_core::value::ColumnType;
 use serde::{Deserialize, Serialize};
+
+/// Validate the shared fields; factories must also validate the connector's
+/// own settings and resolve secrets using credentialRefs.
+pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> {
+    use crate::document_sources::{compile_document_glob, MAX_DOCUMENT_BYTES};
+    use std::collections::BTreeSet;
+
+    fn relative_path(value: &str) -> bool {
+        value.len() <= 1024
+            && !value.contains(['\\', '\0', ':'])
+            && value != "evidence"
+            && !value.starts_with("evidence/")
+            && !value.split('/').any(|part| matches!(part, "" | "." | ".."))
+    }
+
+    fn reference(value: &str) -> bool {
+        if let Some(path) = value.strip_prefix("file:") {
+            return !path.is_empty() && !path.contains(['\0', '\n', '\r', '=', '?', '#']);
+        }
+        let name = value.strip_prefix("env:").unwrap_or(value);
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            && !name.starts_with("eyJ")
+            && !name.starts_with("sk-")
+    }
+
+    fn non_secret_setting(key: &str, value: &str) -> bool {
+        let key = normalize_key(key);
+        !key.is_empty()
+            && (matches!(key.as_str(), "tokenendpoint" | "tokenurl") || !sensitive_key(&key))
+            && !carries_userinfo(value)
+            && !value.starts_with("eyJ")
+            && !value.starts_with("sk-")
+            && !value.starts_with("xoxb-")
+            && !value.contains(['\0', '?', '#', '\n', '\r'])
+            && !value.to_ascii_lowercase().contains("password=")
+            && !value.contains("BEGIN PRIVATE KEY")
+    }
+
+    let mut findings = check_envelope(&doc.api_version, &doc.kind, "DocumentSource", &doc.metadata);
+    let spec = &doc.spec;
+    let mut require = |ok: bool, code: &str, path: &str, message: &str| {
+        if !ok {
+            findings.push(Finding::new(code, path, message));
+        }
+    };
+    require(
+        (1..=MAX_DOCUMENT_BYTES).contains(&spec.max_bytes),
+        "document-source.max-bytes",
+        "spec.maxBytes",
+        "maxBytes must be between 1 and 67108864",
+    );
+    require(
+        !spec.scope.id.trim().is_empty() && !spec.scope.id.chars().any(char::is_control),
+        "document-source.scope",
+        "spec.scope.id",
+        "declare a stable vendor scope identity",
+    );
+    require(
+        spec.scope.path_prefix.as_deref().is_none_or(relative_path),
+        "document-source.path-prefix",
+        "spec.scope.pathPrefix",
+        "use a non-reserved relative path",
+    );
+    require(
+        spec.scope
+            .include
+            .iter()
+            .chain(&spec.scope.exclude)
+            .all(|pattern| compile_document_glob(pattern).is_some()),
+        "document-source.glob",
+        "spec.scope",
+        "use case-sensitive globs with *, ?, or a whole ** segment",
+    );
+    require(
+        !spec.scope.media_types.is_empty()
+            && spec.scope.media_types.iter().all(|mime| {
+                let token = |value: &str| {
+                    !value.is_empty()
+                        && value.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'-' | b'+' | b'.' | b'_')
+                        })
+                };
+                mime.split_once('/')
+                    .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
+            }),
+        "document-source.media-types",
+        "spec.scope.mediaTypes",
+        "list concrete media types, such as application/pdf",
+    );
+    require(
+        !spec.egress.allow_hosts.is_empty()
+            && spec.egress.allow_hosts.iter().all(|host| {
+                looks_like_a_hostname(host)
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok()
+            }),
+        "document-source.egress",
+        "spec.egress.allowHosts",
+        "list exact host names or IP addresses without ports",
+    );
+    require(
+        spec.connection
+            .settings
+            .iter()
+            .all(|(key, value)| non_secret_setting(key, value)),
+        "document-source.connection",
+        "spec.connection.settings",
+        "use credentialRefs for secrets and URLs without credentials or query strings",
+    );
+    require(
+        spec.connection
+            .credential_refs
+            .values()
+            .all(|value| reference(value)),
+        "document-source.credential-ref",
+        "spec.connection.credentialRefs",
+        "use env:, file:, or a Matrix secret reference",
+    );
+    require(
+        spec.acl_mapping.iter().all(|(principal, class)| {
+            principal.split_once(':').is_some_and(|(kind, id)| {
+                matches!(kind, "user" | "group")
+                    && !id.trim().is_empty()
+                    && !id.chars().any(char::is_control)
+            }) && spec.server_targets.contains_key(class)
+        }),
+        "document-source.acl-mapping",
+        "spec.aclMapping",
+        "map stable user: or group: IDs to configured Server classes",
+    );
+    if spec.connector.requires_source_class() {
+        require(
+            spec.source_class
+                .as_ref()
+                .is_some_and(|class| spec.server_targets.contains_key(class))
+                && spec.acl_mapping.is_empty(),
+            "document-source.source-class",
+            "spec.sourceClass",
+            "sources without ACL support need a configured Server class and no ACL mapping",
+        );
+    } else {
+        let connector = spec.connector.as_str();
+        require(
+            spec.source_class.is_none(),
+            "document-source.source-class",
+            "spec.sourceClass",
+            &format!("connector '{connector}' supports ACLs and does not accept sourceClass"),
+        );
+        require(
+            !spec.acl_mapping.is_empty(),
+            "document-source.acl-mapping",
+            "spec.aclMapping",
+            &format!("connector '{connector}' requires a non-empty aclMapping"),
+        );
+    }
+
+    let mut principals = BTreeSet::new();
+    let mut credentials = BTreeSet::new();
+    let mut prefixes = BTreeSet::new();
+    require(
+        spec.server_targets.iter().all(|(class, target)| {
+            let prefix = target.path_prefix.as_str();
+            !class.trim().is_empty() && !target.label.trim().is_empty()
+                && !target.principal.trim().is_empty()
+                && !target.principal.chars().any(char::is_control)
+                && prefix.len() <= 900 && relative_path(prefix)
+                && reference(&target.credential_ref)
+                && principals.insert(target.principal.as_str())
+                && credentials.insert(target.credential_ref.as_str())
+                && prefixes.insert(prefix)
+        }) && !prefixes.iter().any(|prefix| {
+            let child = format!("{prefix}/");
+            prefixes.range(child.as_str()..).next().is_some_and(|candidate| candidate.starts_with(&child))
+        }),
+        "document-source.targets", "spec.serverTargets",
+        "each class needs a distinct upload principal and credential reference and a disjoint path prefix of at most 900 bytes",
+    );
+    findings
+}
 
 /// A validation finding. `code` is the stable identity; the message is for a
 /// human and may be reworded without breaking a test.
@@ -51,27 +238,6 @@ fn looks_like_a_literal_secret(s: &str) -> bool {
         || carries_userinfo(t)             // a connection string WITH credentials
         || t.contains("password=")
         || t.contains("BEGIN PRIVATE KEY")
-}
-
-/// A URL whose authority carries credentials — `scheme://user:pass@host`.
-///
-/// `contains("://")` was the rule until 2026-08-30, and it refused every
-/// plain URL: a Cube or dbt Semantic Layer source is REACHED at a base URL
-/// (`http://cube:4000`), so no semantic provider could have been registered
-/// at all — the same shape of false positive as the 40-character hostname
-/// rule above, found the same way, by a source that could not be applied.
-/// What actually matters is userinfo, which is a credential in a field that
-/// is not `credentialRef`.
-fn carries_userinfo(t: &str) -> bool {
-    let Some((_scheme, rest)) = t.split_once("://") else {
-        // No scheme: a bare `user:pass@host` is still a credential in a
-        // connection value, and a bare `host:port` is not.
-        return t
-            .split_once('@')
-            .is_some_and(|(userinfo, _)| userinfo.contains(':') && !userinfo.contains('/'));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.contains('@')
 }
 
 /// The RFC shape of a DNS name: two or more labels of 1..=63 characters from

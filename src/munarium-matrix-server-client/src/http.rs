@@ -234,11 +234,6 @@ impl ServerClient for HttpServerClient {
             })
             .unwrap_or_default();
 
-        let mut outcome = UploadOutcome {
-            skipped_existing: documents.len().saturating_sub(needed.len()) as u64,
-            ..Default::default()
-        };
-
         // Chunks of at most 500 files, the server's documented ceiling.
         let to_send: Vec<&UploadDocument> = documents
             .iter()
@@ -266,21 +261,7 @@ impl ServerClient for HttpServerClient {
                 .send()
                 .await
                 .map_err(|e| ServerError::Transport(e.to_string()))?;
-            let v: serde_json::Value = Self::json(Self::check(resp).await?).await?;
-            // Chunk replies report session totals, including the manifest diff
-            // and the outcomes of earlier chunks.
-            outcome.stored = v
-                .get("stored")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(outcome.stored);
-            outcome.failed = v
-                .get("failed")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(outcome.failed);
-            outcome.skipped_existing = v
-                .get("skipped_existing")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(outcome.skipped_existing);
+            Self::check(resp).await?;
         }
 
         let resp = self
@@ -291,8 +272,32 @@ impl ServerClient for HttpServerClient {
             .send()
             .await
             .map_err(|e| ServerError::Transport(e.to_string()))?;
-        Self::check(resp).await?;
-        Ok(outcome)
+        let completed: serde_json::Value = Self::json(Self::check(resp).await?).await?;
+        if completed.get("status").and_then(|value| value.as_str()) != Some("completed") {
+            return Err(ServerError::Malformed(
+                "bulk session did not complete".into(),
+            ));
+        }
+        // Chunk counts are cumulative and already include the existing
+        // entries found by Open. Use the verified totals from Complete.
+        let stored = completed.get("stored").and_then(|value| value.as_u64());
+        let skipped = completed
+            .get("skipped_existing")
+            .and_then(|value| value.as_u64());
+        match (stored, skipped) {
+            (Some(stored), Some(skipped_existing))
+                if stored.checked_add(skipped_existing) == Some(documents.len() as u64) =>
+            {
+                Ok(UploadOutcome {
+                    stored,
+                    skipped_existing,
+                    failed: 0,
+                })
+            }
+            _ => Err(ServerError::Malformed(
+                "bulk session totals do not match the manifest".into(),
+            )),
+        }
     }
 
     async fn slice_facts(
@@ -487,5 +492,58 @@ mod tests {
             detail: "no".into(),
         };
         assert_eq!(bad.to_refusal().class, RefusalClass::Invalid);
+    }
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+    use axum::{routing::post, Json, Router};
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn a_success_status_with_an_incomplete_session_does_not_verify_the_upload() {
+        let routes = Router::new()
+            .route(
+                "/v1/ingest/bulk",
+                post(|| async {
+                    Json(json!({"bulk_id": "fixture", "needed": [{"filename": "manual.txt"}]}))
+                }),
+            )
+            .route(
+                "/v1/ingest/bulk/fixture/chunk",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["files"][0]["content_base64"], "aGVsbG8=");
+                    Json(json!({"stored": 1, "failed": 0, "skipped_existing": 0}))
+                }),
+            )
+            .route(
+                "/v1/ingest/bulk/fixture/complete",
+                post(|| async { Json(json!({"status": "incomplete", "mismatched_count": 1})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client =
+            HttpServerClient::new_http1(&url, "fixture-ingest-token", Duration::from_secs(5))
+                .unwrap();
+        let result = client
+            .bulk_upload(
+                "manuals",
+                &[UploadDocument {
+                    path: "manual.txt".into(),
+                    bytes: b"hello".to_vec(),
+                    media_type: "text/plain".into(),
+                    metadata: Vec::new(),
+                }],
+            )
+            .await;
+        task.abort();
+        assert_eq!(
+            result,
+            Err(ServerError::Malformed(
+                "bulk session did not complete".into()
+            ))
+        );
     }
 }
