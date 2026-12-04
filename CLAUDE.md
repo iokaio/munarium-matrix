@@ -245,7 +245,7 @@ conformance tier or marked as not run. Link new pages from
 results and limitations honestly; a local run is not evidence that remote CI
 passed.
 
-Keep PRs bounded by behavior. Above 500 added plus deleted non-generated lines,
+Keep PRs bounded by behavior. Above 5000 added plus deleted non-generated lines,
 split the work or explain in the PR template why one review is coherent.
 
 ## Commits, PRs, and identity: no agent signatures
