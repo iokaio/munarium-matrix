@@ -61,8 +61,9 @@ with the table and segment named. If parallel responses together exceed the
 budget, later segments keep their cursors for the next batch. AWS may also
 stop a page at its own 1 MB data limit before reaching the requested row limit.
 Matrix requests `ReturnConsumedCapacity: TOTAL` on Scan and emits the reported
-units in debug tracing for decoded pages. Use the units to tune the segment
-count and scan cadence to your provisioned capacity.
+units in debug tracing for decoded pages. The adapter has no RCU budget. Use
+the units to tune the segment count and scan cadence to your provisioned
+capacity. Sealed coverage evidence carries row counts.
 
 The Matrix scheduler advances one batch per run. It currently reports
 `up_to_date` for an empty filtered batch even when a scan cursor remains open.
@@ -142,8 +143,9 @@ A provider failure produces a refusal. Empty environment settings are ignored.
 
 Allowlist the exact regional DynamoDB hostname and the selected credential
 endpoint in `egress.allowHosts`. Link-local and loopback endpoints also require
-`egress.allowPrivateRanges: true`. For the IPv6 EKS Pod Identity endpoint, list
-`[fd00:ec2::23]`. Matrix uses HTTPS for DynamoDB and STS. Container credential
+`egress.allowPrivateRanges: true`, as do the IPv6 metadata addresses. List
+`[fd00:ec2::23]` for IPv6 EKS Pod Identity or `[fd00:ec2::254]` for IPv6 IMDSv2,
+including the brackets. Matrix uses HTTPS for DynamoDB and STS. Container credential
 endpoints use HTTPS, or HTTP on AWS agent addresses and literal loopback
 addresses, including `localhost` when its connection resolves to loopback.
 Matrix supports the commercial, GovCloud (US), and China partitions. The
@@ -161,7 +163,9 @@ three times (four attempts total) with jittered exponential backoff and an AWS
 standard-mode retry quota shared across Scan and DescribeTable calls. A new
 client starts with 500 tokens. Initial Scan requests are limited by the
 configured segment count. An expired or unrecognized AWS session triggers
-one refresh within the request attempt limit. Credential requests have a
+one refresh within the request attempt limit when using a rotating provider.
+Static credentials that AWS rejects produce `credential_unresolved`.
+Credential requests have a
 separate two-retry limit. Retry delays respect `Retry-After` and AWS's
 `x-amz-retry-after` guidance within the operation deadline. A standard
 `Retry-After` longer than the adapter's per-retry limit stops the current
@@ -186,9 +190,27 @@ on amd64 and `sha256:446231fef0b932e294c58f308f83ba8a582eb87837c3d4a45b25a7994c6
 on arm64. Local qualification covers protocol behavior. Live IAM, throughput,
 and fleet coverage are unverified.
 
+The [conformance registry](../../conformance/SCENARIOS.md) includes DynamoDB's
+sealed replay declaration (G2) and refusals for Mode B and per-class
+credentials (G7). The `dynamodb-fake` tier runs in the adapter crate and
+exercises stable record identity (G1), paginated row coverage (G4), and exact
+typed cells used in Matrix derivations (G5). The existing renderer and sealing
+suites cover the shared parts of those guarantees.
+
+| Guarantee | DynamoDB scope |
+|---|---|
+| G2 source time travel | Scan has no point-in-time snapshot. Only sealed-result replay applies. |
+| G3 native query provenance | Mode B is unavailable. Mode A uses the worker's collection evidence, and live AWS identity and coverage evidence remain open qualification. |
+| G5 native derivations | Scan returns typed cells. Matrix's shared derivation checks apply to sealed cells. |
+| G6 native row authorization | A single ambient role reads the table. Scan provides no row policies or per-class delegation, and live IAM and KMS policy remain open qualification. |
+
+Capacity units are available in adapter telemetry. Adding units to sealed
+coverage would require the worker and evidence format to carry those values.
+
 ## Documentation basis
 
-Checked on 2026-12-03.
+Checked on 2026-12-03. Error-type and IMDS mode handling were rechecked on
+2026-12-04.
 
 - `Scan` request and response, continuation, read consistency, filters,
   projection aliases, parallel segments, and read-capacity cost.
@@ -207,6 +229,7 @@ Checked on 2026-12-03.
   [AttributeValue API](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_AttributeValue.html),
   [DynamoDB types](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.NamingRulesDataTypes.html),
   [Low-level API](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.LowLevelAPI.html),
+  [AWS JSON 1.0 error responses](https://smithy.io/2.0/aws/protocols/aws-json-1_0-protocol.html),
   [Error handling](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.Errors.html),
   [Matrix's decimal representation](https://docs.rs/rust_decimal/1.42.1/rust_decimal/struct.Decimal.html).
 - Transient failures, retry timing, and server-provided delay hints.
@@ -231,6 +254,7 @@ Checked on 2026-12-03.
   [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html),
   [EKS agent addresses](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html),
   [IMDS credential provider](https://docs.aws.amazon.com/sdkref/latest/guide/feature-imds-credentials.html),
+  [IMDS endpoint mode parsing in the AWS SDK for Rust](https://github.com/awslabs/aws-sdk-rust/blob/main/sdk/aws-config/src/imds/client.rs),
   [IMDSv2 protocol](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html),
   [Instance role credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html).
 - Local tier setup and its test-only write calls.

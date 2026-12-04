@@ -214,15 +214,9 @@ impl DynamoAdapter {
         while let Some(page) = tasks.join_next().await {
             let (index, page, bytes, limit) =
                 page.map_err(|_| Refusal::partial_result("DynamoDB segment task failed"))??;
-            pages.insert(index, (page, bytes, limit));
-        }
-        let mut excluded = 0u64;
-        let mut records = Vec::new();
-        let mut keys = BTreeSet::new();
-        let mut remaining_bytes = bytes_limit;
-        for (index, (page, bytes, limit)) in pages {
             if let Some(units) = page
                 .consumed_capacity
+                .as_ref()
                 .and_then(|capacity| capacity.capacity_units)
             {
                 tracing::debug!(
@@ -231,6 +225,13 @@ impl DynamoAdapter {
                     "DynamoDB Scan consumed capacity"
                 );
             }
+            pages.insert(index, (page, bytes, limit));
+        }
+        let mut excluded = 0u64;
+        let mut records = Vec::new();
+        let mut keys = BTreeSet::new();
+        let mut remaining_bytes = bytes_limit;
+        for (index, (page, bytes, limit)) in pages {
             // Accept a deterministic prefix of pages that fits. A deferred
             // segment keeps its original key and consumes no checkpoint budget.
             let Ok(remaining) = charge_page(remaining_bytes, bytes) else {

@@ -1016,8 +1016,15 @@ async fn table_errors_and_refreshable_credential_errors_are_distinct() {
     let mut access = fail_scan(StatusCode::FORBIDDEN, "fictional body");
     access.response.headers_mut().insert(
         "x-amzn-errortype",
-        "AccessDeniedException:detail".parse().unwrap(),
+        "com.amazonaws.dynamodb.v20120810#AccessDeniedException:detail#suffix"
+            .parse()
+            .unwrap(),
     );
+    let mut bare_denial = fail_scan(StatusCode::UNAUTHORIZED, "fictional body");
+    bare_denial
+        .response
+        .headers_mut()
+        .insert("x-amzn-errortype", "".parse().unwrap());
     let fake = Fake::new(vec![
         describe_step(),
         fail_scan(
@@ -1028,20 +1035,17 @@ async fn table_errors_and_refreshable_credential_errors_are_distinct() {
             StatusCode::BAD_REQUEST,
             r#"{"__type":"ExpiredTokenException"}"#,
         ),
-        fail_scan(
-            StatusCode::BAD_REQUEST,
-            r#"{"__type":"ExpiredTokenException"}"#,
-        ),
+        scan_step(request(), page(&[("item-1", 1)], 1, None)),
         fail_scan(
             StatusCode::BAD_REQUEST,
             r#"{"__type":"UnrecognizedClientException"}"#,
         ),
-        scan_step(request(), page(&[("item-1", 1)], 1, None)),
         fail_scan(
             StatusCode::FORBIDDEN,
             r#"{"__type":"InvalidSignatureException"}"#,
         ),
         access,
+        bare_denial,
         scan_step(request(), page(&[("item-2", 2)], 1, None)),
     ])
     .await;
@@ -1062,13 +1066,81 @@ async fn table_errors_and_refreshable_credential_errors_are_distinct() {
         read(&adapter, &start(), mode).await.unwrap_err().code,
         "credential_unresolved"
     );
+    assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap_err().code,
+        "credential_unresolved"
+    );
     let denied = read(&adapter, &start(), mode).await.unwrap_err();
     assert_eq!(denied.code, "policy_denied");
     assert!(denied.message.contains("Inventory") && !denied.message.contains("fictional"));
     assert_eq!(
+        read(&adapter, &start(), mode).await.unwrap_err().code,
+        "policy_denied"
+    );
+    assert_eq!(
         read(&adapter, &start(), mode).await.unwrap().records[0].row_key,
         r#"["item-2"]"#
     );
+    fake.complete();
+}
+
+#[tokio::test]
+async fn scan_decodes_and_traces_reported_capacity() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut steps = vec![describe_step()];
+    for (segment, key, units) in [(0, "a", 0.5), (1, "b", 1.5), (2, "c", 2.5)] {
+        let mut request = request();
+        request["Limit"] = json!(1);
+        request["Segment"] = json!(segment);
+        request["TotalSegments"] = json!(3);
+        let mut body = payload_page(&[(key, 120)], None);
+        body["ConsumedCapacity"] = json!({"TableName":"Inventory","CapacityUnits":units});
+        steps.push(scan_step(request, body));
+    }
+    let fake = Fake::new(steps).await;
+    let adapter = fake.adapter(DynamoConfig {
+        segments: 3,
+        ..string_config()
+    });
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let budget = Limits {
+        max_rows: 3,
+        max_bytes: 270,
+        ..limits()
+    };
+    let batch = read_limited(&adapter, &start(), budget).await.unwrap();
+    assert_eq!(batch.records.len(), 1);
+    assert!(batch.next_checkpoint.unwrap().event_position.is_some());
+    let trace = capture.0.lock().unwrap();
+    let trace = std::str::from_utf8(&trace).unwrap();
+    for (segment, units) in [(0, 0.5), (1, 1.5), (2, 2.5)] {
+        assert!(
+            trace
+                .lines()
+                .any(|line| line.contains("DynamoDB Scan consumed capacity")
+                    && line.contains(&format!("segment={segment}"))
+                    && line.contains(&format!("capacity_units={units}"))),
+            "{trace}"
+        );
+    }
     fake.complete();
 }
 
@@ -1570,6 +1642,7 @@ fn nested_numbers_keep_dynamodb_precision_and_exponent_range() {
         "payload".into(),
         json!({"M":{
             "minimum":{"N":"1E-130"}, "maximum":{"N":"9.99E+125"},
+            "negative":{"N":"-1E-130"}, "zero":{"N":"-0.0"},
             "nested":{"L":[{"N":digits},{"NS":["1.0E+1", "20"]}]}
         }}),
     )]);
@@ -1578,8 +1651,23 @@ fn nested_numbers_keep_dynamodb_precision_and_exponent_range() {
     };
     assert_eq!(result["minimum"]["N"], format!("0.{}1", "0".repeat(129)));
     assert_eq!(result["maximum"]["N"], format!("999{}", "0".repeat(123)));
+    assert_eq!(result["negative"]["N"], format!("-0.{}1", "0".repeat(129)));
+    assert_eq!(result["zero"]["N"], "0");
     assert_eq!(result["nested"]["L"][0]["N"], digits);
     assert_eq!(result["nested"]["L"][1]["NS"], json!(["10", "20"]));
+    for invalid in [
+        "1E-131",
+        "1E+126",
+        "123456789012345678901234567890123456789",
+    ] {
+        let item = value::Item::from([(
+            "payload".into(),
+            json!({"M":{"nested":{"L":[{"N":invalid}]}}}),
+        )]);
+        let error = attribute.decode(&item).unwrap_err();
+        assert_eq!(error.code, "schema_drift");
+        assert!(error.message.contains("payload"));
+    }
 }
 
 #[test]

@@ -37,6 +37,7 @@ chrono = { workspace = true }
 rust_decimal = { workspace = true }
 
 [dev-dependencies]
+munarium-matrix-adapter-dynamodb = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # The schema-isolation scenario deliberately runs raw SQL: it asserts that
 # `matrix_owner` CANNOT create an object in `public`. Proving a privilege is

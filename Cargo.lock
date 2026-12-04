@@ -1506,6 +1506,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1611,6 +1612,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "munarium-matrix-adapter",
+ "munarium-matrix-adapter-dynamodb",
  "munarium-matrix-adapter-landing",
  "munarium-matrix-adapter-mysql",
  "munarium-matrix-adapter-postgres",

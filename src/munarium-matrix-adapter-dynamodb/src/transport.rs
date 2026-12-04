@@ -399,7 +399,8 @@ impl Transport {
 
     async fn resolve_credentials(&self, rejected: Option<&Credentials>) -> Result<Credentials> {
         match self.provider.as_ref().map_err(Clone::clone)? {
-            Provider::Static(c) => Ok(c.clone()),
+            Provider::Static(c) if rejected.is_none() => Ok(c.clone()),
+            Provider::Static(_) => Err(credential_error()),
             Provider::Web(w) => w.credentials(&self.client, rejected).await,
             Provider::Metadata(metadata) => metadata.credentials(&self.client, rejected).await,
         }
@@ -588,18 +589,17 @@ async fn error_code(response: Response) -> Option<String> {
             ["__type", "code", "Code"].iter().find_map(|key| {
                 body.get(key)
                     .and_then(Value::as_str)
-                    .filter(|code| !code.is_empty())
+                    .and_then(normalized_error_code)
             })
         })
-        .or(header.as_deref())?;
-    let unqualified = code.rsplit('#').next().unwrap_or(code);
-    Some(
-        unqualified
-            .split(':')
-            .next()
-            .unwrap_or(unqualified)
-            .to_owned(),
-    )
+        .or_else(|| header.as_deref().and_then(normalized_error_code));
+    code.map(str::to_owned)
+}
+
+fn normalized_error_code(raw: &str) -> Option<&str> {
+    let kind = raw.split_once(':').map_or(raw, |(kind, _)| kind);
+    let name = kind.rsplit_once('#').map_or(kind, |(_, name)| name).trim();
+    (!name.is_empty()).then_some(name)
 }
 
 fn retryable_io(error: &reqwest::Error) -> bool {
@@ -1071,6 +1071,15 @@ mod tests {
 
     #[tokio::test]
     async fn container_full_uri_token_file_and_session_refresh_work_through_transport() {
+        for error in [
+            "ExpiredTokenException:detail",
+            "UnrecognizedClientException:detail",
+        ] {
+            assert_container_refresh(error).await;
+        }
+    }
+
+    async fn assert_container_refresh(error: &'static str) {
         use std::sync::atomic::AtomicUsize;
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
         let path = root.join(format!("cv-dynamo-review-container-{}", std::process::id()));
@@ -1086,9 +1095,9 @@ mod tests {
                 let serial = gets.fetch_add(1, Ordering::SeqCst);
                 Json(serde_json::json!({"AccessKeyId": format!("FictionalRole{serial}"), "SecretAccessKey":"fictional-secret", "Token":format!("fictional-session-{serial}")}))
             }
-        })).route("/", post(|headers: HeaderMap| async move {
+        })).route("/", post(move |headers: HeaderMap| async move {
             match headers["x-amz-security-token"].to_str().unwrap() {
-                "fictional-session-0" => (StatusCode::BAD_REQUEST, [("x-amzn-errortype", "ExpiredTokenException:detail")], "null"),
+                "fictional-session-0" | "fictional-session-2" | "fictional-session-3" => (StatusCode::BAD_REQUEST, [("x-amzn-errortype", error)], "null"),
                 "fictional-session-1" => (StatusCode::OK, [("x-amzn-errortype", "")], "{}"),
                 _ => panic!("unexpected credential"),
             }
@@ -1130,15 +1139,25 @@ mod tests {
                 )
                 .await?;
             let next = transport.credentials().await?;
-            Ok::<_, Refusal>((body, next))
+            let repeat_error = transport
+                .call::<Value>(
+                    Operation::Scan,
+                    &serde_json::json!({"TableName":"Fictional"}),
+                    &next,
+                    4096,
+                )
+                .await
+                .unwrap_err();
+            Ok::<_, Refusal>((body, next, repeat_error))
         }
         .await;
         tokio::fs::remove_file(&path).await.unwrap();
         task.abort();
-        let (body, next) = result.unwrap();
+        let (body, next, repeat_error) = result.unwrap();
         assert_eq!(body, serde_json::json!({}));
         assert_eq!(next.access, "FictionalRole2");
-        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(repeat_error.code, "credential_unresolved");
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -1241,6 +1260,54 @@ mod tests {
             Some(5)
         );
         assert_eq!(transport.retry_quota.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn call_with_low_quota_refuses_a_retry_and_an_initial_success_restores_one() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let observed = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/",
+                    post(move || {
+                        let observed = observed.clone();
+                        async move {
+                            let count = observed.fetch_add(1, Ordering::SeqCst);
+                            match count {
+                                0 | 2 => (StatusCode::SERVICE_UNAVAILABLE, "null"),
+                                1 | 3 => (StatusCode::OK, "{}"),
+                                _ => panic!("unexpected retry attempt"),
+                            }
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let egress = EgressSpec {
+            allow_hosts: vec!["127.0.0.1".into()],
+            allow_private_ranges: true,
+        };
+        let transport = Transport::local(&format!("http://{address}/"), &egress).unwrap();
+        let credentials = transport.credentials().await.unwrap();
+        let request = serde_json::json!({"TableName":"Inventory"});
+        let call = || transport.call::<Value>(Operation::Scan, &request, &credentials, 4096);
+        transport.retry_quota.store(13, Ordering::SeqCst);
+        assert_eq!(call().await.unwrap_err().code, "source_unavailable");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.retry_quota.load(Ordering::SeqCst), 13);
+        assert!(call().await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.retry_quota.load(Ordering::SeqCst), 14);
+        assert!(call().await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(transport.retry_quota.load(Ordering::SeqCst), 14);
+        task.abort();
     }
 
     #[tokio::test]
@@ -1462,5 +1529,34 @@ mod tests {
         assert_eq!(err.code, "credential_unresolved");
         assert!(!format!("{err} {err:?}").contains("fictional-jwt-rejected"));
         task.abort();
+    }
+
+    #[test]
+    fn signing_matches_dynamodb_json_vector_with_a_session_token() {
+        // Independently computed using Python hashlib/hmac and AWS's SigV4 definition.
+        let timestamp = "20150830T123600Z";
+        let headers = BTreeMap::from([
+            ("content-type", "application/x-amz-json-1.0"),
+            ("host", "dynamodb.us-east-1.amazonaws.com"),
+            ("x-amz-date", timestamp),
+            ("x-amz-security-token", "fictional-session"),
+            ("x-amz-target", "DynamoDB_20120810.Scan"),
+        ]);
+        let (names, signature) = sign(
+            "us-east-1",
+            "dynamodb",
+            timestamp,
+            &headers,
+            br#"{"TableName":"Inventory","Limit":1}"#,
+            "fictional-secret",
+        );
+        assert_eq!(
+            names,
+            "content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
+        );
+        assert_eq!(
+            signature,
+            "f55bda57f49cdf269355f8d6b320bb82bb7381a6d5abea5004113b8fcd7328da"
+        );
     }
 }

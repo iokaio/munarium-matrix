@@ -87,6 +87,13 @@ fn container_and_imds_endpoints_require_allowed_hosts_and_private_ranges() {
     assert!(MetadataProvider::imds(&egress(&[IMDS_HOST], true), None, None).is_ok());
     let v6 = MetadataProvider::imds(&egress(&[IMDS_IPV6], true), None, Some("IPv6")).unwrap();
     assert_eq!(v6.url.host_str(), Some(IMDS_IPV6));
+    for mode in ["ipv6", "IPV6", "IpV6"] {
+        let endpoint =
+            MetadataProvider::imds(&egress(&[IMDS_IPV6], true), None, Some(mode)).unwrap();
+        assert_eq!(endpoint.url.host_str(), Some(IMDS_IPV6));
+    }
+    let v4 = MetadataProvider::imds(&egress(&[IMDS_HOST], true), None, Some("ipv4")).unwrap();
+    assert_eq!(v4.url.host_str(), Some(IMDS_HOST));
     assert!(
         matches!(MetadataProvider::imds(&egress(&[IMDS_HOST], true), None, Some("IPv6")), Err(r) if r.code == "policy_denied")
     );

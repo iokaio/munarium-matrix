@@ -91,8 +91,9 @@ impl MetadataProvider {
             Some(endpoint) => Url::parse(endpoint),
             None => {
                 let host = match mode {
-                    None | Some("IPv4") => IMDS_HOST,
-                    Some("IPv6") => IMDS_IPV6,
+                    None => IMDS_HOST,
+                    Some(mode) if mode.eq_ignore_ascii_case("IPv4") => IMDS_HOST,
+                    Some(mode) if mode.eq_ignore_ascii_case("IPv6") => IMDS_IPV6,
                     Some(_) => return Err(credential_error()),
                 };
                 Url::parse(&format!("http://{host}/"))
