@@ -110,6 +110,14 @@ skips already count as observed, so only put additional IDs in `seen`. Every
 skip in an enumeration needs an item ID. The total of changes, skips and
 additional seen IDs must stay within `DocLimits::max_items`.
 
+To retire a prior upload for a verified item that still exists in scope, mark
+an `Invalid`, `UnsupportedMedia` or `TooLarge` skip with
+`DocumentSyncPage::retiring_skip(skip_index, verified_scope)`. The index is
+zero-based in `page.skipped`, and the skip must contain the stable item ID.
+Matrix counts the item as seen, clears its upload binding and cached ACL
+digest, and queues an `acl_removed` denial when there was a prior upload.
+Ordinary skips keep their existing upload binding.
+
 For deletion notices that supply only a path, call
 `KnownDocumentLookup::lookup_path(&mut self, path: &LogicalPath)`. It returns
 the item ID and the last committed state for an exact match among present

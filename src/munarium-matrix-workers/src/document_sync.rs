@@ -142,6 +142,14 @@ pub async fn run_document_sync(
         } else if tx.enumeration_id().is_some() {
             return Err(DocError::Invalid.to_refusal());
         }
+        if listed
+            .skip_retirements()
+            .values()
+            .any(|scope| scope != &spec.scope.id)
+        {
+            return Err(DocError::OutOfScope.to_refusal());
+        }
+        let retiring_skips: BTreeSet<_> = listed.skip_retirements().keys().copied().collect();
         let mut listed = listed.listing;
         let enumeration = listed.listing.enumeration;
         let page = listed.listing.page;
@@ -159,11 +167,18 @@ pub async fn run_document_sync(
             plan.observe(&mut tx, change, provenance, spec, &policy, caps)
                 .await?;
         }
-        for skip in page.skipped {
+        for (index, skip) in page.skipped.into_iter().enumerate() {
             match skip.reason {
                 DocError::UnsupportedMedia | DocError::TooLarge | DocError::Invalid => {
                     plan.meter.items += 1;
                     plan.skip(skip.reason.reason());
+                    if retiring_skips.contains(&index) {
+                        let id = skip
+                            .id
+                            .as_deref()
+                            .expect("retirement has a validated item ID");
+                        plan.retire_verified_skip(&mut tx, id).await?;
+                    }
                     if enumeration.is_some() {
                         skipped_ids.extend(skip.id);
                     }
@@ -496,6 +511,24 @@ struct PlannedFetch {
 impl PagePlan {
     fn skip(&mut self, reason: &'static str) {
         *self.meter.skips.entry(reason).or_default() += 1;
+    }
+
+    async fn retire_verified_skip(
+        &mut self,
+        tx: &mut DocumentPage,
+        id: &str,
+    ) -> Result<(), Refusal> {
+        self.fetches.remove(id);
+        let previous = match self.items.remove(id) {
+            Some(item) => Some(item),
+            None => tx.item(id).await.map_err(store_refusal)?,
+        };
+        if let Some(mut state) = previous {
+            self.retire(id, Some(&mut state), "acl_removed")?;
+            state.principal_digest = None;
+            self.items.insert(id.into(), state);
+        }
+        Ok(())
     }
 
     async fn observe(

@@ -385,6 +385,7 @@ impl DocumentListingWithProvenance {
 pub struct DocumentSyncPage {
     pub listing: DocumentListingWithProvenance,
     superseded_pass_id: Option<String>,
+    skip_retirements: BTreeMap<usize, String>,
 }
 
 impl From<DocumentListingWithProvenance> for DocumentSyncPage {
@@ -392,6 +393,7 @@ impl From<DocumentListingWithProvenance> for DocumentSyncPage {
         Self {
             listing,
             superseded_pass_id: None,
+            skip_retirements: BTreeMap::new(),
         }
     }
 }
@@ -413,6 +415,18 @@ impl DocumentSyncPage {
         self.superseded_pass_id.as_deref()
     }
 
+    /// Retire the prior upload for a verified, present item that cannot be
+    /// ingested. Index the existing `page.skipped` list and name the verified
+    /// scope. The skip must name the stable source item ID.
+    pub fn retiring_skip(mut self, skip_index: usize, scope: impl Into<String>) -> Self {
+        self.skip_retirements.insert(skip_index, scope.into());
+        self
+    }
+
+    pub fn skip_retirements(&self) -> &BTreeMap<usize, String> {
+        &self.skip_retirements
+    }
+
     pub fn validate(&self, previous: Option<&Cursor>, max_items: usize) -> Result<()> {
         self.listing.validate(previous, max_items)?;
         if let Some(id) = self.superseded_pass_id() {
@@ -424,6 +438,24 @@ impl DocumentSyncPage {
                     .enumeration
                     .as_ref()
                     .is_some_and(|pass| pass.first && pass.id != id)
+            {
+                return Err(DocError::Invalid);
+            }
+        }
+        for (index, scope) in &self.skip_retirements {
+            let skip = self
+                .listing
+                .listing
+                .page
+                .skipped
+                .get(*index)
+                .ok_or(DocError::Invalid)?;
+            if scope.is_empty()
+                || skip.id.as_deref().is_none_or(str::is_empty)
+                || !matches!(
+                    skip.reason,
+                    DocError::Invalid | DocError::UnsupportedMedia | DocError::TooLarge
+                )
             {
                 return Err(DocError::Invalid);
             }
