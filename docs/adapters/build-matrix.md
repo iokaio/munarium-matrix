@@ -19,7 +19,7 @@ silently substitutes a different adapter: it refuses, by name.
 | Adapter | Mode A (materialize) | Mode B (query) | Replay level | Verified |
 |---|---|---|---|---|
 | **postgres** | snapshot + watermark + **cdc** (logical replication) | yes | `sealed_result` | compose, 7/7 in the `cdc.*` set; watermark advance and the source's declared columns each pinned by their own scenario |
-| **landing** | manifest + snapshot, over `file` and Azure Blob (`store: az`, managed identity) | refused `not_covered` — an export serves materialization, not query contracts | `sealed_result` | `file` locally; the blob transport over managed identity |
+| **landing** | manifest + snapshot, over `file` and Azure Blob (`store: az`, managed identity) | `not_covered` | `sealed_result` | filesystem adapter/worker scenarios; historical Azure managed-identity test |
 | **mysql** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `mysql` tier |
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
@@ -271,10 +271,22 @@ Apps have no classic IMDS and a client built any other way black-holes against
 a link-local address.
 
 Refuses `execute` by design (`capabilities().query_contracts == false`), and
-refuses any sync mode but manifest/snapshot, because an immutable export has no
-watermark and no change feed and declaring either "would be a support claim we
-cannot honour". No S3 or GCS transport: nothing needs one yet, and a transport
-with no live proof is a support claim too.
+refuses watermark, CDC and CDF with `not_covered`. A new export does not
+generate deletion events for rows missing from it. MySQL and SQL Server
+watermark reads likewise cannot detect deletions. PostgreSQL deletion detection
+requires its CDC path.
+
+Landing supports per-class principals with separate exports and class
+destinations. Source-native policy delegation is unavailable. Filesystem and
+storage permissions govern who can open each export. The adapter has no
+per-document ACL mapping or denial propagation.
+
+The ClearView filesystem scenarios cover the Mode A worker through upload and
+count sealing against a recording peer. They exercise retry after partial
+upload, checkpoint advancement, source rename, hash and type drift, truncation,
+projection, capability refusals and evidence class clearance. See
+[qualification cycle `cvu70001`](../../conformance/results/cvu70001.json) and
+the [Mode A guide](../guides/mode-a-materialize.md#materializing-a-filesystem-export).
 
 ## mysql
 

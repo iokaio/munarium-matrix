@@ -15,6 +15,18 @@ is a claim with no test.
 | `sync.replayed_checkpoint_creates_no_duplicates` | G4 | 2 | offline |
 | `sync.coverage_reports_excluded_rows` | G4 | 2 | offline |
 | `sync.drift_refuses_then_compat_accepts` | G7 | 2 | offline |
+| `landing.replay_keeps_documents_and_sealed_count` | G1 | 2 | offline |
+| `landing.partial_upload_retries_without_sealing_early` | G4 | 2 | offline |
+| `landing.checkpoint_tracks_the_next_manifest` | G3 | 2 | offline |
+| `landing.renamed_source_has_a_new_document_namespace` | G4 | 2 | offline |
+| `landing.manifest_hash_drift_refuses_before_upload` | G7 | 2 | offline |
+| `landing.manifest_type_drift_refuses_before_upload` | G7 | 2 | offline |
+| `landing.row_limit_is_disclosed_in_sealed_coverage` | G4 | 2 | offline |
+| `landing.declared_projection_bounds_rendered_records` | G6 | 2 | offline |
+| `landing.unavailable_capabilities_refuse` | G7 | 2 | offline |
+| `landing.separate_exports_bind_separate_class_principals` | G6 | 2 | offline |
+| `evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation` | G5 | 3 | postgres |
+| `evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim` | G1 | 4 | offline |
 | `postgres.watermark_advances_and_an_unchanged_source_reads_nothing` | G4 | 2 | postgres |
 | `postgres.watermark_reads_the_columns_the_source_declared` | G4 | 2 | postgres |
 | `policy.denied_column_never_appears_anywhere` | G6 | 2 | offline |
@@ -95,13 +107,13 @@ is a claim with no test.
 
 ## Guarantee coverage
 
-- **G1**: 12 scenario(s)
+- **G1**: 14 scenario(s)
 - **G2**: 3 scenario(s)
-- **G3**: 4 scenario(s)
-- **G4**: 13 scenario(s)
-- **G5**: 2 scenario(s)
-- **G6**: 17 scenario(s)
-- **G7**: 23 scenario(s)
+- **G3**: 5 scenario(s)
+- **G4**: 16 scenario(s)
+- **G5**: 3 scenario(s)
+- **G6**: 19 scenario(s)
+- **G7**: 26 scenario(s)
 
 ## Tiers, and whether they have ever run
 
@@ -110,6 +122,6 @@ is a claim with no test.
 | `grpc` | 8 | yes — compose, $0 |
 | `http` | 7 | yes — compose, $0 |
 | `mysql` | 7 | yes — compose, $0, behind a profile and a variable |
-| `offline` | 40 | yes — every push, $0 |
-| `postgres` | 17 | yes — compose, $0 |
+| `offline` | 51 | yes — every push, $0 |
+| `postgres` | 18 | yes — compose, $0 |
 | `sqlserver` | 7 | yes — compose, $0, behind a profile and a variable |

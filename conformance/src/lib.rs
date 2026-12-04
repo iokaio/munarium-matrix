@@ -15,6 +15,8 @@
 #![allow(clippy::result_large_err)]
 
 pub mod admin_tier;
+#[cfg(test)]
+mod landing;
 pub mod measure;
 pub mod scenarios;
 
@@ -166,6 +168,78 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         name: "sync.drift_refuses_then_compat_accepts",
         guarantee: "G7",
         phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.replay_keeps_documents_and_sealed_count",
+        guarantee: "G1",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.partial_upload_retries_without_sealing_early",
+        guarantee: "G4",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.checkpoint_tracks_the_next_manifest",
+        guarantee: "G3",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.renamed_source_has_a_new_document_namespace",
+        guarantee: "G4",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.manifest_hash_drift_refuses_before_upload",
+        guarantee: "G7",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.manifest_type_drift_refuses_before_upload",
+        guarantee: "G7",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.row_limit_is_disclosed_in_sealed_coverage",
+        guarantee: "G4",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.declared_projection_bounds_rendered_records",
+        guarantee: "G6",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.unavailable_capabilities_refuse",
+        guarantee: "G7",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.separate_exports_bind_separate_class_principals",
+        guarantee: "G6",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation",
+        guarantee: "G5",
+        phase: "3",
+        tier: "postgres",
+    },
+    ScenarioInfo {
+        name: "evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim",
+        guarantee: "G1",
+        phase: "4",
         tier: "offline",
     },
     ScenarioInfo {
@@ -719,6 +793,7 @@ mod tests {
     fn every_registered_scenario_has_a_test() {
         let src = concat!(
             include_str!("scenarios.rs"),
+            include_str!("landing.rs"),
             include_str!("admin_tier.rs"),
             include_str!("lib.rs"),
         );
