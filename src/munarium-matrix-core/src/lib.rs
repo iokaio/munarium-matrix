@@ -30,6 +30,7 @@ pub mod planner;
 pub mod refusal;
 pub mod render;
 pub mod result;
+pub mod secret_shape;
 pub mod semantic;
 pub mod value;
 

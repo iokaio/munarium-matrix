@@ -91,7 +91,10 @@ To replace an active pass, override `DocumentSource::list_sync_page` and
 return `DocumentSyncPage::from(listing).superseding(old_pass_id)` on the first
 page of a new pass with a different ID. Matrix requires the supplied ID to
 match the active pass, drops the old pass without inferring deletions, and
-starts a fresh visit epoch. Ordinary opening pages require no active pass.
+starts a fresh visit epoch. Each sync run can supersede at most one pass,
+and only a pass carried over from an earlier run. If a replacement pass
+also expires, the connector can request a supersession on the next run.
+Ordinary opening pages require no active pass.
 The default `list_sync_page` delegates to `list_page_with_provenance`.
 
 If a cursor cannot resume the stored pass, use a Matrix management
@@ -167,7 +170,9 @@ granted scopes and warns when read-only posture is unproven.
 Use `HttpClient::send_with_status` or `send_without_token_with_status` to
 inspect `HttpError::status` for vendor responses such as 404 or 410.
 `HttpError::reason` is the same redacted `DocError` returned by `send` and
-`send_without_token`. For a 429, a usable `Retry-After` takes precedence. The
+`send_without_token`. Token-provider failures have no source HTTP status.
+A 503 with a missing or malformed `Retry-After` reports `Unavailable`.
+For a 429, a usable `Retry-After` takes precedence. The
 shared client otherwise uses the longest available `RateLimit` `t` interval
 or `X-RateLimit-Reset` timestamp. `RateLimit` intervals are seconds, and
 `X-RateLimit-Reset` timestamps can be ISO 8601 or UTC epoch seconds. Connectors
@@ -192,9 +197,12 @@ or `AccessChanged` event in `listing.page.changes`.
 `sourceMediaType`, `exportMediaType` and `exporterVersion`. The worker matches
 the first four against the listed item and its fetch media type. Optional
 `attributes` can hold up to 16 exporter-specific string pairs. Each core field,
-attribute key and attribute value can occupy at most 256 UTF-8 bytes. Use
-non-secret values. Matrix refuses an oversized declaration before any upload
-or cursor advancement.
+attribute key and attribute value can occupy at most 256 UTF-8 bytes, and
+the serialized JSON must fit in 8 KiB. Matrix refuses URLs with query
+strings, fragments or userinfo, sensitive attribute keys, secret-shaped
+values such as bearer tokens or PEM blocks, and control characters. Use
+opaque source IDs and plain exporter details. Validation runs before any
+upload or cursor advancement.
 
 Server v1.4.0 bulk chunks use `IngestFileRequest`, which has no free-form
 metadata field. Matrix persists provenance with the committed upload status.

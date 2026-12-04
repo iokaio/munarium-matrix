@@ -411,7 +411,7 @@ impl HttpClient {
                         }
                         StatusCode::UNAUTHORIZED => match (auth, &token, refreshed) {
                             (Some(auth), Some((generation, _)), false) => {
-                                token = Some(auth.token(Some(*generation)).await.map_err(failure)?);
+                                token = Some(auth.token(Some(*generation)).await?);
                                 refreshed = true;
                                 continue;
                             }
@@ -438,8 +438,7 @@ impl HttpClient {
                                     RandomState::new().hash_one(retries),
                                 )
                             });
-                            let error = if status == StatusCode::TOO_MANY_REQUESTS
-                                || response.headers().contains_key(RETRY_AFTER)
+                            let error = if status == StatusCode::TOO_MANY_REQUESTS || hint.is_some()
                             {
                                 DocError::Throttled { retry_after }
                             } else {
@@ -868,6 +867,52 @@ mod tests {
             }
         );
         assert!(fake.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn token_refresh_error_has_no_resource_http_status() {
+        let fake = FakeHttp::start([ScriptedResponse::new(StatusCode::UNAUTHORIZED, MARKER)]).await;
+        let client = client()
+            .with_token_provider(fake.base_url.clone(), Arc::new(ThrottledProvider))
+            .unwrap();
+        let auth = client.auth.as_ref().unwrap();
+        let expiry = Utc::now() + chrono::TimeDelta::hours(1);
+        *auth.cached.lock().await = Some((0, AccessToken::new(MARKER, expiry).unwrap()));
+        let error = client
+            .send_with_status(client.request(Method::GET, fake.base_url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, None);
+        assert_eq!(
+            error.reason,
+            DocError::Throttled {
+                retry_after: MAX_RETRY_AFTER
+            }
+        );
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_retry_after_leaves_503_unavailable() {
+        let mut response = ScriptedResponse::new(StatusCode::SERVICE_UNAVAILABLE, MARKER);
+        response
+            .headers
+            .insert(RETRY_AFTER, HeaderValue::from_static("invalid"));
+        let fake = FakeHttp::start([response]).await;
+        let client = HttpClient::new(
+            EgressPolicy::new(vec!["127.0.0.1".into()]),
+            RetryPolicy {
+                max_retries: 0,
+                ..RetryPolicy::default()
+            },
+        )
+        .unwrap();
+        let error = client
+            .send_with_status(client.request(Method::GET, fake.base_url.clone()), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(error.reason, DocError::Unavailable);
     }
 
     #[async_trait]
