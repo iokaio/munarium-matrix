@@ -9,6 +9,7 @@ members = [
     "src/munarium-matrix-docsource-objstore",
     "src/munarium-matrix-docsource-box",
     "src/munarium-matrix-docsource-confluence",
+    "src/munarium-matrix-docsource-gdrive",
     "src/munarium-matrix-adapter-landing",
     "src/munarium-matrix-adapter-postgres",
     "src/munarium-matrix-adapter-mysql",
@@ -43,6 +44,7 @@ munarium-matrix-docsource = { path = "src/munarium-matrix-docsource" }
 munarium-matrix-docsource-objstore = { path = "src/munarium-matrix-docsource-objstore" }
 munarium-matrix-docsource-box = { path = "src/munarium-matrix-docsource-box" }
 munarium-matrix-docsource-confluence = { path = "src/munarium-matrix-docsource-confluence" }
+munarium-matrix-docsource-gdrive = { path = "src/munarium-matrix-docsource-gdrive" }
 munarium-matrix-adapter-landing = { path = "src/munarium-matrix-adapter-landing" }
 munarium-matrix-adapter-postgres = { path = "src/munarium-matrix-adapter-postgres" }
 munarium-matrix-adapter-mysql = { path = "src/munarium-matrix-adapter-mysql" }

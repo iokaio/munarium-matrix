@@ -73,6 +73,13 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   uploads for verified files rejected as invalid and limits each folder to
   one restart per reconciliation pass. Live read-only download qualification
   is pending. See [Box setup and coverage](docs/adapters/box.md).
+- Add the Google Drive document-source crate for My Drive folder trees and
+  shared drives. It reads per-file grants, reports removals from the Drive
+  change feed, verifies binary downloads and exports Google Docs, Sheets and
+  Slides to Office formats with version checks and persisted export
+  provenance. Matrix reconciles omissions after a completed Drive baseline
+  or recovery pass. Both scope types run periodic reconciliation at a fixed
+  24-hour interval in the default connector configuration.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future
