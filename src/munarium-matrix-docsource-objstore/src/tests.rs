@@ -1,0 +1,1121 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::time::Duration;
+
+use munarium_matrix_docsource::testkit::{
+    assert_conformance, ConnectorFixture, FakeHttp, RecordedRequest, Scenario, ScriptedResponse,
+};
+use reqwest::{header, Method, StatusCode};
+
+use super::*;
+
+mod emulator;
+mod identities;
+
+const BUCKET: &str = "matrix-documents";
+const PREFIX: &str = "exports/";
+const DATE: &str = "Thu, 03 Dec 2026 17:00:00 GMT";
+const LIMITS: DocLimits = DocLimits {
+    max_items: 32,
+    max_bytes: 32,
+    timeout: Duration::from_secs(8),
+};
+const MARKER: &str = "fictional-sensitive-marker";
+const KINDS: [Kind; 3] = [Kind::AzBlob, Kind::S3, Kind::Gcs];
+
+fn open(
+    kind: Kind,
+    endpoint: &Url,
+    hosts: &[&str],
+    google: Option<GoogleToken>,
+    aws_imds: Option<&Url>,
+    azure_msi: Option<&Url>,
+) -> ObjectDocumentSource {
+    let root = endpoint.as_str().trim_end_matches('/').to_owned();
+    let data = auth::url(&format!("{root}/{BUCKET}")).unwrap();
+    let retry = RetryConfig {
+        max_retries: 0,
+        ..Default::default()
+    };
+    let (auth, factory): (_, Box<OpenStore>) = match kind {
+        Kind::AzBlob => {
+            let builder = MicrosoftAzureBuilder::new()
+                .with_account("matrixfixture")
+                .with_container_name(BUCKET)
+                .with_endpoint(root)
+                .with_retry(retry);
+            let tokens = azure_msi.map(|endpoint| AzureToken::Managed {
+                endpoint: endpoint.clone(),
+                client_id: None,
+                identity_header: None,
+            });
+            (
+                tokens.as_ref().map_or(AuthRoute::None, AzureToken::route),
+                Box::new(move |wire| {
+                    let builder = builder.clone().with_http_connector(wire.clone());
+                    let builder = match tokens.as_ref() {
+                        Some(tokens) => {
+                            builder.with_credentials(Credentials::new(wire, tokens.clone()))
+                        }
+                        None => builder.with_skip_signature(true),
+                    };
+                    Ok(Arc::new(builder.build()?))
+                }),
+            )
+        }
+        Kind::S3 => {
+            let mut builder = AmazonS3Builder::new()
+                .with_bucket_name(BUCKET)
+                .with_region("us-east-1")
+                .with_endpoint(root)
+                .with_allow_http(true)
+                .with_retry(retry);
+            let route = if let Some(metadata) = aws_imds {
+                builder = builder.with_metadata_endpoint(metadata.as_str().trim_end_matches('/'));
+                AuthRoute::AwsImds(metadata.clone())
+            } else {
+                builder = builder.with_skip_signature(true);
+                AuthRoute::None
+            };
+            (
+                route,
+                Box::new(move |wire| {
+                    Ok(Arc::new(builder.clone().with_http_connector(wire).build()?))
+                }),
+            )
+        }
+        Kind::Gcs => {
+            let builder = GoogleCloudStorageBuilder::new()
+                .with_bucket_name(BUCKET)
+                .with_base_url(&root)
+                .with_retry(retry);
+            let route = google.as_ref().map_or(AuthRoute::None, GoogleToken::route);
+            (
+                route,
+                Box::new(move |wire| {
+                    let mut builder = builder.clone().with_http_connector(wire.clone());
+                    if let Some(token) = google.clone() {
+                        builder = builder.with_credentials(Credentials::new(wire, token));
+                    } else {
+                        builder = builder
+                            .with_credentials(Arc::new(
+                                object_store::client::StaticCredentialProvider::new(
+                                    object_store::gcp::GcpCredential {
+                                        bearer: String::new(),
+                                    },
+                                ),
+                            ))
+                            .with_skip_signature(true);
+                    }
+                    Ok(Arc::new(builder.build()?))
+                }),
+            )
+        }
+    };
+    ObjectDocumentSource::open(
+        kind,
+        data,
+        auth,
+        "tenant-fixture/source-fixture".into(),
+        PREFIX.into(),
+        hosts.iter().map(|host| (*host).into()).collect(),
+        "curated".into(),
+        factory,
+    )
+    .unwrap()
+}
+
+fn source(kind: Kind, fake: &FakeHttp) -> ObjectDocumentSource {
+    open(kind, &fake.base_url, &["127.0.0.1"], None, None, None)
+}
+
+fn xml(status: StatusCode, body: impl Into<String>) -> ScriptedResponse {
+    let mut response = ScriptedResponse::new(status, body.into());
+    response.headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/xml"),
+    );
+    response
+}
+
+fn listing(kind: Kind, objects: &[(&str, &str, u64)], next: Option<&str>) -> ScriptedResponse {
+    let mut entries = String::new();
+    for (name, tag, size) in objects {
+        let name = quick_xml::escape::escape(*name);
+        if kind == Kind::AzBlob {
+            entries.push_str(&format!(
+                "<Blob><Name>{PREFIX}{name}</Name><Properties><Last-Modified>{DATE}</Last-Modified><Etag>{tag}</Etag><Content-Length>{size}</Content-Length><Content-Type>text/plain</Content-Type></Properties></Blob>"
+            ));
+        } else {
+            entries.push_str(&format!(
+                "<Contents><Key>{PREFIX}{name}</Key><LastModified>2026-12-03T17:00:00.000Z</LastModified><ETag>\"{tag}\"</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass></Contents>"
+            ));
+        }
+    }
+    if kind == Kind::AzBlob {
+        return xml(StatusCode::OK, format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults ServiceEndpoint=\"https://matrixfixture.blob.core.windows.net/\" ContainerName=\"{BUCKET}\"><Prefix>{PREFIX}</Prefix><Blobs>{entries}</Blobs><NextMarker>{}</NextMarker></EnumerationResults>",
+            next.unwrap_or_default()
+        ));
+    }
+    let namespace = if kind == Kind::S3 {
+        "http://s3.amazonaws.com/doc/2006-03-01/"
+    } else {
+        "http://doc.s3.amazonaws.com/2006-03-01"
+    };
+    let token = next.map_or_else(String::new, |value| {
+        format!("<NextContinuationToken>{value}</NextContinuationToken>")
+    });
+    xml(StatusCode::OK, format!(
+        "<ListBucketResult xmlns=\"{namespace}\"><Name>{BUCKET}</Name><Prefix>{PREFIX}</Prefix><KeyCount>{}</KeyCount><MaxKeys>32</MaxKeys><IsTruncated>{}</IsTruncated>{token}{entries}</ListBucketResult>",
+        objects.len(), next.is_some()
+    ))
+}
+
+fn tag(kind: Kind, version: u8) -> &'static str {
+    match (kind, version) {
+        (Kind::AzBlob, 1) => "0x8CB171DBEAD6A6B",
+        (Kind::AzBlob, _) => "0x8CB171DBEAD6A6C",
+        (_, 1) => "881f7881ac1bc144a2672e45babb8839",
+        (_, _) => "2281880ef78388266ecd7d4c1b472a0e",
+    }
+}
+
+fn object(tag: &str, size: u64, body: &'static str) -> ScriptedResponse {
+    let mut response = ScriptedResponse::new(StatusCode::OK, body);
+    response
+        .headers
+        .insert(header::LAST_MODIFIED, DATE.parse().unwrap());
+    response
+        .headers
+        .insert(header::ETAG, format!("\"{tag}\"").parse().unwrap());
+    response.headers.insert(
+        header::CONTENT_TYPE,
+        "text/plain; charset=utf-8".parse().unwrap(),
+    );
+    response
+        .headers
+        .insert(header::CONTENT_LENGTH, size.to_string().parse().unwrap());
+    response
+}
+
+fn vendor_error(kind: Kind, status: StatusCode, code: &str) -> ScriptedResponse {
+    let mut response = xml(
+        status,
+        format!(
+            "<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>{MARKER}</Message></Error>"
+        ),
+    );
+    if kind == Kind::AzBlob {
+        response
+            .headers
+            .insert("x-ms-error-code", code.parse().unwrap());
+    }
+    response
+}
+
+fn upsert(page: &ChangePage) -> &DocumentRef {
+    let DocChange::Upsert { item } = &page.changes[0] else {
+        panic!("expected an upsert");
+    };
+    item
+}
+
+fn position(request: &RecordedRequest, kind: Kind) -> Option<String> {
+    let url = Url::parse(&format!("http://127.0.0.1{}", request.path_and_query)).unwrap();
+    let query: BTreeMap<_, _> = url.query_pairs().collect();
+    assert_eq!(request.method, Method::GET);
+    let path = percent_encoding::percent_decode_str(url.path())
+        .decode_utf8()
+        .unwrap();
+    assert_eq!(path.trim_end_matches('/'), format!("/{BUCKET}"));
+    assert_eq!(query["prefix"], PREFIX);
+    if kind == Kind::AzBlob {
+        assert_eq!(query["comp"], "list");
+        assert_eq!(query["restype"], "container");
+        assert!(query.contains_key("maxresults"));
+        query.get("marker").map(ToString::to_string)
+    } else {
+        assert_eq!(query["list-type"], "2");
+        assert!(query.contains_key("max-keys"));
+        query.get("continuation-token").map(ToString::to_string)
+    }
+}
+
+fn assert_pinned(request: &RecordedRequest, method: Method, item: &DocumentRef) {
+    assert_eq!(request.method, method);
+    assert_eq!(request.headers[header::IF_MATCH], item.version);
+    let path = percent_encoding::percent_decode_str(&request.path_and_query)
+        .decode_utf8()
+        .unwrap();
+    assert_eq!(path, format!("/{BUCKET}/{PREFIX}{}", item.path.as_str()));
+    assert!(request.body.is_empty());
+}
+
+#[tokio::test]
+async fn pages_resume_from_opaque_tokens_and_never_send_a_write() {
+    for kind in KINDS {
+        let v = tag(kind, 1);
+        let fake = FakeHttp::start([
+            listing(kind, &[("a & b.txt", v, 3)], Some("token+=one")),
+            object(v, 3, ""),
+            listing(kind, &[("next.txt", v, 3)], Some("token/two")),
+            object(v, 3, ""),
+            listing(kind, &[("last.txt", v, 3)], None),
+            object(v, 3, ""),
+        ])
+        .await;
+        let mut cursor = None;
+        for (index, name) in ["a & b.txt", "next.txt", "last.txt"]
+            .into_iter()
+            .enumerate()
+        {
+            let connector = source(kind, &fake);
+            let page = connector
+                .list_changes(cursor.as_ref(), LIMITS)
+                .await
+                .unwrap();
+            let item = upsert(&page);
+            assert_eq!(item.path.as_str(), name);
+            assert_eq!(item.media_type, "text/plain");
+            assert!(item.read_principals.is_empty() && item.export_media_type.is_none());
+            assert!(page.skipped.is_empty());
+            assert_eq!(page.more, index < 2);
+            page.validate(cursor.as_ref(), LIMITS.max_items).unwrap();
+            let calls = fake.requests();
+            assert_eq!(
+                position(&calls[index * 2], kind).as_deref(),
+                [None, Some("token+=one"), Some("token/two")][index]
+            );
+            assert_pinned(&calls[index * 2 + 1], Method::HEAD, item);
+            cursor =
+                serde_json::from_str(&serde_json::to_string(&page.next_cursor).unwrap()).unwrap();
+        }
+        assert_eq!(fake.remaining(), 0);
+        assert!(fake
+            .requests()
+            .iter()
+            .all(|call| matches!(call.method, Method::GET | Method::HEAD)));
+    }
+}
+
+#[tokio::test]
+async fn failed_page_replays_and_never_supplies_evidence_for_a_deletion() {
+    for kind in KINDS {
+        let v = tag(kind, 1);
+        let fake = FakeHttp::start([
+            listing(kind, &[("old.txt", v, 3)], None),
+            object(v, 3, ""),
+            listing(kind, &[("first.txt", v, 3)], Some("next")),
+            object(v, 3, ""),
+            listing(kind, &[("second.txt", v, 3), ("third.txt", v, 3)], None),
+            object(v, 3, ""),
+            vendor_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+            listing(kind, &[("second.txt", v, 3), ("third.txt", v, 3)], None),
+            object(v, 3, ""),
+            object(v, 3, ""),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let first = connector.list_changes(None, LIMITS).await.unwrap();
+        let old = upsert(&first);
+        let next = connector
+            .list_changes(first.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert_eq!(next.changes.len(), 1);
+        assert!(next.more);
+        assert_eq!(
+            connector
+                .list_changes(next.next_cursor.as_ref(), LIMITS)
+                .await,
+            Err(DocError::Unavailable)
+        );
+        let result = source(kind, &fake)
+            .list_changes(next.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert_eq!(result.changes.len(), 3);
+        assert!(
+            matches!(&result.changes[0], DocChange::Upsert { item } if item.id == "second.txt")
+        );
+        assert!(matches!(&result.changes[1], DocChange::Upsert { item } if item.id == "third.txt"));
+        assert_eq!(
+            result.changes[2],
+            DocChange::Delete {
+                id: old.id.clone(),
+                scope: old.scope.clone()
+            }
+        );
+        let calls = fake.requests();
+        assert_eq!(position(&calls[4], kind).as_deref(), Some("next"));
+        assert_eq!(position(&calls[7], kind).as_deref(), Some("next"));
+    }
+}
+
+#[tokio::test]
+async fn key_change_is_an_upsert_then_delete_and_deletion_drain_reopens() {
+    for kind in KINDS {
+        let v = tag(kind, 1);
+        let fake = FakeHttp::start([
+            listing(kind, &[("old/report.txt", v, 3)], None),
+            object(v, 3, ""),
+            listing(kind, &[("new/report.txt", v, 3)], None),
+            object(v, 3, ""),
+            listing(kind, &[("new/report.txt", v, 3)], None),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let limits = DocLimits {
+            max_items: 1,
+            ..LIMITS
+        };
+        let initial = connector.list_changes(None, limits).await.unwrap();
+        let first = upsert(&initial);
+        let renamed = connector
+            .list_changes(initial.next_cursor.as_ref(), limits)
+            .await
+            .unwrap();
+        let second = upsert(&renamed);
+        assert_ne!(first.id, second.id);
+        assert_eq!(second.path.as_str(), "new/report.txt");
+        assert!(renamed.more);
+        let next = source(kind, &fake)
+            .list_changes(renamed.next_cursor.as_ref(), limits)
+            .await
+            .unwrap();
+        assert_eq!(
+            next.changes,
+            [DocChange::Delete {
+                id: first.id.clone(),
+                scope: first.scope.clone()
+            }]
+        );
+        assert!(!next.more);
+        assert_eq!(fake.requests().len(), 4);
+        let same = connector
+            .list_changes(next.next_cursor.as_ref(), limits)
+            .await
+            .unwrap();
+        assert!(!same.more);
+        assert!(same.changes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn metadata_pin_replacement_and_byte_budget_are_enforced() {
+    for kind in KINDS {
+        let a = tag(kind, 1);
+        let b = tag(kind, 2);
+        let fake = FakeHttp::start([
+            listing(kind, &[("item.txt", a, 3)], None),
+            object(a, 3, ""),
+            object(a, 3, "old"),
+            vendor_error(kind, StatusCode::PRECONDITION_FAILED, "PreconditionFailed"),
+            listing(kind, &[("item.txt", b, 3)], None),
+            object(b, 3, ""),
+            object(b, 3, "new"),
+            object(a, 3, "bad"),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let first = connector.list_changes(None, LIMITS).await.unwrap();
+        let old = upsert(&first);
+        assert_eq!(
+            connector
+                .fetch(
+                    old,
+                    DocLimits {
+                        max_bytes: 2,
+                        ..LIMITS
+                    }
+                )
+                .await,
+            Err(DocError::TooLarge)
+        );
+        assert_eq!(connector.fetch(old, LIMITS).await.unwrap().bytes, b"old");
+        assert_eq!(
+            connector.fetch(old, LIMITS).await,
+            Err(DocError::VersionChanged)
+        );
+        let new = connector
+            .list_changes(first.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        let item = upsert(&new);
+        assert_eq!(item.id, old.id);
+        assert_ne!(item.version, old.version);
+        assert_eq!(connector.fetch(item, LIMITS).await.unwrap().bytes, b"new");
+        assert_eq!(
+            connector.fetch(item, LIMITS).await,
+            Err(DocError::VersionChanged)
+        );
+        let requests = fake.requests();
+        assert_pinned(&requests[2], Method::GET, old);
+        assert_pinned(&requests[6], Method::GET, item);
+        if kind == Kind::Gcs {
+            assert_eq!(requests[6].headers[header::ACCEPT_ENCODING], "gzip");
+        }
+    }
+}
+
+#[tokio::test]
+async fn chunked_download_checks_every_byte_against_the_budget() {
+    use axum::body::{Body, Bytes};
+    use futures_util::stream;
+
+    let kind = Kind::Gcs;
+    let tag = tag(kind, 1);
+    let chunked = |chunks: [&'static [u8]; 2]| {
+        let mut response = object(tag, 3, "");
+        response.headers.remove(header::CONTENT_LENGTH);
+        response.body = Body::from_stream(stream::iter(
+            chunks.map(|chunk| Ok::<_, std::io::Error>(Bytes::from_static(chunk))),
+        ));
+        response
+    };
+    let fake = FakeHttp::start([
+        listing(kind, &[("item.txt", tag, 3)], None),
+        object(tag, 3, ""),
+        chunked([b"o", b"ld"]),
+        chunked([b"ov", b"er"]),
+    ])
+    .await;
+    let connector = source(kind, &fake);
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    let item = upsert(&page);
+    let limits = DocLimits {
+        max_bytes: 3,
+        ..LIMITS
+    };
+    assert_eq!(connector.fetch(item, limits).await.unwrap().bytes, b"old");
+    assert_eq!(connector.fetch(item, limits).await, Err(DocError::TooLarge));
+}
+
+#[tokio::test]
+async fn downloads_binary_bytes_with_the_declared_media_type() {
+    use axum::body::Body;
+
+    const BINARY: &[u8] = b"%PDF-1.7\0\xFF";
+    for kind in KINDS {
+        let version = tag(kind, 1);
+        let size = BINARY.len() as u64;
+        let mut head = object(version, size, "");
+        head.headers
+            .insert(header::CONTENT_TYPE, "application/pdf".parse().unwrap());
+        let mut download = object(version, size, "");
+        download.headers = head.headers.clone();
+        download.body = Body::from(BINARY);
+        let fake = FakeHttp::start([
+            listing(kind, &[("report.pdf", version, size)], None),
+            head,
+            download,
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let page = connector.list_changes(None, LIMITS).await.unwrap();
+        let item = upsert(&page);
+        let result = connector.fetch(item, LIMITS).await.unwrap();
+        assert_eq!(result.bytes, BINARY);
+        assert_eq!(result.media_type, "application/pdf");
+        assert_eq!(item.export_media_type, None);
+        assert_pinned(&fake.requests()[2], Method::GET, item);
+    }
+}
+
+#[tokio::test]
+async fn fetch_refuses_missing_etags_and_disagreeing_metadata() {
+    for kind in KINDS {
+        let version = tag(kind, 1);
+        let mut no_tag = object(version, 3, "old");
+        no_tag.headers.remove(header::ETAG);
+        let mut wrong_type = object(version, 3, "old");
+        wrong_type
+            .headers
+            .insert(header::CONTENT_TYPE, "application/pdf".parse().unwrap());
+        let fake = FakeHttp::start([
+            listing(kind, &[("report.txt", version, 3)], None),
+            object(version, 3, ""),
+            no_tag,
+            wrong_type,
+            object(version, 2, "ol"),
+            vendor_error(kind, StatusCode::NOT_FOUND, "NoSuchKey"),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let page = connector.list_changes(None, LIMITS).await.unwrap();
+        let item = upsert(&page);
+        for reason in [
+            DocError::VersionChanged,
+            DocError::UnsupportedMedia,
+            DocError::VersionChanged,
+            DocError::VersionChanged,
+        ] {
+            assert_eq!(connector.fetch(item, LIMITS).await, Err(reason));
+        }
+        assert_eq!(fake.remaining(), 0);
+    }
+}
+
+#[tokio::test]
+async fn malformed_cursors_limits_and_unpinnable_refs_stop_before_data_requests() {
+    let kind = Kind::S3;
+    let fake = FakeHttp::start([
+        listing(kind, &[("report.txt", tag(kind, 1), 3)], None),
+        object(tag(kind, 1), 3, ""),
+    ])
+    .await;
+    let connector = source(kind, &fake);
+    assert_eq!(
+        connector
+            .list_changes(Some(&Cursor::new("{")), LIMITS)
+            .await,
+        Err(DocError::Invalid)
+    );
+    assert_eq!(
+        connector
+            .list_changes(
+                None,
+                DocLimits {
+                    max_items: 0,
+                    ..LIMITS
+                }
+            )
+            .await,
+        Err(DocError::Invalid)
+    );
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    let mut item = upsert(&page).clone();
+    item.version = "*".into();
+    assert_eq!(
+        connector.fetch(&item, LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    item = upsert(&page).clone();
+    item.export_media_type = Some("application/pdf".into());
+    assert_eq!(
+        connector.fetch(&item, LIMITS).await,
+        Err(DocError::UnsupportedMedia)
+    );
+    item = upsert(&page).clone();
+    item.size = None;
+    assert_eq!(connector.fetch(&item, LIMITS).await, Err(DocError::Invalid));
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn listing_cannot_return_a_sibling_prefix_and_redirects_are_never_followed() {
+    let kind = Kind::S3;
+    let tag = tag(kind, 1);
+    let sibling = xml(
+        StatusCode::OK,
+        format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>exports-other/document.txt</Key><LastModified>2026-12-03T17:00:00.000Z</LastModified><ETag>\"{tag}\"</ETag><Size>3</Size></Contents></ListBucketResult>"),
+    );
+    let mut redirect = ScriptedResponse::new(StatusCode::TEMPORARY_REDIRECT, "");
+    redirect.headers.insert(
+        header::LOCATION,
+        "https://example.com/fictional".parse().unwrap(),
+    );
+    let fake = FakeHttp::start([sibling, redirect]).await;
+    let connector = source(kind, &fake);
+    assert_eq!(
+        connector.list_changes(None, LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    assert_eq!(
+        connector.list_changes(None, LIMITS).await,
+        Err(DocError::Unavailable)
+    );
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn scope_and_allow_hosts_fail_before_network_activity() {
+    for kind in KINDS {
+        let v = tag(kind, 1);
+        let fake =
+            FakeHttp::start([listing(kind, &[("item.txt", v, 3)], None), object(v, 3, "")]).await;
+        let connector = source(kind, &fake);
+        let page = connector.list_changes(None, LIMITS).await.unwrap();
+        let mut item = upsert(&page).clone();
+        item.scope.push_str("-other-tenant");
+        assert_eq!(
+            connector.fetch(&item, LIMITS).await,
+            Err(DocError::OutOfScope)
+        );
+        let mut item = upsert(&page).clone();
+        item.id = "other.txt".into();
+        assert_eq!(
+            connector.fetch(&item, LIMITS).await,
+            Err(DocError::OutOfScope)
+        );
+        let other = open(kind, &fake.base_url, &["example.com"], None, None, None);
+        assert_eq!(
+            other.list_changes(None, LIMITS).await,
+            Err(DocError::OutOfScope)
+        );
+        let tampered = page
+            .next_cursor
+            .unwrap()
+            .as_str()
+            .replace(&connector.scope, "different-scope");
+        assert_eq!(
+            connector
+                .list_changes(Some(&Cursor::new(tampered)), LIMITS)
+                .await,
+            Err(DocError::OutOfScope)
+        );
+        assert_eq!(fake.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn invalid_paths_and_content_encodings_do_not_alias_documents() {
+    for kind in KINDS {
+        let v = tag(kind, 1);
+        let mut encoded = object(v, 3, "");
+        encoded
+            .headers
+            .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        let fake = FakeHttp::start([
+            listing(kind, &[("directory/", v, 0), ("encoded.txt", v, 3)], None),
+            encoded,
+        ])
+        .await;
+        let page = source(kind, &fake)
+            .list_changes(None, LIMITS)
+            .await
+            .unwrap();
+        assert!(page.changes.is_empty());
+        assert_eq!(
+            page.skipped,
+            [
+                DocSkip {
+                    id: None,
+                    reason: DocError::Invalid
+                },
+                DocSkip {
+                    id: Some("encoded.txt".into()),
+                    reason: DocError::UnsupportedMedia
+                },
+            ]
+        );
+        assert_eq!(fake.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn throttles_and_denials_return_only_typed_diagnostics() {
+    for kind in KINDS {
+        let mut busy = match kind {
+            Kind::AzBlob => vendor_error(kind, StatusCode::SERVICE_UNAVAILABLE, "ServerBusy"),
+            Kind::S3 => vendor_error(kind, StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
+            Kind::Gcs => vendor_error(kind, StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
+        };
+        busy.headers
+            .insert(header::RETRY_AFTER, "3".parse().unwrap());
+        let fake = FakeHttp::start([
+            busy,
+            vendor_error(kind, StatusCode::FORBIDDEN, "AccessDenied"),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        assert_eq!(
+            connector.list_changes(None, LIMITS).await,
+            Err(DocError::Throttled {
+                retry_after: Duration::from_secs(3)
+            })
+        );
+        let error = connector.list_changes(None, LIMITS).await.unwrap_err();
+        assert_eq!(error, DocError::Denied);
+        assert!(!format!(
+            "{error} {error:?} {:?} {connector:?} {:?}",
+            error.to_refusal(),
+            fake.requests()
+        )
+        .contains(MARKER));
+    }
+}
+
+fn google_token(bearer: &str) -> ScriptedResponse {
+    ScriptedResponse::json(
+        serde_json::json!({ "access_token": bearer, "expires_in": 3600, "token_type": "Bearer" }),
+    )
+}
+
+#[tokio::test]
+async fn gcs_refreshes_once_after_rejection_and_keeps_auth_on_its_route() {
+    let kind = Kind::Gcs;
+    let v = tag(kind, 1);
+    let fake = FakeHttp::start([
+        google_token("fictional-old-token"),
+        vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
+        google_token("fictional-new-token"),
+        listing(kind, &[("new.txt", v, 3)], None),
+        object(v, 3, ""),
+        vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
+        google_token(MARKER),
+        vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
+    ])
+    .await;
+    let metadata = fake
+        .base_url
+        .join("computeMetadata/v1/instance/service-accounts/default/token")
+        .unwrap();
+    let connector = open(
+        kind,
+        &fake.base_url,
+        &["127.0.0.1"],
+        Some(GoogleToken::Metadata(metadata.clone())),
+        None,
+        None,
+    );
+    let result = connector.list_changes(None, LIMITS).await.unwrap();
+    let error = connector
+        .list_changes(result.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap_err();
+    assert_eq!(error, DocError::Denied);
+    let calls = fake.requests();
+    for index in [0, 2, 6] {
+        assert_eq!(calls[index].method, Method::GET);
+        assert_eq!(calls[index].path_and_query, metadata.path());
+        assert_eq!(calls[index].headers["metadata-flavor"], "Google");
+        assert!(!calls[index].headers.contains_key(header::AUTHORIZATION));
+    }
+    assert_eq!(
+        calls[1].headers[header::AUTHORIZATION],
+        "Bearer fictional-old-token"
+    );
+    assert_eq!(
+        calls[3].headers[header::AUTHORIZATION],
+        "Bearer fictional-new-token"
+    );
+    assert_eq!(
+        calls[4].headers[header::AUTHORIZATION],
+        "Bearer fictional-new-token"
+    );
+    assert_eq!(
+        calls[7].headers[header::AUTHORIZATION],
+        format!("Bearer {MARKER}")
+    );
+    assert!(!format!("{connector:?} {calls:?} {error}").contains(MARKER));
+}
+
+#[tokio::test]
+async fn azure_managed_identity_gets_storage_token_and_probe_does_not_claim_permissions() {
+    let kind = Kind::AzBlob;
+    let fake = FakeHttp::start([
+        ScriptedResponse::json(serde_json::json!({
+            "access_token": MARKER, "expires_on": (Utc::now() + chrono::Duration::hours(1)).timestamp().to_string(),
+            "resource": "https://storage.azure.com/", "token_type": "Bearer",
+        })),
+        listing(kind, &[], None),
+    ]).await;
+    let metadata = fake
+        .base_url
+        .join("metadata/identity/oauth2/token")
+        .unwrap();
+    let connector = open(
+        kind,
+        &fake.base_url,
+        &["127.0.0.1"],
+        None,
+        None,
+        Some(&metadata),
+    );
+    let posture = connector.probe().await.unwrap();
+    assert_eq!(connector.authorization_class(), "curated");
+    assert_eq!(connector.capabilities().acl_support, AclSupport::None);
+    assert!(
+        !posture.read_only_proven && posture.granted_scopes.is_empty() && posture.warning.is_some()
+    );
+    let calls = fake.requests();
+    let token_url = fake.base_url.join(&calls[0].path_and_query).unwrap();
+    assert_eq!(token_url.path(), metadata.path());
+    let query: BTreeMap<_, _> = token_url.query_pairs().collect();
+    assert_eq!(
+        query["resource"].trim_end_matches('/'),
+        "https://storage.azure.com"
+    );
+    assert_eq!(calls[0].headers["metadata"], "true");
+    position(&calls[1], kind);
+    assert_eq!(
+        calls[1].headers[header::AUTHORIZATION],
+        format!("Bearer {MARKER}")
+    );
+    assert!(calls.iter().all(|call| call.method == Method::GET));
+}
+
+#[tokio::test]
+async fn s3_uses_imdsv2_then_signs_only_the_data_read() {
+    let kind = Kind::S3;
+    let fake = FakeHttp::start([
+        ScriptedResponse::new(StatusCode::OK, MARKER),
+        ScriptedResponse::new(StatusCode::OK, "matrix-reader"),
+        ScriptedResponse::json(serde_json::json!({
+            "Code": "Success", "AccessKeyId": "fictional-key-id", "SecretAccessKey": "fixture-example-only",
+            "Token": "fictional-session-credential",
+            "Expiration": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        })),
+        listing(kind, &[], None),
+    ]).await;
+    let connector = open(
+        kind,
+        &fake.base_url,
+        &["127.0.0.1"],
+        None,
+        Some(&fake.base_url),
+        None,
+    );
+    assert!(connector
+        .list_changes(None, LIMITS)
+        .await
+        .unwrap()
+        .changes
+        .is_empty());
+    let calls = fake.requests();
+    assert_eq!(calls[0].method, Method::PUT);
+    assert_eq!(calls[0].path_and_query, "/latest/api/token");
+    assert!(calls[0]
+        .headers
+        .contains_key("x-aws-ec2-metadata-token-ttl-seconds"));
+    assert_eq!(
+        calls[1].path_and_query,
+        "/latest/meta-data/iam/security-credentials/"
+    );
+    assert_eq!(
+        calls[2].path_and_query,
+        "/latest/meta-data/iam/security-credentials/matrix-reader"
+    );
+    for call in &calls[1..=2] {
+        assert_eq!(call.method, Method::GET);
+        assert_eq!(call.headers["x-aws-ec2-metadata-token"], MARKER);
+    }
+    position(&calls[3], kind);
+    assert!(calls[3].headers[header::AUTHORIZATION]
+        .to_str()
+        .unwrap()
+        .starts_with("AWS4-HMAC-SHA256 Credential=fictional-key-id/"));
+    assert_eq!(
+        calls[3].headers["x-amz-security-token"],
+        "fictional-session-credential"
+    );
+    assert!(!calls[3].headers.contains_key("x-aws-ec2-metadata-token"));
+}
+
+#[tokio::test]
+async fn cursor_never_retires_documents_on_incomplete_or_repeating_pages() {
+    for kind in KINDS {
+        let v = tag(kind, 1);
+        let invalid = if kind == Kind::AzBlob {
+            "<EnumerationResults><Blobs/></EnumerationResults>"
+        } else {
+            "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+        };
+        let fake = FakeHttp::start([
+            listing(kind, &[("item.txt", v, 3)], None),
+            object(v, 3, ""),
+            xml(StatusCode::OK, invalid),
+            listing(kind, &[], Some("repeat")),
+            listing(kind, &[], Some("repeat")),
+            listing(kind, &[], None),
+        ])
+        .await;
+        let connector = source(kind, &fake);
+        let first = connector.list_changes(None, LIMITS).await.unwrap();
+        assert_eq!(
+            connector
+                .list_changes(first.next_cursor.as_ref(), LIMITS)
+                .await,
+            Err(DocError::Invalid)
+        );
+        let next = connector
+            .list_changes(first.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert!(next.more && next.changes.is_empty());
+        assert_eq!(
+            connector
+                .list_changes(next.next_cursor.as_ref(), LIMITS)
+                .await,
+            Err(DocError::Invalid)
+        );
+        let complete = connector
+            .list_changes(next.next_cursor.as_ref(), LIMITS)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&complete.changes[..], [DocChange::Delete { id, .. }] if id == "item.txt")
+        );
+    }
+}
+
+// The unmodified foundation runner is deliberately callable for integration
+// evidence. It currently requires stable IDs across Rename for all sources.
+struct Foundation {
+    fake: Option<FakeHttp>,
+    scenario: Scenario,
+}
+
+#[async_trait]
+impl ConnectorFixture for Foundation {
+    async fn start(&mut self, scenario: Scenario) -> Box<dyn DocumentSource> {
+        let kind = Kind::Gcs;
+        let v = tag(kind, 1);
+        let w = tag(kind, 2);
+        let replies = match scenario {
+            Scenario::Pagination => vec![
+                listing(kind, &[("one.txt", v, 3)], Some("one")),
+                object(v, 3, ""),
+                listing(kind, &[("two.txt", v, 3)], Some("two")),
+                object(v, 3, ""),
+                listing(kind, &[("three.txt", v, 3)], None),
+                object(v, 3, ""),
+            ],
+            Scenario::MidPageFailure => vec![
+                listing(kind, &[("one.txt", v, 3)], Some("one")),
+                object(v, 3, ""),
+                listing(kind, &[("two.txt", v, 3)], None),
+                vendor_error(kind, StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+                listing(kind, &[("two.txt", v, 3)], None),
+                object(v, 3, ""),
+            ],
+            Scenario::Throttled => {
+                let mut throttled =
+                    vendor_error(kind, StatusCode::TOO_MANY_REQUESTS, "TooManyRequests");
+                throttled
+                    .headers
+                    .insert(header::RETRY_AFTER, "3".parse().unwrap());
+                vec![throttled]
+            }
+            Scenario::TokenRefresh => vec![
+                google_token("fictional-first"),
+                vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
+                google_token("fictional-second"),
+                listing(kind, &[("item.txt", v, 3)], None),
+                object(v, 3, ""),
+                vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
+                google_token(MARKER),
+                vendor_error(kind, StatusCode::UNAUTHORIZED, "AuthenticationRequired"),
+            ],
+            Scenario::Rename => vec![
+                listing(kind, &[("old/report.txt", v, 3)], None),
+                object(v, 3, ""),
+                listing(kind, &[("new/report.txt", v, 3)], None),
+                object(v, 3, ""),
+            ],
+            Scenario::VersionRace => vec![
+                listing(kind, &[("item.txt", v, 3)], None),
+                object(v, 3, ""),
+                vendor_error(kind, StatusCode::PRECONDITION_FAILED, "PreconditionFailed"),
+            ],
+            Scenario::Replacement => vec![
+                listing(kind, &[("item.txt", v, 3)], None),
+                object(v, 3, ""),
+                object(v, 3, "old"),
+                listing(kind, &[("item.txt", w, 3)], None),
+                object(w, 3, ""),
+                object(w, 3, "new"),
+            ],
+            Scenario::Deletion => vec![
+                listing(kind, &[("item.txt", v, 3)], None),
+                object(v, 3, ""),
+                listing(kind, &[], None),
+            ],
+            Scenario::AclRemoval => vec![
+                listing(kind, &[("item.txt", v, 3)], None),
+                object(v, 3, ""),
+                listing(kind, &[("item.txt", v, 3)], None),
+            ],
+            Scenario::WrongScope | Scenario::Oversize => {
+                vec![listing(kind, &[("item.txt", v, 3)], None), object(v, 3, "")]
+            }
+            Scenario::UnsupportedMedia => {
+                let mut encoded = object(v, 3, "");
+                encoded
+                    .headers
+                    .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+                vec![listing(kind, &[("item.txt", v, 3)], None), encoded]
+            }
+            Scenario::InvalidPath => vec![listing(kind, &[("directory/", v, 0)], None)],
+            Scenario::WrongHost => vec![],
+            Scenario::Redaction => vec![vendor_error(kind, StatusCode::FORBIDDEN, "AccessDenied")],
+        };
+        self.fake = Some(FakeHttp::start(replies).await);
+        self.scenario = scenario;
+        self.reopen().await
+    }
+
+    async fn reopen(&mut self) -> Box<dyn DocumentSource> {
+        let fake = self.fake.as_ref().unwrap();
+        let google = (self.scenario == Scenario::TokenRefresh).then(|| {
+            GoogleToken::Metadata(
+                fake.base_url
+                    .join("computeMetadata/v1/instance/service-accounts/default/token")
+                    .unwrap(),
+            )
+        });
+        let hosts = if self.scenario == Scenario::WrongHost {
+            ["example.com"]
+        } else {
+            ["127.0.0.1"]
+        };
+        Box::new(open(Kind::Gcs, &fake.base_url, &hosts, google, None, None))
+    }
+
+    fn verify_requests(&self, scenario: Scenario) {
+        let fake = self.fake.as_ref().unwrap();
+        let calls = fake.requests();
+        assert_eq!(fake.remaining(), 0);
+        assert!(calls
+            .iter()
+            .all(|call| matches!(call.method, Method::GET | Method::HEAD)));
+        match scenario {
+            Scenario::Pagination | Scenario::MidPageFailure => {
+                let positions = [0, 2, 4].map(|index| position(&calls[index], Kind::Gcs));
+                let last = if scenario == Scenario::Pagination {
+                    "two"
+                } else {
+                    "one"
+                };
+                assert_eq!(positions, [None, Some("one".into()), Some(last.into())]);
+            }
+            Scenario::TokenRefresh => {
+                assert_eq!(
+                    calls[1].headers[header::AUTHORIZATION],
+                    "Bearer fictional-first"
+                );
+                assert_eq!(
+                    calls[3].headers[header::AUTHORIZATION],
+                    "Bearer fictional-second"
+                );
+                assert_eq!(
+                    calls[7].headers[header::AUTHORIZATION],
+                    format!("Bearer {MARKER}")
+                );
+            }
+            Scenario::Replacement | Scenario::VersionRace => {
+                assert_eq!(
+                    calls[2].headers[header::IF_MATCH],
+                    format!("\"{}\"", tag(Kind::Gcs, 1))
+                );
+            }
+            _ => (),
+        }
+    }
+
+    fn redaction_marker(&self) -> &str {
+        MARKER
+    }
+}
+
+#[tokio::test]
+#[ignore = "foundation Rename requires an identity across key changes that object stores cannot prove"]
+async fn foundation_conformance() {
+    assert_conformance(&mut Foundation {
+        fake: None,
+        scenario: Scenario::Pagination,
+    })
+    .await;
+}

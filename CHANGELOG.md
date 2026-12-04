@@ -11,6 +11,10 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
   `contract/` (VERSION unchanged), the asset grammar and the refusal registry
   are the 1.0.0 ones. The clients' API is unchanged.
 - Update rustls to 0.23.45 and refresh third-party notices.
+- Add the document-source connector library for Azure Blob Storage, Amazon S3
+  and Google Cloud Storage. It lists a configured prefix, reads original bytes
+  with an ETag condition and detects missing keys after a complete scan. Each
+  prefix has one configured authorization class.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future

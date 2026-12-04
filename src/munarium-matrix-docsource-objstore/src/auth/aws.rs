@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use object_store::aws::{AmazonS3Builder, AwsCredential};
+
+use super::*;
+
+#[derive(Clone)]
+pub(crate) enum AwsIdentity {
+    Web {
+        endpoint: Url,
+        file: PathBuf,
+        role: String,
+        session: String,
+    },
+    Container {
+        endpoint: Url,
+        authorization: Option<Secret>,
+    },
+    ImdsV2(Url),
+}
+
+impl AwsIdentity {
+    pub(crate) fn from_env(region: &str) -> Result<Self> {
+        match (env("AWS_WEB_IDENTITY_TOKEN_FILE")?, env("AWS_ROLE_ARN")?) {
+            (Some(file), Some(role)) => {
+                return Ok(Self::Web {
+                    endpoint: url(&format!("https://sts.{region}.amazonaws.com"))?,
+                    file: file.into(),
+                    role,
+                    session: env("AWS_ROLE_SESSION_NAME")?
+                        .unwrap_or_else(|| "MatrixDocumentSource".into()),
+                })
+            }
+            (None, None) => (),
+            _ => return Err(DocError::Invalid),
+        }
+        let endpoint = if let Some(relative) = env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")? {
+            if !relative.starts_with('/') || relative.starts_with("//") || relative.contains('\\') {
+                return Err(DocError::Invalid);
+            }
+            endpoint_url(&format!("http://169.254.170.2{relative}"))?
+        } else if let Some(full) = env("AWS_CONTAINER_CREDENTIALS_FULL_URI")? {
+            endpoint_url(&full)?
+        } else {
+            return Ok(Self::ImdsV2(url("http://169.254.169.254")?));
+        };
+        let authorization = if let Some(file) = env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")? {
+            Some(Secret::File(file.into()))
+        } else {
+            env("AWS_CONTAINER_AUTHORIZATION_TOKEN")?
+                .map(|_| Secret::Env("AWS_CONTAINER_AUTHORIZATION_TOKEN"))
+        };
+        Ok(Self::Container {
+            endpoint,
+            authorization,
+        })
+    }
+
+    pub(crate) fn route(&self) -> AuthRoute {
+        match self {
+            Self::Web { endpoint, .. } => AuthRoute::Post(endpoint.clone()),
+            Self::Container { endpoint, .. } => AuthRoute::GetExact(endpoint.clone()),
+            Self::ImdsV2(endpoint) => AuthRoute::AwsImds(endpoint.clone()),
+        }
+    }
+
+    pub(crate) fn configure(&self, builder: AmazonS3Builder, wire: Wire) -> AmazonS3Builder {
+        let builder = builder.with_http_connector(wire.clone());
+        match self {
+            // The SDK's IMDS provider performs the session PUT and role GETs,
+            // with IMDSv1 fallback disabled by default.
+            Self::ImdsV2(endpoint) => {
+                builder.with_metadata_endpoint(endpoint.as_str().trim_end_matches('/'))
+            }
+            _ => builder.with_credentials(Credentials::new(wire, self.clone())),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StsResult {
+    assume_role_with_web_identity_result: StsCredentials,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StsCredentials {
+    credentials: AwsToken,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AwsToken {
+    access_key_id: String,
+    secret_access_key: String,
+    #[serde(alias = "Token")]
+    session_token: String,
+    expiration: DateTime<Utc>,
+}
+
+#[async_trait]
+impl RefreshCredential for AwsIdentity {
+    type Credential = AwsCredential;
+
+    async fn refresh(&self, wire: &Wire) -> TokenResult<Self::Credential> {
+        let token = match self {
+            Self::Web {
+                endpoint,
+                file,
+                role,
+                session,
+            } => {
+                wire.check_auth(endpoint)?;
+                let token = secret_file(file).await?;
+                let request = post_form(
+                    endpoint,
+                    &[
+                        ("Action", "AssumeRoleWithWebIdentity"),
+                        ("Version", "2011-06-15"),
+                        ("RoleArn", role),
+                        ("RoleSessionName", session),
+                        ("WebIdentityToken", token.trim()),
+                    ],
+                )?;
+                let body = auth_response(wire, request).await?;
+                let result: StsResult =
+                    quick_xml::de::from_reader(body.as_slice()).map_err(|_| DocError::Invalid)?;
+                result.assume_role_with_web_identity_result.credentials
+            }
+            Self::Container {
+                endpoint,
+                authorization,
+            } => {
+                wire.check_auth(endpoint)?;
+                let mut request = http::Request::get(endpoint.as_str());
+                if let Some(authorization) = authorization {
+                    request = request
+                        .header(header::AUTHORIZATION, authorization.resolve().await?.trim());
+                }
+                let request = request
+                    .body(HttpRequestBody::empty())
+                    .map_err(|_| DocError::Invalid)?;
+                let body = auth_response(wire, request).await?;
+                serde_json::from_slice(&body).map_err(|_| DocError::Invalid)?
+            }
+            Self::ImdsV2(_) => return Err(DocError::Invalid.into()),
+        };
+        if ![
+            &token.access_key_id,
+            &token.secret_access_key,
+            &token.session_token,
+        ]
+        .into_iter()
+        .all(|value| visible_ascii(value))
+        {
+            return Err(DocError::Denied.into());
+        }
+        Ok((
+            expires_at(token.expiration)?,
+            AwsCredential {
+                key_id: token.access_key_id,
+                secret_key: token.secret_access_key,
+                token: Some(token.session_token),
+            },
+        ))
+    }
+}
