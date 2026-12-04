@@ -83,10 +83,16 @@ ciphertext. A missing or incorrect key prevents refresh.
 Each replica acquires a bounded PostgreSQL row lock before exchanging the
 refresh token. It advances the generation and commits the encrypted refresh
 token and short-lived access result before returning the access token.
-Allow at least two Matrix database connections per sync replica. The refresh
-uses a separate connection while a sync page holds its transaction open.
-Another replica can reuse that committed access result until it expires or is
-rejected. An HTTP exchange failure rolls back the transaction. If the provider
+Set `MUNARIUM_MATRIX_DB_MAX_CONNS` to at least two for `sync` and `all` roles.
+The sync page holds one connection while OAuth refresh uses another. Budget
+two connections per concurrent document sync and leave capacity for other
+work on the replica, especially in the `all` role. Once started, a refresh
+can continue after the caller leaves for up to 20 seconds, including up to
+15 seconds for the exchange and up to five seconds for database work.
+Another replica can reuse the committed access result. If Atlassian rejects
+a reused token at the accessible-resources endpoint with a 401, Matrix
+rejects that generation and retries the check once with a new session.
+An HTTP exchange failure rolls back the transaction. If the provider
 rotates the token and Matrix cannot persist the replacement, the job reports
 that the grant needs re-bootstrapping and stops the exchange.
 
@@ -96,6 +102,9 @@ replicas and apply a higher asset version with a new `identity` and the
 corresponding `initialRefreshToken` reference. Applying the version deletes
 the old grant's row, and the next sync bootstraps the new grant. Asset versions
 that retain the OAuth client, site and identity retain the row and generation.
+To replace the encryption key for a stored grant, use the same re-seeding
+procedure and set `encryptionKey` to the new secret name. Matrix rejects an
+in-place key name change for a retained grant.
 Changing to API-token mode removes the OAuth row. Physical asset removal
 cascades to the row under the registry's retention policy.
 
@@ -197,10 +206,12 @@ refresh exchange may rotate the credential and is sent once per refresh attempt.
 
 The local axum fake checks pagination, request methods and scopes, retries and
 auth failures, version and tenant checks, Markdown, attachment downloads, ACL
-withdrawals and deletion reconciliation. No Confluence Cloud tenant was used.
+withdrawals and deletion reconciliation. The PostgreSQL OAuth store tests
+cover concurrent bootstrap and rotation, cached-token rejection and expiry,
+rollback and commit failure, ciphertext isolation, and asset and grant changes.
 An official local Confluence Cloud emulator was not identified.
 
-Live qualification remains open for OAuth scope expansion and resource grants,
+**Live validation** — To be validated. Validate OAuth scope expansion and resource grants,
 gateway and tenant continuation headers, masked ACL denials for non-admins,
 the legacy space View assignment, CQL time-zone and archived visibility,
 legacy-editor body availability, signed downloads, and points-based throttling.

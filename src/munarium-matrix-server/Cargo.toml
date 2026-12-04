@@ -52,6 +52,7 @@ tracing-subscriber = { workspace = true }
 async-trait = { workspace = true }
 ring = { workspace = true }
 sqlx = { workspace = true }
+zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

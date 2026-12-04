@@ -5,18 +5,20 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, TimeDelta, Utc};
 use munarium_matrix_docsource::{
-    http::{AccessToken, HttpClient, TokenProvider},
+    http::{AccessToken, HttpClient, HttpError, TokenProvider},
     DocError, Result,
 };
 use reqwest::{
     header::{HeaderValue, ACCEPT, AUTHORIZATION},
-    Method, Url,
+    Method, StatusCode, Url,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ACCESS_LIFETIME: i64 = 24 * 60 * 60;
 pub const MAX_REFRESH_TOKEN_BYTES: usize = 16 * 1024;
 pub(crate) const SCOPES: &[&str] = &[
     "read:space:confluence",
@@ -59,13 +61,15 @@ impl fmt::Debug for SecretRef {
 }
 
 impl SecretRef {
-    pub fn resolve(&self) -> Result<String> {
-        let value = match self {
+    pub fn resolve(&self) -> Result<Zeroizing<String>> {
+        let mut value = Zeroizing::new(match self {
             Self::Env(name) => std::env::var(name).map_err(|_| DocError::Denied)?,
             Self::File(path) => std::fs::read_to_string(path).map_err(|_| DocError::Denied)?,
-        };
-        check_refresh_token(value.trim_end_matches(['\r', '\n']))?;
-        Ok(value.trim_end_matches(['\r', '\n']).to_owned())
+        });
+        let length = value.trim_end_matches(['\r', '\n']).len();
+        value.truncate(length);
+        check_refresh_token(&value)?;
+        Ok(value)
     }
 }
 
@@ -82,7 +86,7 @@ pub fn check_refresh_token(value: &str) -> Result<()> {
 /// An access token and the response metadata needed for independent scope checks.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthAccess {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub scope: String,
     pub expires_at: DateTime<Utc>,
 }
@@ -96,17 +100,20 @@ impl OAuthAccess {
 pub struct OAuthSession {
     pub generation: i64,
     pub access: OAuthAccess,
+    pub reused: bool,
 }
 
 pub struct OAuthRotation {
-    pub refresh_token: String,
+    pub refresh_token: Zeroizing<String>,
     /// A successful exchange can rotate the refresh token even if its access
     /// token is unusable. Persist the rotation in either case.
     pub access: Option<OAuthAccess>,
 }
 
-pub type RefreshExchange =
-    Box<dyn FnOnce(String) -> Pin<Box<dyn Future<Output = Result<OAuthRotation>> + Send>> + Send>;
+pub type RefreshExchange = Box<
+    dyn FnOnce(Zeroizing<String>) -> Pin<Box<dyn Future<Output = Result<OAuthRotation>> + Send>>
+        + Send,
+>;
 
 /// Serialize exchanges for one grant, including across replicas. A reusable
 /// committed access token may satisfy the request without another exchange.
@@ -117,6 +124,29 @@ pub trait OAuthRefreshStore: Send + Sync {
         rejected_generation: Option<i64>,
         exchange: RefreshExchange,
     ) -> Result<OAuthSession>;
+}
+
+/// Verify a session, allowing one recovery when the vendor rejects a cached
+/// generation. Preserve the HTTP status so a 403 or a scope denial cannot
+/// authorize another exchange.
+pub async fn verify_oauth_session<T, Verification>(
+    store: &dyn OAuthRefreshStore,
+    rejected_generation: Option<i64>,
+    exchange: impl Fn() -> RefreshExchange,
+    verify: impl Fn(OAuthAccess) -> Verification,
+) -> Result<(i64, T)>
+where
+    Verification: Future<Output = std::result::Result<T, HttpError>>,
+{
+    let session = store.refresh(rejected_generation, exchange()).await?;
+    match verify(session.access).await {
+        Ok(access) => Ok((session.generation, access)),
+        Err(error) if session.reused && error.status == Some(StatusCode::UNAUTHORIZED) => {
+            let next = store.refresh(Some(session.generation), exchange()).await?;
+            Ok((next.generation, verify(next.access).await?))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub enum Authentication {
@@ -143,11 +173,10 @@ pub(crate) fn basic(email: &SecretRef, token: &SecretRef) -> Result<HeaderValue>
         return Err(DocError::Denied);
     }
     let token = token.resolve()?;
-    let mut header = HeaderValue::from_str(&format!(
-        "Basic {}",
-        STANDARD.encode(format!("{email}:{token}"))
-    ))
-    .map_err(|_| DocError::Denied)?;
+    let credentials = Zeroizing::new(format!("{}:{}", email.as_str(), token.as_str()));
+    let encoded = Zeroizing::new(STANDARD.encode(credentials.as_bytes()));
+    let value = Zeroizing::new(format!("Basic {}", encoded.as_str()));
+    let mut header = HeaderValue::from_str(&value).map_err(|_| DocError::Denied)?;
     header.set_sensitive(true);
     Ok(header)
 }
@@ -174,8 +203,8 @@ struct RefreshRequest<'a> {
 
 #[derive(Deserialize)]
 struct RefreshResponse {
-    refresh_token: String,
-    access_token: Option<String>,
+    refresh_token: Zeroizing<String>,
+    access_token: Option<Zeroizing<String>>,
     expires_in: Option<i64>,
     scope: Option<String>,
 }
@@ -190,32 +219,46 @@ struct Resource {
 impl TokenProvider for OAuth {
     async fn refresh(&self) -> Result<AccessToken> {
         let mut last_generation = self.last_generation.lock().await;
-        let http = self.http.clone();
-        let endpoint = self.endpoint.clone();
-        let client_id = self.client_id.clone();
-        let client_secret = self.client_secret.clone();
-        let session = self
-            .refresh_tokens
-            .refresh(
-                *last_generation,
+        let (generation, access) = verify_oauth_session(
+            self.refresh_tokens.as_ref(),
+            *last_generation,
+            || {
+                let http = self.http.clone();
+                let endpoint = self.endpoint.clone();
+                let client_id = self.client_id.clone();
+                let client_secret = self.client_secret.clone();
                 Box::new(move |token| {
                     Box::pin(exchange(http, endpoint, client_id, client_secret, token))
-                }),
-            )
-            .await?;
-        let response = session.access;
+                })
+            },
+            |response| self.verify_access(response),
+        )
+        .await?;
+        *last_generation = Some(generation);
+        Ok(access)
+    }
+}
+
+impl OAuth {
+    async fn verify_access(
+        &self,
+        response: OAuthAccess,
+    ) -> std::result::Result<AccessToken, HttpError> {
         let granted = granted_scopes(&response.scope)?;
         let access = AccessToken::new(&response.token, response.expires_at)?;
-        let bearer = HeaderValue::from_str(&format!("Bearer {}", response.token))
-            .map_err(|_| DocError::Denied)?;
+        let value = Zeroizing::new(format!("Bearer {}", response.token.as_str()));
+        let bearer = HeaderValue::from_str(&value).map_err(|_| DocError::Denied)?;
         let request = self
             .http
             .request(Method::GET, self.resources_endpoint.clone())
             .header(ACCEPT, HeaderValue::from_static("application/json"))
             .header(AUTHORIZATION, bearer);
-        let resources = self.http.send_without_token(request, TIMEOUT).await?;
-        if resources.status() != reqwest::StatusCode::OK {
-            return Err(DocError::Denied);
+        let resources = self
+            .http
+            .send_without_token_with_status(request, TIMEOUT)
+            .await?;
+        if resources.status() != StatusCode::OK {
+            return Err(DocError::Denied.into());
         }
         let resources: Vec<Resource> = resources.json(1024 * 1024).await?;
         let resource = resources
@@ -228,7 +271,7 @@ impl TokenProvider for OAuth {
             })
             .ok_or(DocError::OutOfScope)?;
         if !resource.scopes.iter().all(|scope| read_only(scope)) {
-            return Err(DocError::Denied);
+            return Err(DocError::Denied.into());
         }
         let mut verified: Vec<_> = resource
             .scopes
@@ -239,7 +282,6 @@ impl TokenProvider for OAuth {
         verified.sort_unstable();
         verified.dedup();
         *self.verified_scopes.lock().await = verified;
-        *last_generation = Some(session.generation);
         Ok(access)
     }
 }
@@ -249,13 +291,18 @@ async fn exchange(
     endpoint: Url,
     client_id: String,
     client_secret: SecretRef,
-    refresh_token: String,
+    refresh_token: Zeroizing<String>,
 ) -> Result<OAuthRotation> {
     check_refresh_token(&refresh_token)?;
+    // Mounted secret reads may block. Keep the OAuth connection deadline able
+    // to cancel the wait without waiting for filesystem IO to return.
+    let client_secret = tokio::task::spawn_blocking(move || client_secret.resolve())
+        .await
+        .map_err(|_| DocError::Unavailable)??;
     let request = http.request(Method::POST, endpoint).json(&RefreshRequest {
         grant_type: "refresh_token",
         client_id: &client_id,
-        client_secret: &client_secret.resolve()?,
+        client_secret: &client_secret,
         refresh_token: &refresh_token,
     });
     let response = http
@@ -271,10 +318,13 @@ async fn exchange(
     if response.status() != reqwest::StatusCode::OK {
         return Err(DocError::Denied);
     }
-    let response: RefreshResponse = response
-        .json(64 * 1024)
+    let body = response
+        .bytes(64 * 1024)
         .await
         .map_err(|_| DocError::OAuthRebootstrapRequired)?;
+    let body = Zeroizing::new(body);
+    let response: RefreshResponse =
+        serde_json::from_slice(&body).map_err(|_| DocError::OAuthRebootstrapRequired)?;
     check_refresh_token(&response.refresh_token).map_err(|_| DocError::OAuthRebootstrapRequired)?;
     let access = usable_access(response.access_token, response.scope, response.expires_in);
     Ok(OAuthRotation {
@@ -284,14 +334,14 @@ async fn exchange(
 }
 
 fn usable_access(
-    token: Option<String>,
+    token: Option<Zeroizing<String>>,
     scope: Option<String>,
     expires_in: Option<i64>,
 ) -> Option<OAuthAccess> {
     let token = token?;
     let scope = scope?;
     let expires_in = expires_in.filter(|seconds| *seconds > 0)?;
-    let safe_lifetime = expires_in.saturating_sub(30).max(1);
+    let safe_lifetime = (expires_in.min(MAX_ACCESS_LIFETIME) - 30).max(1);
     let expires_at = Utc::now().checked_add_signed(TimeDelta::try_seconds(safe_lifetime)?)?;
     check_refresh_token(&token).ok()?;
     if scope.len() > MAX_REFRESH_TOKEN_BYTES
@@ -308,4 +358,22 @@ fn usable_access(
         scope,
         expires_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_lifetime_is_capped_at_twenty_four_hours() {
+        let access = usable_access(
+            Some("fictional-access".to_owned().into()),
+            Some(SCOPES.join(" ")),
+            Some(i64::MAX),
+        )
+        .unwrap();
+        let remaining = access.expires_at - Utc::now();
+        assert!(remaining > TimeDelta::hours(23));
+        assert!(remaining <= TimeDelta::hours(24));
+    }
 }

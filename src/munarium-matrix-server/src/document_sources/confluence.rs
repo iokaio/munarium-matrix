@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use munarium_matrix_docsource::{DocError, DocumentSource, Result};
 use munarium_matrix_docsource_confluence::{
     Authentication, Config, Confluence, SecretRef, Site, SpaceSelector,
 };
 use munarium_matrix_store::{registry::confluence_grant_id, MatrixStore};
-use munarium_matrix_types::{document_sources::DocumentConnector, Asset, DocumentSourceDoc};
+use munarium_matrix_types::{
+    document_sources::confluence::{self, Connection, ConnectionError},
+    Asset, DocumentSourceDoc,
+};
 
 use super::{confluence_oauth::PostgresRefreshStore, DocumentConnectorFactory};
 
@@ -33,119 +36,64 @@ fn from_asset(
     asset: &DocumentSourceDoc,
     database: Option<(&str, &MatrixStore)>,
 ) -> Result<Confluence> {
-    let spec = &asset.spec;
-    if spec.connector != DocumentConnector::Confluence
-        || !Asset::DocumentSource(Box::new(asset.clone()))
-            .validate()
-            .is_empty()
+    let connection = Connection::parse(&asset.spec).map_err(|error| match error {
+        ConnectionError::Invalid => DocError::Invalid,
+        ConnectionError::MissingReference => DocError::Denied,
+        ConnectionError::Egress => DocError::OutOfScope,
+    })?;
+    if !Asset::DocumentSource(Box::new(asset.clone()))
+        .validate()
+        .is_empty()
     {
         return Err(DocError::Invalid);
     }
-    let settings = &spec.connection.settings;
-    let credentials = &spec.connection.credential_refs;
-    let required = |key| {
-        settings
-            .get(key)
-            .map(String::as_str)
-            .ok_or(DocError::Invalid)
+    let site = match connection.site {
+        confluence::Site::Cloud(id) => Site::Cloud(id),
+        confluence::Site::Classic(host) => Site::Classic(host.into()),
     };
-    let reference = |key| {
-        credentials
-            .get(key)
-            .map(String::as_str)
-            .ok_or(DocError::Denied)
+    let space = match connection.space {
+        confluence::Space::Key(key) => SpaceSelector::Key(key.into()),
+        confluence::Space::Id(id) => SpaceSelector::Id(id),
     };
-    let mode = required("authMode")?;
-    if !matches!(mode, "apiToken" | "oauth")
-        || settings.keys().any(|key| {
-            !(matches!(
-                key.as_str(),
-                "authMode"
-                    | "cloudId"
-                    | "hostname"
-                    | "spaceKey"
-                    | "spaceId"
-                    | "identity"
-                    | "fullScanIntervalSeconds"
-            ) || mode == "oauth" && key == "clientId")
-        })
-    {
-        return Err(DocError::Invalid);
-    }
-    let allowed_credentials: &[&str] = if mode == "oauth" {
-        &["clientSecret", "encryptionKey", "initialRefreshToken"]
-    } else {
-        &["email", "token"]
-    };
-    if credentials
-        .keys()
-        .any(|key| !allowed_credentials.contains(&key.as_str()))
-    {
-        return Err(DocError::Invalid);
-    }
-    let site = match (settings.get("cloudId"), settings.get("hostname")) {
-        (Some(id), None) => Site::Cloud(id.parse().map_err(|_| DocError::Invalid)?),
-        (None, Some(host)) if mode == "apiToken" => Site::Classic(host.clone()),
-        _ => return Err(DocError::Invalid),
-    };
-    let space = match (settings.get("spaceKey"), settings.get("spaceId")) {
-        (Some(key), None) => SpaceSelector::Key(key.clone()),
-        (None, Some(id)) => SpaceSelector::Id(id.parse().map_err(|_| DocError::Invalid)?),
-        _ => return Err(DocError::Invalid),
-    };
-    let full_scan_interval = match settings.get("fullScanIntervalSeconds") {
-        Some(value) => Duration::from_secs(value.parse().map_err(|_| DocError::Invalid)?),
-        None => Duration::from_secs(24 * 60 * 60),
-    };
-    let identity = required("identity")?;
-    let auth = if mode == "oauth" {
-        let client_id = required("clientId")?;
-        if client_id.is_empty()
-            || client_id.len() > 128
-            || !client_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(DocError::Invalid);
-        }
-        let client_secret = secret_ref(reference("clientSecret")?);
-        let key_id = reference("encryptionKey")?;
-        if key_id.contains(':') {
-            return Err(DocError::Invalid);
-        }
-        let initial_ref = reference("initialRefreshToken")?;
-        let grant_id = confluence_grant_id(asset).ok_or(DocError::Invalid)?;
-        let (tenant, store) = database.ok_or(DocError::Unavailable)?;
-        Authentication::OAuth {
-            client_id: client_id.into(),
+    let auth = match connection.auth {
+        confluence::Authentication::ApiToken { email, token } => Authentication::ApiToken {
+            email: secret_ref(email),
+            token: secret_ref(token),
+        },
+        confluence::Authentication::OAuth {
+            client_id,
             client_secret,
-            refresh_tokens: Arc::new(PostgresRefreshStore {
-                pool: store.pool().clone(),
-                tenant: tenant.into(),
-                asset_name: asset.metadata.name.clone(),
-                asset_version: asset
-                    .metadata
-                    .version
-                    .try_into()
-                    .map_err(|_| DocError::Invalid)?,
-                grant_id,
-                key_id: key_id.into(),
-                initial_ref: initial_ref.into(),
-            }),
-        }
-    } else {
-        Authentication::ApiToken {
-            email: secret_ref(reference("email")?),
-            token: secret_ref(reference("token")?),
+            encryption_key,
+            initial_refresh_token,
+        } => {
+            let grant_id = confluence_grant_id(asset).ok_or(DocError::Invalid)?;
+            let (tenant, store) = database.ok_or(DocError::Unavailable)?;
+            Authentication::OAuth {
+                client_id: client_id.into(),
+                client_secret: secret_ref(client_secret),
+                refresh_tokens: Arc::new(PostgresRefreshStore {
+                    pool: store.pool().clone(),
+                    tenant: tenant.into(),
+                    asset_name: asset.metadata.name.clone(),
+                    asset_version: asset
+                        .metadata
+                        .version
+                        .try_into()
+                        .map_err(|_| DocError::Invalid)?,
+                    grant_id,
+                    key_id: encryption_key.into(),
+                    initial_ref: secret_ref(initial_refresh_token),
+                }),
+            }
         }
     };
     Confluence::new(Config {
         site,
         space,
-        credential_identity: identity.into(),
-        allow_hosts: spec.egress.allow_hosts.clone(),
+        credential_identity: connection.identity.into(),
+        allow_hosts: asset.spec.egress.allow_hosts.clone(),
         auth,
-        full_scan_interval,
+        full_scan_interval: connection.full_scan_interval,
         retry: Default::default(),
     })
 }
@@ -167,7 +115,7 @@ fn secret_ref(reference: &str) -> SecretRef {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use munarium_matrix_types::parse_asset;
+    use munarium_matrix_types::{document_sources::DocumentConnector, parse_asset};
 
     pub(in crate::document_sources) const ASSET: &str = r#"
 apiVersion: munarium.ioka.io/v1

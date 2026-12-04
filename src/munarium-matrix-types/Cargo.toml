@@ -16,3 +16,4 @@ serde_saphyr = { workspace = true }
 utoipa = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+uuid = { workspace = true }

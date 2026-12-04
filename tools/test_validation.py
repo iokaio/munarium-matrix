@@ -82,6 +82,7 @@ function Invoke-MatrixTests {
         if ($documentFilter) {
             if ($env:MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost document database' }
             $script:Validation.Current['fixture_filter'] = $documentFilter
+            $script:Validation.Current['fixture_arguments'] = @($Arguments)
             return
         }
         if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost shared state' }
@@ -109,6 +110,10 @@ Add-MatrixValidationTiers $true $false $false $false $false
         self.assertEqual(filters, [
             "scenarios::postgres::", "scenarios::cdc::", "document_sync",
             "document_sources::confluence_oauth::",
+        ])
+        self.assertEqual(steps["matrix.confluence-oauth"]["fixture_arguments"], [
+            "test", "-p", "munarium-matrix-server", "--lib",
+            "document_sources::confluence_oauth::", "--", "--ignored", "--test-threads=1",
         ])
 
 

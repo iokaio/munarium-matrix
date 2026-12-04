@@ -23,8 +23,9 @@ mod markdown;
 mod scan;
 
 pub use auth::{
-    check_refresh_token, Authentication, OAuthAccess, OAuthRefreshStore, OAuthRotation,
-    OAuthSession, RefreshExchange, SecretRef, MAX_REFRESH_TOKEN_BYTES,
+    check_refresh_token, verify_oauth_session, Authentication, OAuthAccess, OAuthRefreshStore,
+    OAuthRotation, OAuthSession, RefreshExchange, SecretRef, EXCHANGE_TIMEOUT,
+    MAX_REFRESH_TOKEN_BYTES,
 };
 use auth::{OAuth, TIMEOUT};
 

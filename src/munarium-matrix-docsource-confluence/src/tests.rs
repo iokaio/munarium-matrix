@@ -419,11 +419,15 @@ impl TestSite {
     }
 }
 
-struct TokenStore(tokio::sync::Mutex<(String, i64, Option<OAuthAccess>)>);
+struct TokenStore(tokio::sync::Mutex<(zeroize::Zeroizing<String>, i64, Option<OAuthAccess>)>);
 
 impl TokenStore {
     fn new(initial: &str) -> Self {
-        Self(tokio::sync::Mutex::new((initial.into(), 0, None)))
+        Self(tokio::sync::Mutex::new((
+            initial.to_owned().into(),
+            0,
+            None,
+        )))
     }
 }
 
@@ -443,6 +447,7 @@ impl OAuthRefreshStore for TokenStore {
             return Ok(OAuthSession {
                 generation: row.1,
                 access: access.clone(),
+                reused: true,
             });
         }
         let rotation = exchange(row.0.clone()).await?;
@@ -453,6 +458,7 @@ impl OAuthRefreshStore for TokenStore {
         Ok(OAuthSession {
             generation: row.1,
             access,
+            reused: false,
         })
     }
 }
@@ -1151,6 +1157,34 @@ async fn rejects_oauth_write_scope_and_a_different_cloud() {
     let source = site.open(Some(tokens), true, Duration::ZERO).unwrap();
     assert_eq!(source.probe().await, Err(DocError::Denied));
     assert_eq!(source.probe().await, Err(DocError::OutOfScope));
+    site.verify();
+}
+
+#[tokio::test]
+async fn cached_oauth_unauthorized_retries_accessible_resources_only_once() {
+    let mut script = Script::default();
+    script.refresh("refresh-a", "access-a", "refresh-b", &SCOPES.join(" "));
+    script.resources("access-a", uuid::Uuid::nil());
+    script.scope();
+    script.bearer_from(1, "access-a");
+    let unauthorized = problem(StatusCode::UNAUTHORIZED);
+    script.call("/oauth/token/accessible-resources", &[], unauthorized);
+    script.calls.last_mut().unwrap().auth = ExpectedAuth::Bearer("access-a");
+    script.refresh("refresh-b", "access-b", "refresh-c", &SCOPES.join(" "));
+    script.call(
+        "/oauth/token/accessible-resources",
+        &[],
+        problem(StatusCode::UNAUTHORIZED),
+    );
+    script.calls.last_mut().unwrap().auth = ExpectedAuth::Bearer("access-b");
+    let site = script.start().await;
+    let tokens = Arc::new(TokenStore::new("refresh-a"));
+    let first = site
+        .open(Some(tokens.clone()), true, Duration::ZERO)
+        .unwrap();
+    first.probe().await.unwrap();
+    let next = site.open(Some(tokens), true, Duration::ZERO).unwrap();
+    assert_eq!(next.probe().await, Err(DocError::Denied));
     site.verify();
 }
 

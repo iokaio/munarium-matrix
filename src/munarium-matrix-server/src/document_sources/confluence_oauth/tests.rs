@@ -5,9 +5,14 @@ use std::sync::{
     Arc,
 };
 
-use axum::{http::StatusCode, routing::post, Json, Router};
+use axum::{
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
 use chrono::{TimeDelta, Utc};
 use munarium_matrix_docsource::http::{EgressPolicy, HttpClient};
+use munarium_matrix_docsource_confluence::verify_oauth_session;
 use munarium_matrix_store::{registry::confluence_grant_id, MatrixStore};
 use munarium_matrix_types::{parse_asset, Asset};
 use tokio::{sync::Notify, task::JoinHandle};
@@ -43,14 +48,15 @@ impl Fixture {
         let key_var = format!("MUNARIUM_MATRIX_SECRET_{key_id}");
         let initial_var = format!("MUNARIUM_MATRIX_TEST_CONF_INITIAL_{id}");
         std::env::set_var(&key_var, hex::encode([3; 32]));
-        std::env::set_var(&initial_var, INITIAL);
+        std::env::set_var(&initial_var, format!("{INITIAL}\r\n"));
         let tenant = format!("confluence-{id}");
-        let asset = parse_asset(ASSET).unwrap();
+        let yaml = ASSET.replace("CONF_KEY", &key_id);
+        let asset = parse_asset(&yaml).unwrap();
         let Asset::DocumentSource(source) = &asset else {
             unreachable!()
         };
         assert!(asset.validate().is_empty());
-        db.apply_asset(&tenant, &asset, ASSET).await.unwrap();
+        db.apply_asset(&tenant, &asset, &yaml).await.unwrap();
         let store = PostgresRefreshStore {
             pool: db.pool().clone(),
             tenant,
@@ -58,7 +64,7 @@ impl Fixture {
             asset_version: 1,
             grant_id: confluence_grant_id(source).unwrap(),
             key_id,
-            initial_ref: format!("env:{initial_var}"),
+            initial_ref: SecretRef::Env(initial_var.clone()),
         };
         Self {
             db,
@@ -88,12 +94,13 @@ impl Fixture {
     }
 
     async fn apply_version(&self, yaml: &str) -> PostgresRefreshStore {
-        let asset = parse_asset(yaml).unwrap();
+        let yaml = yaml.replace("CONF_KEY", &self.store.key_id);
+        let asset = parse_asset(&yaml).unwrap();
         let Asset::DocumentSource(source) = &asset else {
             unreachable!()
         };
         self.db
-            .apply_asset(&self.store.tenant, &asset, yaml)
+            .apply_asset(&self.store.tenant, &asset, &yaml)
             .await
             .unwrap();
         PostgresRefreshStore {
@@ -101,6 +108,34 @@ impl Fixture {
             grant_id: confluence_grant_id(source).unwrap(),
             ..self.store.clone()
         }
+    }
+
+    async fn wait_on_token_row(
+        &self,
+        contender: &JoinHandle<Result<OAuthSession>>,
+        query: &str,
+    ) -> bool {
+        timeout(DB_TIMEOUT, async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event = 'transactionid'
+                           AND query LIKE $1
+                     )",
+                )
+                .bind(query)
+                .fetch_one(self.db.pool())
+                .await
+                .unwrap();
+                if blocked || contender.is_finished() {
+                    return blocked;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -115,11 +150,11 @@ fn rotation(expected: &'static str) -> RefreshExchange {
     Box::new(move |value| {
         Box::pin(async move {
             assert!(
-                value == expected,
+                value.as_str() == expected,
                 "exchange used the wrong refresh credential"
             );
             Ok(OAuthRotation {
-                refresh_token: ROTATED.into(),
+                refresh_token: ROTATED.to_owned().into(),
                 access: Some(access()),
             })
         })
@@ -128,7 +163,7 @@ fn rotation(expected: &'static str) -> RefreshExchange {
 
 fn access() -> OAuthAccess {
     OAuthAccess {
-        token: "fictional-access".into(),
+        token: "fictional-access".to_owned().into(),
         scope: "read:page:confluence".into(),
         expires_at: Utc::now() + TimeDelta::minutes(5),
     }
@@ -147,7 +182,7 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    async fn start(status: StatusCode, pause_first: bool) -> Self {
+    async fn start(expected: &'static str, status: StatusCode, pause_first: bool) -> Self {
         let calls = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -155,7 +190,7 @@ impl Endpoint {
             let (calls, entered, release) = (calls.clone(), entered.clone(), release.clone());
             move |Json(token): Json<String>| async move {
                 assert!(
-                    token == ROTATED,
+                    token == expected,
                     "HTTP exchange used the wrong refresh credential"
                 );
                 let call = calls.fetch_add(1, Ordering::SeqCst);
@@ -163,7 +198,11 @@ impl Endpoint {
                     entered.notify_one();
                     release.notified().await;
                 }
-                status
+                if call == 0 {
+                    status
+                } else {
+                    StatusCode::OK
+                }
             }
         };
         let app = Router::new().route("/token", post(handler));
@@ -203,7 +242,7 @@ impl Endpoint {
                     return Err(DocError::Denied);
                 }
                 Ok(OAuthRotation {
-                    refresh_token: "fictional-next-grant".into(),
+                    refresh_token: "fictional-next-grant".to_owned().into(),
                     access: Some(access()),
                 })
             })
@@ -222,7 +261,7 @@ impl Drop for Endpoint {
 async fn concurrent_refreshers_share_one_committed_generation() {
     let fixture = Fixture::new().await;
     let seed = fixture.seed().await;
-    let endpoint = Endpoint::start(StatusCode::OK, true).await;
+    let endpoint = Endpoint::start(ROTATED, StatusCode::OK, true).await;
     let refresh = || {
         let store = fixture.store.clone();
         let exchange = endpoint.exchange();
@@ -235,25 +274,9 @@ async fn concurrent_refreshers_share_one_committed_generation() {
     let second = refresh();
     // Observe the PostgreSQL row wait while the first transaction is still
     // inside HTTP. A second HTTP call would complete before the first is released.
-    let waited = tokio::time::timeout(DB_TIMEOUT, async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_stat_activity
-                     WHERE datname = current_database() AND wait_event = 'transactionid'
-                       AND query LIKE '%FROM matrix.confluence_oauth_tokens%'
-                 )",
-            )
-            .fetch_one(fixture.db.pool())
-            .await
-            .unwrap();
-            if blocked || second.is_finished() {
-                break blocked;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let waited = fixture
+        .wait_on_token_row(&second, "%FROM matrix.confluence_oauth_tokens%")
+        .await;
     endpoint.release.notify_one();
     let a = first.await.unwrap();
     let b = second.await.unwrap();
@@ -262,10 +285,7 @@ async fn concurrent_refreshers_share_one_committed_generation() {
         1,
         "two HTTP refreshes for one generation"
     );
-    assert!(
-        waited.unwrap(),
-        "the second replica never waited on the row"
-    );
+    assert!(waited, "the second replica never waited on the row");
     let a = a.expect("the first replica got a session");
     let b = b.expect("the second replica got a session");
     assert_eq!(a.generation, seed.generation + 1);
@@ -280,7 +300,7 @@ async fn failed_http_exchange_rolls_back_rotation() {
     let fixture = Fixture::new().await;
     let seed = fixture.seed().await;
     let old = fixture.row().await.unwrap();
-    let endpoint = Endpoint::start(StatusCode::BAD_REQUEST, false).await;
+    let endpoint = Endpoint::start(ROTATED, StatusCode::BAD_REQUEST, false).await;
     let result = fixture
         .store
         .refresh(Some(seed.generation), endpoint.exchange())
@@ -321,7 +341,7 @@ async fn failed_commit_reports_rebootstrap_and_does_not_replay() {
     .execute(fixture.db.pool())
     .await
     .unwrap();
-    let endpoint = Endpoint::start(StatusCode::OK, false).await;
+    let endpoint = Endpoint::start(ROTATED, StatusCode::OK, false).await;
     let result = fixture
         .store
         .refresh(Some(seed.generation), endpoint.exchange())
@@ -449,4 +469,293 @@ async fn bootstrap_reads_the_reference_until_the_first_commit() {
         .refresh(Some(seed.generation), rotation(ROTATED))
         .await;
     assert_eq!(renewed.unwrap().generation, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cached_access_401_exchanges_the_rejected_generation_once() {
+    let fixture = Fixture::new().await;
+    let original = fixture.seed().await;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/oauth/token/accessible-resources",
+        get({
+            let checks = checks.clone();
+            move |headers: HeaderMap| async move {
+                let call = checks.fetch_add(1, Ordering::SeqCst);
+                let bearer = headers
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok());
+                match (call, bearer) {
+                    (0, Some("Bearer fictional-access")) => StatusCode::UNAUTHORIZED,
+                    (1, Some("Bearer fictional-replacement")) => StatusCode::OK,
+                    _ => panic!("unexpected accessible-resources request"),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!(
+        "http://{}/oauth/token/accessible-resources",
+        listener.local_addr().unwrap()
+    );
+    let fake = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = HttpClient::new(
+        EgressPolicy::new(vec!["127.0.0.1".into()]),
+        Default::default(),
+    )
+    .unwrap();
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let result = verify_oauth_session(
+        &fixture.store,
+        None,
+        || {
+            let exchanges = exchanges.clone();
+            Box::new(move |refresh| {
+                Box::pin(async move {
+                    exchanges.fetch_add(1, Ordering::SeqCst);
+                    assert!(refresh.as_str() == ROTATED);
+                    Ok(OAuthRotation {
+                        refresh_token: "fictional-next-grant".to_owned().into(),
+                        access: Some(OAuthAccess {
+                            token: "fictional-replacement".to_owned().into(),
+                            ..access()
+                        }),
+                    })
+                })
+            })
+        },
+        |access| {
+            let request = http
+                .request(axum::http::Method::GET, address.parse().unwrap())
+                .header(
+                    AUTHORIZATION,
+                    format!("Bearer {}", access.token.as_str()).parse().unwrap(),
+                );
+            http.send_without_token_with_status(request, DB_TIMEOUT)
+        },
+    )
+    .await;
+    fake.abort();
+    assert_eq!(
+        result.expect("cached token is recovered").0,
+        original.generation + 1
+    );
+    assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_bootstrap_waits_for_commit_or_takes_over_after_rollback() {
+    for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+        let fixture = Fixture::new().await;
+        let endpoint = Endpoint::start(INITIAL, status, true).await;
+        let start = || {
+            let store = fixture.store.clone();
+            let exchange = endpoint.exchange();
+            tokio::spawn(async move { store.refresh(None, exchange).await })
+        };
+        let first = start();
+        timeout(DB_TIMEOUT, endpoint.entered.notified())
+            .await
+            .unwrap();
+        let second = start();
+        let waited = fixture
+            .wait_on_token_row(&second, "%INSERT INTO matrix.confluence_oauth_tokens%")
+            .await;
+        endpoint.release.notify_one();
+        let first = first.await.unwrap();
+        let second = second
+            .await
+            .unwrap()
+            .expect("the waiting replica obtained an access token");
+        assert!(
+            waited,
+            "the second replica never reached the bootstrap insert"
+        );
+        assert_eq!(second.generation, 1);
+        match status {
+            StatusCode::OK => {
+                assert!(!first.unwrap().reused);
+                assert!(second.reused);
+                assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1);
+            }
+            _ => {
+                assert_eq!(first.err(), Some(DocError::Denied));
+                assert!(!second.reused);
+                assert_eq!(endpoint.calls.load(Ordering::SeqCst), 2);
+            }
+        }
+        assert_eq!(fixture.row().await.unwrap().0, 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn ciphertext_copied_to_another_tenant_is_denied() {
+    let origin = Fixture::new().await;
+    origin.seed().await;
+    let destination = Fixture::new().await;
+    let store = PostgresRefreshStore {
+        key_id: origin.store.key_id.clone(),
+        ..destination.store.clone()
+    };
+    sqlx::query(
+        "INSERT INTO matrix.confluence_oauth_tokens
+             (tenant_id, asset_name, asset_version, grant_id, key_id, generation, sealed_tokens)
+         SELECT $1, asset_name, asset_version, grant_id, key_id, generation, sealed_tokens
+         FROM matrix.confluence_oauth_tokens WHERE tenant_id = $2 AND asset_name = $3",
+    )
+    .bind(&store.tenant)
+    .bind(&origin.store.tenant)
+    .bind(&origin.store.asset_name)
+    .execute(destination.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        store.refresh(None, no_exchange()).await.err(),
+        Some(DocError::Denied)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn expired_cached_access_forces_a_new_exchange() {
+    let fixture = Fixture::new().await;
+    fixture
+        .store
+        .refresh(
+            None,
+            Box::new(|_| {
+                Box::pin(async {
+                    Ok(OAuthRotation {
+                        refresh_token: ROTATED.to_owned().into(),
+                        access: Some(OAuthAccess {
+                            expires_at: Utc::now() - TimeDelta::seconds(1),
+                            ..access()
+                        }),
+                    })
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    let next = fixture
+        .store
+        .refresh(None, rotation(ROTATED))
+        .await
+        .unwrap();
+    assert_eq!(next.generation, 2);
+    assert!(!next.reused);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn switching_to_api_token_removes_the_oauth_row() {
+    let fixture = Fixture::new().await;
+    fixture.seed().await;
+    let yaml = ASSET.replace("version: 1", "version: 2")
+        .replace("authMode: oauth", "authMode: apiToken")
+        .replace("      clientId: sample-app\n", "")
+        .replace(
+            "      clientSecret: CONF_CLIENT\n      encryptionKey: CONF_KEY\n      initialRefreshToken: CONF_INITIAL",
+            "      email: CONF_EMAIL\n      token: CONF_TOKEN",
+        );
+    let asset = parse_asset(&yaml).unwrap();
+    assert!(asset.validate().is_empty());
+    fixture
+        .db
+        .apply_asset(&fixture.store.tenant, &asset, &yaml)
+        .await
+        .unwrap();
+    assert!(fixture.row().await.is_none());
+    assert_eq!(
+        fixture.store.refresh(None, no_exchange()).await.err(),
+        Some(DocError::Denied)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn dropping_the_caller_during_exchange_still_persists_the_rotation() {
+    let fixture = Fixture::new().await;
+    let seed = fixture.seed().await;
+    let endpoint = Endpoint::start(ROTATED, StatusCode::OK, true).await;
+    let store = fixture.store.clone();
+    let exchange = endpoint.exchange();
+    let caller = tokio::spawn(async move { store.refresh(Some(seed.generation), exchange).await });
+    timeout(DB_TIMEOUT, endpoint.entered.notified())
+        .await
+        .unwrap();
+    caller.abort();
+    assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
+    endpoint.release.notify_one();
+    let next = fixture.store.refresh(None, no_exchange()).await.unwrap();
+    assert!(next.reused);
+    assert_eq!(next.generation, seed.generation + 1);
+    assert_eq!(fixture.row().await.unwrap().0, next.generation);
+    assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn malformed_supersession_cannot_delete_the_live_grant() {
+    let fixture = Fixture::new().await;
+    let seed = fixture.seed().await;
+    let original = fixture.row().await.unwrap();
+    for yaml in [
+        ASSET.replace("authMode: oauth", "authMode: OAuth"),
+        ASSET.replace("590f8f82-c617-4644-a186-b23546194053", "invalid-cloud-id"),
+        ASSET.replace("      spaceId: \"42\"", "      spaceID: \"42\""),
+    ] {
+        let yaml = yaml
+            .replace("version: 1", "version: 2")
+            .replace("CONF_KEY", &fixture.store.key_id);
+        let asset = parse_asset(&yaml).unwrap();
+        assert!(
+            !asset.validate().is_empty(),
+            "asset validation missed malformed Confluence settings"
+        );
+        let applied = fixture
+            .db
+            .apply_asset(&fixture.store.tenant, &asset, &yaml)
+            .await;
+        assert!(
+            fixture.row().await.is_some_and(|row| row == original),
+            "malformed asset changed the stored grant"
+        );
+        assert!(
+            applied.is_err(),
+            "store applied malformed Confluence settings"
+        );
+        let current = fixture.store.refresh(None, no_exchange()).await.unwrap();
+        assert_eq!(current.generation, seed.generation);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_retained_grant_refuses_a_key_change_without_superseding_the_asset() {
+    let fixture = Fixture::new().await;
+    let seed = fixture.seed().await;
+    let original = fixture.row().await.unwrap();
+    let yaml = ASSET
+        .replace("version: 1", "version: 2")
+        .replace("CONF_KEY", "CONF_REPLACEMENT_KEY");
+    let asset = parse_asset(&yaml).unwrap();
+    assert!(asset.validate().is_empty());
+    let applied = fixture
+        .db
+        .apply_asset(&fixture.store.tenant, &asset, &yaml)
+        .await;
+    assert!(
+        matches!(applied, Err(munarium_matrix_store::StoreError::Conflict(message)) if message.contains("encryption key"))
+    );
+    assert!(
+        fixture.row().await.unwrap() == original,
+        "rejected key change altered the token row"
+    );
+    let current = fixture.store.refresh(None, no_exchange()).await.unwrap();
+    assert_eq!(current.generation, seed.generation);
 }

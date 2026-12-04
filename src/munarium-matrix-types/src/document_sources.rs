@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::assets::Metadata;
 
+pub mod confluence;
+
 pub const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -208,6 +210,12 @@ spec:
             "gcs",
         ] {
             let mut yaml = SOURCE.replace("onedrive", connector);
+            if connector == "confluence" {
+                yaml = yaml
+                    .replace("baseUrl: \"https://example.com\"", "authMode: apiToken, hostname: example.atlassian.net, spaceKey: DOCS, identity: docs-reader")
+                    .replace("clientSecret: env:DOCSRC_SECRET", "email: DOCSRC_EMAIL, token: DOCSRC_TOKEN")
+                    .replace("allowHosts: [example.com]", "allowHosts: [example.atlassian.net]");
+            }
             if matches!(connector, "azblob" | "s3" | "gcs") {
                 yaml = yaml.replace(
                     "aclMapping: {\"group:example-readers\": readers}",

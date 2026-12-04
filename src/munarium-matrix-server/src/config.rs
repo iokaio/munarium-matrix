@@ -239,6 +239,9 @@ impl Config {
             );
         }
 
+        let db_max_conns = env_parse("DB_MAX_CONNS", 10u32)?;
+        validate_pool_size(role, db_max_conns)?;
+
         Ok(Config {
             role,
             http_addr: env_or("HTTP_ADDR", "0.0.0.0:8180"),
@@ -248,7 +251,7 @@ impl Config {
                 a => Some(a.to_string()),
             },
             database_url,
-            db_max_conns: env_parse("DB_MAX_CONNS", 10u32)?,
+            db_max_conns,
             auth,
             server_url: env("SERVER_URL"),
             server_token_ref: env("SERVER_TOKEN_REF"),
@@ -275,6 +278,15 @@ impl Config {
             file_root: env("FILE_ROOT"),
         })
     }
+}
+
+fn validate_pool_size(role: Role, connections: u32) -> Result<(), String> {
+    if role.runs_sync() && connections < 2 {
+        return Err(
+            "MUNARIUM_MATRIX_DB_MAX_CONNS must be at least 2 for sync and all roles".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Resolve a secret by reference. `env:NAME` reads an environment variable,
@@ -321,6 +333,15 @@ mod tests {
             !Role::Query.runs_sync(),
             "a query container refuses sync work"
         );
+    }
+
+    #[test]
+    fn sync_roles_reserve_room_for_the_document_page_and_oauth_refresh() {
+        for role in [Role::Sync, Role::All] {
+            assert!(validate_pool_size(role, 1).is_err());
+            assert!(validate_pool_size(role, 2).is_ok());
+        }
+        assert!(validate_pool_size(Role::Control, 1).is_ok());
     }
 
     #[test]
