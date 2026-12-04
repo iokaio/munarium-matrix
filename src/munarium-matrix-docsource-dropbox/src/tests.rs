@@ -7,15 +7,13 @@ use munarium_matrix_docsource::{
     testkit::{
         assert_conformance, ConnectorFixture, FakeHttp, RecordedRequest, Scenario, ScriptedResponse,
     },
-    DocChange, KnownDocument, PrincipalKind,
+    DocChange, KnownDocument, PrincipalKind, ReadPrincipal,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
 use super::*;
-use crate::changes::{Observation, Scan, TombstoneLookup};
-
-impl TombstoneLookup for NoKnownDocuments {}
+use crate::changes::{Observation, Scan};
 
 const TOKEN: &str = "fictional-redaction-marker";
 const OLD: &str = "111111111abc";
@@ -126,12 +124,8 @@ fn members(users: Vec<Value>, groups: Vec<Value>, cursor: Option<&str>) -> Scrip
     ScriptedResponse::json(value)
 }
 
-fn links(links: Vec<Value>, cursor: Option<&str>) -> ScriptedResponse {
-    let mut value = json!({"links": links, "has_more": cursor.is_some()});
-    if let Some(cursor) = cursor {
-        value["cursor"] = json!(cursor);
-    }
-    ScriptedResponse::json(value)
+fn links(links: Vec<Value>) -> ScriptedResponse {
+    ScriptedResponse::json(json!({"links": links, "has_more": false}))
 }
 
 fn acl(readers: &[&str]) -> Vec<ScriptedResponse> {
@@ -141,7 +135,7 @@ fn acl(readers: &[&str]) -> Vec<ScriptedResponse> {
             vec![],
             None,
         ),
-        links(vec![], None),
+        links(vec![]),
     ]
 }
 
@@ -206,6 +200,15 @@ fn conflict(tag: &str) -> ScriptedResponse {
     error(
         StatusCode::CONFLICT,
         json!({"error_summary": format!("{tag}/..."), "error": {".tag": tag}}),
+    )
+}
+
+fn nested_conflict(tag: &str, detail: &str) -> ScriptedResponse {
+    error(
+        StatusCode::CONFLICT,
+        json!({
+            "error_summary": format!("{tag}/{detail}/"), "error": {".tag": tag, (tag): {".tag": detail}}
+        }),
     )
 }
 
@@ -370,11 +373,7 @@ impl ConnectorFixture for Fixture {
                     "position-2",
                     false,
                 ));
-                responses.push(list(
-                    vec![file(ID, "/new/report.txt", NEW)],
-                    "rescan",
-                    false,
-                ));
+                responses.push(ScriptedResponse::json(file(ID, "/new/report.txt", NEW)));
                 responses.extend(acl(&[]));
             }
             VersionRace => {
@@ -394,8 +393,8 @@ impl ConnectorFixture for Fixture {
             }
             Deletion => {
                 ok_file(&mut responses, ID, PATH, OLD, "position-1", false);
-                responses.push(list(vec![deleted("/old")], "position-2", false));
-                responses.push(list(vec![], "rescan", false));
+                responses.push(list(vec![deleted(PATH)], "position-2", false));
+                responses.push(nested_conflict("path", "not_found"));
             }
             AclRemoval => {
                 ok_file(&mut responses, ID, PATH, OLD, "position-1", false);
@@ -493,6 +492,14 @@ impl ConnectorFixture for Fixture {
                 "Bearer fictional-final"
             );
         }
+        if matches!(scenario, Rename | Deletion) {
+            assert_eq!(listings.len(), 1);
+            let metadata = requests
+                .iter()
+                .find(|r| r.path_and_query == "/2/files/get_metadata")
+                .unwrap();
+            assert_eq!(body(metadata), json!({"path": ID}));
+        }
         if scenario == Throttled {
             assert_eq!(listings.len(), 3);
             for pair in listings.windows(2) {
@@ -544,9 +551,9 @@ async fn transient_responses_back_off_and_preserve_retry_after_beyond_the_deadli
     );
     replies.push(unavailable);
     ok_file(&mut replies, ID, PATH, OLD, "position", false);
-    let mut no_delay = rate_limited(1);
-    no_delay.headers.remove("retry-after");
-    replies.push(no_delay);
+    let mut body_delay = rate_limited(1);
+    body_delay.headers.remove("retry-after");
+    replies.push(body_delay);
     ok_file(&mut replies, ID, PATH, NEW, "delta", false);
     replies.push(rate_limited(60));
     let fake = FakeHttp::start(replies).await;
@@ -588,9 +595,39 @@ async fn transient_responses_back_off_and_preserve_retry_after_beyond_the_deadli
         requests[8]
             .received_at
             .duration_since(requests[7].received_at)
-            >= Duration::from_millis(250)
+            >= Duration::from_secs(1)
     );
     read_only(&requests, false);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn zero_retry_after_backs_off_and_reports_a_nonzero_delay() {
+    let mut replies = auth(TOKEN);
+    for _ in 0..3 {
+        let mut response = error(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "error": {"reason": {".tag": "too_many_write_operations"}, "retry_after": 0}
+            }),
+        );
+        response.headers.insert("retry-after", "0".parse().unwrap());
+        replies.push(response);
+    }
+    let fake = FakeHttp::start(replies).await;
+    let result = source(&fake, config())
+        .unwrap()
+        .list_changes(None, LIMITS)
+        .await;
+    assert!(matches!(result, Err(DocError::Throttled { retry_after })
+        if (Duration::from_secs(1)..=Duration::from_millis(1124)).contains(&retry_after)));
+    let requests = fake.requests();
+    for (pair, minimum) in requests[2..].windows(2).zip([250, 500]) {
+        assert!(
+            pair[1].received_at.duration_since(pair[0].received_at)
+                >= Duration::from_millis(minimum)
+        );
+    }
     assert_eq!(fake.remaining(), 0);
 }
 
@@ -852,22 +889,17 @@ impl KnownDocumentLookup for TombstoneInventory {
     async fn lookup(&mut self, id: &str) -> Result<Option<KnownDocument>> {
         Ok((id == ID).then(|| self.0.clone()))
     }
-}
-
-#[async_trait]
-impl TombstoneLookup for TombstoneInventory {
     async fn lookup_path(&mut self, path: &LogicalPath) -> Result<Option<(String, KnownDocument)>> {
         Ok((&self.0.path == path).then(|| (ID.into(), self.0.clone())))
     }
 
-    async fn has_known_descendants(&mut self, path: &LogicalPath) -> Result<Option<bool>> {
-        Ok(Some(
-            self.0
-                .path
-                .as_str()
-                .strip_prefix(path.as_str())
-                .is_some_and(|suffix| suffix.starts_with('/')),
-        ))
+    async fn has_present_descendants(&mut self, path: &LogicalPath) -> Result<bool> {
+        Ok(self
+            .0
+            .path
+            .as_str()
+            .strip_prefix(path.as_str())
+            .is_some_and(|suffix| suffix.starts_with('/')))
     }
 }
 
@@ -902,7 +934,7 @@ async fn file_tombstones_emit_scoped_deletes_and_unknown_paths_are_ignored() {
     let connector = source(&fake, config()).unwrap();
     let cursor = feed_position(&connector);
     let unknown = connector
-        .list_with_tombstone_lookup(
+        .list_work(
             Some(&cursor),
             LIMITS.max_items,
             &mut prior_file(PATH),
@@ -913,7 +945,7 @@ async fn file_tombstones_emit_scoped_deletes_and_unknown_paths_are_ignored() {
     assert!(unknown.enumeration.is_none() && unknown.page.more);
     assert!(unknown.page.changes.is_empty() && unknown.page.skipped.is_empty());
     let listing = connector
-        .list_with_tombstone_lookup(
+        .list_work(
             unknown.page.next_cursor.as_ref(),
             LIMITS.max_items,
             &mut prior_file(PATH),
@@ -948,7 +980,7 @@ async fn tombstoned_folder_with_known_descendants_starts_a_new_pass() {
     let connector = source(&fake, config()).unwrap();
     let cursor = feed_position(&connector);
     let listing = connector
-        .list_with_tombstone_lookup(
+        .list_work(
             Some(&cursor),
             LIMITS.max_items,
             &mut prior_file(PATH),
@@ -980,14 +1012,14 @@ async fn a_rename_across_provider_pages_emits_only_the_move() {
     let mut known = prior_file(PATH);
     let deadline = Instant::now() + LIMITS.timeout;
     let first = connector
-        .list_with_tombstone_lookup(Some(&cursor), 1, &mut known, deadline)
+        .list_work(Some(&cursor), 1, &mut known, deadline)
         .await
         .unwrap();
     assert!(first.enumeration.is_none() && first.page.more && first.page.changes.is_empty());
     let cursor = first.page.next_cursor.unwrap();
     assert!(!cursor.as_str().contains(ID));
     let second = connector
-        .list_with_tombstone_lookup(Some(&cursor), 1, &mut known, deadline)
+        .list_work(Some(&cursor), 1, &mut known, deadline)
         .await
         .unwrap();
     assert!(second.enumeration.is_none());
@@ -1024,7 +1056,7 @@ async fn tombstone_verification_checks_the_live_id_and_scope() {
         let connector = source(&fake, settings).unwrap();
         let cursor = feed_position(&connector);
         let result = connector
-            .list_with_tombstone_lookup(
+            .list_work(
                 Some(&cursor),
                 LIMITS.max_items,
                 &mut prior_file("report.txt"),
@@ -1267,6 +1299,93 @@ async fn wrong_refresh_identity_and_unexpected_write_scope_are_refused() {
 }
 
 #[tokio::test]
+async fn null_oauth_scope_is_denied_without_an_account_request() {
+    let fake = FakeHttp::start([ScriptedResponse::json(json!({
+        "access_token": TOKEN, "token_type": "bearer", "expires_in": 60, "scope": null
+    }))])
+    .await;
+    assert_eq!(
+        source(&fake, config()).unwrap().probe().await,
+        Err(DocError::Denied)
+    );
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn short_tokens_refresh_before_expiry_with_a_clamped_margin() {
+    let mut replies = vec![
+        ScriptedResponse::json(json!({
+            "access_token": TOKEN, "token_type": "bearer", "expires_in": 4,
+            "scope": "files.metadata.read account_info.read files.content.read sharing.read"
+        })),
+        account("dbid:operator", false),
+    ];
+    replies.extend([list(vec![], "first", false), list(vec![], "second", false)]);
+    replies.extend(auth("fictional-refreshed"));
+    replies.push(list(vec![], "third", false));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    connector.probe().await.unwrap();
+    connector.probe().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    connector.probe().await.unwrap();
+    let requests = fake.requests();
+    assert_eq!(
+        requests[3].headers["authorization"],
+        format!("Bearer {TOKEN}")
+    );
+    assert_eq!(
+        requests[6].headers["authorization"],
+        "Bearer fictional-refreshed"
+    );
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn documented_namespace_characters_are_pinned_in_the_header() {
+    let fake = FakeHttp::start(
+        auth(TOKEN)
+            .into_iter()
+            .chain([list(vec![], "position", false)]),
+    )
+    .await;
+    let mut settings = config();
+    settings.root = DropboxRoot::Namespace("A-z_0:1".into());
+    source(&fake, settings.clone())
+        .unwrap()
+        .probe()
+        .await
+        .unwrap();
+    assert_eq!(
+        header_json(&fake.requests()[2], "dropbox-api-path-root"),
+        json!({".tag": "namespace_id", "namespace_id": "A-z_0:1"})
+    );
+    settings.root = DropboxRoot::Namespace("invalid/namespace".into());
+    assert_eq!(source(&fake, settings).unwrap_err(), DocError::Invalid);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn file_ids_use_the_documented_opaque_suffix() {
+    let opaque_id = "id:fixture+opaque=";
+    let mut replies = auth(TOKEN);
+    ok_file(&mut replies, opaque_id, PATH, OLD, "position", false);
+    let metadata = file(opaque_id, PATH, OLD);
+    replies.push(ScriptedResponse::json(metadata.clone()));
+    replies.push(content_response(result_file(metadata.clone()), "abc"));
+    replies.push(ScriptedResponse::json(metadata));
+    let fake = FakeHttp::start(replies).await;
+    let connector = source(&fake, config()).unwrap();
+    let page = connector.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(item(&page).id, opaque_id);
+    assert_eq!(
+        connector.fetch(item(&page), LIMITS).await.unwrap().bytes,
+        b"abc"
+    );
+    assert!(fake.remaining() == 0);
+}
+
+#[tokio::test]
 async fn root_refusal_and_wrong_content_host_do_not_fall_back() {
     let mut replies = auth(TOKEN);
     replies.push(error(StatusCode::UNPROCESSABLE_ENTITY, json!({
@@ -1365,7 +1484,7 @@ fn shared_link(label: &str, visibility: Option<&str>, audience: Option<&str>) ->
 
 #[tokio::test]
 async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
-    const LINK_CURSOR: &str = "link?CuRsOr=%2B/+=#tail";
+    const FOLDER_CURSOR: &str = "members?CuRsOr=%2B/+=#tail";
     let mut replies = auth(TOKEN);
     let mut shared = file(ID, PATH, OLD);
     shared["sharing_info"] = json!({"parent_shared_folder_id": "99887", "read_only": true});
@@ -1373,7 +1492,7 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
     replies.push(members(
         vec![user("dbid:folder-only", false, "viewer")],
         vec![],
-        Some("folder-members-2"),
+        Some(FOLDER_CURSOR),
     ));
     replies.push(members(vec![], vec![groups("g:inherited")], None));
     replies.push(members(
@@ -1394,25 +1513,37 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
     password["link_permissions"]["require_password"] = json!(true);
     let mut expired = shared_link("expired", Some("public"), None);
     expired["expires"] = json!("2000-01-01T00:00:00Z");
-    replies.push(links(
-        vec![
-            json!({".tag":"file", "name":"Unknown", "link_permissions": {}}),
-            password,
-            expired,
-            shared_link("public", Some("public"), None),
-        ],
-        Some(LINK_CURSOR),
-    ));
     let mut no_download = shared_link("no-download", Some("public"), None);
     no_download["link_permissions"]["allow_download"] = json!(false);
-    replies.push(links(
-        vec![
-            no_download,
-            shared_link("team", None, Some("team")),
-            shared_link("marker", None, Some("no_one")),
-        ],
-        None,
-    ));
+    let public = shared_link("public", Some("public"), None);
+    let team = shared_link("team", None, Some("team"));
+    let signed_in = shared_link("signed-in", None, Some("public_logged_in_only"));
+    let mut link_ids: Vec<_> = [
+        (&public, "public"),
+        (&no_download, "public"),
+        (&signed_in, "signed_in"),
+        (&team, "team"),
+    ]
+    .into_iter()
+    .map(|(link, audience)| {
+        let url = link["url"].as_str().unwrap();
+        format!(
+            "dropbox:{audience}:{}",
+            hex::encode(Sha256::digest(url.as_bytes()))
+        )
+    })
+    .collect();
+    link_ids.sort();
+    replies.push(links(vec![
+        json!({".tag":"file", "name":"Unknown", "link_permissions": {}}),
+        password,
+        expired,
+        public,
+        no_download,
+        team,
+        signed_in,
+        shared_link("marker", None, Some("no_one")),
+    ]));
     let fake = FakeHttp::start(replies).await;
     let page = source(&fake, config())
         .unwrap()
@@ -1420,7 +1551,7 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
         .await
         .unwrap();
     let grants = &item(&page).read_principals;
-    assert_eq!(grants.len(), 4);
+    assert_eq!(grants.len(), 6);
     assert_eq!(
         (grants[0].kind, grants[0].id.as_str()),
         (PrincipalKind::User, "dbid:reader")
@@ -1429,10 +1560,16 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
         (grants[1].kind, grants[1].id.as_str()),
         (PrincipalKind::Group, "g:inherited")
     );
-    assert_eq!(grants[2].kind, PrincipalKind::Link);
-    assert!(grants[2].id.starts_with("dropbox:public:"));
-    assert_eq!(grants[3].kind, PrincipalKind::Link);
-    assert!(grants[3].id.starts_with("dropbox:team:"));
+    assert_eq!(
+        grants[2..]
+            .iter()
+            .map(|grant| (grant.kind, grant.id.as_str()))
+            .collect::<Vec<_>>(),
+        link_ids
+            .iter()
+            .map(|id| (PrincipalKind::Link, id.as_str()))
+            .collect::<Vec<_>>()
+    );
     assert!(!format!("{grants:?}").contains(TOKEN));
     assert!(!page.next_cursor.unwrap().as_str().contains(TOKEN));
     let requests = fake.requests();
@@ -1449,7 +1586,7 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
             ),
             (
                 "/2/sharing/list_folder_members/continue",
-                json!({"cursor": "folder-members-2"})
+                json!({"cursor": FOLDER_CURSOR})
             ),
             (
                 "/2/sharing/list_file_members",
@@ -1463,12 +1600,131 @@ async fn acl_pages_corroborate_inheritance_and_keep_link_audiences_distinct() {
                 "/2/sharing/list_shared_links",
                 json!({"path": PATH, "direct_only": false})
             ),
-            (
-                "/2/sharing/list_shared_links",
-                json!({"cursor": LINK_CURSOR})
-            ),
         ]
     );
+}
+
+#[tokio::test]
+async fn unavailable_inheritance_denies_the_item_even_when_direct_grants_exist() {
+    for (tag, continuing) in [
+        ("not_a_member", false),
+        ("not_a_member", true),
+        ("unmounted", false),
+        ("unmounted", true),
+    ] {
+        let mut replies = auth(TOKEN);
+        let mut shared = file(ID, PATH, OLD);
+        shared["sharing_info"] = json!({"parent_shared_folder_id": "99887", "read_only": true});
+        replies.push(list(
+            vec![shared, file("id:healthy", "/healthy.txt", OLD)],
+            "position",
+            false,
+        ));
+        if continuing {
+            replies.push(members(vec![], vec![], Some("folder-cursor")));
+            replies.push(nested_conflict("access_error", tag));
+        } else {
+            replies.push(conflict(tag));
+        }
+        replies.push(members(
+            vec![user("dbid:direct", false, "viewer")],
+            vec![groups("g:inherited")],
+            None,
+        ));
+        replies.extend(acl(&["dbid:reader"]));
+        let fake = FakeHttp::start(replies).await;
+        let connector = source(&fake, config()).unwrap();
+        let mut known = prior_file(PATH);
+        known.0.principal_digest = Some(principal_digest(&[ReadPrincipal {
+            kind: PrincipalKind::User,
+            id: "dbid:direct".into(),
+        }]));
+        let listing = connector.list_page(None, LIMITS, &mut known).await.unwrap();
+        assert!(matches!(listing.page.changes.as_slice(),
+            [DocChange::AccessChanged { item: denied }, DocChange::Upsert { item: healthy }]
+            if denied.id == ID && denied.read_principals.is_empty() && healthy.id == "id:healthy" && healthy.read_principals.len() == 1));
+        assert!(listing.enumeration.unwrap().complete);
+        assert_eq!(fake.remaining(), 0);
+    }
+}
+
+#[tokio::test]
+async fn link_conflicts_never_leave_a_partial_acl_or_drop_path_scope() {
+    let direct_member = || members(vec![user("dbid:reader", false, "viewer")], vec![], None);
+    for (link_replies, expected) in [
+        (vec![conflict("permission_denied")], 0),
+        (vec![nested_conflict("path", "not_found")], 0),
+        (vec![conflict("reset"), conflict("reset")], 0),
+        (vec![conflict("reset"), links(vec![])], 1),
+        (
+            vec![ScriptedResponse::json(
+                json!({"links": [], "has_more": true}),
+            )],
+            0,
+        ),
+    ] {
+        let mut replies = auth(TOKEN);
+        replies.push(list(vec![file(ID, PATH, OLD)], "position", false));
+        replies.push(direct_member());
+        replies.extend(link_replies);
+        let fake = FakeHttp::start(replies).await;
+        let page = source(&fake, config())
+            .unwrap()
+            .list_changes(None, LIMITS)
+            .await
+            .unwrap();
+        assert_eq!(item(&page).read_principals.len(), expected);
+        for request in fake
+            .requests()
+            .iter()
+            .filter(|r| r.path_and_query == "/2/sharing/list_shared_links")
+        {
+            assert_eq!(body(request), json!({"path": PATH, "direct_only": false}));
+        }
+        assert_eq!(fake.remaining(), 0);
+    }
+}
+
+#[tokio::test]
+async fn file_member_conflicts_handle_missing_files_and_link_only_content() {
+    for (tag, continuing) in [
+        ("inside_osx_package", false),
+        ("inside_osx_package", true),
+        ("invalid_file", false),
+        ("invalid_file", true),
+        ("no_permission", false),
+        ("inside_public_folder", false),
+    ] {
+        let link_only = matches!(tag, "inside_osx_package" | "inside_public_folder");
+        let mut replies = auth(TOKEN);
+        replies.push(list(vec![file(ID, PATH, OLD)], "position", false));
+        if continuing {
+            replies.push(members(
+                vec![user("dbid:partial", false, "viewer")],
+                vec![],
+                Some("file-cursor"),
+            ));
+        }
+        replies.push(nested_conflict("access_error", tag));
+        if link_only {
+            replies.push(links(vec![shared_link("viewer", Some("public"), None)]));
+        }
+        let fake = FakeHttp::start(replies).await;
+        let page = source(&fake, config())
+            .unwrap()
+            .list_changes(None, LIMITS)
+            .await
+            .unwrap();
+        let grants = &item(&page).read_principals;
+        if link_only {
+            assert!(
+                matches!(grants.as_slice(), [principal] if principal.kind == PrincipalKind::Link)
+            );
+        } else {
+            assert!(grants.is_empty());
+        }
+        assert_eq!(fake.remaining(), 0);
+    }
 }
 
 fn native_file(path: &str, default: &str, options: &[&str]) -> Value {
@@ -1498,7 +1754,7 @@ async fn export_uses_advertised_office_format_and_pins_the_returned_revision() {
         account("dbid:operator", false),
         list(vec![document.clone()], "position", false),
         members(vec![], vec![], None),
-        links(vec![], None),
+        links(vec![]),
         ScriptedResponse::json(document.clone()),
     ])
     .await;
@@ -1601,6 +1857,34 @@ async fn export_errors_and_format_mismatches_have_typed_refusals() {
         assert_eq!(connector.fetch(item(&first), LIMITS).await, Err(reason));
     }
     assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn content_lookup_conflicts_have_typed_refusals_on_both_routes() {
+    for document in [
+        file(ID, PATH, OLD),
+        native_file("/report.gdoc", "docx", &[]),
+    ] {
+        let mut replies = auth(TOKEN);
+        replies.push(list(vec![document.clone()], "position", false));
+        replies.extend(acl(&[]));
+        for tag in ["restricted_content", "unsupported_content_type"] {
+            replies.push(ScriptedResponse::json(document.clone()));
+            replies.push(nested_conflict("path", tag));
+        }
+        let fake = FakeHttp::start(replies).await;
+        let connector = source(&fake, config()).unwrap();
+        let page = connector.list_changes(None, LIMITS).await.unwrap();
+        assert_eq!(
+            connector.fetch(item(&page), LIMITS).await,
+            Err(DocError::Denied)
+        );
+        assert_eq!(
+            connector.fetch(item(&page), LIMITS).await,
+            Err(DocError::UnsupportedMedia)
+        );
+        assert_eq!(fake.remaining(), 0);
+    }
 }
 
 #[tokio::test]

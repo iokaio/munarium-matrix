@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::{
     api::{read_bytes, result_header, Route},
-    qualified_id, DropboxSource,
+    file_id, DropboxSource,
 };
 
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -139,7 +139,7 @@ impl File {
 impl DropboxSource {
     pub(crate) async fn describe(&self, file: &File, deadline: Instant) -> Result<DocumentRef> {
         let path = self.logical_path(file.path()?)?;
-        if !qualified_id(&file.id, "id:") || !file.valid_revision() {
+        if !file_id(&file.id) || !file.valid_revision() {
             return Err(DocError::Invalid);
         }
         let export = file.export()?;
@@ -207,7 +207,7 @@ impl DropboxSource {
         max_bytes: u64,
         deadline: Instant,
     ) -> Result<FetchedDocument> {
-        if item.scope != self.scope || !qualified_id(&item.id, "id:") {
+        if item.scope != self.scope || !file_id(&item.id) {
             return Err(DocError::OutOfScope);
         }
         if item.size.is_some_and(|size| size > max_bytes) {
@@ -340,11 +340,14 @@ impl DropboxSource {
 fn content_error(error: crate::api::ApiError) -> DocError {
     if error.is_conflict("path", Some("not_found")) {
         DocError::VersionChanged
+    } else if error.is_conflict("path", Some("restricted_content")) {
+        DocError::Denied
     } else if error.is_conflict("retry_error", None) {
         DocError::Unavailable
     } else if error.is_conflict("unsupported_file", None)
         || error.is_conflict("non_exportable", None)
         || error.is_conflict("invalid_export_format", None)
+        || error.is_conflict("path", Some("unsupported_content_type"))
     {
         DocError::UnsupportedMedia
     } else {

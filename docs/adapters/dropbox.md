@@ -15,19 +15,22 @@ depend on the document-source worker and registry integration.
 2. Supply the app key, app secret and refresh token as `SecretRef` values.
    `SecretRef::parse` accepts `env:VARIABLE` and `file:/path/to/credential`.
    Provision these in the process environment or protected files. The connector
-   resolves them on refresh, caches the short-lived access token and refreshes
-   once after a 401. [Dropbox OAuth guide](https://docs.dropboxapi.com/dropbox-api/docs/oauth)
+   resolves them on refresh. It refreshes the cached access token up to 30
+   seconds before expiry, with the margin capped at half of the token's
+   lifetime. A 401 triggers one refresh and retry.
+   [Dropbox OAuth guide](https://docs.dropboxapi.com/dropbox-api/docs/oauth)
 3. Set the expected Dropbox account ID and, for a Business account, the team
    ID. For a team-linked app, set one member ID as `DropboxSelection::User`
    or `DropboxSelection::Admin`. Use the member with the access needed to
    read the intended folder. Choose the admin selection only for a scope that
    needs team-admin visibility. User-linked credentials leave selection unset.
    [Dropbox authentication types](https://docs.dropboxapi.com/dropbox-api/docs/auth-types)
-4. Set `DropboxRoot::Home` for the verified home namespace, `DropboxRoot::Root`
-   for the account's verified root (including a team space), or
-   `DropboxRoot::Namespace` for an explicit accessible namespace, such as a
-   team-folder namespace. Set `folder_path` to a folder within that root,
-   for example `/Projects`, or leave it empty to enumerate the root.
+4. Set `DropboxRoot::Home` for the verified home namespace. This pins the
+   account's `home_namespace_id` using the `namespace_id` header mode.
+   Set `DropboxRoot::Root` for the account's verified root, including a team
+   space, or `DropboxRoot::Namespace` for an explicit accessible namespace,
+   such as a team-folder namespace. Set `folder_path` to a folder within
+   that root, for example `/Projects`, or leave it empty to enumerate the root.
    [Path-Root modes](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/path-root-header-modes)
 5. Add `api.dropboxapi.com` and `content.dropboxapi.com` to `allowHosts`
    (`DropboxConfig::allow_hosts`). The constructor checks both HTTPS origins.
@@ -53,26 +56,33 @@ subset at refresh and verifies the scopes Dropbox returns.
 - **Inventory and deletions.** One recursive `files/list_folder` scan includes
   mounted folders and non-downloadable entries visible to the selected
   identity. Logical paths use Dropbox's `path_lower`, relative to the configured
-  folder. Case-only renames have no change event. After a full pass, the next
+  folder. Case-only renames have no move event. After a full pass, the next
   poll reads the change feed with `files/list_folder/continue`. Dropbox reports
-  tombstones by path, including folder tombstones that cover descendants.
-  A tombstone or 409 `reset` starts a fresh pass. The connector reports when
-  that pass completes so the worker can compare it with its document
-  inventory and retire missing IDs. Malformed entries with a stable ID are
-  recorded as skips. If an entry has no stable ID, the connector keeps the
-  usable observations, leaves the pass incomplete and starts a new pass on
+  tombstones by path. Matrix resolves a known file path to its stable ID.
+  The connector checks that ID with `files/get_metadata` before emitting
+  `Delete`. If the ID still resolves inside the scope, the tombstone is
+  suppressed and feed metadata at a new path produces `Moved`, including
+  when the metadata arrives on a later page. A path with no known file or
+  descendants is ignored. A path with known descendants, an unresolved
+  tombstone, or a 409 `reset` starts a fresh pass. After that pass completes,
+  the worker compares it with its inventory and retires missing IDs.
+  Malformed entries with a stable ID are recorded as skips. If an entry has
+  no stable ID, the connector keeps the usable observations, leaves the
+  pass incomplete and starts a new pass on
   the next poll after that traversal ends. Only a completed pass can
   contribute deletion evidence.
-  An inaccessible or missing configured folder fails the read. Deletion lag
-  depends on polling and the time needed to finish a pass.
+  An inaccessible or missing configured folder fails the read. File deletion
+  lag depends on polling and feed paging. Re-baselines add a full traversal.
+  Dropbox warns that recursive listing can be slow on very large trees.
   [Dropbox List Folder](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder), [List Folder Continue](https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/list-folder-continue)
 - **Read grants.** The connector reads file memberships, checks inherited
   grants against the containing shared folder's visible membership, and
   reads visible direct and parent-folder links. It emits users and groups by
   vendor ID. Public-with-link, signed-in and team-only links are `Link`
   principals with distinct audience prefixes and digests of the link
-  identifiers. Expired, password-protected, download-disabled, member-only
-  and unknown-visibility links confer no grant in Matrix. Pending invitations,
+  identifiers. View-only links count even when Dropbox disables downloads.
+  Expired, password-protected, member-only and unknown-visibility links
+  confer no grant in Matrix. Pending invitations,
   traverse-only memberships, and malformed sharing entries confer no grant.
   Group expansion and implicit rights that Dropbox does not report are outside
   coverage.
@@ -81,6 +91,11 @@ subset at refresh and verifies the scopes Dropbox returns.
   for each selected identity. Links created by other users, unmounted
   namespaces and grants hidden by team-folder policy can be absent. The
   connector does not enumerate every team member as another identity.
+  When Dropbox refuses a file's link listing, reports the file missing, or
+  leaves a path-scoped link result incomplete, Matrix receives no grants for
+  that item and continues processing the page. A link reset retries the same
+  path once. If inherited file grants cannot be checked because folder
+  membership is unavailable, Matrix receives no grants for that item.
   Dropbox's file feed omits sharing-only changes. An empty terminal delta
   starts a full pass immediately. A delta that contains observations schedules
   a full pass for the next poll. That pass rechecks grants on otherwise
@@ -97,15 +112,18 @@ subset at refresh and verifies the scopes Dropbox returns.
   and after downloading a revision. Old revisions remain subject to Dropbox
   retention. It verifies any `content_hash` or `export_hash` supplied with
   the bytes. A download can also use the scoped metadata hash for the same
-  revision. Native files can be exported when Dropbox advertises DOCX, XLSX,
-  PPTX or PDF for the particular file. The exported media type is recorded
-  on the document.
+  revision. The connector uses Dropbox's Preview export endpoint when a
+  file advertises DOCX, XLSX, PPTX or PDF. The exported media type is
+  recorded on the document.
   For Paper files with an eligible advertised export, the connector also
-  checks the live `paper_revision`. Dropbox can update it before the filesystem
-  revision. Paper files offering only Markdown, HTML or plain text,
-  legacy Paper outside the file tree, and other files with no eligible export
-  fall outside coverage. Enumerated files with no eligible export and symlinks
-  are skipped as `unsupported_media`. [Dropbox file access guide](https://docs.dropboxapi.com/dropbox-api/docs/file-access), [Paper migration](https://docs.dropboxapi.com/dropbox-api/docs/paper-migration), [Paper revision behavior](https://dropbox.tech/developers/new-paper-endpoints-released-in-preview)
+  checks the live `paper_revision`. Dropbox documents getting that revision
+  through `files/export`. During listing the connector reads the revision
+  from the response header and closes the body stream, adding an export
+  request for each eligible Paper file. Paper files offering only Markdown,
+  HTML or plain text, legacy Paper outside the file tree, and other files
+  with no eligible export fall outside coverage. Enumerated files with no
+  eligible export and symlinks are skipped as `unsupported_media`.
+  [Dropbox file access guide](https://docs.dropboxapi.com/dropbox-api/docs/file-access), [Paper migration](https://docs.dropboxapi.com/dropbox-api/docs/paper-migration), [Paper revision behavior](https://dropbox.tech/developers/new-paper-endpoints-released-in-preview)
 
 Persist the complete checkpoint only after applying its entire change page.
 The checkpoint contains Dropbox's cursor, the current pass position, and the
@@ -116,23 +134,23 @@ Oversize cursors produce `too_large`. Inventory size does not increase
 the cursor size.
 
 The connector retries 429, 500, 502, 503, and 504 responses up to twice
-within the operation deadline. It waits for `Retry-After` in seconds when
-provided and backs off exponentially otherwise. If the delay exceeds the
-remaining time or retries are exhausted, a rate limit or explicit delay
-returns a throttled result. Retry the same checkpoint once that delay has
-passed. Unrecovered transient request or ACL failures leave the checkpoint
-available for replay.
+within the operation deadline. It uses the `Retry-After` header in seconds
+or, on a 429 without a usable header, the structured body's `error.retry_after`.
+A zero delay, including Dropbox's `too_many_write_operations` response, or
+an absent delay uses exponential backoff with jitter. If the operation
+cannot retry, a rate limit or explicit delay returns a throttled result
+with a wait of at least one second. Retry the same checkpoint after that wait.
+Unrecovered transient request or ACL failures leave the checkpoint available
+for replay.
 [Dropbox performance guide](https://docs.dropboxapi.com/dropbox-api/docs/performance), [Dropbox error handling](https://docs.dropboxapi.com/dropbox-api/docs/error-handling)
 
 ## Documentation basis
 
-Checked 3 December 2026 against the Dropbox API v2 reference and published
+Checked 4 December 2026 against the Dropbox API v2 reference and published
 specifications. The tests use an axum loopback fake with the documented RPC,
 binary download, cursor, permission, rate-limit and error shapes. Dropbox's
 developer documentation describes account-backed API testing. No official
-local Dropbox API emulator was identified. Live account behavior remains
-unverified. The Paper PDF fixture tests behavior **if** Dropbox advertises
-that format for a file. Dropbox's Paper guide documents text-based exports.
+local Dropbox API emulator was identified.
 
 | API calls | Official reference |
 | --- | --- |
@@ -152,3 +170,12 @@ Download and export integrity checks use Dropbox's
 Dropbox confirms that `include_deleted` controls already-deleted entries at
 the start of a listing. New deletions still appear in continuation results.
 [Dropbox developer support](https://community.dropbox.com/en/discussion/457381/help-understanding-how-files-list-folder-continue)
+
+## Open live qualification
+
+Verify account and namespace selection in personal Dropbox and Business team
+spaces, inherited sharing visibility under real team policies, and recursive
+listing at representative scale. Verify which Office or PDF exports Dropbox
+advertises for Paper and the cost of the extra export request. The Paper PDF
+fixture exercises the condition where Dropbox advertises PDF. Dropbox's Paper
+guide documents text-based exports.

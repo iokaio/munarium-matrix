@@ -176,7 +176,9 @@ impl DropboxSource {
                 config.team_id.is_none() || !qualified_id(selection.member_id(), "dbmid:")
             })
             || namespace.is_empty()
-            || !namespace.bytes().all(|b| b.is_ascii_digit())
+            || !namespace
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
         {
             return Err(DocError::Invalid);
         }
@@ -246,6 +248,12 @@ fn qualified_id(value: &str, prefix: &str) -> bool {
     })
 }
 
+fn file_id(value: &str) -> bool {
+    value
+        .strip_prefix("id:")
+        .is_some_and(|id| !id.is_empty() && !id.chars().any(char::is_control))
+}
+
 #[async_trait]
 impl DocumentSource for DropboxSource {
     fn kind(&self) -> &'static str {
@@ -258,7 +266,7 @@ impl DocumentSource for DropboxSource {
 
     fn capabilities(&self) -> DocCapabilities {
         DocCapabilities {
-            change_detection: ChangeDetection::FullEnumeration,
+            change_detection: ChangeDetection::FeedWithDeletions,
             acl_support: AclSupport::Inherited,
             native_export: true,
             version_pinning: true,

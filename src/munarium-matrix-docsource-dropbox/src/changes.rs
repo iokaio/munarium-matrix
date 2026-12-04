@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocSkip, DocumentListing,
-    DocumentRef, EnumerationPass, KnownDocument, KnownDocumentLookup, LogicalPath, Result,
+    DocumentRef, EnumerationPass, KnownDocumentLookup, LogicalPath, Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,8 +13,9 @@ use tokio::time::Instant;
 use crate::{
     api::{Route, VendorRecord},
     content::File,
+    file_id,
     position::{Phase, Position, RequestPosition},
-    qualified_id, DropboxSource,
+    DropboxSource,
 };
 
 #[derive(Deserialize)]
@@ -55,50 +56,12 @@ enum Tombstone {
     Rebaseline,
 }
 
-// Adapt the worker's path queries here when the foundation exposes them.
-#[async_trait::async_trait]
-pub(crate) trait TombstoneLookup: KnownDocumentLookup {
-    async fn lookup_path(
-        &mut self,
-        _path: &LogicalPath,
-    ) -> Result<Option<(String, KnownDocument)>> {
-        Ok(None)
-    }
-
-    /// `None` means this lookup cannot distinguish a missing path from a folder.
-    async fn has_known_descendants(&mut self, _path: &LogicalPath) -> Result<Option<bool>> {
-        Ok(None)
-    }
-}
-
-struct WorkerLookup<'a>(&'a mut dyn KnownDocumentLookup);
-
-#[async_trait::async_trait]
-impl KnownDocumentLookup for WorkerLookup<'_> {
-    async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>> {
-        self.0.lookup(item_id).await
-    }
-}
-
-impl TombstoneLookup for WorkerLookup<'_> {}
-
 impl DropboxSource {
     pub(crate) async fn list_work(
         &self,
         cursor: Option<&Cursor>,
         max_items: usize,
         known: &mut dyn KnownDocumentLookup,
-        deadline: Instant,
-    ) -> Result<DocumentListing> {
-        self.list_with_tombstone_lookup(cursor, max_items, &mut WorkerLookup(known), deadline)
-            .await
-    }
-
-    pub(crate) async fn list_with_tombstone_lookup(
-        &self,
-        cursor: Option<&Cursor>,
-        max_items: usize,
-        known: &mut dyn TombstoneLookup,
         deadline: Instant,
     ) -> Result<DocumentListing> {
         let mut scan = self.scan(cursor, max_items, known, deadline).await?;
@@ -203,7 +166,7 @@ impl DropboxSource {
         &self,
         cursor: Option<&Cursor>,
         max_items: usize,
-        known: &mut dyn TombstoneLookup,
+        known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
     ) -> Result<Scan> {
         if max_items == 0 {
@@ -325,16 +288,17 @@ impl DropboxSource {
     async fn resolve_tombstone(
         &self,
         path: &LogicalPath,
-        known: &mut dyn TombstoneLookup,
+        known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
     ) -> Result<Tombstone> {
         let Some((id, prior)) = known.lookup_path(path).await? else {
-            return Ok(match known.has_known_descendants(path).await? {
-                Some(false) => Tombstone::Ignore,
-                Some(true) | None => Tombstone::Rebaseline,
+            return Ok(if known.has_present_descendants(path).await? {
+                Tombstone::Rebaseline
+            } else {
+                Tombstone::Ignore
             });
         };
-        if prior.path != *path || !qualified_id(&id, "id:") {
+        if prior.path != *path || !file_id(&id) {
             return Err(DocError::Invalid);
         }
         // A rename's new metadata can arrive on another page. Confirm the
@@ -377,7 +341,7 @@ impl DropboxSource {
                 let id = value
                     .get("id")
                     .and_then(serde_json::Value::as_str)
-                    .filter(|id| qualified_id(id, "id:"))
+                    .filter(|id| file_id(id))
                     .map(str::to_owned);
                 return Ok(Some(Observation::Skip(DocSkip {
                     id,
@@ -394,7 +358,7 @@ impl DropboxSource {
                         | DocError::UnsupportedMedia
                         | DocError::VersionChanged),
                     ) => {
-                        let id = qualified_id(&file.id, "id:").then(|| file.id.clone());
+                        let id = file_id(&file.id).then(|| file.id.clone());
                         let reason = if reason == DocError::VersionChanged {
                             DocError::Invalid
                         } else {

@@ -60,7 +60,6 @@ struct Members {
 struct Links {
     links: Vec<VendorRecord<Link>>,
     has_more: bool,
-    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -75,14 +74,12 @@ struct LinkPermissions {
     resolved_visibility: Option<Tag>,
     effective_audience: Option<Tag>,
     require_password: Option<bool>,
-    allow_download: bool,
 }
 
 impl Link {
     fn principal(self) -> Option<ReadPrincipal> {
         let permissions = self.link_permissions;
         if self.url.is_empty()
-            || !permissions.allow_download
             || permissions.require_password == Some(true)
             || self.expires.is_some_and(|expires| expires <= Utc::now())
         {
@@ -134,39 +131,67 @@ impl DropboxSource {
             )
             .await?
         } else {
-            BTreeMap::new()
+            None
         };
-        let file = self
+        let Some(file) = self
             .members(
                 Route::FileMembers,
                 Route::FileMembersContinue,
                 json!({"file": path, "include_inherited": true}),
                 deadline,
             )
-            .await?;
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        if folder.is_none() && file.values().any(|(_, inherited)| *inherited) {
+            // An incomplete ACL would let the worker assign a class based on
+            // direct grants alone. Withhold all grants until it can be checked.
+            return Ok(Vec::new());
+        }
         // Folder membership can include users without effective file access,
         // so it may corroborate inheritance but cannot widen the file ACL.
         let mut principals: BTreeMap<_, _> = file
             .into_iter()
-            .filter(|(key, (_, inherited))| !*inherited || folder.contains_key(key))
+            .filter(|(key, (_, inherited))| {
+                !*inherited
+                    || folder
+                        .as_ref()
+                        .is_some_and(|folder| folder.contains_key(key))
+            })
             .map(|(key, (principal, _))| (key, principal))
             .collect();
-        let mut args = json!({"path": path, "direct_only": false});
-        let mut seen = BTreeSet::new();
-        loop {
-            let page: Links = self.api.rpc(Route::Links, args, deadline).await?;
-            for principal in page
-                .links
-                .into_iter()
-                .filter_map(VendorRecord::item)
-                .filter_map(Link::principal)
+        let args = json!({"path": path, "direct_only": false});
+        let mut links = self
+            .api
+            .rpc::<Links>(Route::Links, args.clone(), deadline)
+            .await;
+        if links
+            .as_ref()
+            .is_err_and(|error| error.is_conflict("reset", None))
+        {
+            links = self.api.rpc(Route::Links, args, deadline).await;
+        }
+        let links = match links {
+            Ok(links) if !links.has_more => links.links,
+            // Dropbox cursors are only issued to unscoped link listing. A
+            // partial result cannot prove the file's ACL.
+            Ok(_) => return Ok(Vec::new()),
+            Err(error)
+                if error.is_conflict("permission_denied", None)
+                    || error.is_conflict("path", Some("not_found"))
+                    || error.is_conflict("reset", None) =>
             {
-                principals.insert((2, principal.id.clone()), principal);
+                return Ok(Vec::new())
             }
-            if !page.has_more {
-                break;
-            }
-            args = continuation(page.cursor, &mut seen)?;
+            Err(error) => return Err(error.into()),
+        };
+        for principal in links
+            .into_iter()
+            .filter_map(VendorRecord::item)
+            .filter_map(Link::principal)
+        {
+            principals.insert((2, principal.id.clone()), principal);
         }
         Ok(principals.into_values().collect())
     }
@@ -177,18 +202,28 @@ impl DropboxSource {
         next: Route,
         mut args: Value,
         deadline: Instant,
-    ) -> Result<Memberships> {
+    ) -> Result<Option<Memberships>> {
         let mut seen = BTreeSet::new();
         let mut members = BTreeMap::new();
         loop {
             let page: Members = match self.api.rpc(route, args, deadline).await {
                 Ok(page) => page,
                 Err(error)
-                    if error.is_conflict("access_error", Some("no_permission"))
-                        || error.is_conflict("access_error", Some("inside_public_folder"))
-                        || error.is_conflict("not_a_member", None) =>
+                    if matches!(route, Route::FileMembers | Route::FileMembersContinue)
+                        && (error.is_conflict("access_error", Some("inside_public_folder"))
+                            || error.is_conflict("access_error", Some("inside_osx_package"))) =>
                 {
-                    return Ok(BTreeMap::new());
+                    return Ok(Some(BTreeMap::new()))
+                }
+                Err(error)
+                    if error.is_conflict("access_error", Some("no_permission"))
+                        || error.is_conflict("access_error", Some("invalid_file"))
+                        || error.is_conflict("not_a_member", None)
+                        || error.is_conflict("unmounted", None)
+                        || error.is_conflict("access_error", Some("not_a_member"))
+                        || error.is_conflict("access_error", Some("unmounted")) =>
+                {
+                    return Ok(None)
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -217,7 +252,7 @@ impl DropboxSource {
                 }
             }
             if page.cursor.is_none() {
-                return Ok(members);
+                return Ok(Some(members));
             }
             args = continuation(page.cursor, &mut seen)?;
             route = next;

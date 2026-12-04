@@ -11,6 +11,7 @@ use tokio::{sync::Mutex, time::Instant};
 use crate::{DropboxConfig, DropboxRoot, DropboxSelection};
 
 const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
+const RATE_LIMIT_BODY_LIMIT: u64 = 16 * 1024;
 const MAX_RETRIES: u32 = 2;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -122,8 +123,7 @@ struct OAuthResponse {
     access_token: String,
     expires_in: u64,
     token_type: String,
-    #[serde(default)]
-    scope: String,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -219,7 +219,12 @@ impl Api {
         }
         let received_at = Instant::now();
         let grant: OAuthResponse = json(success(response).await?).await?;
-        let mut granted: Vec<_> = grant.scope.split_ascii_whitespace().collect();
+        let mut granted: Vec<_> = grant
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .collect();
         granted.sort_unstable();
         if !grant.token_type.eq_ignore_ascii_case("bearer")
             || granted != self.scopes
@@ -268,7 +273,7 @@ impl Api {
             .ok_or(DocError::Denied)?;
         let token = Arc::new(Token {
             authorization,
-            expiry,
+            expiry: expiry - Duration::from_secs(30.min(grant.expires_in / 2)),
         });
         *slot = Some(token.clone());
         Ok(token)
@@ -360,21 +365,46 @@ impl Api {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.trim().parse().ok())
                 .map(Duration::from_secs);
-            let delay = retry_after.unwrap_or_else(|| Duration::from_millis(250 << attempt));
+            let retry_after = if status == StatusCode::TOO_MANY_REQUESTS && retry_after.is_none() {
+                let body = read_bytes(response, RATE_LIMIT_BODY_LIMIT).await;
+                body.ok().as_deref().and_then(rate_limit_delay)
+            } else {
+                drop(response);
+                retry_after
+            };
+            let delay = retry_after
+                .filter(|delay| !delay.is_zero())
+                .unwrap_or_else(|| {
+                    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % 125;
+                    Duration::from_millis((250 << attempt) + jitter)
+                });
             if attempt == MAX_RETRIES || delay >= deadline.saturating_duration_since(Instant::now())
             {
                 return Err(
                     if status == StatusCode::TOO_MANY_REQUESTS || retry_after.is_some() {
-                        DocError::Throttled { retry_after: delay }
+                        DocError::Throttled {
+                            retry_after: delay.max(Duration::from_secs(1)),
+                        }
                     } else {
                         DocError::Unavailable
                     },
                 );
             }
-            drop(response);
             tokio::time::sleep(delay).await;
             attempt += 1;
         }
+    }
+}
+
+fn rate_limit_delay(body: &[u8]) -> Option<Duration> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let error = &body["error"];
+    match error["reason"][".tag"].as_str()? {
+        "too_many_requests" | "too_many_write_operations" => match error.get("retry_after") {
+            Some(seconds) => seconds.as_u64().map(Duration::from_secs),
+            None => Some(Duration::from_secs(1)),
+        },
+        _ => None,
     }
 }
 
