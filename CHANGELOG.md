@@ -17,8 +17,8 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - Use `ring` for SQL Server TLS and reject AWS-LC in both musl release
   dependency graphs. The SQL Server adapter now offers TLS 1.3 alongside TLS 1.2.
   Negotiation depends on the server and TDS protocol in use.
-- Build both static image binaries with Cargo's `container` profile and
-  `opt-level = "s"`.
+- The release image size gate was removed by maintainer decision. The image
+  builds both static binaries with Cargo's standard release profile.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,
   `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future

@@ -102,8 +102,3 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 strip = true
 lto = "fat"
 codegen-units = 1
-
-[profile.container]
-# The distroless image has a 30 MB size gate.
-inherits = "release"
-opt-level = "s"

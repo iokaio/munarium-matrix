@@ -1012,14 +1012,12 @@ PostgreSQL initialization scripts do not rerun on an old volume.
 
 ### 14.2 Container image
 
-The multistage build compiles both binaries for musl with Cargo's `container`
-profile and ships a distroless, non-root runtime. The profile uses
-`opt-level = "s"` and inherits stripping and fat LTO from `release`.
-CI checks the shipping dependency graph and a 30 MB image ceiling. The runtime
-needs network access and can use a read-only application filesystem outside
-configured secret files and landing roots. Kubernetes manifests set non-root uid 65532,
-read-only root filesystem, seccomp, no privilege escalation, and dropped
-capabilities.
+The multistage build compiles both binaries for musl with Cargo's release
+profile, including stripping and fat LTO. CI checks the shipping dependency
+graph, builds the distroless image and runs a smoke test. The runtime needs
+network access and can use a read-only application filesystem outside configured
+secret files and landing roots. Kubernetes manifests set non-root uid 65532,
+read-only root filesystem, seccomp, no privilege escalation, and dropped capabilities.
 
 ### 14.3 Kubernetes/Helm
 

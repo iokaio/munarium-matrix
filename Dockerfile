@@ -1,11 +1,6 @@
 # syntax=docker/dockerfile:1
-# Multi-stage build: static musl binaries -> distroless, for linux/amd64 and
-# linux/arm64. Target <= 30 MB, the same ceiling the server holds itself to,
-# and the size gate in CI fails the job on a regression.
-#
-# The workspace's `container` profile optimizes for size and inherits
-# stripping and fat LTO from `release`. Unwinding isolates panics to the
-# affected task.
+# Multi-stage build: static musl release binaries -> distroless, for
+# linux/amd64 and linux/arm64.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -48,11 +43,11 @@ RUN --mount=type=cache,id=matrix-cargo-registry,target=/usr/local/cargo/registry
       arm64) target=aarch64-unknown-linux-musl ;; \
       *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
- && xx-cargo build --locked --profile container \
+ && xx-cargo build --locked --release \
         -p munarium-matrix-server -p munarium-matrix-cli \
  && mkdir -p /out \
- && cp "target/$target/container/munarium-matrix" \
-       "target/$target/container/mxctl" /out/ \
+ && cp "target/$target/release/munarium-matrix" \
+       "target/$target/release/mxctl" /out/ \
  && xx-verify --static /out/munarium-matrix /out/mxctl
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
