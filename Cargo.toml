@@ -5,6 +5,7 @@ members = [
     "src/munarium-matrix-types",
     "src/munarium-matrix-core",
     "src/munarium-matrix-adapter",
+    "src/munarium-matrix-docsource",
     "src/munarium-matrix-adapter-landing",
     "src/munarium-matrix-adapter-postgres",
     "src/munarium-matrix-adapter-mysql",
@@ -35,6 +36,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 munarium-matrix-types = { path = "src/munarium-matrix-types" }
 munarium-matrix-core = { path = "src/munarium-matrix-core" }
 munarium-matrix-adapter = { path = "src/munarium-matrix-adapter" }
+munarium-matrix-docsource = { path = "src/munarium-matrix-docsource" }
 munarium-matrix-adapter-landing = { path = "src/munarium-matrix-adapter-landing" }
 munarium-matrix-adapter-postgres = { path = "src/munarium-matrix-adapter-postgres" }
 munarium-matrix-adapter-mysql = { path = "src/munarium-matrix-adapter-mysql" }
