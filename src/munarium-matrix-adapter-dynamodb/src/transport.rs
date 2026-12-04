@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+use crate::metadata::{read_token_file, MetadataProvider};
 use chrono::{DateTime, Utc};
 use munarium_matrix_adapter::Result;
 use munarium_matrix_core::Refusal;
-use munarium_matrix_types::assets::EgressSpec;
+use munarium_matrix_types::{assets::EgressSpec, validate::is_dynamodb_region};
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST},
@@ -16,8 +17,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap, ffi::OsString, io::Read, net::IpAddr, path::PathBuf, sync::Arc,
-    time::Duration,
+    collections::BTreeMap, ffi::OsString, net::IpAddr, path::PathBuf, sync::Arc, time::Duration,
 };
 use tokio::sync::Mutex;
 
@@ -65,6 +65,7 @@ impl Credentials {
 enum Provider {
     Static(Credentials),
     Web(Box<WebIdentity>),
+    Metadata(Box<MetadataProvider>),
 }
 
 struct WebIdentity {
@@ -72,7 +73,7 @@ struct WebIdentity {
     role: String,
     token_file: PathBuf,
     session_name: String,
-    cache: Mutex<Option<StsCredentials>>,
+    cache: Mutex<Option<SessionCredentials>>,
 }
 
 #[derive(Deserialize)]
@@ -84,16 +85,17 @@ struct StsResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct StsResult {
-    credentials: StsCredentials,
+    credentials: SessionCredentials,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct StsCredentials {
+pub(crate) struct SessionCredentials {
     access_key_id: String,
     secret_access_key: String,
+    #[serde(alias = "Token")]
     session_token: String,
-    expiration: DateTime<Utc>,
+    pub(crate) expiration: DateTime<Utc>,
 }
 
 impl Provider {
@@ -129,26 +131,41 @@ impl Provider {
                 cache: Mutex::new(None),
             })));
         }
-        if [
-            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-        ]
-        .iter()
-        .any(|name| lookup(name).is_some())
-        {
-            return Err(Refusal::not_covered(
-                "DynamoDB container credential endpoints are unsupported",
-            ));
+        let container_url = if let Some(relative) = env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")? {
+            Some(MetadataProvider::ecs_url(&relative)?)
+        } else {
+            env("AWS_CONTAINER_CREDENTIALS_FULL_URI")?
+        };
+        if let Some(url) = container_url {
+            let token_file = lookup("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE").map(PathBuf::from);
+            let token = if token_file.is_none() {
+                env("AWS_CONTAINER_AUTHORIZATION_TOKEN")?
+            } else {
+                None
+            };
+            return Ok(Self::Metadata(Box::new(MetadataProvider::container(
+                &url, egress, token_file, token,
+            )?)));
         }
-        Ok(Self::Static(Credentials::new(
-            env("AWS_ACCESS_KEY_ID")?.ok_or_else(credential_error)?,
-            env("AWS_SECRET_ACCESS_KEY")?.ok_or_else(credential_error)?,
-            env("AWS_SESSION_TOKEN")?,
-        )?))
+        let access = env("AWS_ACCESS_KEY_ID")?;
+        let secret = env("AWS_SECRET_ACCESS_KEY")?;
+        let token = env("AWS_SESSION_TOKEN")?;
+        if access.is_some() || secret.is_some() || token.is_some() {
+            return Ok(Self::Static(Credentials::new(
+                access.ok_or_else(credential_error)?,
+                secret.ok_or_else(credential_error)?,
+                token,
+            )?));
+        }
+        if env("AWS_EC2_METADATA_DISABLED")?.is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            return Err(credential_error());
+        }
+        Ok(Self::Metadata(Box::new(MetadataProvider::imds(egress)?)))
     }
 }
 
-fn credential_error() -> Refusal {
+pub(crate) fn credential_error() -> Refusal {
     Refusal::invalid(
         "credential_unresolved",
         "DynamoDB AWS credentials could not be resolved",
@@ -165,24 +182,8 @@ impl WebIdentity {
         {
             return c.credentials();
         }
-        let path = self.token_file.clone();
-        let token = tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(path).map_err(|_| credential_error())?;
-            if !file.metadata().map_err(|_| credential_error())?.is_file() {
-                return Err(credential_error());
-            }
-            let mut token = String::new();
-            file.take(64 * 1024 + 1)
-                .read_to_string(&mut token)
-                .map_err(|_| credential_error())?;
-            if token.trim().is_empty() || token.len() > 64 * 1024 {
-                return Err(credential_error());
-            }
-            Ok(token)
-        })
-        .await
-        .map_err(|_| credential_error())??;
-        let fresh = self.exchange(client, token.trim()).await?;
+        let token = read_token_file(&self.token_file).await?;
+        let fresh = self.exchange(client, &token).await?;
         if fresh.expiration <= Utc::now() {
             return Err(credential_error());
         }
@@ -191,7 +192,7 @@ impl WebIdentity {
         Ok(credentials)
     }
 
-    async fn exchange(&self, client: &Client, token: &str) -> Result<StsCredentials> {
+    async fn exchange(&self, client: &Client, token: &str) -> Result<SessionCredentials> {
         let response = client
             .post(self.url.clone())
             .form(&[
@@ -215,8 +216,8 @@ impl WebIdentity {
     }
 }
 
-impl StsCredentials {
-    fn credentials(&self) -> Result<Credentials> {
+impl SessionCredentials {
+    pub(crate) fn credentials(&self) -> Result<Credentials> {
         Credentials::new(
             self.access_key_id.clone(),
             self.secret_access_key.clone(),
@@ -250,13 +251,7 @@ impl Operation {
 
 impl Transport {
     pub(crate) fn aws(region: &str, egress: &EgressSpec) -> Result<Self> {
-        if region.len() > 32
-            || region.split('-').count() < 3
-            || region.split('-').any(str::is_empty)
-            || !region
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !is_dynamodb_region(region) {
             return Err(Refusal::not_covered(
                 "DynamoDB needs a standard AWS region name",
             ));
@@ -316,6 +311,7 @@ impl Transport {
         match self.provider {
             Ok(Provider::Static(_)) => "aws-environment",
             Ok(Provider::Web(_)) => "aws-web-identity",
+            Ok(Provider::Metadata(ref metadata)) => metadata.principal(),
             Err(_) => "aws-unresolved",
         }
     }
@@ -324,6 +320,7 @@ impl Transport {
         match self.provider.as_ref().map_err(Clone::clone)? {
             Provider::Static(c) => Ok(c.clone()),
             Provider::Web(w) => w.credentials(&self.client).await,
+            Provider::Metadata(metadata) => metadata.credentials(&self.client).await,
         }
     }
 
@@ -410,7 +407,7 @@ impl Transport {
     }
 }
 
-async fn read_bytes(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_bytes(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
@@ -438,18 +435,28 @@ async fn read_bytes(mut response: Response, limit: usize) -> Result<Vec<u8>> {
 fn checked_endpoint(raw: &str, egress: &EgressSpec) -> Result<Url> {
     let url =
         Url::parse(raw).map_err(|_| Refusal::policy_denied("invalid DynamoDB AWS endpoint"))?;
+    let host = check_endpoint_host(&url, egress)?;
+    if url.path() != "/"
+        || url.query().is_some()
+        || (url.scheme() != "https" && !(cfg!(test) && host == "127.0.0.1"))
+    {
+        return Err(Refusal::policy_denied(
+            "AWS endpoint is outside the DynamoDB egress policy",
+        ));
+    }
+    Ok(url)
+}
+
+pub(crate) fn check_endpoint_host<'a>(url: &'a Url, egress: &EgressSpec) -> Result<&'a str> {
     let host = url
         .host_str()
         .filter(|host| egress.allow_hosts.iter().any(|allowed| allowed == host))
         .ok_or_else(|| {
             Refusal::policy_denied("AWS endpoint is outside the DynamoDB egress allowlist")
         })?;
-    if url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
+    if url.fragment().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
-        || (url.scheme() != "https" && !(cfg!(test) && host == "127.0.0.1"))
         || (!egress.allow_private_ranges
             && host
                 .trim_matches(['[', ']'])
@@ -460,7 +467,7 @@ fn checked_endpoint(raw: &str, egress: &EgressSpec) -> Result<Url> {
             "AWS endpoint is outside the DynamoDB egress policy",
         ));
     }
-    Ok(url)
+    Ok(host)
 }
 
 struct PublicDns;
@@ -612,8 +619,10 @@ mod tests {
             allow_hosts: vec![
                 "dynamodb.us-east-1.amazonaws.com".into(),
                 "sts.us-east-1.amazonaws.com".into(),
+                "169.254.170.2".into(),
+                "169.254.169.254".into(),
             ],
-            allow_private_ranges: false,
+            allow_private_ranges: true,
         };
         let mut credentials = BTreeMap::from([
             ("AWS_ACCESS_KEY_ID", "FictionalAccess"),
@@ -624,12 +633,20 @@ mod tests {
                 inputs.get(name).map(OsString::from)
             })
         };
+        let denied = EgressSpec::default();
         assert!(matches!(
             select(&credentials, &egress),
             Ok(Provider::Static(_))
         ));
         credentials.insert("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/fictional");
-        assert!(matches!(select(&credentials, &egress), Err(r) if r.code == "not_covered"));
+        credentials.insert(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "https://example.com/ignored",
+        );
+        assert!(
+            matches!(select(&credentials, &egress), Ok(Provider::Metadata(m)) if m.principal() == "aws-container-role")
+        );
+        assert!(matches!(select(&credentials, &denied), Err(r) if r.code == "policy_denied"));
         credentials.insert("AWS_ROLE_ARN", "fictional-role");
         assert!(
             matches!(select(&credentials, &egress), Err(r) if r.code == "credential_unresolved")
@@ -639,8 +656,15 @@ mod tests {
             select(&credentials, &egress),
             Ok(Provider::Web(_))
         ));
+        assert!(matches!(select(&credentials, &denied), Err(r) if r.code == "policy_denied"));
+        let mut no_credentials = BTreeMap::new();
         assert!(
-            matches!(select(&credentials, &EgressSpec::default()), Err(r) if r.code == "policy_denied")
+            matches!(select(&no_credentials, &egress), Ok(Provider::Metadata(m)) if m.principal() == "aws-imdsv2-role")
+        );
+        assert!(matches!(select(&no_credentials, &denied), Err(r) if r.code == "policy_denied"));
+        no_credentials.insert("AWS_EC2_METADATA_DISABLED", "true");
+        assert!(
+            matches!(select(&no_credentials, &egress), Err(r) if r.code == "credential_unresolved")
         );
     }
 

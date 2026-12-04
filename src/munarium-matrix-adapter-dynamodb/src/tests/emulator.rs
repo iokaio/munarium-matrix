@@ -101,6 +101,22 @@ async fn dynamodb_local_describes_and_pages_a_filtered_consistent_scan() {
         DynamoAdapter::with_transport(config(), Transport::local(&endpoint, &egress()).unwrap())
             .unwrap();
     assert!(adapter.probe().await.unwrap().reachable);
+    let initial = adapter
+        .read_batch(
+            "Inventory",
+            &["id".into(), "modified.on".into()],
+            &start(),
+            ReadMode::of(SyncMode::Snapshot),
+            &identity(),
+            Limits {
+                max_rows: 1,
+                ..limits()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.records.len(), 1);
+    assert!(initial.next_checkpoint.unwrap().event_position.is_some());
     let declaration = WatermarkSpec {
         column: "modified.on".into(),
         inclusive: false,

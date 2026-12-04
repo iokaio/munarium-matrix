@@ -51,11 +51,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use munarium_matrix_adapter::SourceAdapter;
-use munarium_matrix_adapter_dynamodb::{DynamoAdapter, DynamoConfig};
 use munarium_matrix_core::Refusal;
 use munarium_matrix_types::assets::{AdapterKind, DataSourceDoc};
 
-use crate::{config::AuthMode, state::AppState};
+use crate::state::AppState;
 
 /// Builds one adapter kind from an applied `DataSource`.
 ///
@@ -74,8 +73,8 @@ pub trait AdapterFactory: Send + Sync {
 
 /// The adapters a build carries beyond the ones core links directly.
 ///
-/// An empty registry serves only the kinds linked directly by the runtime.
-/// The shipped binary registers its additional adapters at startup.
+/// Empty in a stock core build, which is the honest default: a stock build
+/// refuses every kind it cannot serve, by name.
 #[derive(Default)]
 pub struct AdapterRegistry {
     factories: HashMap<AdapterKind, Arc<dyn AdapterFactory>>,
@@ -84,14 +83,6 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Additional adapters shipped by this binary. Custom hosts can start
-    /// from an empty registry and still parse the same DataSource kinds.
-    pub(crate) fn bundled() -> Self {
-        let mut registry = Self::new();
-        registry.register(AdapterKind::Dynamodb, Arc::new(DynamoFactory));
-        registry
     }
 
     /// Register a factory for one kind. A second registration for the same kind
@@ -122,33 +113,6 @@ impl AdapterRegistry {
     pub fn is_empty(&self) -> bool {
         self.factories.is_empty()
     }
-}
-
-struct DynamoFactory;
-
-#[async_trait::async_trait]
-impl AdapterFactory for DynamoFactory {
-    async fn open(
-        &self,
-        state: &AppState,
-        doc: &DataSourceDoc,
-    ) -> Result<Box<dyn SourceAdapter>, Refusal> {
-        require_single_tenant(&state.config.auth)?;
-        Ok(Box::new(DynamoAdapter::new(
-            DynamoConfig::from_data_source(doc)?,
-        )?))
-    }
-}
-
-fn require_single_tenant(auth: &AuthMode) -> Result<(), Refusal> {
-    if matches!(auth, AuthMode::Static(tokens) if tokens.first().is_some_and(|first|
-        tokens.iter().any(|token| token.tenant != first.tenant)))
-    {
-        return Err(Refusal::policy_delegation_unavailable(
-            "DynamoDB ambient credentials require a single Matrix tenant",
-        ));
-    }
-    Ok(())
 }
 
 impl std::fmt::Debug for AdapterRegistry {
@@ -185,27 +149,6 @@ mod tests {
         assert!(r.is_empty());
         assert!(r.kinds().is_empty());
         assert!(r.get(AdapterKind::Databricks).is_none());
-        assert!(r.get(AdapterKind::Dynamodb).is_none());
-    }
-
-    #[test]
-    fn the_bundled_registry_registers_dynamodb() {
-        assert!(AdapterRegistry::bundled()
-            .get(AdapterKind::Dynamodb)
-            .is_some());
-    }
-
-    #[test]
-    fn dynamodb_refuses_to_share_ambient_credentials_across_tenants() {
-        let token = |tenant: &str| crate::config::StaticToken {
-            tenant: tenant.into(),
-            role: "rw".into(),
-            token: "fictional".into(),
-        };
-        assert!(require_single_tenant(&AuthMode::Static(vec![token("a"), token("a")])).is_ok());
-        let err =
-            require_single_tenant(&AuthMode::Static(vec![token("a"), token("b")])).unwrap_err();
-        assert_eq!(err.code, "policy_delegation_unavailable");
     }
 
     #[test]
@@ -230,8 +173,5 @@ mod tests {
         let rendered = format!("{r:?}");
         assert!(rendered.contains("snowflake"), "{rendered}");
         assert!(rendered.contains("Enterprise"), "{rendered}");
-        let r = Refusal::adapter_not_available(AdapterKind::Dynamodb.as_str());
-        assert_eq!(r.code, "adapter_not_available");
-        assert!(r.message.contains("'dynamodb'"));
     }
 }

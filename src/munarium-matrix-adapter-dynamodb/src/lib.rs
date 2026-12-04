@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::result_large_err)]
 
+mod metadata;
 mod scan;
 mod transport;
 mod value;

@@ -176,6 +176,7 @@ fn start() -> Checkpoint {
 
 #[tokio::test]
 async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_identity() {
+    use munarium_matrix_types::assets::{AuthorizationClassSpec, AuthorizationStrategy};
     let yaml = include_str!("../../../fixtures/assets/valid/dynamodb-datasource.yaml");
     let munarium_matrix_types::Asset::DataSource(mut doc) =
         munarium_matrix_types::parse_asset(yaml).unwrap()
@@ -213,6 +214,26 @@ async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_ident
         matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
     );
     doc.spec.credential_ref = None;
+    let class = AuthorizationClassSpec {
+        name: "fictional-class".into(),
+        compartments: vec![],
+        access_level: 0,
+        credential_ref: Some("env:FICTIONAL_AWS".into()),
+    };
+    doc.spec.authorization.classes.push(class);
+    assert!(
+        matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
+    );
+    doc.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+    assert!(
+        matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
+    );
+    doc.spec.authorization.classes.clear();
+    doc.spec.authorization.strategy = AuthorizationStrategy::Refuse;
+    assert!(
+        matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
+    );
+    doc.spec.authorization.strategy = AuthorizationStrategy::SourceNative;
     doc.spec.connection.get_mut("attributes").unwrap()[0]["column"]["name"] = json!("other");
     assert!(matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "not_covered"));
 }
@@ -276,6 +297,230 @@ async fn snapshot_replays_a_page_then_resumes_a_typed_key() {
     let resumed = read(&restarted, &checkpoint, mode).await.unwrap();
     assert_eq!(resumed.records[0].cells[0], Value::String("item-2".into()));
     assert_eq!(resumed.next_checkpoint.unwrap().event_position, None);
+    fake.complete();
+}
+
+#[tokio::test]
+async fn an_initial_scan_larger_than_max_rows_returns_budgeted_pages() {
+    let mut table = description();
+    table["Table"]["ItemCount"] = json!(5000);
+    let mut first = request();
+    first["Limit"] = json!(1);
+    let mut second = first.clone();
+    second["ExclusiveStartKey"] = json!({"id":{"S":"item-1"}});
+    let fake = Fake::new(vec![
+        response(
+            "DynamoDB_20120810.DescribeTable",
+            json!({"TableName":"Inventory"}),
+            table,
+        ),
+        scan_step(first, page(&[("item-1", 1)], 1, Some("item-1"))),
+        scan_step(second, page(&[("item-2", 2)], 1, Some("item-2"))),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let projection = ["id".into(), "modified.on".into()];
+    let mode = ReadMode::of(SyncMode::Snapshot);
+    let budget = Limits {
+        max_rows: 1,
+        ..limits()
+    };
+    let mut checkpoint = start();
+    for expected in ["item-1", "item-2"] {
+        let batch = adapter
+            .read_batch(
+                "Inventory",
+                &projection,
+                &checkpoint,
+                mode,
+                &identity(),
+                budget,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].cells[0], Value::String(expected.into()));
+        checkpoint = batch.next_checkpoint.unwrap();
+        assert!(checkpoint.event_position.is_some());
+    }
+    fake.complete();
+}
+
+#[tokio::test]
+async fn invalid_read_scope_and_declarations_refuse_before_a_request() {
+    let fake = Fake::new(vec![]).await;
+    let adapter = fake.adapter(config());
+    let snapshot = ReadMode::of(SyncMode::Snapshot);
+    let wrong_projection = ["modified.on".into(), "id".into()];
+    let projection = ["id".into(), "modified.on".into()];
+    for (entity, fields, max_rows) in [
+        ("OtherTable", &projection, 2),
+        ("Inventory", &wrong_projection, 2),
+        ("Inventory", &projection, 0),
+    ] {
+        let error = adapter
+            .read_batch(
+                entity,
+                fields,
+                &start(),
+                snapshot,
+                &identity(),
+                Limits {
+                    max_rows,
+                    ..limits()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "not_covered");
+    }
+    let wrong_source = Checkpoint::start("other-source", "Inventory", "1");
+    assert_eq!(
+        read(&adapter, &wrong_source, snapshot)
+            .await
+            .unwrap_err()
+            .code,
+        "checkpoint_gap"
+    );
+    let wrong_table = Checkpoint::start("fictional", "OtherTable", "1");
+    assert_eq!(
+        read(&adapter, &wrong_table, snapshot)
+            .await
+            .unwrap_err()
+            .code,
+        "checkpoint_gap"
+    );
+    let boundary = WatermarkSpec {
+        column: "modified.on".into(),
+        inclusive: false,
+        tie_break: None,
+    };
+    let same_tie = WatermarkSpec {
+        tie_break: Some("modified.on".into()),
+        ..boundary.clone()
+    };
+    let missing = WatermarkSpec {
+        column: "unprojected".into(),
+        inclusive: true,
+        tie_break: None,
+    };
+    for mode in [
+        ReadMode::of(SyncMode::Cdc),
+        ReadMode::of(SyncMode::Watermark),
+        ReadMode::new(SyncMode::Snapshot, Some(&boundary)),
+        ReadMode::watermark(&boundary),
+        ReadMode::watermark(&same_tie),
+        ReadMode::watermark(&missing),
+    ] {
+        assert_eq!(
+            read(&adapter, &start(), mode).await.unwrap_err().code,
+            "not_covered"
+        );
+    }
+    let incompatible = Checkpoint {
+        watermark: Some("1".into()),
+        ..start()
+    };
+    assert_eq!(
+        read(&adapter, &incompatible, snapshot)
+            .await
+            .unwrap_err()
+            .code,
+        "checkpoint_gap"
+    );
+    fake.complete();
+}
+
+#[tokio::test]
+async fn invalid_and_duplicate_keys_or_projection_attributes_are_refused() {
+    let fake = Fake::new(vec![]).await;
+    let check = |config: DynamoConfig, code| {
+        let transport = Transport::local(&fake.endpoint, &config.egress).unwrap();
+        assert!(
+            matches!(DynamoAdapter::with_transport(config, transport), Err(r) if r.code == code)
+        );
+    };
+    let mut invalid = config();
+    invalid.projection[1].column.id = invalid.projection[0].column.id.clone();
+    check(invalid, "not_covered");
+    let mut invalid = config();
+    invalid.projection[1].column.name = invalid.projection[0].column.name.clone();
+    check(invalid, "not_covered");
+    let mut invalid = config();
+    invalid.projection[0].column.nullable = true;
+    check(invalid, "result_not_identifiable");
+    let mut invalid = config();
+    invalid.key.push(invalid.key[0].clone());
+    check(invalid, "result_not_identifiable");
+    for invalid in [
+        DynamoConfig {
+            table: "wrong/table".into(),
+            ..config()
+        },
+        DynamoConfig {
+            segments: 0,
+            ..config()
+        },
+        DynamoConfig {
+            projection: vec![],
+            ..config()
+        },
+        DynamoConfig {
+            key: vec![],
+            ..config()
+        },
+    ] {
+        check(invalid, "not_covered");
+    }
+    fake.complete();
+}
+
+#[tokio::test]
+async fn malformed_scan_pages_refuse_nulls_duplicates_and_unusable_cursors() {
+    let mut malformed_key = page(&[("item-1", 1)], 1, Some("item-1"));
+    malformed_key["LastEvaluatedKey"]["id"] = json!({"N":"5"});
+    let mut null = page(&[("item-1", 1)], 1, None);
+    null["Items"][0]["id"] = json!({"NULL":true});
+    let mut missing = page(&[("item-1", 1)], 1, None);
+    missing["Items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("modified.on");
+    let mut next_req = request();
+    next_req["ExclusiveStartKey"] = json!({"id":{"S":"item-1"}});
+    let fake = Fake::new(vec![
+        describe_step(),
+        scan_step(request(), null),
+        scan_step(request(), missing),
+        scan_step(request(), page(&[("item-1", 1), ("item-1", 2)], 2, None)),
+        scan_step(request(), page(&[("item-1", 1)], 3, None)),
+        scan_step(request(), malformed_key),
+        scan_step(request(), page(&[("item-1", 1)], 1, Some("item-1"))),
+        scan_step(next_req, page(&[], 0, Some("item-1"))),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let mode = ReadMode::of(SyncMode::Snapshot);
+    for (code, name) in [
+        ("schema_drift", "id"),
+        ("schema_drift", "modified.on"),
+        ("partial_result", "row key"),
+        ("partial_result", "counts"),
+        ("checkpoint_gap", "id"),
+    ] {
+        let error = read(&adapter, &start(), mode).await.unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(name), "{}", error.message);
+    }
+    let checkpoint = read(&adapter, &start(), mode)
+        .await
+        .unwrap()
+        .next_checkpoint
+        .unwrap();
+    assert_eq!(
+        read(&adapter, &checkpoint, mode).await.unwrap_err().code,
+        "checkpoint_gap"
+    );
     fake.complete();
 }
 
@@ -445,10 +690,55 @@ async fn mode_b_egress_identity_and_posture_refuse_before_remote_reads() {
         .await
         .unwrap_err();
     assert_eq!(denied.code, "policy_delegation_unavailable");
-    let mut config = config();
-    config.role = RoleRequirements::default();
-    let adapter = fake.adapter(config);
-    assert_eq!(adapter.probe().await.unwrap_err().code, "policy_denied");
+    for role in [
+        RoleRequirements {
+            read_only: true,
+            ..config().role
+        },
+        RoleRequirements {
+            not_owner: true,
+            ..config().role
+        },
+        RoleRequirements {
+            subject_to_row_security: true,
+            ..config().role
+        },
+    ] {
+        let adapter = fake.adapter(DynamoConfig { role, ..config() });
+        assert_eq!(adapter.probe().await.unwrap_err().code, "policy_denied");
+    }
+    fake.complete();
+}
+
+#[tokio::test]
+async fn describe_table_must_match_the_declared_table_and_key_shape() {
+    let mut other_table = description();
+    other_table["Table"]["TableName"] = json!("OtherTable");
+    let mut other_key = description();
+    other_key["Table"]["KeySchema"][0]["AttributeName"] = json!("different");
+    let mut other_type = description();
+    other_type["Table"]["AttributeDefinitions"][0]["AttributeType"] = json!("N");
+    let fake = Fake::new(
+        [other_table, other_key, other_type]
+            .into_iter()
+            .map(|doc| {
+                response(
+                    "DynamoDB_20120810.DescribeTable",
+                    json!({"TableName":"Inventory"}),
+                    doc,
+                )
+            })
+            .collect(),
+    )
+    .await;
+    for code in [
+        "result_not_identifiable",
+        "result_not_identifiable",
+        "schema_drift",
+    ] {
+        let adapter = fake.adapter(config());
+        assert_eq!(adapter.probe().await.unwrap_err().code, code);
+    }
     fake.complete();
 }
 
@@ -636,6 +926,15 @@ fn all_attribute_kinds_preserve_values_and_normalize_sets() {
                 .unwrap()
         };
         assert_eq!(decode(left), decode(right));
+    }
+    let mut number_set = attr("x", NS, Array);
+    number_set.column.element_type = Some(Int64);
+    for invalid in [json!({"NS":["1","1.0"]}), json!({"NS":[]})] {
+        let error = number_set
+            .decode(&value::Item::from([("x".into(), invalid)]))
+            .unwrap_err();
+        assert_eq!(error.code, "schema_drift");
+        assert!(error.message.contains("'x'"));
     }
     let mut attr = attr("x", NULL, StringType);
     attr.column.nullable = true;

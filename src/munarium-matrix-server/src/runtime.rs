@@ -21,8 +21,9 @@
 //!    An unconfigured landing root, a missing credential, an adapter with no
 //!    live path — each is a typed refusal naming what is missing.
 
-use crate::state::AppState;
+use crate::{config::AuthMode, state::AppState};
 use munarium_matrix_adapter::SourceAdapter;
+use munarium_matrix_adapter_dynamodb::{DynamoAdapter, DynamoConfig};
 use munarium_matrix_core::Refusal;
 use munarium_matrix_server_client::{HttpServerClient, ServerClient};
 use munarium_matrix_types::assets::{AdapterKind, DataSourceDoc};
@@ -171,6 +172,17 @@ fn connection_str(doc: &DataSourceDoc, key: &str) -> Option<String> {
         .get(key)
         .and_then(|v| v.as_str())
         .map(str::to_string)
+}
+
+fn require_dynamodb_tenant(auth: &AuthMode) -> Result<(), Refusal> {
+    if matches!(auth, AuthMode::Static(tokens) if tokens.first().is_some_and(|first|
+        tokens.iter().any(|token| token.tenant != first.tenant)))
+    {
+        return Err(Refusal::policy_delegation_unavailable(
+            "DynamoDB ambient credentials require a single Matrix tenant",
+        ));
+    }
+    Ok(())
 }
 
 /// Open an adapter for a registered source.
@@ -376,6 +388,12 @@ pub async fn open_adapter(
                 )),
             }
         }
+        AdapterKind::Dynamodb => {
+            require_dynamodb_tenant(&state.config.auth)?;
+            Ok(Box::new(DynamoAdapter::new(
+                DynamoConfig::from_data_source(doc)?,
+            )?))
+        }
         // Every other kind: whatever this build registered, else a refusal that
         // names what would serve it. The Enterprise adapters are not in this
         // repository; they reach the runtime through `adapters::AdapterRegistry`
@@ -515,6 +533,20 @@ mod tests {
             Some("db.example.com")
         );
         assert_eq!(connection_str(&d, "nosuchkey"), None);
+    }
+
+    #[test]
+    fn dynamodb_refuses_to_share_ambient_credentials_across_tenants() {
+        let token = |tenant: &str| crate::config::StaticToken {
+            tenant: tenant.into(),
+            role: "rw".into(),
+            token: "fictional".into(),
+        };
+        assert!(require_dynamodb_tenant(&AuthMode::Disabled).is_ok());
+        assert!(require_dynamodb_tenant(&AuthMode::Static(vec![token("a"), token("a")])).is_ok());
+        let err =
+            require_dynamodb_tenant(&AuthMode::Static(vec![token("a"), token("b")])).unwrap_err();
+        assert_eq!(err.code, "policy_delegation_unavailable");
     }
 
     fn databricks_doc(genie: &str) -> DataSourceDoc {

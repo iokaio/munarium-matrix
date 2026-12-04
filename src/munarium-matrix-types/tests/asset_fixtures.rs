@@ -65,6 +65,58 @@ fn dynamodb_kind_round_trips_without_the_adapter_crate() {
 }
 
 #[test]
+fn dynamodb_secret_heuristic_exempts_only_a_region_shaped_value() {
+    let fixture = include_str!("../../../fixtures/assets/valid/dynamodb-datasource.yaml");
+    // The table lives in sync.entity, outside the connection secret heuristic.
+    let long_table = "dapi-fictional-inventory-with-a-long-valid-table-name";
+    let yaml = fixture
+        .replace("table: Inventory", &format!("table: {long_table}"))
+        .replace("region: us-east-1", "region: sk-east-1");
+    assert!(parse_asset(&yaml).unwrap().validate().is_empty());
+    for rejected in [
+        yaml.replace("region: sk-east-1", "region: sk-example-invalid"),
+        yaml.replace("  connection:", "  connection:\n    other: sk-east-1"),
+        yaml.replace("  adapter: dynamodb", "  adapter: postgres"),
+        yaml.replace("    consistentRead: true", "    other: sk-east-1"),
+    ] {
+        assert!(parse_asset(&rejected)
+            .unwrap()
+            .validate()
+            .iter()
+            .any(|finding| { finding.code == "credential.literal" }));
+    }
+}
+
+#[test]
+fn dynamodb_validation_refuses_deletes_and_source_snapshot_markers() {
+    let fixture = include_str!("../../../fixtures/assets/valid/dynamodb-datasource.yaml");
+    for yaml in [
+        fixture.replace("{ kind: unsupported }", "{ kind: hard }"),
+        fixture.replace("{ kind: unsupported }", "{ kind: soft, column: item }"),
+        fixture.replace(
+            "  sync:",
+            "  snapshot: { kind: dynamodb_scan, replayLevel: sealed_result }\n  sync:",
+        ),
+        fixture.replace(
+            "  sync:",
+            "  snapshot: { kind: native, replayLevel: source_time_travel }\n  sync:",
+        ),
+        fixture.replace("    projection: [item]", "    projection: []"),
+        fixture.replace("    region: us-east-1\n", ""),
+        fixture.replace("    mode: snapshot", "    mode: manifest"),
+    ] {
+        assert!(
+            parse_asset(&yaml)
+                .unwrap()
+                .validate()
+                .iter()
+                .any(|finding| { finding.code == "datasource.dynamodb-scan" }),
+            "{yaml}"
+        );
+    }
+}
+
+#[test]
 fn every_invalid_fixture_produces_the_code_its_filename_names() {
     for path in yaml_files(&fixtures("invalid")) {
         let expected = path.file_stem().unwrap().to_string_lossy().to_string();

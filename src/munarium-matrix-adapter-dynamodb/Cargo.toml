@@ -18,12 +18,12 @@ munarium-matrix-core.workspace = true
 munarium-matrix-types.workspace = true
 quick-xml = { version = "=0.41.0", features = ["serialize"] }
 reqwest.workspace = true
-ring = "=0.17.14"
+ring = "0.17.14"
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net"] }
 
 [dev-dependencies]
 axum.workspace = true

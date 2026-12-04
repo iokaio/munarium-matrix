@@ -188,6 +188,24 @@ fn connection_str(spec: &DataSourceSpec, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A bounded regional identifier suitable for a DynamoDB endpoint label.
+pub fn is_dynamodb_region(region: &str) -> bool {
+    let Some((prefix, rest)) = region.split_once('-') else {
+        return false;
+    };
+    let Some((location, index)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    region.len() <= 32
+        && (prefix.len() == 2 || prefix == "eusc")
+        && prefix.bytes().all(|b| b.is_ascii_lowercase())
+        && location
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
     let mut f = check_envelope(&doc.api_version, &doc.kind, "DataSource", &doc.metadata);
     let spec = &doc.spec;
@@ -205,7 +223,9 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
     // level down, and is the more likely one.
     for (k, v) in &spec.connection {
         if let Some(s) = v.as_str() {
-            if looks_like_a_literal_secret(s) {
+            let dynamodb_region =
+                spec.adapter == AdapterKind::Dynamodb && k == "region" && is_dynamodb_region(s);
+            if !dynamodb_region && looks_like_a_literal_secret(s) {
                 f.push(Finding::new(
                     "credential.literal",
                     &format!("spec.connection.{k}"),
@@ -392,11 +412,17 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
                 .get("attributes")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|attributes| !attributes.is_empty());
-            if connection_str(spec, "region").is_none() || !attributes || !scan {
+            if !connection_str(spec, "region")
+                .as_deref()
+                .is_some_and(is_dynamodb_region)
+                || !attributes
+                || !scan
+                || spec.snapshot.is_some()
+            {
                 f.push(Finding::new(
                     "datasource.dynamodb-scan",
                     "spec",
-                    "DynamoDB needs a region, typed attributes and a snapshot or watermark projection with unsupported deletes",
+                    "DynamoDB needs a region, typed attributes and a snapshot or watermark projection. Scan supplies no deletion events or snapshot marker.",
                 ));
             }
         }

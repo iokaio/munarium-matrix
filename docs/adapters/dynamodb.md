@@ -1,9 +1,8 @@
 # Amazon DynamoDB
 
 The DynamoDB adapter implements Matrix Mode A for a single DynamoDB table.
-Use `spec.adapter: dynamodb` in a `DataSource`. The Matrix binary registers the
-adapter at startup. Hosts that omit that registration still accept the
-declaration and refuse execution as `adapter_not_available`.
+Use `spec.adapter: dynamodb` in a `DataSource`. Matrix opens it directly as a
+core adapter.
 [Example DataSource](../../fixtures/assets/valid/dynamodb-datasource.yaml).
 
 ## Table and projection
@@ -11,8 +10,8 @@ declaration and refuse execution as `adapter_not_available`.
 Set `connection.region`, `sync.entity.table`, and `sync.projection`.
 List each top-level attribute in `connection.attributes` in projection order,
 with its DynamoDB `kind` and typed Matrix `column`. Attribute names are case
-sensitive. Declare both the
-partition key and any sort key, in that order, as non-null attributes.
+sensitive. Declare the partition key and any sort key, in that order, as
+non-null attributes.
 `DescribeTable` verifies the key names and DynamoDB types.
 
 | DynamoDB tag | Matrix type |
@@ -35,11 +34,13 @@ projection, column metadata, and key order.
 A snapshot walks the table with paginated `Scan`. Set `connection.consistentRead` for
 strongly consistent item reads. DynamoDB provides no point-in-time isolation
 across the scan, so Matrix emits no native snapshot marker or source time-travel
-claim. Set `connection.segments` to 1 for a sequential scan or 2–16 to
+claim. Leave `spec.snapshot` unset. Set `connection.segments` to 1 for a sequential scan or 2–16 to
 evaluate multiple segments concurrently within the batch limits.
 
 Each adapter batch reports the items returned and the number DynamoDB evaluated and
-filtered out. A continuation remains active while any segment has pages left,
+filtered out. `limits.maxRows` caps the evaluated items in a batch. A larger table
+continues in subsequent batches, including on the initial sync. A continuation
+remains active while any segment has pages left,
 including when a page returns zero items. Persist the returned checkpoint after
 committing the batch. Resuming uses each segment's `LastEvaluatedKey` as that
 segment's `ExclusiveStartKey`. Replaying a batch against a stable table reproduces
@@ -59,8 +60,9 @@ watermark filter **still scans the whole table**. Read capacity is charged
 for evaluated items before the filter, and strongly consistent reads consume
 more capacity.
 
-DynamoDB Scan provides no deletion or item ACL events. Discovering an absent
-key requires comparing two full scans. The adapter emits no tombstone and
+DynamoDB Scan provides no deletion or item ACL events. Omit `sync.deletes` or
+set its kind to `unsupported`. Discovering an absent key requires comparing two
+full scans. The adapter emits no tombstone and
 provides no deletion or ACL lag bound. Coverage freshness depends on scan
 cadence and duration. DynamoDB Streams and export to S3 are future design
 options. Mode B returns `not_covered`. PartiQL needs a separate decision.
@@ -73,27 +75,38 @@ declared table ARN. One adapter uses one ambient AWS identity. DynamoDB
 Matrix refuses declarations that require it to prove read-only IAM privileges,
 non-ownership, or row-level authorization from DynamoDB. The example explicitly
 waives those IAM posture checks and uses a single `source_native` collection.
-All DynamoDB sources in the process share its IAM grant. The factory refuses
+All DynamoDB sources in the process share its IAM grant. The runtime refuses
 multiple configured Matrix tenants. Use separate Matrix instances and database
 scopes for tenants with distinct AWS permissions. Matrix sends only
 `DescribeTable` and `Scan` to DynamoDB in production.
 
-Credential selection checks web identity first. Set `AWS_WEB_IDENTITY_TOKEN_FILE`
-and `AWS_ROLE_ARN` or use EKS IRSA, which supplies them. `AWS_ROLE_SESSION_NAME`
-is optional. The adapter sends an unsigned `AssumeRoleWithWebIdentity` request to
-regional STS and refreshes its cached session before expiry. An incomplete or
-failed web identity configuration produces a refusal. With no web identity,
-the adapter accepts `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional
-`AWS_SESSION_TOKEN`. Explicit container credentials configuration is refused.
-EC2 instance metadata, shared profiles, and class-specific credential
-references are unsupported.
+Matrix selects the first configured provider in this order. A provider failure
+produces a refusal.
 
-Allowlist the exact regional DynamoDB hostname in `egress.allowHosts`. Add the
-regional STS hostname when using web identity. The adapter uses HTTPS for AWS,
-disables redirects and proxies, and checks resolution for private addresses
-unless `allowPrivateRanges` is enabled. DynamoDB requests use AWS Signature
-Version 4. The adapter retries the two documented throttle exceptions with
-at most four retries and jittered exponential backoff.
+1. **Web identity (EKS IRSA).** Set `AWS_WEB_IDENTITY_TOKEN_FILE` and
+   `AWS_ROLE_ARN`. `AWS_ROLE_SESSION_NAME` is optional. Matrix exchanges the
+   token for a session through regional STS.
+2. **Container credentials (ECS task roles and EKS Pod Identity).** Matrix
+   resolves `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` against `169.254.170.2`,
+   or uses `AWS_CONTAINER_CREDENTIALS_FULL_URI` if the relative URI is unset.
+   It sends the configured value as the HTTP `Authorization` header.
+   `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` takes precedence over
+   `AWS_CONTAINER_AUTHORIZATION_TOKEN`.
+3. **Static environment.** Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+   and `AWS_SESSION_TOKEN` when using temporary credentials.
+4. **EC2 instance metadata.** When none of the preceding providers is
+   configured, Matrix uses IMDSv2 at `169.254.169.254`. Set
+   `AWS_EC2_METADATA_DISABLED=true` to disable this fallback.
+
+Allowlist the exact regional DynamoDB hostname and the selected credential
+endpoint in `egress.allowHosts`. Link-local and loopback endpoints also require
+`egress.allowPrivateRanges: true`. For the IPv6 EKS Pod Identity endpoint, list
+`[fd00:ec2::23]`. Matrix uses HTTPS for DynamoDB and STS. Container credential
+endpoints use HTTPS, or HTTP on AWS agent addresses and literal loopback
+addresses. Matrix disables redirects and proxies and refreshes temporary
+credentials before expiry. DynamoDB requests use AWS Signature Version 4. The
+adapter retries the two documented throttle exceptions with at most four retries
+and jittered exponential backoff.
 
 ## Local qualification
 
@@ -143,6 +156,15 @@ Checked on 2026-12-03.
   [SigV4 canonical request](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html),
   [Standard POST vector](https://raw.githubusercontent.com/awslabs/aws-c-auth/main/tests/aws-signing-test-suite/v4/post-vanilla/header-signature.txt),
   [Header-case POST vector](https://raw.githubusercontent.com/awslabs/aws-c-auth/main/tests/aws-signing-test-suite/v4/post-header-value-case/header-signature.txt).
+- ECS and EKS credential GET, its authorization header and temporary
+  credential fields, and the IMDSv2 token PUT and role credential GETs.
+  [Container credential provider](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html),
+  [ECS task credentials](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/security-iam-roles.html),
+  [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html),
+  [EKS agent addresses](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html),
+  [IMDS credential provider](https://docs.aws.amazon.com/sdkref/latest/guide/feature-imds-credentials.html),
+  [IMDSv2 protocol](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html),
+  [Instance role credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html).
 - Local tier setup and its test-only write calls.
   [DynamoDB Local setup](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.DownloadingAndRunning.html),
   [DynamoDB Local behavior](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.UsageNotes.html),
