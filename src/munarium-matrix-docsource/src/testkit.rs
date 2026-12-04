@@ -210,12 +210,44 @@ fn upsert(change: &DocChange) -> &DocumentRef {
 }
 
 #[derive(Default)]
-struct KnownItems(BTreeMap<String, KnownDocument>);
+struct KnownItems {
+    items: BTreeMap<String, (String, KnownDocument)>,
+    active: Option<ActivePass>,
+}
+
+struct ActivePass {
+    id: String,
+    scope: String,
+    seen: BTreeSet<String>,
+}
 
 #[async_trait]
 impl KnownDocumentLookup for KnownItems {
     async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>> {
-        Ok(self.0.get(item_id).cloned())
+        Ok(self.items.get(item_id).map(|(_, item)| item.clone()))
+    }
+
+    async fn lookup_path(&mut self, path: &LogicalPath) -> Result<Option<(String, KnownDocument)>> {
+        let mut matches = self
+            .items
+            .iter()
+            .filter(|(_, (_, item))| &item.path == path);
+        let found = matches
+            .next()
+            .map(|(id, (_, item))| (id.clone(), item.clone()));
+        if matches.next().is_some() {
+            return Err(DocError::Invalid);
+        }
+        Ok(found)
+    }
+
+    async fn has_present_descendants(&mut self, prefix: &LogicalPath) -> Result<bool> {
+        Ok(self.items.values().any(|(_, item)| {
+            item.path
+                .as_str()
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+        }))
     }
 }
 
@@ -226,28 +258,85 @@ impl KnownItems {
         cursor: Option<&Cursor>,
         limits: DocLimits,
     ) -> Result<DocumentListing> {
-        let listing = source.list_page(cursor, limits, self).await?;
-        listing.validate(cursor, limits.max_items)?;
+        let listed = source.list_sync_page(cursor, limits, self).await?;
+        listed.validate(cursor, limits.max_items)?;
+        let superseded = listed.superseded_pass_id();
+        let listing = &listed.listing.listing;
+        match (&listing.enumeration, &self.active) {
+            (Some(pass), active)
+                if pass.first
+                    && active.as_ref().map(|active| active.id.as_str()) == superseded
+                    && active
+                        .as_ref()
+                        .is_none_or(|active| active.scope == pass.scope) =>
+            {
+                self.active = Some(ActivePass {
+                    id: pass.id.clone(),
+                    scope: pass.scope.clone(),
+                    seen: BTreeSet::new(),
+                });
+            }
+            (Some(pass), Some(active))
+                if !pass.first && pass.id == active.id && pass.scope == active.scope => {}
+            (None, None) => {}
+            _ => return Err(DocError::Invalid),
+        }
         for change in &listing.page.changes {
             match change {
                 DocChange::Upsert { item }
                 | DocChange::Moved { item, .. }
                 | DocChange::AccessChanged { item } => {
-                    self.0.insert(
+                    if let Some(active) = &mut self.active {
+                        if item.scope == active.scope {
+                            active.seen.insert(item.id.clone());
+                        }
+                    }
+                    self.items.insert(
                         item.id.clone(),
-                        KnownDocument {
-                            path: item.path.clone(),
-                            version: item.version.clone(),
-                            principal_digest: Some(principal_digest(&item.read_principals)),
-                        },
+                        (
+                            item.scope.clone(),
+                            KnownDocument {
+                                path: item.path.clone(),
+                                version: item.version.clone(),
+                                principal_digest: Some(principal_digest(&item.read_principals)),
+                            },
+                        ),
                     );
                 }
                 DocChange::Delete { id, .. } => {
-                    self.0.remove(id);
+                    self.items.remove(id);
                 }
             }
         }
-        Ok(listing)
+        for (index, scope) in listed.skip_retirements() {
+            let id = listing.page.skipped[*index]
+                .id
+                .as_ref()
+                .expect("validated retirement ID");
+            if let Some((known_scope, item)) = self.items.get_mut(id) {
+                if known_scope == scope {
+                    item.principal_digest = None;
+                }
+            }
+        }
+        if let (Some(pass), Some(active)) = (&listing.enumeration, self.active.as_mut()) {
+            active.seen.extend(pass.seen.iter().cloned());
+            active.seen.extend(
+                listing
+                    .page
+                    .skipped
+                    .iter()
+                    .filter_map(|skip| skip.id.clone()),
+            );
+            if pass.complete {
+                self.items
+                    .retain(|id, (scope, _)| *scope != pass.scope || active.seen.contains(id));
+            }
+            if !listing.page.more {
+                self.active = None;
+            }
+        }
+        Ok(listed.listing.listing)
     }
 }
 
@@ -321,10 +410,6 @@ async fn key_rename_changes(
         let listing = known.list(source, Some(&cursor), limits).await.unwrap();
         let page = listing.page;
         if let Some(pass) = listing.enumeration {
-            assert_eq!(
-                source.capabilities().change_detection,
-                ChangeDetection::FullEnumeration
-            );
             assert_eq!(pass.scope, initial.scope);
             if let Some(id) = &pass_id {
                 assert!(!pass.first && pass.id == *id);
@@ -616,6 +701,7 @@ mod tests {
         stable: bool,
         pages: Vec<DocumentListing>,
         different_bytes: bool,
+        change_detection: ChangeDetection,
     }
 
     #[async_trait]
@@ -629,13 +715,8 @@ mod tests {
         }
 
         fn capabilities(&self) -> DocCapabilities {
-            let change_detection = if self.pages.iter().any(|page| page.enumeration.is_some()) {
-                ChangeDetection::FullEnumeration
-            } else {
-                ChangeDetection::FeedWithDeletions
-            };
             DocCapabilities {
-                change_detection,
+                change_detection: self.change_detection,
                 acl_support: AclSupport::None,
                 native_export: false,
                 version_pinning: true,
@@ -723,16 +804,19 @@ mod tests {
                 rename_page(vec![DocChange::Upsert { item: new }], 3, false),
             ],
             different_bytes: false,
+            change_detection: ChangeDetection::FeedWithDeletions,
         }
     }
 
-    async fn check_rename(source: &RenameSource) {
+    async fn check_rename(source: &RenameSource) -> KnownItems {
         let limits = DocLimits {
             max_items: 32,
             max_bytes: 1024,
             timeout: Duration::from_secs(1),
         };
-        assert_rename(source, &mut KnownItems::default(), limits).await;
+        let mut known = KnownItems::default();
+        assert_rename(source, &mut known, limits).await;
+        known
     }
 
     #[tokio::test]
@@ -777,7 +861,26 @@ mod tests {
                 seen: vec![],
             });
         }
-        check_rename(&source).await;
+        for change_detection in [
+            ChangeDetection::FeedWithDeletions,
+            ChangeDetection::FullEnumeration,
+        ] {
+            source.change_detection = change_detection;
+            let mut known = check_rename(&source).await;
+            assert!(known.lookup("old/report.txt").await.unwrap().is_none());
+            assert!(known.lookup("new/report.txt").await.unwrap().is_some());
+            let old = LogicalPath::new("old/report.txt").unwrap();
+            let new = LogicalPath::new("new/report.txt").unwrap();
+            assert!(known.lookup_path(&old).await.unwrap().is_none());
+            assert_eq!(
+                known.lookup_path(&new).await.unwrap().unwrap().0,
+                "new/report.txt"
+            );
+            let old_dir = LogicalPath::new("old").unwrap();
+            let new_dir = LogicalPath::new("new").unwrap();
+            assert!(!known.has_present_descendants(&old_dir).await.unwrap());
+            assert!(known.has_present_descendants(&new_dir).await.unwrap());
+        }
     }
 
     #[tokio::test]

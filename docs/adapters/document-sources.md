@@ -58,11 +58,19 @@ removal by omitting it from the observed set.
 
 ## Full enumeration and cursor state
 
-A connector that declares `ChangeDetection::FullEnumeration` can use
-`DocumentSource::list_page` to let Matrix own deletion detection. The default
-implementation wraps `list_changes` in a `DocumentListing` with no enumeration
-metadata. Change feeds can continue to send explicit `Delete` events through
-that method.
+Connectors that declare `ChangeDetection::FullEnumeration` or
+`ChangeDetection::FeedWithDeletions` can use `DocumentSource::list_page` for
+worker-managed enumeration. The default implementation wraps `list_changes`
+in a `DocumentListing` with no enumeration metadata. Feed pages outside a pass
+can carry explicit `Delete` events. Pass pages cannot carry `Delete` events.
+
+A feed connector can enumerate to establish its initial baseline or rebuild it
+after the vendor expires a saved feed position. On intermediate pages, return a
+cursor that resumes the traversal. When the pass completes, return the vendor
+feed position that follows the traversal as `ChangePage::next_cursor`. Matrix
+commits that position with the completed pass and supplies it on the next read.
+The connector must establish an authoritative enumeration and a feed position
+that covers changes after it, according to the vendor's API.
 
 Set `DocumentListing::enumeration` to an `EnumerationPass` on every page of a
 traversal. Use the same pass ID, from 1 to 256 UTF-8 bytes, and independently
@@ -74,7 +82,24 @@ source asset version and scope. Omitted items become pending deletion denials
 only when a pass completes. If cancellation interrupts completion, Matrix
 keeps the input cursor and the prior visit marks so the terminal page can be
 retried. Keep the pass ID and vendor paging position in the cursor to resume an
-interrupted pass. A new opening page starts a new pass.
+interrupted pass. A page with `complete: false` and `more: false` closes its
+pass, preserving its visit marks and returned cursor without inferring deletions.
+Use `complete: false` and `more: true` for a pass that can continue from the
+returned cursor after an interruption.
+
+To replace an active pass, override `DocumentSource::list_sync_page` and
+return `DocumentSyncPage::from(listing).superseding(old_pass_id)` on the first
+page of a new pass with a different ID. Matrix requires the supplied ID to
+match the active pass, drops the old pass without inferring deletions, and
+starts a fresh visit epoch. Ordinary opening pages require no active pass.
+The default `list_sync_page` delegates to `list_page_with_provenance`.
+
+If a cursor cannot resume the stored pass, use a Matrix management
+credential to run `mxctl reset-document-pass <name>` or send
+`POST /v1/document-sources/{name}/reset-pass`. This clears the active pass and
+its cursor and preserves item state and visit marks. A subsequent sync starts
+with no cursor and uses a fresh epoch. The reset can be retried safely and
+leaves a completed feed checkpoint in place.
 
 `list_page` receives a `KnownDocumentLookup`. Look up an item by its source ID
 to obtain its last committed path, version and principal digest. Use
@@ -85,12 +110,39 @@ skips already count as observed, so only put additional IDs in `seen`. Every
 skip in an enumeration needs an item ID. The total of changes, skips and
 additional seen IDs must stay within `DocLimits::max_items`.
 
+To retire a prior upload for a verified item that still exists in scope, mark
+an `Invalid`, `UnsupportedMedia` or `TooLarge` skip with
+`DocumentSyncPage::retiring_skip(skip_index, verified_scope)`. The index is
+zero-based in `page.skipped`, and the skip must contain the stable item ID.
+Matrix counts the item as seen, clears its upload binding and cached ACL
+digest, and queues an `acl_removed` denial when there was a prior upload.
+Ordinary skips keep their existing upload binding.
+
+For deletion notices that supply only a path, call
+`KnownDocumentLookup::lookup_path(&mut self, path: &LogicalPath)`. It returns
+the item ID and the last committed state for an exact match among present
+items in the same tenant, asset version and scope. Use the same logical path
+normalization for listing and deletion notices. Unknown and deleted paths
+return `None`. An ambiguous path returns `DocError::Invalid`. Existing lookup
+implementations can use the default `Ok(None)` response.
+
+For a path-only folder tombstone, call
+`KnownDocumentLookup::has_present_descendants(&mut self, prefix: &LogicalPath)`.
+It checks for present items below that prefix in the same tenant, asset
+version and scope. For example, `a` matches `a/report.txt`. The path `a`
+itself and paths below `ab` do not count. If the result is `true`, re-baseline
+the source so the completed enumeration can account for removed descendants.
+The default is `Ok(true)` for implementations without a descendant check.
+
 The cursor limit is 65,536 UTF-8 bytes before JSON serialization. Use
 `Cursor::try_new` to check it during construction. Matrix checks incoming and
 returned cursors before a page publishes or advances its checkpoint. An
 oversized cursor returns `DocError::TooLarge`, mapped to `result_too_large`.
 Migration 0009 adds durable visit marks and principal digests to the existing
 PostgreSQL state. Cursor size stays independent of the number of documents.
+Unreleased migration 0009 changed in place for the path index and provenance.
+Recreate disposable developer databases that applied an earlier version of
+0009 before running migrations again. Matrix rejects the old checksum.
 
 ## Configure an asset
 
@@ -112,13 +164,77 @@ HTTPS outside numeric loopback, binds its bearer to the configured origin, and
 leaves redirects for the connector to validate. Probe reports the identity and
 granted scopes and warns when read-only posture is unproven.
 
+Use `HttpClient::send_with_status` or `send_without_token_with_status` to
+inspect `HttpError::status` for vendor responses such as 404 or 410.
+`HttpError::reason` is the same redacted `DocError` returned by `send` and
+`send_without_token`. For a 429, a usable `Retry-After` takes precedence. The
+shared client otherwise uses the longest available `RateLimit` `t` interval
+or `X-RateLimit-Reset` timestamp. `RateLimit` intervals are seconds, and
+`X-RateLimit-Reset` timestamps can be ISO 8601 or UTC epoch seconds. Connectors
+can supply a further fallback through `HttpClient::with_throttle_delay`, which
+receives response headers and returns `Option<Duration>`.
+
+Matrix reports a throttle delay of at most `MAX_RETRY_AFTER` (15 minutes).
+The client returns a throttle refusal if the vendor wait exceeds the retry
+budget, without resending the request early. Retries within the budget add
+jitter after the server's requested minimum. Local exponential backoff adds
+jitter between half of the capped interval and the cap.
+
+## Record derived content provenance
+
+Connectors that export or transform documents can override
+`DocumentSource::list_page_with_provenance` to return a
+`DocumentListingWithProvenance`. The default wraps `list_page` with an empty
+provenance map. Key the map by the zero-based position of the `Upsert`, `Moved`
+or `AccessChanged` event in `listing.page.changes`.
+
+`DocumentProvenance` records `sourceItemId`, `sourceVersion`,
+`sourceMediaType`, `exportMediaType` and `exporterVersion`. The worker matches
+the first four against the listed item and its fetch media type. Optional
+`attributes` can hold up to 16 exporter-specific string pairs. Each core field,
+attribute key and attribute value can occupy at most 256 UTF-8 bytes. Use
+non-secret values. Matrix refuses an oversized declaration before any upload
+or cursor advancement.
+
+Server v1.4.0 bulk chunks use `IngestFileRequest`, which has no free-form
+metadata field. Matrix persists provenance with the committed upload status.
+Use a Matrix management credential to read
+`GET /v1/document-sources/{name}/status?itemId=<encoded-id>`. The response has
+`assetRef`, `itemId`, `serverPath` and `provenance`. A name resolves the
+current version, and `name@version` selects an applied version. The lookup
+is restricted to the caller's tenant and the asset's scope. An upload without
+recorded provenance has `provenance: null`. Missing and retired uploads
+return 404.
+[Server v1.4.0 ingest request types](https://github.com/iokaio/munarium/blob/25012c22087fbaa8ce29ddd68d2880d6e9499b1c/server/src/munarium-api-types/src/lib.rs#L1373-L1389)
+
+The worker commits supplied provenance even when the bytes already match
+the last upload. A new publication without provenance clears the previous
+record. Supply provenance on every derived publication, including a move that
+creates a new Server path.
+
 ## Map source access to Server classes
 
-Set `unmapped: skip`. Under `aclMapping`, map stable `user:<id>` and
-`group:<id>` principals to a class named in `serverTargets`. Matrix uploads a
-document only when the connector proves grants and every grant maps to one
-class. Empty ACLs, link or anyone grants, unknown principals and mixed-class
-ACLs cause a skip. Connector coverage determines which ACLs Matrix can observe.
+Set `unmapped: skip`. Connectors that support per-item or inherited ACLs
+require a non-empty `aclMapping` and reject `sourceClass`. Map stable
+`user:<id>` and `group:<id>` principals to a class named in `serverTargets`.
+Matrix uploads a document only when the connector proves grants and every
+grant maps to one class. Empty ACLs, link or anyone grants, unknown principals
+and mixed-class ACLs cause a skip. Connector coverage determines which ACLs
+Matrix can observe.
+
+For a connector that declares no item ACL support, set `sourceClass` to a key
+in `serverTargets` and omit `aclMapping`. Azure Blob, S3 and Google Cloud
+Storage require this binding. Every eligible document in that asset's
+configured scope uses the same class. To bind different prefixes to different
+classes, use separate assets with separately scoped targets. The worker
+refuses to sync an ACL-free connector without a valid `sourceClass`.
+
+To change `sourceClass`, apply a higher asset version and sync it. The first
+committed sync page queues `acl_removed` denials for older uploads of that
+source under a different class in the same tenant. Apply waits for an
+in-flight page to finish, and a superseded worker cannot start another page.
+The new version syncs into its own namespace. The operator still applies the
+queued denials in Server.
 
 Provision a dedicated Server principal and an ingest-scoped capability
 credential for each class. Give it clearance for only its intended
@@ -139,8 +255,12 @@ class replaces the previous bytes. A move creates a new Server path and
 queues the old path for denial. If a grant is restored after a removal,
 Matrix uses a new generation because Server path denial is permanent.
 Each applied asset version has a separate cursor and upload namespace.
-Plan the cutover of earlier paths separately before changing a source's
-scope or mapping.
+Outside the `sourceClass` transition above, completing a new version's first
+pass leaves earlier versions' uploads in place, including items absent from
+the new scope. Comparing those versions
+requires a cutover that fences in-flight older workers and accounts for changes
+to vendor scope, Server paths and authorization mappings. Inventory and deny
+superseded Server paths separately when rolling out a new asset version.
 
 ## Sync and apply pending denials
 
@@ -150,8 +270,9 @@ stages each page before publishing, verifies successful completion for
 every class batch, and then commits the page's cursor, item state and
 denial events in one PostgreSQL transaction. Replaying the page uses the
 same paths and hashes. Job journals record observed items, bytes fetched,
-skips by reason and the age of the newest source modification seen in
-that run.
+unchanged items, and skips by reason. The `lagSeconds` field is the age of the
+newest source modification observed during that run and can be absent when no
+modification was observed. Measure cursor freshness and denial lag separately.
 
 Cancellation before publication discards the staged page. Once
 publication starts, cooperative cancellation waits for page completion.
@@ -174,10 +295,9 @@ Content-Type: application/json
 ```
 
 Confirm the Server denial before running `mxctl document-denials acknowledge
-<id>` with the Matrix management credential. An event with no Server path
-records a source deletion for which this asset had no known upload. Verify
-that outcome before acknowledging it. Server denial can make a collection
-unavailable until it is rebuilt without the denied source. Consult the
+<id>` with the Matrix management credential. If a legacy event lacks a Server
+path, verify it had no upload before acknowledging it. Server denial can make
+a collection unavailable until it is rebuilt without the denied source. Consult the
 [Server source-retention runbook](https://github.com/iokaio/munarium/blob/main/server/docs/ops/source-retention.md).
 
 Denial lag includes the connector's detection interval, Matrix sync, operator
@@ -192,6 +312,9 @@ Checked 3 December 2026.
 
 - Bulk session manifest, chunks, completion status and ingestion authorization
   [Server REST reference](https://github.com/iokaio/munarium/blob/main/server/docs/api/rest.md).
+- `Complete` checks each declared path and hash and returns the session status
+  and cumulative `stored` and `skipped_existing` counts.
+  [Server v1.4.0 implementation](https://github.com/iokaio/munarium/blob/25012c22087fbaa8ce29ddd68d2880d6e9499b1c/server/src/munarium-server/src/ingest_api.rs#L816-L894).
 - Path-and-hash replay, runbook matchers and clearance
   [Server file ingest guide](https://github.com/iokaio/munarium/blob/main/clients/docs/guides/ingest-v2.md).
 - Source denial, path rules and application with a management credential
@@ -199,5 +322,9 @@ Checked 3 December 2026.
 - Conditional requests and Retry-After
   [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after),
   [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html#section-4).
+- Quota reset intervals and timestamps, checked 4 December 2026.
+  [Confluence Cloud rate limiting](https://developer.atlassian.com/cloud/confluence/rate-limiting/),
+  [RateLimit header draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/),
+  [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
 - Expired OAuth bearer credentials
   [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html#section-3.1).
