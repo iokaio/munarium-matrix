@@ -10,6 +10,10 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - **No wire change.** The REST, gRPC and MCP surfaces, the contract under
   `contract/` (VERSION unchanged), the asset grammar and the refusal registry
   are the 1.0.0 ones. The clients' API is unchanged.
+- Add the SharePoint Online and OneDrive document-source crate for Microsoft
+  Graph v1.0. It supports drive delta, deletion and resynchronization, visible
+  sharing grants, and version-verified file downloads. The connector is
+  qualified against a local Graph HTTP fake and awaits worker registration.
 - Update rustls to 0.23.45 and refresh third-party notices.
 - The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
   packages name this repository. The Server's vendored copy of the contract,

@@ -1642,6 +1642,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "munarium-matrix-docsource-msgraph"
+version = "1.2.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64",
+ "chrono",
+ "hex",
+ "httpdate",
+ "munarium-matrix-docsource",
+ "reqwest 0.12.28",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "uuid",
+]
+
+[[package]]
 name = "munarium-matrix-proto"
 version = "1.2.0"
 dependencies = [

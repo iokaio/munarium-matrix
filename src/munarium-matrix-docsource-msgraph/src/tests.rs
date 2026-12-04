@@ -1,0 +1,1685 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::PathBuf;
+use std::{collections::BTreeMap, time::Duration};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use munarium_matrix_docsource::{
+    testkit::{assert_conformance, ConnectorFixture, FakeHttp, Scenario, ScriptedResponse},
+    DocChange, PrincipalKind,
+};
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
+
+use super::*;
+
+const TENANT: Uuid = Uuid::from_u128(1);
+const CLIENT: Uuid = Uuid::from_u128(2);
+const DELTA: &str = "/v1.0/drives/drive/root/delta";
+const SITE: &str = "contoso.sharepoint.com,00000000-0000-0000-0000-000000000003,00000000-0000-0000-0000-000000000004";
+const IMDS: &str = "/metadata/identity/oauth2/token";
+const MARKER: &str = "fictional-sensitive-marker";
+const LIMITS: DocLimits = DocLimits {
+    max_items: 32,
+    max_bytes: 1024 * 1024,
+    timeout: Duration::from_secs(10),
+};
+
+fn drive_scope() -> Scope {
+    Scope::Drive {
+        drive_id: "drive".into(),
+        folder_id: None,
+    }
+}
+
+fn open(
+    fake: &FakeHttp,
+    kind: Kind,
+    scope: Scope,
+    auth: Auth,
+    allow_hosts: Vec<String>,
+) -> GraphSource {
+    GraphSource::open(
+        Config {
+            kind,
+            tenant_id: TENANT,
+            scope,
+            auth,
+            allow_hosts,
+        },
+        Endpoints {
+            graph: fake.base_url.clone(),
+            authority: fake.base_url.clone(),
+            imds: fake.base_url.join(IMDS).unwrap(),
+            hosted: HostedIdentitySource::Fixture {
+                endpoint: None,
+                header: None,
+            },
+        },
+        RetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::from_secs(4),
+        },
+    )
+    .unwrap()
+}
+
+fn managed(fake: &FakeHttp, scope: Scope) -> GraphSource {
+    let kind = if matches!(scope, Scope::Site { .. }) {
+        Kind::SharePoint
+    } else {
+        Kind::OneDrive
+    };
+    open(
+        fake,
+        kind,
+        scope,
+        Auth::ManagedIdentity {
+            client_id: Some(CLIENT),
+        },
+        vec!["127.0.0.1".into()],
+    )
+}
+
+fn jwt(tenant: Uuid, marker: &str) -> String {
+    format!(
+        "{}.{}.{marker}",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#),
+        URL_SAFE_NO_PAD.encode(json!({"tid": tenant}).to_string())
+    )
+}
+
+fn feed(id: &str) -> Value {
+    json!({"id": id, "file": {}})
+}
+
+fn tagged(id: &str, parent: &str, name: &str, tag: &str) -> Value {
+    json!({"id": id, "name": name, "eTag": tag, "cTag": format!("\"content-{id}\""),
+        "size": 3, "lastModifiedDateTime": "2026-12-03T10:00:00Z", "file": { "mimeType": "text/plain" },
+        "parentReference": {"driveId": "drive", "id": parent} })
+}
+
+fn folder(id: &str, name: &str, parent: Option<&str>) -> Value {
+    let mut value = json!({"id": id, "name": name, "folder": {"childCount": 1},
+        "parentReference": {"driveId": "drive", "id": parent}});
+    if parent.is_none() {
+        value["root"] = json!({});
+    }
+    value
+}
+
+fn grant(id: &str) -> Value {
+    json!({"id": id, "roles": ["read"], "grantedToV2": {"user": {"id": id}}})
+}
+
+fn error(status: StatusCode, code: &str) -> ScriptedResponse {
+    let mut response = ScriptedResponse::json(json!({"error": {"code": code, "message": MARKER,
+        "innerError": {"request-id": "00000000-0000-0000-0000-000000000011", "date": "2026-12-03T10:00:00Z"}}}));
+    response.status = status;
+    response
+}
+
+fn with_header(
+    mut response: ScriptedResponse,
+    name: &'static str,
+    value: &str,
+) -> ScriptedResponse {
+    response.headers.insert(name, value.parse().unwrap());
+    response
+}
+
+struct Expected {
+    path: String,
+    auth: Option<String>,
+}
+
+struct Script {
+    fake: FakeHttp,
+    expected: Vec<Expected>,
+    token: String,
+}
+
+impl Script {
+    async fn start() -> Self {
+        Self {
+            fake: FakeHttp::start([]).await,
+            expected: Vec::new(),
+            token: String::new(),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        self.fake.base_url.join(path).unwrap().into()
+    }
+
+    fn source(&self) -> GraphSource {
+        managed(&self.fake, drive_scope())
+    }
+
+    fn response(&mut self, path: &str, auth: Option<String>, response: ScriptedResponse) {
+        self.expected.push(Expected {
+            path: path.into(),
+            auth,
+        });
+        self.fake.push(response);
+    }
+
+    fn token(&mut self, marker: &str) {
+        self.token_for(TENANT, marker);
+    }
+
+    fn token_for(&mut self, tenant: Uuid, marker: &str) {
+        self.token = jwt(tenant, marker);
+        self.response(
+            IMDS,
+            None,
+            ScriptedResponse::json(json!({"access_token": self.token, "token_type": "Bearer",
+            "expires_in": "3600", "resource": "https://graph.microsoft.com/"})),
+        );
+    }
+
+    fn graph(&mut self, path: &str, response: ScriptedResponse) {
+        self.response(path, Some(format!("Bearer {}", self.token)), response);
+    }
+
+    fn json(&mut self, path: &str, value: Value) {
+        self.graph(path, ScriptedResponse::json(value));
+    }
+
+    fn page(&mut self, request: &str, values: Vec<Value>, next: &str, more: bool) {
+        let key = if more {
+            "@odata.nextLink"
+        } else {
+            "@odata.deltaLink"
+        };
+        self.json(request, json!({"value": values, key: self.url(next)}));
+    }
+
+    fn item(&mut self, value: Value) {
+        let id = value["id"].as_str().unwrap();
+        let drive = value["parentReference"]["driveId"].as_str().unwrap();
+        self.json(&format!("/v1.0/drives/{drive}/items/{id}"), value);
+    }
+
+    fn acl(&mut self, id: &str, grants: Vec<Value>) {
+        self.json(
+            &format!("/v1.0/drives/drive/items/{id}/permissions"),
+            json!({"value": grants}),
+        );
+    }
+
+    fn report(&mut self, id: &str, grants: Vec<Value>) {
+        self.item(tagged(id, "root-id", "report.txt", "\"first\""));
+        self.item(folder("root-id", "root", None));
+        self.acl(id, grants);
+    }
+
+    fn first(&mut self, id: &str, grants: Vec<Value>) {
+        self.page(DELTA, vec![feed(id)], &format!("{DELTA}?token=poll"), false);
+        self.report(id, grants);
+    }
+
+    fn content(
+        &mut self,
+        metadata: Value,
+        version: Option<&str>,
+        mime: &str,
+        body: impl Into<axum::body::Body>,
+    ) {
+        let id = metadata["id"].as_str().unwrap().to_owned();
+        self.item(metadata);
+        let download = "/download?tempauth=fictional-download-marker";
+        self.graph(
+            &format!("/v1.0/drives/drive/items/{id}/content"),
+            with_header(
+                ScriptedResponse::new(StatusCode::FOUND, ""),
+                "location",
+                &self.url(download),
+            ),
+        );
+        let mut response = with_header(
+            ScriptedResponse::new(StatusCode::OK, body),
+            "content-type",
+            mime,
+        );
+        if let Some(version) = version {
+            response = with_header(response, "etag", version);
+        }
+        self.response(download, None, response);
+    }
+
+    fn verify(&self) {
+        assert_eq!(self.fake.remaining(), 0, "script had unused responses");
+        let records = self.fake.requests();
+        assert_eq!(records.len(), self.expected.len());
+        for (call, expected) in records.iter().zip(&self.expected) {
+            assert_eq!(call.method, Method::GET);
+            let actual = self.fake.base_url.join(&call.path_and_query).unwrap();
+            let wanted = self.fake.base_url.join(&expected.path).unwrap();
+            assert_eq!(actual.path(), wanted.path());
+            let params: BTreeMap<_, _> = actual.query_pairs().into_owned().collect();
+            if actual.path() == IMDS {
+                assert_eq!(call.headers.get("metadata").unwrap(), "true");
+                assert_eq!(params.len(), 3);
+                assert_eq!(params["api-version"], "2018-02-01");
+                assert_eq!(params["resource"], "https://graph.microsoft.com/");
+                assert_eq!(params["client_id"], CLIENT.to_string());
+            } else if wanted.query().is_some() {
+                assert_eq!(actual.query(), wanted.query());
+            } else if actual.path().ends_with("/root/delta") {
+                assert_eq!(params.len(), 2);
+                assert_eq!(params["$top"], "100");
+                assert_eq!(
+                    params["$select"],
+                    "id,file,folder,root,deleted,remoteItem,package"
+                );
+            } else if actual.path().contains("/items/")
+                && !actual.path().ends_with("/permissions")
+                && !actual.path().ends_with("/content")
+            {
+                assert_eq!(params.len(), 1);
+                assert!(params["$select"].split(',').any(|field| field == "eTag"));
+            } else {
+                assert!(params.is_empty());
+            }
+            let authorization = call
+                .headers
+                .get("authorization")
+                .and_then(|header| header.to_str().ok());
+            assert!(
+                authorization == expected.auth.as_deref(),
+                "unexpected authorization at {}",
+                actual.path()
+            );
+            assert!(
+                call.headers.get("prefer").is_none(),
+                "sharing delta requires FullControl"
+            );
+            assert!(call.body.is_empty());
+        }
+    }
+}
+
+#[derive(Default)]
+struct Fixture {
+    script: Option<Script>,
+}
+
+#[async_trait]
+impl ConnectorFixture for Fixture {
+    async fn start(&mut self, scenario: Scenario) -> Box<dyn DocumentSource> {
+        use Scenario::*;
+        let mut s = Script::start().await;
+        s.token(if scenario == Redaction {
+            MARKER
+        } else {
+            "initial"
+        });
+        let poll = format!("{DELTA}?token=poll");
+        let next = format!("{DELTA}?$skiptoken=next");
+        let done = format!("{DELTA}?token=done");
+        match scenario {
+            Pagination => {
+                let final_page = format!("{DELTA}?$skiptoken=final");
+                s.page(DELTA, vec![feed("a")], &next, true);
+                s.report("a", vec![]);
+                s.token("second");
+                s.page(&next, vec![feed("b")], &final_page, true);
+                s.report("b", vec![]);
+                s.token("third");
+                s.page(&final_page, vec![feed("c")], &poll, false);
+                s.report("c", vec![]);
+            }
+            MidPageFailure => {
+                s.page(DELTA, vec![feed("a")], &next, true);
+                s.report("a", vec![]);
+                for failing in [true, false] {
+                    if !failing { s.token("reopened"); }
+                    s.page(&next, vec![feed("b"), feed("c")], &done, false);
+                    s.report("b", vec![]);
+                    s.item(tagged("c", "root-id", "other.txt", "\"first\""));
+                    if failing {
+                        for _ in 0..2 { s.graph("/v1.0/drives/drive/items/c/permissions", error(StatusCode::INTERNAL_SERVER_ERROR, "generalException")); }
+                    } else { s.acl("c", vec![]); }
+                }
+            }
+            Throttled => {
+                for delay in ["0", "3"] {
+                    s.graph(DELTA, with_header(error(StatusCode::TOO_MANY_REQUESTS, "tooManyRequests"), "retry-after", delay));
+                }
+            }
+            TokenRefresh => {
+                s.graph(DELTA, error(StatusCode::UNAUTHORIZED, "InvalidAuthenticationToken"));
+                s.token("replacement");
+                s.first("a", vec![]);
+                s.graph(&poll, error(StatusCode::UNAUTHORIZED, "InvalidAuthenticationToken"));
+                s.token("rejected");
+                s.graph(&poll, error(StatusCode::UNAUTHORIZED, "InvalidAuthenticationToken"));
+            }
+            Rename => {
+                s.page(DELTA, vec![feed("a")], &poll, false);
+                s.item(tagged("a", "parent", "report.txt", "\"first\""));
+                s.item(folder("parent", "old", Some("root-id")));
+                s.item(folder("root-id", "root", None));
+                s.acl("a", vec![]);
+                s.page(&poll, vec![json!({"id": "parent", "folder": {"childCount": 1}})], &done, false);
+                s.item(tagged("a", "parent", "report.txt", "\"first\""));
+                s.item(folder("parent", "new", Some("root-id")));
+                s.item(folder("root-id", "root", None));
+                s.acl("a", vec![]);
+            }
+            VersionRace | Replacement => {
+                s.first("a", vec![]);
+                let first = if scenario == Replacement { "\"first\"" } else { "\"raced\"" };
+                s.content(tagged("a", "root-id", "report.txt", "\"first\""), Some(first), "text/plain", "one");
+                if scenario == Replacement {
+                    s.page(&poll, vec![feed("a")], &done, false);
+                    let mut newer = tagged("a", "root-id", "report.txt", "\"second\"");
+                    newer["cTag"] = json!("\"new-content\"");
+                    s.item(newer.clone());
+                    s.item(folder("root-id", "root", None));
+                    s.acl("a", vec![]);
+                    s.content(newer, Some("\"new-content\""), "application/octet-stream", "two");
+                }
+            }
+            Deletion => {
+                s.first("a", vec![]);
+                s.page(&poll, vec![json!({"id": "a", "deleted": {"state": "deleted"}})], &done, false);
+            }
+            AclRemoval => {
+                s.first("a", vec![grant("person-a"), grant("person-b")]);
+                s.page(&poll, vec![feed("a")], &done, false);
+                s.report("a", vec![grant("person-b")]);
+            }
+            WrongScope | Oversize => s.first("a", vec![]),
+            UnsupportedMedia | InvalidPath => {
+                s.page(DELTA, vec![feed("a")], &poll, false);
+                let mut metadata = tagged("a", "root-id", "report.txt", "\"first\"");
+                if scenario == UnsupportedMedia { metadata["package"] = json!({"type": "oneNote"}); }
+                else { metadata["name"] = json!("invalid/name.txt"); }
+                s.item(metadata);
+                s.item(folder("root-id", "root", None));
+            }
+            WrongHost => s.json(DELTA, json!({"value": [], "@odata.nextLink": format!("https://unapproved.example{next}")})),
+            Redaction => s.graph(DELTA, error(StatusCode::FORBIDDEN, "accessDenied")),
+        }
+        let source = s.source();
+        self.script = Some(s);
+        Box::new(source)
+    }
+
+    async fn reopen(&mut self) -> Box<dyn DocumentSource> {
+        Box::new(self.script.as_ref().unwrap().source())
+    }
+
+    fn verify_requests(&self, _scenario: Scenario) {
+        self.script.as_ref().unwrap().verify();
+    }
+
+    fn redaction_marker(&self) -> &str {
+        MARKER
+    }
+}
+
+#[tokio::test]
+async fn document_source_conformance() {
+    assert_conformance(&mut Fixture::default()).await;
+}
+
+fn upsert(page: &ChangePage) -> &DocumentRef {
+    let DocChange::Upsert { item } = &page.changes[0] else {
+        panic!("expected an upsert")
+    };
+    item
+}
+
+#[tokio::test]
+async fn expired_delta_waits_for_complete_rescan_before_set_difference() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let restart = format!("{DELTA}?token=fresh-enumeration");
+    let next = format!("{DELTA}?$skiptoken=resume");
+    let done = format!("{DELTA}?(token='new-poll')");
+    s.token("initial");
+    s.page(DELTA, vec![feed("a"), feed("b"), feed("c")], &poll, false);
+    s.report("a", vec![]);
+    s.item(tagged("b", "root-id", "b.txt", "\"first\""));
+    s.acl("b", vec![]);
+    s.item(tagged("c", "root-id", "c.txt", "\"first\""));
+    s.acl("c", vec![]);
+    s.graph(
+        &poll,
+        with_header(
+            error(StatusCode::GONE, "resyncChangesApplyDifferences"),
+            "location",
+            &s.url(&restart),
+        ),
+    );
+    s.page(
+        &restart,
+        vec![feed("a"), json!({"id":"b","deleted":{"state":"deleted"}})],
+        &next,
+        true,
+    );
+    s.report("a", vec![]);
+    for _ in 0..2 {
+        s.graph(
+            &next,
+            error(StatusCode::SERVICE_UNAVAILABLE, "serviceNotAvailable"),
+        );
+    }
+    s.token("reopen");
+    s.page(&next, vec![], &done, false);
+    s.page(&done, vec![], &done, false);
+
+    let source = s.source();
+    let initial = source.list_changes(None, LIMITS).await.unwrap();
+    let first = source
+        .list_changes(initial.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(first.more && first.changes.is_empty());
+    assert_eq!(
+        source
+            .list_changes(first.next_cursor.as_ref(), LIMITS)
+            .await,
+        Err(DocError::Unavailable)
+    );
+    let limits = DocLimits {
+        max_items: 1,
+        ..LIMITS
+    };
+    let source = s.source();
+    let second = source
+        .list_changes(first.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert!(second.more);
+    assert!(matches!(&second.changes[..], [DocChange::Delete { id, .. }] if id == "drive:b"));
+    let third = source
+        .list_changes(second.next_cursor.as_ref(), limits)
+        .await
+        .unwrap();
+    assert!(!third.more);
+    assert!(matches!(&third.changes[..], [DocChange::Delete { id, .. }] if id == "drive:c"));
+    let resumed = source
+        .list_changes(third.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(resumed.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn site_pages_libraries_and_checks_their_membership_on_fetch() {
+    let mut s = Script::start().await;
+    let libraries = format!("/v1.0/sites/{SITE}/drives");
+    let next_library = format!("{libraries}?$skiptoken=library-2");
+    let second = "/v1.0/drives/second/root/delta";
+    s.token("initial");
+    s.json(&libraries, json!({"value": [{"id": "drive", "name": "Documents", "driveType":"documentLibrary"}], "@odata.nextLink":s.url(&next_library)}));
+    s.json(
+        &next_library,
+        json!({"value": [{"id": "second", "name": "Records", "driveType":"documentLibrary"}]}),
+    );
+    s.first("a", vec![]);
+    s.page(
+        second,
+        vec![feed("a")],
+        &format!("{second}?token=poll"),
+        false,
+    );
+    let mut file = tagged("a", "root-id", "report.txt", "\"first\"");
+    file["parentReference"]["driveId"] = json!("second");
+    s.item(file);
+    let mut root = folder("root-id", "root", None);
+    root["parentReference"]["driveId"] = json!("second");
+    s.item(root);
+    s.json(
+        "/v1.0/drives/second/items/a/permissions",
+        json!({"value":[]}),
+    );
+    s.json(&libraries, json!({"value":[{"id":"drive"}]}));
+    let source = managed(
+        &s.fake,
+        Scope::Site {
+            site_id: SITE.into(),
+        },
+    );
+    assert_eq!(source.kind(), "sharepoint");
+    let inventory = source.list_changes(None, LIMITS).await.unwrap();
+    assert!(inventory.more && inventory.changes.is_empty());
+    let first = source
+        .list_changes(inventory.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let second = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(first.more && !second.more);
+    let (first, second) = (upsert(&first), upsert(&second));
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.path.as_str(), "drive/report.txt");
+    assert_eq!(second.path.as_str(), "second/report.txt");
+    assert_eq!(
+        source.fetch(second, LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn folder_move_into_scope_recovers_descendants_and_does_not_fetch_outside_permissions() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let moved = format!("{DELTA}?token=moved");
+    s.token("initial");
+    s.page(DELTA, vec![feed("a")], &poll, false);
+    let item = tagged("a", "branch", "report.txt", "\"first\"");
+    s.item(item.clone());
+    s.item(folder("branch", "Branch", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.page(
+        &poll,
+        vec![json!({"id":"branch","folder":{"childCount": 1}})],
+        &moved,
+        false,
+    );
+    s.item(item.clone());
+    s.item(folder("branch", "Branch", Some("selected")));
+    s.item(folder("selected", "Selected", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.item(item);
+    s.item(folder("branch", "Branch", Some("root-id")));
+    s.item(folder("root-id", "root", None));
+
+    let source = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "drive".into(),
+            folder_id: Some("selected".into()),
+        },
+    );
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    assert!(first.changes.is_empty());
+    let second = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    let listed = upsert(&second);
+    assert_eq!(listed.path.as_str(), "Branch/report.txt");
+    assert_eq!(
+        source.fetch(listed, LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn permission_pages_preserve_source_principal_kinds_and_exclude_restricted_links() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.page(
+        DELTA,
+        vec![feed("a")],
+        &format!("{DELTA}?token=poll"),
+        false,
+    );
+    s.item(tagged("a", "root-id", "report.txt", "\"first\""));
+    s.item(folder("root-id", "root", None));
+    let acl = "/v1.0/drives/drive/items/a/permissions";
+    let next = format!("{acl}?$skiptoken=permissions-2");
+    s.json(acl, json!({"value": [
+        {"id":"group-permission", "roles":["write"], "grantedToV2":{"group":{"id":"group-id"}},
+            "inheritedFrom":{"driveId":"drive", "id":"root-id"}},
+        {"id":"anon", "roles":["read"], "link":{"scope":"anonymous", "type":"view", "webUrl":"https://example.com/fictional-link"}},
+        {"id":"org", "roles":["write"], "link":{"scope":"organization", "type":"edit"}}
+    ], "@odata.nextLink":s.url(&next)}));
+    s.json(&next, json!({"value": [
+        grant("person"), grant("person"),
+        {"id":"sitegroup", "roles":["owner"], "grantedToV2":{"siteGroup":{"id":"5"}}},
+        {"id":"expired", "roles":["read"], "expirationDateTime":"2000-01-01T00:00:00Z","grantedToV2":{"user":{"id":"expired-user"}}},
+        {"id":"link-existing-access", "roles":["read"], "link":{"scope":"existingAccess", "type":"view"}},
+        {"id":"view-only", "roles":["read"], "link":{"scope":"organization", "type":"view", "preventsDownload":true}},
+        {"id":"app", "roles":["read"], "grantedToV2":{"application":{"id":"app-owner"}}}
+    ]}));
+
+    let source = s.source();
+    let page = source.list_changes(None, LIMITS).await.unwrap();
+    let principals = &upsert(&page).read_principals;
+    let actual: Vec<_> = principals.iter().map(|p| (p.kind, p.id.as_str())).collect();
+    assert_eq!(
+        actual,
+        [
+            (PrincipalKind::User, "person"),
+            (PrincipalKind::Group, "group-id"),
+            (PrincipalKind::Group, "site-group:drive:5"),
+            (PrincipalKind::Link, "anonymous:drive:a:anon"),
+            (PrincipalKind::Link, "organization:drive:a:org"),
+        ]
+    );
+    assert!(!page
+        .next_cursor
+        .unwrap()
+        .as_str()
+        .contains("fictional-link"));
+    s.verify();
+}
+
+#[tokio::test]
+async fn retry_after_on_503_waits_and_over_budget_delay_is_returned() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.graph(
+        DELTA,
+        with_header(
+            error(StatusCode::SERVICE_UNAVAILABLE, "serviceNotAvailable"),
+            "retry-after",
+            "1",
+        ),
+    );
+    let poll = format!("{DELTA}?token=poll");
+    s.page(DELTA, vec![], &poll, false);
+    s.graph(
+        &poll,
+        with_header(
+            error(StatusCode::TOO_MANY_REQUESTS, "tooManyRequests"),
+            "retry-after",
+            "20",
+        ),
+    );
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    assert_eq!(
+        source
+            .list_changes(first.next_cursor.as_ref(), LIMITS)
+            .await,
+        Err(DocError::Throttled {
+            retry_after: Duration::from_secs(20)
+        })
+    );
+    assert!(
+        s.fake.requests()[2].received_at - s.fake.requests()[1].received_at
+            >= Duration::from_secs(1)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn content_rejects_missing_etag_and_streaming_overflow_preserves_no_partial_bytes() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.first("a", vec![]);
+    let metadata = tagged("a", "root-id", "report.txt", "\"first\"");
+    s.content(metadata.clone(), None, "text/plain", "one");
+    let chunks = tokio_stream::iter([Ok::<_, std::io::Error>("12345"), Ok("67890")]);
+    s.content(
+        metadata,
+        Some("\"first\""),
+        "text/plain",
+        axum::body::Body::from_stream(chunks),
+    );
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let item = upsert(&first);
+    assert_eq!(
+        source.fetch(item, LIMITS).await,
+        Err(DocError::VersionChanged)
+    );
+    assert_eq!(
+        source
+            .fetch(
+                item,
+                DocLimits {
+                    max_bytes: 6,
+                    ..LIMITS
+                }
+            )
+            .await,
+        Err(DocError::TooLarge)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn managed_wrong_tenant_and_disallowed_host_stop_before_graph() {
+    let mut s = Script::start().await;
+    let source = open(
+        &s.fake,
+        Kind::SharePoint,
+        drive_scope(),
+        Auth::ManagedIdentity {
+            client_id: Some(CLIENT),
+        },
+        vec![],
+    );
+    assert_eq!(
+        source.list_changes(None, LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    s.token_for(Uuid::from_u128(4), MARKER);
+    assert_eq!(
+        s.source().list_changes(None, LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    assert!(!format!("{:?}", s.source()).contains(MARKER));
+    s.verify();
+}
+
+struct CredentialFile(PathBuf);
+
+impl CredentialFile {
+    fn new(content: impl AsRef<[u8]>) -> Self {
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&target).unwrap();
+        let path = target.join(format!("msgraph-test-{}.fixture", Uuid::new_v4()));
+        std::fs::write(&path, content).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for CredentialFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
+fn oauth_source(fake: &FakeHttp, auth: Auth) -> GraphSource {
+    open(
+        fake,
+        Kind::SharePoint,
+        drive_scope(),
+        auth,
+        vec!["127.0.0.1".into()],
+    )
+}
+
+fn oauth_token(fake: &FakeHttp, value: &str) {
+    fake.push(ScriptedResponse::json(
+        json!({ "token_type":"Bearer", "expires_in": 3599,
+        "ext_expires_in":3599, "access_token":value }),
+    ));
+}
+
+fn empty_delta(fake: &FakeHttp) {
+    let link = fake.base_url.join(&format!("{DELTA}?token=poll")).unwrap();
+    fake.push(ScriptedResponse::json(
+        json!({"value":[], "@odata.deltaLink": link.as_str()}),
+    ));
+}
+
+fn oauth_form(fake: &FakeHttp, index: usize) -> BTreeMap<String, String> {
+    let records = fake.requests();
+    let request = &records[index];
+    assert_eq!(request.method, Method::POST);
+    assert_eq!(
+        request.path_and_query,
+        format!("/{TENANT}/oauth2/v2.0/token")
+    );
+    assert_eq!(
+        request.headers.get("content-type").unwrap(),
+        "application/x-www-form-urlencoded"
+    );
+    assert!(request.headers.get("authorization").is_none());
+    let mut form = fake.base_url.clone();
+    form.set_query(Some(std::str::from_utf8(&request.body).unwrap()));
+    let mut form: BTreeMap<_, _> = form.query_pairs().into_owned().collect();
+    assert_eq!(
+        form.remove("client_id").as_deref(),
+        Some(CLIENT.to_string().as_str())
+    );
+    assert_eq!(
+        form.remove("grant_type").as_deref(),
+        Some("client_credentials")
+    );
+    assert_eq!(
+        form.remove("scope").as_deref(),
+        Some("https://graph.microsoft.com/.default")
+    );
+    form
+}
+
+fn graph_get(fake: &FakeHttp, index: usize, expected: &str) {
+    let records = fake.requests();
+    assert_eq!(records[index].method, Method::GET);
+    assert!(records[index].path_and_query.starts_with(DELTA));
+    assert!(records[index].body.is_empty());
+    assert_eq!(
+        records[index].headers.get("authorization").unwrap(),
+        format!("Bearer {expected}").as_str()
+    );
+}
+
+#[tokio::test]
+async fn client_secret_exchange_is_read_only_and_redacts_invalid_client() {
+    let file = CredentialFile::new(b"fictional&credential\n");
+    let fake = FakeHttp::start([]).await;
+    oauth_token(&fake, "first-fictional-token");
+    empty_delta(&fake);
+    fake.push(error(
+        StatusCode::UNAUTHORIZED,
+        "InvalidAuthenticationToken",
+    ));
+    let mut denied =
+        ScriptedResponse::json(json!({"error":"invalid_client","error_description":MARKER}));
+    denied.status = StatusCode::BAD_REQUEST;
+    fake.push(denied);
+
+    let auth = Auth::ClientSecret {
+        client_id: CLIENT,
+        secret: SecretRef::File(file.0.clone()),
+    };
+    assert!(!format!("{auth:?}").contains(file.0.to_str().unwrap()));
+    let source = oauth_source(&fake, auth);
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let denied = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap_err();
+    assert_eq!(denied, DocError::Denied);
+    assert!(!format!("{denied:?} {denied}").contains(MARKER));
+    for index in [0, 3] {
+        let fields = oauth_form(&fake, index);
+        assert!(
+            fields.len() == 1
+                && fields
+                    .get("client_secret")
+                    .is_some_and(|value| value == "fictional&credential")
+        );
+    }
+    graph_get(&fake, 1, "first-fictional-token");
+    graph_get(&fake, 2, "first-fictional-token");
+    assert_eq!(fake.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn workload_identity_rereads_its_federated_assertion_on_refresh() {
+    let file = CredentialFile::new(b"fictional-federated-assertion-one\r\n");
+    let fake = FakeHttp::start([]).await;
+    oauth_token(&fake, "first-fictional-token");
+    empty_delta(&fake);
+    fake.push(error(
+        StatusCode::UNAUTHORIZED,
+        "InvalidAuthenticationToken",
+    ));
+    oauth_token(&fake, "rotated-fictional-token");
+    empty_delta(&fake);
+
+    let source = oauth_source(
+        &fake,
+        Auth::WorkloadIdentity {
+            client_id: CLIENT,
+            assertion: SecretRef::File(file.0.clone()),
+        },
+    );
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    std::fs::write(&file.0, b"fictional-federated-assertion-two").unwrap();
+    source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    for (index, expected) in [
+        (0, "fictional-federated-assertion-one"),
+        (3, "fictional-federated-assertion-two"),
+    ] {
+        let fields = oauth_form(&fake, index);
+        assert_eq!(fields.len(), 2);
+        assert!(fields["client_assertion"] == expected);
+        assert_eq!(
+            fields["client_assertion_type"],
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        );
+    }
+    graph_get(&fake, 1, "first-fictional-token");
+    graph_get(&fake, 2, "first-fictional-token");
+    graph_get(&fake, 4, "rotated-fictional-token");
+    assert_eq!(fake.requests().len(), 5);
+}
+
+#[tokio::test]
+async fn certificate_exchange_uses_a_signed_ps256_assertion_for_the_tenant_endpoint() {
+    use rsa::{
+        pkcs1::EncodeRsaPublicKey, pkcs8::EncodePrivateKey, rand_core::OsRng, RsaPrivateKey,
+    };
+
+    // Generate an ephemeral key so no private key is checked into a fixture.
+    let key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let pkcs8 = key.to_pkcs8_der().unwrap();
+    let private = CredentialFile::new(pkcs8.as_bytes());
+    // The fake authority needs the certificate bytes only for the thumbprint.
+    let certificate_bytes = b"fictional certificate thumbprint input";
+    let certificate = CredentialFile::new(certificate_bytes);
+    let fake = FakeHttp::start([]).await;
+    oauth_token(&fake, "certificate-fictional-token");
+    empty_delta(&fake);
+
+    let source = oauth_source(
+        &fake,
+        Auth::Certificate {
+            client_id: CLIENT,
+            certificate_der: certificate.0.clone(),
+            private_key_pkcs8_der: private.0.clone(),
+        },
+    );
+    source.list_changes(None, LIMITS).await.unwrap();
+    let fields = oauth_form(&fake, 0);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(
+        fields["client_assertion_type"],
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    );
+    let (message, signature) = fields["client_assertion"].rsplit_once('.').unwrap();
+    let (header, claims) = message.split_once('.').unwrap();
+    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap();
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
+    assert_eq!(header["alg"], "PS256");
+    assert_eq!(
+        header["x5t#S256"],
+        URL_SAFE_NO_PAD.encode(Sha256::digest(certificate_bytes))
+    );
+    assert_eq!(
+        claims["aud"],
+        fake.base_url
+            .join(&format!("{TENANT}/oauth2/v2.0/token"))
+            .unwrap()
+            .as_str()
+    );
+    assert_eq!(claims["iss"], CLIENT.to_string());
+    assert_eq!(claims["sub"], CLIENT.to_string());
+    assert!(Uuid::parse_str(claims["jti"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["nbf"].as_i64().unwrap(),
+        300
+    );
+    let key_der = key.to_public_key().to_pkcs1_der().unwrap();
+    ring::signature::UnparsedPublicKey::new(
+        &ring::signature::RSA_PSS_2048_8192_SHA256,
+        key_der.as_bytes(),
+    )
+    .verify(
+        message.as_bytes(),
+        &URL_SAFE_NO_PAD.decode(signature).unwrap(),
+    )
+    .unwrap();
+    graph_get(&fake, 1, "certificate-fictional-token");
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn latest_delta_occurrence_cancels_an_earlier_tombstone() {
+    let mut s = Script::start().await;
+    let poll = format!("{DELTA}?token=poll");
+    let next = format!("{DELTA}?$skiptoken=next");
+    s.token("initial");
+    s.first("a", vec![]);
+    s.page(
+        &poll,
+        vec![json!({"id":"a","deleted":{"state":"deleted"}})],
+        &next,
+        true,
+    );
+    s.page(
+        &next,
+        vec![json!({"id":"a","deleted":{"state":"deleted"}}), feed("a")],
+        &format!("{DELTA}?token=done"),
+        false,
+    );
+    s.report("a", vec![]);
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let second = source
+        .list_changes(first.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(second.more && second.changes.is_empty());
+    let third = source
+        .list_changes(second.next_cursor.as_ref(), LIMITS)
+        .await
+        .unwrap();
+    assert!(!third.more && third.changes.is_empty());
+    s.verify();
+}
+
+#[tokio::test]
+async fn root_probe_accepts_documented_root_without_parent_and_does_not_claim_read_only_proof() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    let mut root = folder("root-id", "OneDrive", None);
+    root.as_object_mut().unwrap().remove("parentReference");
+    s.json("/v1.0/drives/drive/root", root);
+    let source = s.source();
+    let posture = source.probe().await.unwrap();
+    assert!(
+        !posture.read_only_proven && posture.granted_scopes.is_empty() && posture.warning.is_some()
+    );
+    assert_eq!(posture.identity, CLIENT.to_string());
+    s.verify();
+}
+
+#[tokio::test]
+async fn office_content_is_unchanged_and_download_redirect_must_pass_egress() {
+    let mut s = Script::start().await;
+    let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    let mut docx = tagged("a", "root-id", "report.docx", "\"first\"");
+    docx["file"]["mimeType"] = json!(mime);
+    s.token("initial");
+    s.page(
+        DELTA,
+        vec![feed("a")],
+        &format!("{DELTA}?token=poll"),
+        false,
+    );
+    s.item(docx.clone());
+    s.item(folder("root-id", "root", None));
+    s.acl("a", vec![]);
+    s.content(docx.clone(), Some("\"first\""), mime, &b"PK\0"[..]);
+    s.item(docx);
+    s.graph(
+        "/v1.0/drives/drive/items/a/content",
+        with_header(
+            ScriptedResponse::new(StatusCode::FOUND, ""),
+            "location",
+            "https://unapproved.example/content?tempauth=fictional-download-marker",
+        ),
+    );
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let document = upsert(&first);
+    assert_eq!(document.export_media_type, None);
+    let outcome = source.fetch(document, LIMITS).await.unwrap();
+    assert_eq!(outcome.bytes, b"PK\0");
+    assert_eq!(outcome.media_type, mime);
+    assert_eq!(
+        source.fetch(document, LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn cursor_cannot_be_reused_for_another_scope_or_follow_another_drive() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.first("a", vec![]);
+    s.page(
+        &format!("{DELTA}?token=poll"),
+        vec![],
+        "/v1.0/drives/other/root/delta?token=elsewhere",
+        true,
+    );
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    let cursor = first.next_cursor.as_ref();
+    let other = managed(
+        &s.fake,
+        Scope::Drive {
+            drive_id: "other".into(),
+            folder_id: None,
+        },
+    );
+    assert_eq!(
+        other.list_changes(cursor, LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    assert_eq!(
+        source.list_changes(cursor, LIMITS).await,
+        Err(DocError::OutOfScope)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn first_sync_checkpoints_unread_ids_in_a_large_graph_page() {
+    let mut s = Script::start().await;
+    let next = format!("{DELTA}?$skiptoken=page-2");
+    let done = format!("{DELTA}?token=complete");
+    let ids: Vec<_> = (0..42).map(|index| format!("item-{index:02}")).collect();
+    s.token("initial");
+    s.page(
+        DELTA,
+        ids[..40].iter().map(|id| feed(id)).collect(),
+        &next,
+        true,
+    );
+    let limits = DocLimits {
+        max_items: 13,
+        ..LIMITS
+    };
+    for (index, batch) in ids[..40].chunks(limits.max_items).enumerate() {
+        if index == 1 {
+            s.token("reopened");
+        }
+        for (offset, id) in batch.iter().enumerate() {
+            s.item(tagged(id, "root-id", &format!("{id}.txt"), "\"first\""));
+            if offset == 0 {
+                s.item(folder("root-id", "root", None));
+            }
+            s.acl(id, vec![]);
+        }
+    }
+    s.page(
+        &next,
+        ids[40..].iter().map(|id| feed(id)).collect(),
+        &done,
+        false,
+    );
+    s.report(&ids[40], vec![]);
+    s.item(tagged(&ids[41], "root-id", "last.txt", "\"first\""));
+    s.acl(&ids[41], vec![]);
+
+    let mut source = s.source();
+    let mut cursor = None;
+    let mut listed = Vec::new();
+    for (index, expected_count) in [13, 13, 13, 1, 2].into_iter().enumerate() {
+        let page = source.list_changes(cursor.as_ref(), limits).await.unwrap();
+        assert_eq!(page.changes.len(), expected_count);
+        assert_eq!(page.more, index < 4);
+        page.validate(cursor.as_ref(), limits.max_items).unwrap();
+        for change in page.changes {
+            let DocChange::Upsert { item } = change else {
+                panic!("initial scan must list files")
+            };
+            listed.push(item.id);
+        }
+        let persisted = serde_json::to_string(&page.next_cursor).unwrap();
+        cursor = serde_json::from_str(&persisted).unwrap();
+        if index == 0 {
+            source = s.source();
+        }
+    }
+    assert_eq!(
+        listed,
+        ids.iter()
+            .map(|id| format!("drive:{id}"))
+            .collect::<Vec<_>>()
+    );
+    s.verify();
+}
+
+fn hosted_source(
+    fake: &FakeHttp,
+    endpoint: Option<String>,
+    identity_header: Option<String>,
+    hosts: Vec<String>,
+) -> GraphSource {
+    GraphSource::open(
+        Config {
+            kind: Kind::OneDrive,
+            tenant_id: TENANT,
+            scope: drive_scope(),
+            auth: Auth::ManagedIdentity {
+                client_id: Some(CLIENT),
+            },
+            allow_hosts: hosts,
+        },
+        Endpoints {
+            graph: fake.base_url.clone(),
+            authority: fake.base_url.clone(),
+            imds: fake.base_url.join(IMDS).unwrap(),
+            hosted: HostedIdentitySource::Fixture {
+                endpoint,
+                header: identity_header,
+            },
+        },
+        RetryPolicy::default(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn hosted_identity_uses_azure_local_token_protocol_and_keeps_header_off_graph() {
+    let graph = FakeHttp::start([]).await;
+    let platform = FakeHttp::start([]).await;
+    let token = jwt(TENANT, "hosted-identity");
+    for path in ["/MSI/token", "/identity/token"] {
+        platform.push(ScriptedResponse::json(
+            json!({"access_token": token, "expires_on": (Utc::now().timestamp() + 3600).to_string(),
+            "resource":"https://graph.microsoft.com/", "token_type":"Bearer", "client_id":CLIENT}),
+        ));
+        empty_delta(&graph);
+        let source = hosted_source(
+            &graph,
+            Some(platform.base_url.join(path).unwrap().into()),
+            Some(MARKER.into()),
+            vec!["127.0.0.1".into()],
+        );
+        source.list_changes(None, LIMITS).await.unwrap();
+    }
+    assert_eq!(platform.requests().len(), 2);
+    assert_eq!(graph.requests().len(), 2);
+    for (index, path) in ["/MSI/token", "/identity/token"].into_iter().enumerate() {
+        let call = &platform.requests()[index];
+        let url = platform.base_url.join(&call.path_and_query).unwrap();
+        let params: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(call.method, Method::GET);
+        assert_eq!(url.path(), path);
+        assert_eq!(params.len(), 3);
+        assert_eq!(params["api-version"], "2019-08-01");
+        assert_eq!(params["resource"], "https://graph.microsoft.com/");
+        assert_eq!(params["client_id"], CLIENT.to_string());
+        assert!(call.headers["x-identity-header"] == MARKER);
+        assert!(!call.headers.contains_key("metadata"));
+        assert!(!call.headers.contains_key("authorization"));
+        assert!(call.body.is_empty());
+        graph_get(&graph, index, &token);
+        assert!(!graph.requests()[index]
+            .headers
+            .contains_key("x-identity-header"));
+    }
+}
+
+#[tokio::test]
+async fn hosted_identity_configuration_denials_precede_any_credential_request() {
+    let graph = FakeHttp::start([]).await;
+    let local = graph.base_url.join("/MSI/token").unwrap().to_string();
+    let mut unapproved = graph.base_url.join("/MSI/token").unwrap();
+    unapproved.set_host(Some("localhost")).unwrap();
+    let mut credential_url = graph.base_url.join("/MSI/token").unwrap();
+    credential_url.set_username("fictional").unwrap();
+    for (endpoint, header, expected) in [
+        (Some(local.clone()), None, DocError::Denied),
+        (None, Some(MARKER), DocError::Denied),
+        (Some(local.clone()), Some("\r\ninvalid"), DocError::Denied),
+        (Some("not a URL".into()), Some(MARKER), DocError::Invalid),
+        (Some(unapproved.into()), Some(MARKER), DocError::OutOfScope),
+        (
+            Some(credential_url.into()),
+            Some(MARKER),
+            DocError::OutOfScope,
+        ),
+        (
+            Some(format!("{local}?resource=other")),
+            Some(MARKER),
+            DocError::OutOfScope,
+        ),
+        (
+            Some("https://example.com/token".into()),
+            Some(MARKER),
+            DocError::OutOfScope,
+        ),
+    ] {
+        let source = hosted_source(
+            &graph,
+            endpoint,
+            header.map(str::to_owned),
+            vec!["127.0.0.1".into(), "example.com".into()],
+        );
+        let error = source.list_changes(None, LIMITS).await.unwrap_err();
+        assert_eq!(error, expected);
+        assert!(!format!("{error} {error:?} {source:?}").contains(MARKER));
+    }
+    assert!(graph.requests().is_empty());
+}
+
+#[tokio::test]
+async fn unusable_hosted_tokens_and_redirects_are_refused_before_graph() {
+    let graph = FakeHttp::start([]).await;
+    let platform = FakeHttp::start([]).await;
+    let token = jwt(TENANT, "hosted-identity");
+    let expiry = (Utc::now().timestamp() + 3600).to_string();
+    let endpoint = platform.base_url.join("/MSI/token").unwrap().to_string();
+    let mut cases = vec![
+        (
+            json!({"access_token":token,"token_type":"Bearer","expires_on":"1"}),
+            DocError::Denied,
+        ),
+        (
+            json!({"access_token":token,"token_type":"Bearer","expires_on":"invalid"}),
+            DocError::Denied,
+        ),
+        (
+            json!({"access_token":token,"token_type":"Bearer"}),
+            DocError::Denied,
+        ),
+        (
+            json!({"access_token":token,"token_type":"Other","expires_on":expiry}),
+            DocError::Denied,
+        ),
+        (
+            json!({"access_token":"opaque","token_type":"Bearer","expires_on":expiry}),
+            DocError::Denied,
+        ),
+    ]
+    .into_iter()
+    .map(|(body, reason)| (ScriptedResponse::json(body), reason))
+    .collect::<Vec<_>>();
+    cases.push((
+        with_header(
+            ScriptedResponse::new(StatusCode::FOUND, ""),
+            "location",
+            graph.base_url.as_str(),
+        ),
+        DocError::Invalid,
+    ));
+    for (reply, expected) in cases {
+        platform.push(reply);
+        let source = hosted_source(
+            &graph,
+            Some(endpoint.clone()),
+            Some(MARKER.into()),
+            vec!["127.0.0.1".into()],
+        );
+        assert_eq!(source.list_changes(None, LIMITS).await, Err(expected));
+    }
+    assert!(graph.requests().is_empty());
+    assert_eq!(platform.requests().len(), 6);
+}
+
+#[tokio::test]
+async fn invalid_configuration_limits_and_cursors_do_not_issue_requests() {
+    let s = Script::start().await;
+    for (kind, tenant_id, scope) in [
+        (Kind::OneDrive, Uuid::nil(), drive_scope()),
+        (
+            Kind::OneDrive,
+            TENANT,
+            Scope::Site {
+                site_id: SITE.into(),
+            },
+        ),
+        (
+            Kind::SharePoint,
+            TENANT,
+            Scope::Site {
+                site_id: "root".into(),
+            },
+        ),
+        (
+            Kind::SharePoint,
+            TENANT,
+            Scope::Drive {
+                drive_id: "../other".into(),
+                folder_id: None,
+            },
+        ),
+        (
+            Kind::SharePoint,
+            TENANT,
+            Scope::Drive {
+                drive_id: "drive".into(),
+                folder_id: Some("..".into()),
+            },
+        ),
+    ] {
+        assert!(matches!(
+            GraphSource::new(Config {
+                kind,
+                tenant_id,
+                scope,
+                auth: Auth::ManagedIdentity { client_id: None },
+                allow_hosts: vec![]
+            }),
+            Err(DocError::Invalid)
+        ));
+    }
+    let source = s.source();
+    assert_eq!(
+        source
+            .list_changes(Some(&Cursor::new("{broken")), LIMITS)
+            .await,
+        Err(DocError::Invalid)
+    );
+    assert_eq!(
+        source
+            .list_changes(
+                None,
+                DocLimits {
+                    max_items: 0,
+                    ..LIMITS
+                }
+            )
+            .await,
+        Err(DocError::Invalid)
+    );
+    assert_eq!(
+        source
+            .list_changes(
+                None,
+                DocLimits {
+                    timeout: Duration::ZERO,
+                    ..LIMITS
+                }
+            )
+            .await,
+        Err(DocError::Unavailable)
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn invalid_delta_and_resync_links_never_advance_coverage() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    let next = format!("{DELTA}?$skiptoken=first");
+    let mut first_page = s.fake.base_url.join(DELTA).unwrap();
+    first_page
+        .query_pairs_mut()
+        .append_pair("$top", "100")
+        .append_pair("$select", "id,file,folder,root,deleted,remoteItem,package");
+    let done = format!("{DELTA}?token=done");
+    let bad_restart = s.url("/v1.0/drives/other/root/delta?token=restart");
+    let cases = vec![
+        (
+            ScriptedResponse::new(StatusCode::OK, "broken-json"),
+            DocError::Invalid,
+        ),
+        (
+            ScriptedResponse::json(json!({"value":[]})),
+            DocError::Invalid,
+        ),
+        (
+            ScriptedResponse::json(
+                json!({"value":[], "@odata.nextLink":s.url(&next), "@odata.deltaLink":s.url(&done)}),
+            ),
+            DocError::Invalid,
+        ),
+        (
+            ScriptedResponse::json(
+                json!({"value":[{"id":"../other"}], "@odata.deltaLink":s.url(&done)}),
+            ),
+            DocError::Invalid,
+        ),
+        (
+            ScriptedResponse::json(json!({"value":[], "@odata.nextLink":first_page.as_str()})),
+            DocError::Invalid,
+        ),
+        (
+            ScriptedResponse::json(
+                json!({"value":[], "@odata.deltaLink":s.url(&format!("{DELTA}?token=latest"))}),
+            ),
+            DocError::OutOfScope,
+        ),
+        (
+            ScriptedResponse::json(
+                json!({"value":[], "@odata.deltaLink":s.url(&format!("{DELTA}?access_token={MARKER}"))}),
+            ),
+            DocError::OutOfScope,
+        ),
+        (
+            with_header(
+                error(StatusCode::GONE, "resyncChangesApplyDifferences"),
+                "location",
+                &bad_restart,
+            ),
+            DocError::OutOfScope,
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (response, reason) in cases {
+        s.graph(DELTA, response);
+        expected.push(reason);
+    }
+    for _ in 0..2 {
+        s.graph(DELTA, error(StatusCode::GONE, "resyncRequired"));
+    }
+    expected.push(DocError::Unavailable);
+    let source = s.source();
+    for reason in expected {
+        assert_eq!(source.list_changes(None, LIMITS).await, Err(reason));
+    }
+    s.verify();
+}
+
+#[tokio::test]
+async fn inconsistent_metadata_and_acl_paging_refuse_the_page() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    let poll = format!("{DELTA}?token=poll");
+    let item_path = "/v1.0/drives/drive/items/a";
+    let acl = "/v1.0/drives/drive/items/a/permissions";
+    for attempt in 0..5 {
+        s.page(DELTA, vec![feed("a")], &poll, false);
+        match attempt {
+            0 => s.graph(item_path, error(StatusCode::NOT_FOUND, "itemNotFound")),
+            1 => {
+                let mut metadata = tagged("a", "root-id", "report.txt", "\"first\"");
+                metadata["parentReference"]["driveId"] = json!("other");
+                s.json(item_path, metadata);
+            }
+            2 => s.item(tagged("a", "a", "report.txt", "\"first\"")),
+            3 => {
+                s.item(tagged("a", "root-id", "report.txt", "\"first\""));
+                s.item(folder("root-id", "root", None));
+                s.json(
+                    acl,
+                    json!({"value":[grant("person")], "@odata.nextLink":s.url(acl)}),
+                );
+            }
+            _ => {
+                let mut metadata = tagged("a", "root-id", "report.txt", "\"first\"");
+                metadata.as_object_mut().unwrap().remove("eTag");
+                metadata.as_object_mut().unwrap().remove("cTag");
+                s.item(metadata);
+                s.item(folder("root-id", "root", None));
+            }
+        }
+    }
+    let source = s.source();
+    for reason in [
+        DocError::Unavailable,
+        DocError::OutOfScope,
+        DocError::Invalid,
+        DocError::Invalid,
+    ] {
+        assert_eq!(source.list_changes(None, LIMITS).await, Err(reason));
+    }
+    let missed = source.list_changes(None, LIMITS).await.unwrap();
+    assert!(missed.changes.is_empty());
+    assert_eq!(
+        missed.skipped.as_slice(),
+        [munarium_matrix_docsource::DocSkip {
+            id: Some("drive:a".into()),
+            reason: DocError::VersionChanged
+        }]
+    );
+    s.verify();
+}
+
+#[tokio::test]
+async fn fetch_refuses_partial_wrong_media_wrong_length_and_failed_preconditions() {
+    let mut s = Script::start().await;
+    s.token("initial");
+    s.first("a", vec![]);
+    let metadata = tagged("a", "root-id", "report.txt", "\"first\"");
+    let bytes_response = |status, body| {
+        with_header(
+            with_header(
+                ScriptedResponse::new(status, body),
+                "content-type",
+                "text/plain",
+            ),
+            "etag",
+            "\"first\"",
+        )
+    };
+    let expected = [
+        (
+            ScriptedResponse::new(StatusCode::FOUND, ""),
+            DocError::Invalid,
+        ),
+        (
+            error(StatusCode::NOT_FOUND, "itemNotFound"),
+            DocError::VersionChanged,
+        ),
+        (
+            error(StatusCode::PRECONDITION_FAILED, "preconditionFailed"),
+            DocError::VersionChanged,
+        ),
+        (
+            error(StatusCode::PAYLOAD_TOO_LARGE, "requestBodyTooLarge"),
+            DocError::TooLarge,
+        ),
+        (
+            bytes_response(StatusCode::PARTIAL_CONTENT, "one"),
+            DocError::Invalid,
+        ),
+        (
+            with_header(
+                bytes_response(StatusCode::OK, "one"),
+                "content-encoding",
+                "gzip",
+            ),
+            DocError::UnsupportedMedia,
+        ),
+        (
+            with_header(
+                bytes_response(StatusCode::OK, "one"),
+                "content-type",
+                "application/pdf",
+            ),
+            DocError::UnsupportedMedia,
+        ),
+        (
+            bytes_response(StatusCode::OK, "x"),
+            DocError::VersionChanged,
+        ),
+    ];
+    let mut reasons = Vec::new();
+    for (response, reason) in expected {
+        s.item(metadata.clone());
+        s.graph("/v1.0/drives/drive/items/a/content", response);
+        reasons.push(reason);
+    }
+    s.graph(
+        "/v1.0/drives/drive/items/a",
+        error(StatusCode::NOT_FOUND, "itemNotFound"),
+    );
+    reasons.push(DocError::VersionChanged);
+    let source = s.source();
+    let first = source.list_changes(None, LIMITS).await.unwrap();
+    for reason in reasons {
+        assert_eq!(source.fetch(upsert(&first), LIMITS).await, Err(reason));
+    }
+    s.verify();
+}
+
+#[tokio::test]
+async fn unreadable_and_oversized_credential_files_never_reach_the_token_endpoint() {
+    let fake = FakeHttp::start([]).await;
+    let empty = CredentialFile::new([]);
+    let not_text = CredentialFile::new([0xff]);
+    let too_large = CredentialFile::new(vec![b'x'; 64 * 1024 + 1]);
+    let missing = empty.0.with_extension("missing");
+    for path in [
+        empty.0.clone(),
+        not_text.0.clone(),
+        too_large.0.clone(),
+        missing,
+    ] {
+        let source = oauth_source(
+            &fake,
+            Auth::WorkloadIdentity {
+                client_id: CLIENT,
+                assertion: SecretRef::File(path),
+            },
+        );
+        assert_eq!(
+            source.list_changes(None, LIMITS).await,
+            Err(DocError::Denied)
+        );
+    }
+    assert!(fake.requests().is_empty());
+}

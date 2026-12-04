@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Microsoft Graph v1.0 document sources for SharePoint Online and OneDrive.
+
+#![forbid(unsafe_code)]
+
+mod auth;
+mod delta;
+mod http;
+mod model;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use munarium_matrix_docsource::{
+    http::RetryPolicy, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError,
+    DocLimits, DocPosture, DocumentRef, DocumentSource, FetchedDocument, LogicalPath,
+    ReadPrincipal, Result,
+};
+use reqwest::{
+    header::{CONTENT_ENCODING, CONTENT_TYPE, ETAG, LOCATION},
+    StatusCode, Url,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tokio::time::{timeout_at, Instant};
+use uuid::Uuid;
+
+pub use auth::{Auth, SecretRef};
+use auth::{Credentials, HostedIdentitySource};
+use http::Http;
+use model::{Collection, Drive, DriveItem, Permission};
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    SharePoint,
+    OneDrive,
+}
+
+#[derive(Clone, Serialize)]
+pub enum Scope {
+    /// All document libraries visible to this application in one site.
+    Site { site_id: String },
+    /// An explicit drive ID, optionally restricted to a folder by item ID.
+    Drive {
+        drive_id: String,
+        folder_id: Option<String>,
+    },
+}
+
+pub struct Config {
+    pub kind: Kind,
+    pub tenant_id: Uuid,
+    pub scope: Scope,
+    pub auth: Auth,
+    pub allow_hosts: Vec<String>,
+}
+
+struct Endpoints {
+    graph: Url,
+    authority: Url,
+    imds: Url,
+    hosted: HostedIdentitySource,
+}
+
+/// A read-only connector. The supplied cursor holds the durable listing state.
+pub struct GraphSource {
+    kind: Kind,
+    scope: Scope,
+    scope_id: String,
+    cursor_binding: String,
+    identity: String,
+    http: Http,
+}
+
+impl fmt::Debug for GraphSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphSource")
+            .field("kind", &self.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GraphSource {
+    pub fn new(config: Config) -> Result<Self> {
+        Self::open(
+            config,
+            Endpoints {
+                graph: Url::parse("https://graph.microsoft.com/").map_err(|_| DocError::Invalid)?,
+                authority: Url::parse("https://login.microsoftonline.com/")
+                    .map_err(|_| DocError::Invalid)?,
+                imds: Url::parse(auth::IMDS_ENDPOINT).map_err(|_| DocError::Invalid)?,
+                hosted: HostedIdentitySource::Environment,
+            },
+            RetryPolicy::default(),
+        )
+    }
+
+    fn open(config: Config, endpoints: Endpoints, retry: RetryPolicy) -> Result<Self> {
+        match &config.scope {
+            Scope::Site { site_id }
+                if matches!(config.kind, Kind::SharePoint) && valid_site_id(site_id) => {}
+            Scope::Drive {
+                drive_id,
+                folder_id,
+            } if valid_component(drive_id) && folder_id.as_deref().is_none_or(valid_component) => {}
+            _ => return Err(DocError::Invalid),
+        }
+        if config.tenant_id.is_nil() {
+            return Err(DocError::Invalid);
+        }
+        let identity = config.auth.identity();
+        let scope_id = fingerprint(&(
+            endpoints.graph.as_str(),
+            config.kind,
+            config.tenant_id,
+            &config.scope,
+        ))?;
+        let cursor_binding = fingerprint(&(&scope_id, &identity, endpoints.authority.as_str()))?;
+        let http = Http::new(
+            endpoints.graph,
+            config.allow_hosts,
+            Credentials {
+                auth: config.auth,
+                tenant: config.tenant_id,
+                authority: endpoints.authority,
+                imds: endpoints.imds,
+                hosted: endpoints.hosted,
+            },
+            retry,
+        )?;
+        Ok(Self {
+            kind: config.kind,
+            scope: config.scope,
+            scope_id,
+            cursor_binding,
+            identity,
+            http,
+        })
+    }
+
+    fn folder_id(&self) -> Option<&str> {
+        match &self.scope {
+            Scope::Drive { folder_id, .. } => folder_id.as_deref(),
+            Scope::Site { .. } => None,
+        }
+    }
+
+    fn route(&self, parts: &[&str]) -> Result<Url> {
+        let mut url = self.http.graph().clone();
+        url.path_segments_mut()
+            .map_err(|_| DocError::Invalid)?
+            .pop_if_empty()
+            .push("v1.0")
+            .extend(parts);
+        Ok(url)
+    }
+
+    fn item_route(&self, drive: &str, id: &str, tail: Option<&str>) -> Result<Url> {
+        let mut parts = vec!["drives", drive, "items", id];
+        parts.extend(tail);
+        self.route(&parts)
+    }
+
+    fn continuation(&self, value: &str, route: &Url, delta: bool) -> Result<Url> {
+        let url = Url::parse(value).map_err(|_| DocError::Invalid)?;
+        self.http.check_graph(&url)?;
+        let matching_delta = |path: &str| {
+            url.path() == path || url.path().strip_prefix(path).is_some_and(opaque_token)
+        };
+        let matching_path = url.path() == route.path()
+            || delta
+                && (matching_delta(route.path())
+                    || route
+                        .path()
+                        .strip_suffix("/root/delta")
+                        .is_some_and(|drive| matching_delta(&format!("{drive}/delta"))));
+        let opaque_query = delta && url.query().is_some_and(opaque_token);
+        if !matching_path
+            || !opaque_query
+                && url.query_pairs().any(|(key, val)| {
+                    !matches!(
+                        key.as_ref(),
+                        "$skiptoken"
+                            | "$deltatoken"
+                            | "$skip"
+                            | "$top"
+                            | "$select"
+                            | "token"
+                            | "skiptoken"
+                            | "deltatoken"
+                    ) || key == "token" && val.trim_matches('\'').eq_ignore_ascii_case("latest")
+                })
+        {
+            return Err(DocError::OutOfScope);
+        }
+        Ok(url)
+    }
+
+    async fn drives(&self, deadline: Instant) -> Result<BTreeSet<String>> {
+        let site_id = match &self.scope {
+            Scope::Site { site_id } => site_id,
+            Scope::Drive { drive_id, .. } => return Ok(BTreeSet::from([drive_id.clone()])),
+        };
+        let route = self.route(&["sites", site_id, "drives"])?;
+        let mut url = route.clone();
+        let mut seen_links = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        loop {
+            if !seen_links.insert(url.clone()) {
+                return Err(DocError::Invalid);
+            }
+            let page = self.read_libraries(&route, url, deadline).await?;
+            ids.extend(page.ids);
+            match page.next {
+                Some(link) => url = link,
+                None => return Ok(ids),
+            }
+        }
+    }
+
+    async fn read_libraries(
+        &self,
+        route: &Url,
+        url: Url,
+        deadline: Instant,
+    ) -> Result<LibraryPage> {
+        let page: Collection<Drive> = http::json(self.http.get(url, deadline).await?).await?;
+        if page.delta.is_some() || page.value.iter().any(|drive| !valid_component(&drive.id)) {
+            return Err(DocError::Invalid);
+        }
+        let next = page
+            .next
+            .as_deref()
+            .map(|link| self.continuation(link, route, false))
+            .transpose()?;
+        Ok(LibraryPage {
+            ids: page.value.into_iter().map(|drive| drive.id).collect(),
+            next,
+        })
+    }
+
+    async fn metadata(
+        &self,
+        drive: &str,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<Option<DriveItem>> {
+        let mut url = self.item_route(drive, id, None)?;
+        url.query_pairs_mut().append_pair("$select", "id,name,size,lastModifiedDateTime,parentReference,eTag,cTag,file,folder,root,deleted,remoteItem,package");
+        let response = self.http.get(url, deadline).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let item: DriveItem = http::json(response).await?;
+        if item.id != id {
+            return Err(DocError::OutOfScope);
+        }
+        item.check_drive(drive)?;
+        Ok(item.deleted.is_none().then_some(item))
+    }
+
+    async fn locate(
+        &self,
+        drive: &str,
+        item: &DriveItem,
+        folders: &mut BTreeMap<String, Folder>,
+        deadline: Instant,
+    ) -> Result<Location> {
+        let mut ancestor = item
+            .parent_reference
+            .as_ref()
+            .and_then(|parent| parent.id.clone())
+            .ok_or(DocError::Invalid)?;
+        let mut ancestors = Vec::new();
+        let mut names = vec![item.name.clone().ok_or(DocError::Invalid)?];
+        let mut in_scope = self.folder_id().is_none();
+        loop {
+            if !valid_component(&ancestor) || ancestor == item.id || ancestors.contains(&ancestor) {
+                return Err(DocError::Invalid);
+            }
+            if !folders.contains_key(&ancestor) {
+                let metadata = self
+                    .metadata(drive, &ancestor, deadline)
+                    .await?
+                    .ok_or(DocError::Unavailable)?;
+                if metadata.folder.is_none() || metadata.remote_item.is_some() {
+                    return Err(DocError::OutOfScope);
+                }
+                folders.insert(
+                    ancestor.clone(),
+                    Folder {
+                        name: metadata.name.ok_or(DocError::Invalid)?,
+                        parent: metadata.parent_reference.and_then(|parent| parent.id),
+                        root: metadata.root.is_some(),
+                    },
+                );
+            }
+            let folder = &folders[&ancestor];
+            if Some(ancestor.as_str()) == self.folder_id() {
+                in_scope = true;
+            } else if !folder.root && (self.folder_id().is_none() || !in_scope) {
+                names.push(folder.name.clone());
+            }
+            ancestors.push(ancestor);
+            if folder.root {
+                break;
+            }
+            ancestor = folder.parent.clone().ok_or(DocError::Invalid)?;
+        }
+        let path = in_scope.then(|| {
+            if names.iter().any(|name| name.contains('/')) {
+                return Err(DocError::Invalid);
+            }
+            if matches!(self.scope, Scope::Site { .. }) {
+                names.push(drive.to_owned());
+            }
+            names.reverse();
+            LogicalPath::new(names.join("/"))
+        });
+        Ok(Location { ancestors, path })
+    }
+
+    async fn permissions(
+        &self,
+        drive: &str,
+        item: &str,
+        deadline: Instant,
+    ) -> Result<Vec<ReadPrincipal>> {
+        let route = self.item_route(drive, item, Some("permissions"))?;
+        let mut url = route.clone();
+        let mut seen_links = BTreeSet::new();
+        let mut principals = BTreeMap::new();
+        let now = Utc::now();
+        loop {
+            if !seen_links.insert(url.clone()) {
+                return Err(DocError::Invalid);
+            }
+            let page: Collection<Permission> =
+                http::json(self.http.get(url, deadline).await?).await?;
+            for permission in page.value {
+                permission.add_principals(drive, item, now, &mut principals);
+            }
+            match page.next {
+                Some(link) => url = self.continuation(&link, &route, false)?,
+                None => return Ok(principals.into_values().collect()),
+            }
+        }
+    }
+
+    async fn fetch_inner(
+        &self,
+        item: &DocumentRef,
+        limits: DocLimits,
+        deadline: Instant,
+    ) -> Result<FetchedDocument> {
+        let (drive, id) = item.id.split_once(':').ok_or(DocError::OutOfScope)?;
+        if item.scope != self.scope_id || !valid_component(drive) || !valid_component(id) {
+            return Err(DocError::OutOfScope);
+        }
+        if self.scope_is_wrong(drive, deadline).await? {
+            return Err(DocError::OutOfScope);
+        }
+        if item.size.is_some_and(|size| size > limits.max_bytes) {
+            return Err(DocError::TooLarge);
+        }
+        let metadata = self
+            .metadata(drive, id, deadline)
+            .await?
+            .ok_or(DocError::VersionChanged)?;
+        self.check_fetch_metadata(drive, item, &metadata, deadline)
+            .await?;
+
+        let mut response = self
+            .http
+            .get(self.item_route(drive, id, Some("content"))?, deadline)
+            .await?;
+        // Graph's preauthenticated Location needs the allowlist, but no bearer.
+        if response.status() == StatusCode::FOUND {
+            let link = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or(DocError::Invalid)?;
+            response = self
+                .http
+                .download(Url::parse(link).map_err(|_| DocError::Invalid)?, deadline)
+                .await?;
+        }
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(DocError::VersionChanged);
+        }
+        http::expect_ok(&response)?;
+        let observed = response
+            .headers()
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok());
+        let pinned = observed.is_some_and(|tag| {
+            tag.starts_with('"')
+                && tag.ends_with('"')
+                && tag.len() > 2
+                && (tag == item.version || Some(tag) == metadata.ctag.as_deref())
+        });
+        if !pinned {
+            return Err(DocError::VersionChanged);
+        }
+        if response
+            .headers()
+            .get(CONTENT_ENCODING)
+            .is_some_and(|value| value != "identity")
+        {
+            return Err(DocError::UnsupportedMedia);
+        }
+        let media = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim);
+        if !media.is_some_and(|media| {
+            media.eq_ignore_ascii_case(&item.media_type)
+                || media.eq_ignore_ascii_case("application/octet-stream")
+        }) {
+            return Err(DocError::UnsupportedMedia);
+        }
+        let bytes = http::bytes(response, limits.max_bytes).await?;
+        if item.size.is_some_and(|size| size != bytes.len() as u64) {
+            return Err(DocError::VersionChanged);
+        }
+        if self.folder_id().is_some() {
+            let current = self
+                .metadata(drive, id, deadline)
+                .await?
+                .ok_or(DocError::VersionChanged)?;
+            self.check_fetch_metadata(drive, item, &current, deadline)
+                .await?;
+        }
+        let fetched = FetchedDocument {
+            bytes,
+            media_type: item.media_type.clone(),
+            version: item.version.clone(),
+        };
+        fetched.validate(item, limits.max_bytes)?;
+        Ok(fetched)
+    }
+
+    async fn scope_is_wrong(&self, drive: &str, deadline: Instant) -> Result<bool> {
+        Ok(match &self.scope {
+            Scope::Drive { drive_id, .. } => drive != drive_id,
+            Scope::Site { .. } => !self.drives(deadline).await?.contains(drive),
+        })
+    }
+
+    async fn check_fetch_metadata(
+        &self,
+        drive: &str,
+        item: &DocumentRef,
+        metadata: &DriveItem,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.folder_id().is_some() {
+            self.locate(drive, metadata, &mut BTreeMap::new(), deadline)
+                .await?
+                .path
+                .ok_or(DocError::OutOfScope)??;
+        }
+        munarium_matrix_docsource::verify_version(&item.version, metadata.version()?)?;
+        if item.export_media_type.is_some() || item.media_type != metadata.media()? {
+            return Err(DocError::UnsupportedMedia);
+        }
+        Ok(())
+    }
+}
+
+struct Folder {
+    name: String,
+    parent: Option<String>,
+    root: bool,
+}
+
+struct Location {
+    ancestors: Vec<String>,
+    path: Option<Result<LogicalPath>>,
+}
+
+struct LibraryPage {
+    ids: BTreeSet<String>,
+    next: Option<Url>,
+}
+
+fn fingerprint(value: &impl Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| DocError::Invalid)?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+fn valid_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= 1024
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.!~,".contains(&byte))
+}
+
+fn valid_component(id: &str) -> bool {
+    valid_id(id) && !id.contains(',')
+}
+
+fn valid_site_id(id: &str) -> bool {
+    let mut parts = id.split(',');
+    let (Some(host), Some(collection), Some(site), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        && Uuid::parse_str(collection).is_ok()
+        && Uuid::parse_str(site).is_ok()
+}
+
+fn opaque_token(value: &str) -> bool {
+    value
+        .strip_prefix("(token=")
+        .and_then(|value| value.strip_suffix(')'))
+        .is_some_and(|token| {
+            !token.is_empty()
+                && !token.contains(['/', '&'])
+                && !token.trim_matches('\'').eq_ignore_ascii_case("latest")
+        })
+}
+
+fn deadline(timeout: Duration) -> Result<Instant> {
+    Instant::now().checked_add(timeout).ok_or(DocError::Invalid)
+}
+
+#[async_trait]
+impl DocumentSource for GraphSource {
+    fn kind(&self) -> &'static str {
+        match self.kind {
+            Kind::SharePoint => "sharepoint",
+            Kind::OneDrive => "onedrive",
+        }
+    }
+
+    fn connector_version(&self) -> &'static str {
+        "1"
+    }
+
+    fn capabilities(&self) -> DocCapabilities {
+        DocCapabilities {
+            change_detection: ChangeDetection::FeedWithDeletions,
+            acl_support: AclSupport::Inherited,
+            native_export: false,
+            version_pinning: true,
+        }
+    }
+
+    async fn probe(&self) -> Result<DocPosture> {
+        let deadline = deadline(CALL_TIMEOUT)?;
+        timeout_at(deadline, async {
+            match &self.scope {
+                Scope::Site { .. } => { self.drives(deadline).await?; }
+                Scope::Drive { drive_id, folder_id: Some(folder_id) } => {
+                    let item = self.metadata(drive_id, folder_id, deadline).await?.ok_or(DocError::OutOfScope)?;
+                    if item.folder.is_none() || item.remote_item.is_some() { return Err(DocError::OutOfScope); }
+                }
+                Scope::Drive { drive_id, folder_id: None } => {
+                    let response = self.http.get(self.route(&["drives", drive_id, "root"])?, deadline).await?;
+                    let root: DriveItem = http::json(response).await?;
+                    root.check_drive(drive_id)?;
+                    if root.root.is_none() || root.folder.is_none() { return Err(DocError::OutOfScope); }
+                }
+            }
+            Ok(DocPosture { identity: self.identity.clone(), granted_scopes: vec![], read_only_proven: false,
+                warning: Some("Configure read-only Entra application roles and selected-site grants. Graph access tokens do not prove effective read-only posture to Matrix.".into()) })
+        }).await.map_err(|_| DocError::Unavailable)?
+    }
+
+    async fn list_changes(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<ChangePage> {
+        let deadline = deadline(limits.timeout)?;
+        timeout_at(deadline, self.list_inner(cursor, limits, deadline))
+            .await
+            .map_err(|_| DocError::Unavailable)?
+    }
+
+    async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
+        let deadline = deadline(limits.timeout)?;
+        timeout_at(deadline, self.fetch_inner(item, limits, deadline))
+            .await
+            .map_err(|_| DocError::Unavailable)?
+    }
+}
+
+#[cfg(test)]
+mod tests;

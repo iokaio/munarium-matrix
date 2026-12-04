@@ -24,6 +24,9 @@ silently substitutes a different adapter: it refuses, by name.
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
+The SharePoint Online and OneDrive document connector has its own coverage
+and local-fake qualification tier. See the [Microsoft Graph connector guide](msgraph.md).
+
 **What an Enterprise adapter must satisfy** is a specification, not an
 inventory of runs: exact decimals survive the wire at their declared scale; a
 named parameter binds rather than being interpolated into the statement text;
