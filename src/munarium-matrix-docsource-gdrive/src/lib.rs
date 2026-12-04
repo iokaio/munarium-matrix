@@ -16,7 +16,7 @@ use munarium_matrix_docsource::{
     verify_version, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange,
     DocError, DocLimits, DocPosture, DocumentListing, DocumentListingWithProvenance,
     DocumentProvenance, DocumentRef, DocumentSource, DocumentSyncPage, FetchedDocument,
-    KnownDocumentLookup, LogicalPath, ReadPrincipal, Result, MAX_PROVENANCE_FIELD_BYTES,
+    KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
 };
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION, CACHE_CONTROL},
@@ -380,16 +380,12 @@ impl GoogleDrive {
         let export = export_type(&file.mime_type)?;
         let version = file.version()?;
         let source_size = file.size()?;
-        if export.is_some()
-            && (source_size.is_some_and(|size| size > EXPORT_LIMIT)
-                || file.id.len() > MAX_PROVENANCE_FIELD_BYTES
-                || version.len() > MAX_PROVENANCE_FIELD_BYTES)
-        {
+        if export.is_some() && source_size.is_some_and(|size| size > EXPORT_LIMIT) {
             return Err(DocError::TooLarge);
         }
         let size = if export.is_some() { None } else { source_size };
         let modified_at = file.modified_time.ok_or(DocError::Invalid)?;
-        Ok(DocumentRef {
+        let item = DocumentRef {
             id: file.id.clone(),
             scope: self.scope.clone(),
             path,
@@ -399,7 +395,11 @@ impl GoogleDrive {
             modified_at,
             read_principals: Vec::new(),
             export_media_type: export.map(str::to_owned),
-        })
+        };
+        if let Some(provenance) = self.export_provenance(&item) {
+            provenance.validate_for(&item)?;
+        }
+        Ok(item)
     }
 
     async fn fetch_inner(
@@ -431,6 +431,9 @@ impl GoogleDrive {
         let export = export_type(&file.mime_type)?;
         if item.media_type != file.mime_type || item.export_media_type.as_deref() != export {
             return Err(DocError::UnsupportedMedia);
+        }
+        if let Some(provenance) = self.export_provenance(item) {
+            provenance.validate_for(item)?;
         }
         let content = if let Some(target) = export {
             if file.size()?.is_some_and(|size| size > EXPORT_LIMIT) {

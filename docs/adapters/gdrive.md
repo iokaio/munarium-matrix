@@ -56,11 +56,15 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   listings by name and checks the ordered page before resuming an offset.
   A changed listing page or rejected folder page token can restart a pass
   at most twice. Matrix replaces the active pass with a fresh visit epoch
-  and infers no deletions from the old pass. The cursor records which folder
-  pages caused those restarts. If the same page causes another failure or
-  the pass exhausts the restart budget, the connector returns `unavailable`
-  and retains the preceding checkpoint. Matrix can retry it when the listing
-  stabilizes. A persistent refusal can require operator reconciliation.
+  and infers no deletions from the old pass. A sync run can replace one pass
+  carried over from an earlier run. If Drive needs to restart a pass opened
+  during the current run, Matrix returns `invalid_asset` and keeps the last
+  committed checkpoint. The next sync can replace that pass.
+  The cursor records which folder pages caused those restarts. If the same
+  page causes another failure or the pass exhausts the restart budget,
+  the connector returns `unavailable` and retains the preceding checkpoint.
+  Matrix can retry it when the listing stabilizes. A persistent refusal can
+  require operator reconciliation.
   If Drive rejects a change token with HTTP 404 or 410, the connector
   gets a new start token before starting a new pass. Polling resumes from
   the saved feed position on the next sync after a pass completes.
@@ -139,8 +143,9 @@ the IAM Credentials API. The connector refreshes cached Drive tokens with
   Office export MIME type and connector version with each committed export,
   including after a move or access change. Operators can read these fields
   through the [Matrix management status API](document-sources.md#record-derived-content-provenance).
-  Matrix skips native items whose ID or encoded version exceeds the
-  256-byte provenance field limit.
+  Drive validates export provenance before listing or fetching native
+  content. A native item with an oversized or credential-shaped provenance
+  field is skipped while the pass continues.
   The connector skips native files whose reported source size exceeds 10 MiB
   before making an export request. The final export length can differ from
   the source size. The response remains subject to the 10 MiB connector

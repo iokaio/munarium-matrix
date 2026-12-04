@@ -1112,19 +1112,45 @@ async fn reconciliation_interval_must_be_positive_and_representable() {
     assert_requests(&fake, &[]);
 }
 
+fn worker_asset(name: &str, scope: &str) -> Box<munarium_matrix_types::DocumentSourceDoc> {
+    use munarium_matrix_types::{parse_asset, Asset};
+
+    let Asset::DocumentSource(asset) = parse_asset(&json!({
+        "apiVersion":"munarium.ioka.io/v1","kind":"DocumentSource",
+        "metadata":{"name":name,"version":1},
+        "spec":{
+            "connector":"gdrive","connection":{"settings":{}},
+            "egress":{"allowHosts":["example.com"]},
+            "scope":{"id":scope,"mediaTypes":[TEXT]},
+            "maxBytes":2 * 1024 * 1024,
+            "serverTargets":{"readers":{"label":"manuals","pathPrefix":"uploads/readers","principal":"loader","credentialRef":"env:TEST_DRIVE_INGEST"}},
+            "aclMapping":{"group:reader-group":"readers"},"unmapped":"skip"
+        }
+    }).to_string()).unwrap() else { panic!("expected document-source asset") };
+    asset
+}
+
+async fn worker_store() -> munarium_matrix_store::MatrixStore {
+    static MIGRATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let url = std::env::var("MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL")
+        .expect("set MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL to an owned disposable database");
+    let store = munarium_matrix_store::MatrixStore::connect(&url, 2)
+        .await
+        .unwrap();
+    let _migration = MIGRATION_LOCK.lock().await;
+    store.migrate().await.unwrap();
+    store
+}
+
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn scheduled_drive_reconciliation_commits_moved_descendant_deletions() {
     use munarium_matrix_docsource::PrincipalKind;
-    use munarium_matrix_store::{document_sources::DocumentSourceKey, new_id, MatrixStore};
-    use munarium_matrix_types::{parse_asset, Asset};
+    use munarium_matrix_store::{document_sources::DocumentSourceKey, new_id};
     use munarium_matrix_workers::document_sync::run_document_sync;
     use std::sync::atomic::AtomicBool;
 
-    let url = std::env::var("MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL")
-        .expect("set MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL to an owned disposable database");
-    let store = MatrixStore::connect(&url, 2).await.unwrap();
-    store.migrate().await.unwrap();
+    let store = worker_store().await;
     let key = DocumentSourceKey {
         tenant: new_id("gdrive-test"),
         asset_ref: "reconcile@1".into(),
@@ -1134,18 +1160,7 @@ async fn scheduled_drive_reconciliation_commits_moved_descendant_deletions() {
     })]);
     let fake = FakeHttp::start(s.responses).await;
     let drive = source(&fake, false, true);
-    let Asset::DocumentSource(asset) = parse_asset(&json!({
-        "apiVersion":"munarium.ioka.io/v1","kind":"DocumentSource",
-        "metadata":{"name":"reconcile","version":1},
-        "spec":{
-            "connector":"gdrive","connection":{"settings":{}},
-            "egress":{"allowHosts":["example.com"]},
-            "scope":{"id":drive.scope,"mediaTypes":[TEXT]},
-            "maxBytes":2 * 1024 * 1024,
-            "serverTargets":{"readers":{"label":"manuals","pathPrefix":"uploads/readers","principal":"loader","credentialRef":"env:TEST_DRIVE_INGEST"}},
-            "aclMapping":{"group:reader-group":"readers"},"unmapped":"skip"
-        }
-    }).to_string()).unwrap() else { panic!("expected document-source asset") };
+    let asset = worker_asset("reconcile", &drive.scope);
     let cancel = AtomicBool::new(false);
     let clients = BTreeMap::new();
     let first = run_document_sync(&store, &key, &drive, &asset.spec, &clients, &cancel)
@@ -1239,6 +1254,66 @@ async fn scheduled_drive_reconciliation_commits_moved_descendant_deletions() {
         surviving.server_path.as_deref(),
         Some("uploads/readers/surviving-file.txt")
     );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn rejected_folder_token_can_supersede_the_pass_on_the_next_worker_run() {
+    use munarium_matrix_store::{document_sources::DocumentSourceKey, new_id};
+    use munarium_matrix_workers::document_sync::run_document_sync;
+    use std::sync::atomic::AtomicBool;
+
+    let store = worker_store().await;
+    let key = DocumentSourceKey {
+        tenant: new_id("gdrive-test"),
+        asset_ref: "restart@1".into(),
+    };
+    let mut s = Script::default();
+    s.token(MARKER);
+    s.start_position();
+    s.root();
+    s.snapshot(ROOT, None, Some(FILE_NEXT), vec![report(ROOT, "1", FIRST)]);
+    s.root();
+    s.permissions(DOC, vec![]);
+    for _ in 0..2 {
+        s.root();
+        s.snapshot(ROOT, Some(FILE_NEXT), None, vec![]);
+        *s.responses.last_mut().unwrap() = error(StatusCode::GONE, "invalidPageToken");
+        s.root();
+        s.snapshot(ROOT, None, None, vec![]);
+    }
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let asset = worker_asset("restart", &drive.scope);
+    let clients = BTreeMap::new();
+    let cancel = AtomicBool::new(false);
+
+    let refused = run_document_sync(&store, &key, &drive, &asset.spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "invalid_asset");
+    let mut pending = store.begin_document_page(&key).await.unwrap();
+    let saved: Value = serde_json::from_str(pending.cursor().unwrap()).unwrap();
+    assert_eq!(
+        pending.enumeration_id(),
+        saved["phase"]["Scan"]["pass_id"].as_str()
+    );
+    assert!(pending.enumeration_id().is_some());
+    assert_eq!(saved["phase"]["Scan"]["stack"][0]["page"], FILE_NEXT);
+    assert!(pending.item(DOC).await.unwrap().unwrap().present);
+    drop(pending);
+
+    let recovered = run_document_sync(&store, &key, &drive, &asset.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(recovered.pages, 1);
+    let mut finished = store.begin_document_page(&key).await.unwrap();
+    assert!(finished.enumeration_id().is_none());
+    let saved: Value = serde_json::from_str(finished.cursor().unwrap()).unwrap();
+    assert_eq!(saved["feed"], "change-1");
+    assert_eq!(saved["phase"], "Feed");
+    assert!(!finished.item(DOC).await.unwrap().unwrap().present);
     assert_requests(&fake, &s.requests);
 }
 
@@ -2604,6 +2679,7 @@ async fn native_exports_record_the_office_format_and_enforce_the_vendor_limit() 
             .list_page_with_provenance(None, LIMITS, &mut AppliedItems::default())
             .await
             .unwrap();
+        listed.validate(None, LIMITS.max_items).unwrap();
         let page = listed.listing.page;
         let item = first_item(&page);
         assert_eq!(listed.provenance.len(), 1);
@@ -2808,6 +2884,36 @@ async fn native_files_with_oversized_provenance_leave_other_observations_in_the_
             reason: DocError::TooLarge,
         }]
     );
+    assert_requests(&fake, &s.requests);
+}
+
+#[tokio::test]
+async fn native_exports_refuse_secret_shaped_provenance_before_export() {
+    let mut s = Script::default();
+    s.token(MARKER);
+    let id = "sk-fictional-drive-file";
+    let mut file = native_file("document", "4");
+    file["id"] = json!(id);
+    s.metadata(id, file.clone());
+    s.root();
+    let fake = FakeHttp::start(s.responses).await;
+    let drive = source(&fake, false, true);
+    let path = LogicalPath::new(file["name"].as_str().unwrap()).unwrap();
+    let file: File = serde_json::from_value(file).unwrap();
+    assert_eq!(drive.make_ref(&file, path.clone()), Err(DocError::Invalid));
+
+    let item = DocumentRef {
+        id: id.into(),
+        scope: drive.scope.clone(),
+        path,
+        version: "4".into(),
+        size: None,
+        media_type: file.mime_type.clone(),
+        modified_at: file.modified_time.unwrap(),
+        read_principals: Vec::new(),
+        export_media_type: export_type(&file.mime_type).unwrap().map(str::to_owned),
+    };
+    assert_eq!(drive.fetch(&item, LIMITS).await, Err(DocError::Invalid));
     assert_requests(&fake, &s.requests);
 }
 
