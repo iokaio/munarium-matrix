@@ -29,6 +29,7 @@ COMMANDS
   verify-view <view>         Run a metric view's questions and record its fingerprint (exit 3 if any fail)
   sync <source>              Enqueue a sync run, one job per authorization class
   sync-documents <source>    Enqueue a document-source sync
+  reset-document-pass <source>  Restart a stuck enumeration (Matrix mgmt token)
   document-denials list [--after <id>]  List pending denials (Matrix mgmt token)
   document-denials acknowledge <id>    Acknowledge a denial applied in Server
   reconcile <mapping>        Enqueue a reconcile pass
@@ -136,6 +137,23 @@ async fn run(args: &[String]) -> i32 {
                         "{}",
                         serde_json::to_string_pretty(&value).expect("JSON serializes")
                     );
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
+
+        "reset-document-pass" => {
+            let Some(source) = args.get(1) else {
+                eprintln!("reset-document-pass needs a document source name");
+                return 2;
+            };
+            match client().reset_document_pass(source).await {
+                Ok(result) => {
+                    println!("{result}");
                     0
                 }
                 Err(error) => {

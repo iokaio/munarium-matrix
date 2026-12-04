@@ -139,6 +139,35 @@ pub(crate) async fn enqueue(
     ))
 }
 
+pub(crate) async fn reset_pass(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = auth(&state, &headers)?;
+    caller.require_mgmt()?;
+    let asset = load_asset(&state, &caller.tenant, &name).await?;
+    let key = DocumentSourceKey {
+        tenant: caller.tenant,
+        asset_ref: asset.metadata.asset_ref(),
+    };
+    let reset = state.store.reset_document_pass(&key).await?;
+    if reset {
+        state
+            .store
+            .journal(
+                &key.tenant,
+                JournalRecord::new("reset_document_pass", "ok")
+                    .source(&key.asset_ref)
+                    .via("api"),
+            )
+            .await?;
+    }
+    Ok(Json(
+        serde_json::json!({ "assetRef": key.asset_ref, "reset": reset }),
+    ))
+}
+
 pub(crate) async fn run_job(state: &AppState, job: &ClaimedJob) -> Result<(), Refusal> {
     let asset = load_asset(state, &job.tenant_id, &job.target)
         .await

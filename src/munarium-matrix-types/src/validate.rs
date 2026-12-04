@@ -164,6 +164,15 @@ pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> 
         "spec.aclMapping",
         "map stable user: or group: IDs to configured Server classes",
     );
+    require(
+        match spec.source_class.as_deref() {
+            Some(class) => spec.server_targets.contains_key(class) && spec.acl_mapping.is_empty(),
+            None => !spec.connector.requires_source_class(),
+        },
+        "document-source.source-class",
+        "spec.sourceClass",
+        "sources without ACL support need a configured Server class and no ACL mapping",
+    );
 
     let mut principals = BTreeSet::new();
     let mut credentials = BTreeSet::new();

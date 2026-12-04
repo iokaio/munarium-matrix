@@ -107,6 +107,10 @@ pub fn document() -> serde_json::Value {
           "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
           "post": { "summary": "Enqueue document sync (rw)", "responses": { "202": { "description": "queued job id" }, "422": { "description": "connector unavailable in this build" } } }
         },
+        "/v1/document-sources/{name}/reset-pass": {
+          "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+          "post": { "summary": "Reset an active document enumeration pass (mgmt)", "responses": { "200": { "description": "asset reference and whether an active pass was reset" }, "403": { "description": "management role required" }, "404": { "description": "document source not found" } } }
+        },
         "/v1/document-denials": {
           "get": { "summary": "List pending document denials (mgmt)",
             "parameters": [
