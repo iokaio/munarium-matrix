@@ -505,6 +505,7 @@ impl Fixture {
         let group = grant("group-one", "group");
         match scenario {
             Scenario::Pagination => {
+                // All pages share the connector and its cached token.
                 for (i, (incoming, outgoing)) in [
                     (None, Some(FILE_NEXT)),
                     (Some(FILE_NEXT), Some(FILE_LAST)),
@@ -513,9 +514,6 @@ impl Fixture {
                 .into_iter()
                 .enumerate()
                 {
-                    if i > 0 {
-                        s.token(MARKER);
-                    }
                     let id = format!("item-{i}");
                     s.root();
                     s.snapshot(
