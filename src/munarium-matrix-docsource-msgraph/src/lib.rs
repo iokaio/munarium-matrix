@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use munarium_matrix_docsource::{
     http::RetryPolicy, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocError,
-    DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, FetchedDocument,
-    KnownDocument, KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
+    DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, DocumentSyncPage,
+    FetchedDocument, KnownDocument, KnownDocumentLookup, LogicalPath, ReadPrincipal, Result,
 };
 use percent_encoding::percent_decode_str;
 use reqwest::{
@@ -707,6 +707,16 @@ impl DocumentSource for GraphSource {
         limits: DocLimits,
         known: &mut dyn KnownDocumentLookup,
     ) -> Result<DocumentListing> {
+        let page = self.list_sync_page(cursor, limits, known).await?;
+        Ok(page.listing.listing)
+    }
+
+    async fn list_sync_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentSyncPage> {
         let deadline = deadline(limits.timeout)?;
         timeout_at(deadline, self.list_inner(cursor, limits, known, deadline))
             .await

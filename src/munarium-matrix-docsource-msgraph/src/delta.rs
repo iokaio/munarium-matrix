@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use munarium_matrix_docsource::{
     principal_digest, ChangePage, Cursor, DocChange, DocError, DocLimits, DocSkip, DocumentListing,
-    DocumentRef, EnumerationPass, KnownDocument, KnownDocumentLookup, LogicalPath, Result,
+    DocumentRef, DocumentSyncPage, EnumerationPass, KnownDocument, KnownDocumentLookup,
+    LogicalPath, Result,
 };
 use reqwest::{header::LOCATION, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -323,7 +324,7 @@ impl GraphSource {
         limits: DocLimits,
         known: &mut dyn KnownDocumentLookup,
         deadline: Instant,
-    ) -> Result<DocumentListing> {
+    ) -> Result<DocumentSyncPage> {
         if limits.max_items == 0 {
             return Err(DocError::Invalid);
         }
@@ -402,7 +403,7 @@ impl GraphSource {
             complete: !more,
             seen: listing.seen,
         });
-        let result = DocumentListing {
+        let result = DocumentSyncPage::from(DocumentListing {
             page: ChangePage {
                 changes: listing.changes,
                 skipped: listing.skips,
@@ -410,6 +411,12 @@ impl GraphSource {
                 more,
             },
             enumeration,
+        });
+        let result = match previous_pass {
+            Some(previous) if pass.is_some_and(|id| id != previous) => {
+                result.superseding(previous.to_string())
+            }
+            _ => result,
         };
         result.validate(cursor, limits.max_items)?;
         Ok(result)

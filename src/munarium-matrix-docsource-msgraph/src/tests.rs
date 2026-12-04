@@ -493,8 +493,18 @@ impl WorkerState {
         cursor: Option<&Cursor>,
         limits: DocLimits,
     ) -> Result<DocumentListing> {
-        let listing = source.list_page(cursor, limits, self).await?;
-        for change in &listing.page.changes {
+        Ok(self.sync(source, cursor, limits).await?.listing.listing)
+    }
+
+    async fn sync(
+        &mut self,
+        source: &GraphSource,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+    ) -> Result<DocumentSyncPage> {
+        let sync = source.list_sync_page(cursor, limits, self).await?;
+        sync.validate(cursor, limits.max_items)?;
+        for change in &sync.listing.listing.page.changes {
             match change {
                 DocChange::Upsert { item }
                 | DocChange::Moved { item, .. }
@@ -513,7 +523,7 @@ impl WorkerState {
                 }
             }
         }
-        Ok(listing)
+        Ok(sync)
     }
 }
 
@@ -674,14 +684,18 @@ async fn late_file_and_folder_tombstones_replace_incomplete_passes() {
         } else {
             None
         };
-        let first = known.list(&source, initial.as_ref(), LIMITS).await.unwrap();
+        let first = known.sync(&source, initial.as_ref(), LIMITS).await.unwrap();
+        assert_eq!(first.superseded_pass_id(), None);
+        let first = first.listing.listing;
         let pass = first.enumeration.unwrap();
         assert!(pass.first && !pass.complete && first.page.more);
         assert_eq!(known.0.keys().collect::<Vec<_>>(), ["drive:a"]);
         let replacement = known
-            .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+            .sync(&source, first.page.next_cursor.as_ref(), LIMITS)
             .await
             .unwrap();
+        assert_eq!(replacement.superseded_pass_id(), Some(pass.id.as_str()));
+        let replacement = replacement.listing.listing;
         let complete = replacement.enumeration.unwrap();
         assert_ne!(complete.id, pass.id);
         assert_eq!(complete.scope, pass.scope);
@@ -689,9 +703,11 @@ async fn late_file_and_folder_tombstones_replace_incomplete_passes() {
         assert!(complete.seen.is_empty() && replacement.page.skipped.is_empty());
         assert_eq!(upsert(&replacement.page).id, "drive:b");
         let next = known
-            .list(&source, replacement.page.next_cursor.as_ref(), LIMITS)
+            .sync(&source, replacement.page.next_cursor.as_ref(), LIMITS)
             .await
             .unwrap();
+        assert_eq!(next.superseded_pass_id(), None);
+        let next = next.listing.listing;
         assert!(next.enumeration.is_none() && next.page.changes.is_empty());
         s.verify();
     }
@@ -721,7 +737,9 @@ async fn a_tombstone_after_opening_page_observations_restarts_the_pass() {
 
     let source = s.source();
     let mut known = WorkerState::default();
-    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let first = known.sync(&source, None, LIMITS).await.unwrap();
+    assert_eq!(first.superseded_pass_id(), None);
+    let first = first.listing.listing;
     let replacement = first.enumeration.unwrap();
     assert!(replacement.first && !replacement.complete && first.page.more);
     assert!(replacement.seen.is_empty() && first.page.changes.is_empty());
@@ -757,20 +775,26 @@ async fn repeated_page_two_tombstone_completes_the_replacement_pass() {
 
     let source = s.source();
     let mut known = WorkerState::default();
-    let first = known.list(&source, None, LIMITS).await.unwrap();
+    let first = known.sync(&source, None, LIMITS).await.unwrap();
+    assert_eq!(first.superseded_pass_id(), None);
+    let first = first.listing.listing;
     let original = first.enumeration.unwrap();
     let next = known
-        .list(&source, first.page.next_cursor.as_ref(), LIMITS)
+        .sync(&source, first.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
+    assert_eq!(next.superseded_pass_id(), Some(original.id.as_str()));
+    let next = next.listing.listing;
     let replacement = next.enumeration.unwrap();
     assert!(original.first && replacement.first && !replacement.complete);
     assert_ne!(original.id, replacement.id);
     assert_eq!(upsert(&next.page).id, "drive:b");
     let last = known
-        .list(&source, next.page.next_cursor.as_ref(), LIMITS)
+        .sync(&source, next.page.next_cursor.as_ref(), LIMITS)
         .await
         .unwrap();
+    assert_eq!(last.superseded_pass_id(), None);
+    let last = last.listing.listing;
     let complete = last.enumeration.unwrap();
     assert_eq!(complete.id, replacement.id);
     assert!(complete.complete && !complete.first && !last.page.more);

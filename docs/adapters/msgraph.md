@@ -89,10 +89,9 @@ ignore repeated tombstones that already triggered recovery unless Graph
 subsequently confirms the item is live. After three consecutive restarts
 without a completed pass, the next restart returns `unavailable` and logs
 the fixed reason `msgraph_enumeration_restart_limit`.
-The current worker requires an operator reset before it will accept a
-replacement for an active pass. Use the
-[document pass reset](document-sources.md#full-enumeration-and-cursor-state)
-to clear that pass and start a fresh sync.
+When a restart replaces an active pass, the connector names that pass as
+superseded on the replacement's opening page. Matrix drops the old pass and
+starts a fresh visit epoch automatically.
 Matrix can infer deletions only after every drive in that pass has supplied a
 terminal delta link. Changed items and skips count as observations. Unchanged
 items contribute only their IDs. On incremental feed pages, the connector
