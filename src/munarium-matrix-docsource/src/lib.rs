@@ -153,7 +153,8 @@ pub fn principal_digest(principals: &[ReadPrincipal]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentRef {
-    /// Stable within the configured source, including after moves.
+    /// Stable within the configured source. Key-based sources use a new ID
+    /// when an item is stored under a different key.
     pub id: String,
     /// Canonical vendor scope ID that the connector independently verified.
     /// Bind identifiers and cursors to the tenant/site/account as applicable.
@@ -450,6 +451,14 @@ pub trait DocumentSource: Send + Sync {
     fn kind(&self) -> &'static str;
     fn connector_version(&self) -> &'static str;
     fn capabilities(&self) -> DocCapabilities;
+
+    /// Whether the same source item ID survives a rename. Defaults to true.
+    /// A key-based connector overrides this to return false and reports the new key as
+    /// an upsert, with removal of the old key coming from its feed or a
+    /// completed enumeration.
+    fn stable_identity_across_renames(&self) -> bool {
+        true
+    }
 
     async fn probe(&self) -> Result<DocPosture>;
 

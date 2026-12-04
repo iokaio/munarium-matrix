@@ -1,9 +1,9 @@
 # Document sources
 
 A Matrix `DocumentSource` reads file bytes and preserves the source item ID,
-relative path, version and known read grants. A source rename keeps the same
-item ID. The worker validates the listed scope, selects the export media type
-when supplied, and checks that the fetched bytes match the listed version.
+relative path, version and known read grants. The worker validates the listed
+scope, selects the export media type when supplied, and checks that the fetched
+bytes match the listed version.
 Binary documents go through Munarium Server's bulk ingest API.
 
 ## Connector coverage
@@ -15,17 +15,17 @@ An interrupted or partial enumeration provides no deletion evidence. A
 connector with snapshot or watermark reads and no authoritative set comparison
 must declare no deletion detection.
 
-| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Verification |
-|---|---|---|---|---|---|---|
-| `sharepoint` | SharePoint Online | — | — | — | — | Not run |
-| `onedrive` | OneDrive | — | — | — | — | Not run |
-| `gdrive` | Google Drive | — | — | — | — | Not run |
-| `box` | Box | — | — | — | — | Not run |
-| `dropbox` | [Dropbox](dropbox.md) | Cursor updates and deletion on completed full pass | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Axum fake and document-source conformance |
-| `confluence` | Confluence Cloud | — | — | — | — | Not run |
-| `azblob` | Azure Blob Storage | — | — | — | — | Not run |
-| `s3` | Amazon S3 | — | — | — | — | Not run |
-| `gcs` | Google Cloud Storage | — | — | — | — | Not run |
+| Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Stable rename identity | Verification |
+|---|---|---|---|---|---|---|---|
+| `sharepoint` | SharePoint Online | — | — | — | — | — | Not run |
+| `onedrive` | OneDrive | — | — | — | — | — | Not run |
+| `gdrive` | Google Drive | — | — | — | — | — | Not run |
+| `box` | Box | — | — | — | — | — | Not run |
+| `dropbox` | [Dropbox](dropbox.md) | Cursor updates and deletion on completed full pass | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Axum fake and document-source conformance |
+| `confluence` | Confluence Cloud | — | — | — | — | — | Not run |
+| `azblob` | Azure Blob Storage | — | — | — | — | No | Not run |
+| `s3` | Amazon S3 | — | — | — | — | No | Not run |
+| `gcs` | Google Cloud Storage | — | — | — | — | No | Not run |
 
 A dash leaves a capability open for the connector's qualification. Record the
 connector's declared capabilities and the tests that exercised them in its row
@@ -47,6 +47,50 @@ HTTP responses, then runs `assert_conformance` against the real connector.
 The harness checks cursor recovery, version integrity, scope and access
 changes. Fixture assertions also check the outbound requests against the
 vendor documentation.
+
+The mandatory Rename scenario follows
+`DocumentSource::stable_identity_across_renames()`. The default is `true` and
+requires `DocChange::Moved` with the original item ID. Key-based connectors
+return `false`. Their scenario must show `Delete` for the old key followed by
+`Upsert` for the new key in the same scope, with identical fetched bytes and
+no `Moved`. A fresh, completed enumeration can establish the old key's
+removal by omitting it from the observed set.
+
+## Full enumeration and cursor state
+
+A connector that declares `ChangeDetection::FullEnumeration` can use
+`DocumentSource::list_page` to let Matrix own deletion detection. The default
+implementation wraps `list_changes` in a `DocumentListing` with no enumeration
+metadata. Change feeds can continue to send explicit `Delete` events through
+that method.
+
+Set `DocumentListing::enumeration` to an `EnumerationPass` on every page of a
+traversal. Use the same pass ID, from 1 to 256 UTF-8 bytes, and independently
+verified scope ID on each page. Set `first` only on the opening page and
+`complete` only after traversing the entire scope. A completed page sets
+`ChangePage::more` to false. Matrix compares the items observed in all committed
+pages of that pass against the items it already knows for the same tenant,
+source asset version and scope. Omitted items become pending deletion denials
+only when a pass completes. If cancellation interrupts completion, Matrix
+keeps the input cursor and the prior visit marks so the terminal page can be
+retried. Keep the pass ID and vendor paging position in the cursor to resume an
+interrupted pass. A new opening page starts a new pass.
+
+`list_page` receives a `KnownDocumentLookup`. Look up an item by its source ID
+to obtain its last committed path, version and principal digest. Use
+`principal_digest` to compare the current set of typed read grants. The helper
+ignores grant ordering and duplicates. A missing item or digest needs a fresh
+observation. Include unchanged IDs in `EnumerationPass::seen`. Changes and
+skips already count as observed, so only put additional IDs in `seen`. Every
+skip in an enumeration needs an item ID. The total of changes, skips and
+additional seen IDs must stay within `DocLimits::max_items`.
+
+The cursor limit is 65,536 UTF-8 bytes before JSON serialization. Use
+`Cursor::try_new` to check it during construction. Matrix checks incoming and
+returned cursors before a page publishes or advances its checkpoint. An
+oversized cursor returns `DocError::TooLarge`, mapped to `result_too_large`.
+Migration 0009 adds durable visit marks and principal digests to the existing
+PostgreSQL state. Cursor size stays independent of the number of documents.
 
 ## Configure an asset
 

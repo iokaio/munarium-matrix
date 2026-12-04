@@ -2,7 +2,7 @@
 //! Sync binary documents with a versioned cursor and explicit denial events.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -10,13 +10,15 @@ use std::{
 use chrono::Utc;
 use munarium_matrix_core::Refusal;
 use munarium_matrix_docsource::{
-    AclSupport, ChangeDetection, Cursor, DocCapabilities, DocChange, DocError, DocLimits,
-    DocumentRef, DocumentSource, LogicalPath, PrincipalKind,
+    principal_digest, AclSupport, ChangeDetection, Cursor, DocCapabilities, DocChange, DocError,
+    DocLimits, DocumentRef, DocumentSource, KnownDocument, KnownDocumentLookup, LogicalPath,
+    PrincipalKind,
 };
 use munarium_matrix_server_client::{ServerClient, UploadDocument};
 use munarium_matrix_store::{
     document_sources::{
-        DocumentDenial, DocumentItemState, DocumentMeter, DocumentPage, DocumentSourceKey,
+        DocumentDenial, DocumentEnumerationPage, DocumentItemState, DocumentMeter, DocumentPage,
+        DocumentSourceKey,
     },
     MatrixStore,
 };
@@ -38,8 +40,9 @@ pub struct DocumentSyncOutcome {
 }
 
 /// Cancellation is observed before reads, between reads and before starting
-/// the page's external publication. Once publication starts, finish that page
-/// and checkpoint it before honoring cancellation.
+/// external publication. Once publication starts, record the resulting
+/// positive changes. A cancelled enumeration completion retains its input
+/// cursor and leaves pending deletions for a later, completed traversal.
 pub async fn run_document_sync(
     store: &MatrixStore,
     key: &DocumentSourceKey,
@@ -76,19 +79,48 @@ pub async fn run_document_sync(
             outcome.cancelled = true;
             break;
         }
-        let cursor = tx.cursor().map(Cursor::new);
-        let page =
-            tokio::time::timeout(limits.timeout, source.list_changes(cursor.as_ref(), limits))
-                .await
-                .map_err(|_| DocError::Unavailable.to_refusal())?
-                .map_err(DocError::to_refusal)?;
-        page.validate(cursor.as_ref(), limits.max_items)
+        if !tx.bind_scope(&spec.scope.id).await.map_err(store_refusal)? {
+            return Err(DocError::OutOfScope.to_refusal());
+        }
+        let cursor = tx
+            .cursor()
+            .map(Cursor::try_new)
+            .transpose()
             .map_err(DocError::to_refusal)?;
+        let listing = tokio::time::timeout(
+            limits.timeout,
+            source.list_page(cursor.as_ref(), limits, &mut StoredKnownDocuments(&mut tx)),
+        )
+        .await
+        .map_err(|_| DocError::Unavailable.to_refusal())?
+        .map_err(DocError::to_refusal)?;
+        listing
+            .validate(cursor.as_ref(), limits.max_items)
+            .map_err(DocError::to_refusal)?;
+        let enumeration = listing.enumeration;
+        if let Some(pass) = &enumeration {
+            if caps.change_detection != ChangeDetection::FullEnumeration {
+                return Err(DocError::Invalid.to_refusal());
+            }
+            if pass.scope != spec.scope.id {
+                return Err(DocError::OutOfScope.to_refusal());
+            }
+            if pass.first {
+                tx.start_enumeration(pass.id.clone())
+                    .map_err(store_refusal)?;
+            } else if tx.enumeration_id() != Some(pass.id.as_str()) {
+                return Err(DocError::Invalid.to_refusal());
+            }
+        } else if tx.enumeration_id().is_some() {
+            return Err(DocError::Invalid.to_refusal());
+        }
+        let page = listing.page;
         if caps.change_detection == ChangeDetection::FeedWithDeletions && page.next_cursor.is_none()
         {
             return Err(DocError::Invalid.to_refusal());
         }
         let mut plan = PagePlan::default();
+        let mut skipped_ids = Vec::new();
         for change in page.changes {
             plan.observe(&mut tx, change, spec, &policy, caps).await?;
         }
@@ -97,10 +129,36 @@ pub async fn run_document_sync(
                 DocError::UnsupportedMedia | DocError::TooLarge | DocError::Invalid => {
                     plan.meter.items += 1;
                     plan.skip(skip.reason.reason());
+                    if enumeration.is_some() {
+                        skipped_ids.extend(skip.id);
+                    }
                 }
                 reason => return Err(reason.to_refusal()),
             }
         }
+        let seen = if let Some(pass) = &enumeration {
+            let unchanged: BTreeSet<_> = pass.seen.iter().map(String::as_str).collect();
+            let ids: Vec<_> = unchanged.iter().copied().collect();
+            if ids.len() != pass.seen.len()
+                || ids.iter().any(|id| plan.items.contains_key(*id))
+                || skipped_ids.iter().any(|id| unchanged.contains(id.as_str()))
+                || tx.count_present(&ids).await.map_err(store_refusal)? != ids.len() as i64
+            {
+                return Err(DocError::Invalid.to_refusal());
+            }
+            plan.meter.items += ids.len() as u64;
+            if !ids.is_empty() {
+                *plan.meter.skips.entry("unchanged").or_default() += ids.len() as u64;
+            }
+            plan.items
+                .keys()
+                .chain(&skipped_ids)
+                .chain(&pass.seen)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut uploads = BTreeMap::<String, Vec<UploadDocument>>::new();
         for (id, (item, class)) in plan.fetches {
@@ -186,16 +244,22 @@ pub async fn run_document_sync(
             }
         }
 
-        tx.commit(
-            page.next_cursor.as_ref().map(Cursor::as_str),
-            &plan.items,
-            &plan.denials,
-            &plan.meter,
-        )
-        .await
-        .map_err(store_refusal)?;
+        let commit = tx
+            .commit_listing(
+                page.next_cursor.as_ref().map(Cursor::as_str),
+                &plan.items,
+                &plan.denials,
+                &plan.meter,
+                enumeration.as_ref().map(|pass| DocumentEnumerationPage {
+                    seen: &seen,
+                    complete: pass.complete,
+                }),
+                cancel,
+            )
+            .await
+            .map_err(store_refusal)?;
         outcome.pages += 1;
-        outcome.meter.items += plan.meter.items;
+        outcome.meter.items += plan.meter.items + commit.deletions;
         outcome.meter.bytes += plan.meter.bytes;
         for (reason, count) in plan.meter.skips {
             *outcome.meter.skips.entry(reason).or_default() += count;
@@ -204,11 +268,36 @@ pub async fn run_document_sync(
             .meter
             .latest_modified_at
             .max(plan.meter.latest_modified_at);
+        if commit.cancelled {
+            outcome.cancelled = true;
+            break;
+        }
         if !page.more {
             break;
         }
     }
     Ok(outcome.with_lag())
+}
+
+struct StoredKnownDocuments<'a>(&'a mut DocumentPage);
+
+#[async_trait::async_trait]
+impl KnownDocumentLookup for StoredKnownDocuments<'_> {
+    async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>, DocError> {
+        self.0
+            .item(item_id)
+            .await
+            .map_err(|_| DocError::Unavailable)?
+            .filter(|item| item.present)
+            .map(|item| {
+                Ok(KnownDocument {
+                    path: LogicalPath::new(item.path)?,
+                    version: item.version,
+                    principal_digest: item.principal_digest,
+                })
+            })
+            .transpose()
+    }
 }
 
 impl DocumentSyncOutcome {
@@ -350,7 +439,9 @@ impl PagePlan {
         self.fetches.remove(&id);
         let Some(item) = item else {
             self.retire(&id, previous.as_mut(), "deleted")?;
-            if let Some(state) = previous {
+            if let Some(mut state) = previous {
+                state.present = false;
+                state.principal_digest = None;
                 self.items.insert(id, state);
             }
             return Ok(());
@@ -391,9 +482,13 @@ impl PagePlan {
             mapped_class: None,
             server_path: None,
             generation: 0,
+            principal_digest: None,
+            present: true,
         });
         state.path = item.path.as_str().to_owned();
         state.version.clone_from(&item.version);
+        state.principal_digest = Some(principal_digest(&item.read_principals));
+        state.present = true;
         self.items.insert(id.clone(), state);
         if !policy.includes(path) {
             self.skip("excluded_path");

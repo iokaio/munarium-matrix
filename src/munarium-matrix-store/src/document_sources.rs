@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Cursor, item state and operator denial events for document-source sync.
+//! A full enumeration records visits against the epoch in its scoped checkpoint.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use chrono::{DateTime, Utc};
 use munarium_matrix_types::dto::PendingDocumentDenial;
-use sqlx::{Postgres, Transaction};
+use sqlx::{Acquire, Postgres, QueryBuilder, Transaction};
 
 use crate::{new_id, MatrixStore, Result, StoreError};
 
@@ -23,6 +27,8 @@ pub struct DocumentItemState {
     pub mapped_class: Option<String>,
     pub server_path: Option<String>,
     pub generation: i64,
+    pub principal_digest: Option<String>,
+    pub present: bool,
 }
 
 #[derive(Debug)]
@@ -48,6 +54,20 @@ pub struct DocumentPage {
     tx: Transaction<'static, Postgres>,
     key: DocumentSourceKey,
     cursor: Option<String>,
+    scope_id: Option<String>,
+    enumeration_id: Option<String>,
+    enumeration_epoch: i64,
+}
+
+pub struct DocumentEnumerationPage<'a> {
+    pub seen: &'a [String],
+    pub complete: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct DocumentPageCommit {
+    pub deletions: u64,
+    pub cancelled: bool,
 }
 
 impl MatrixStore {
@@ -61,8 +81,9 @@ impl MatrixStore {
         .bind(&key.asset_ref)
         .execute(&mut *tx)
         .await?;
-        let cursor: Option<String> = sqlx::query_scalar(
-            "SELECT cursor FROM matrix.document_source_cursors
+        let (cursor, scope_id, enumeration_id, enumeration_epoch) = sqlx::query_as(
+            "SELECT cursor, scope_id, enumeration_id, enumeration_epoch
+             FROM matrix.document_source_cursors
              WHERE tenant_id = $1 AND asset_ref = $2 FOR UPDATE",
         )
         .bind(&key.tenant)
@@ -73,6 +94,9 @@ impl MatrixStore {
             tx,
             key: key.clone(),
             cursor,
+            scope_id,
+            enumeration_id,
+            enumeration_epoch,
         })
     }
 
@@ -147,9 +171,41 @@ impl DocumentPage {
         self.cursor.as_deref()
     }
 
+    /// Adopt pre-scope rows for this immutable asset version once. A later
+    /// attempt to use the same checkpoint for a different scope refuses.
+    pub async fn bind_scope(&mut self, id: &str) -> Result<bool> {
+        if let Some(scope) = &self.scope_id {
+            return Ok(scope == id);
+        }
+        sqlx::query(
+            "UPDATE matrix.document_source_cursors SET scope_id = $3
+             WHERE tenant_id = $1 AND asset_ref = $2",
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(id)
+        .execute(&mut *self.tx)
+        .await?;
+        self.scope_id = Some(id.into());
+        Ok(true)
+    }
+
+    pub fn enumeration_id(&self) -> Option<&str> {
+        self.enumeration_id.as_deref()
+    }
+
+    pub fn start_enumeration(&mut self, id: String) -> Result<()> {
+        self.enumeration_epoch = self
+            .enumeration_epoch
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Conflict("document enumeration epoch exhausted".into()))?;
+        self.enumeration_id = Some(id);
+        Ok(())
+    }
+
     pub async fn item(&mut self, id: &str) -> Result<Option<DocumentItemState>> {
         Ok(sqlx::query_as(
-            "SELECT path, version, content_hash, mapped_class, server_path, generation
+            "SELECT path, version, content_hash, mapped_class, server_path, generation, principal_digest, present
              FROM matrix.document_source_items WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = $3",
         )
         .bind(&self.key.tenant)
@@ -159,23 +215,55 @@ impl DocumentPage {
         .await?)
     }
 
+    pub async fn count_present(&mut self, ids: &[&str]) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM matrix.document_source_items
+             WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = ANY($3) AND present",
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(ids)
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
+
     pub async fn commit(
-        mut self,
+        self,
         cursor: Option<&str>,
         items: &BTreeMap<String, DocumentItemState>,
         denials: &[DocumentDenial],
         meter: &DocumentMeter,
     ) -> Result<()> {
+        self.commit_listing(cursor, items, denials, meter, None, &AtomicBool::new(false))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn commit_listing(
+        mut self,
+        cursor: Option<&str>,
+        items: &BTreeMap<String, DocumentItemState>,
+        denials: &[DocumentDenial],
+        meter: &DocumentMeter,
+        enumeration: Option<DocumentEnumerationPage<'_>>,
+        cancel: &AtomicBool,
+    ) -> Result<DocumentPageCommit> {
+        if enumeration.is_some() && (self.scope_id.is_none() || self.enumeration_id.is_none()) {
+            return Err(StoreError::Conflict(
+                "document enumeration page has no active scoped pass".into(),
+            ));
+        }
         for (id, item) in items {
             sqlx::query(
                 "INSERT INTO matrix.document_source_items
                     (tenant_id, asset_ref, item_id, path, version, content_hash, mapped_class,
-                     server_path, generation)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     server_path, generation, principal_digest, present)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                  ON CONFLICT (tenant_id, asset_ref, item_id) DO UPDATE SET
                      path = EXCLUDED.path, version = EXCLUDED.version, content_hash = EXCLUDED.content_hash,
                      mapped_class = EXCLUDED.mapped_class, server_path = EXCLUDED.server_path,
-                     generation = EXCLUDED.generation",
+                     generation = EXCLUDED.generation,
+                     principal_digest = EXCLUDED.principal_digest, present = EXCLUDED.present",
             )
             .bind(&self.key.tenant)
             .bind(&self.key.asset_ref)
@@ -186,27 +274,44 @@ impl DocumentPage {
             .bind(&item.mapped_class)
             .bind(&item.server_path)
             .bind(item.generation)
+            .bind(&item.principal_digest)
+            .bind(item.present)
             .execute(&mut *self.tx)
             .await?;
         }
 
-        for denial in denials {
-            sqlx::query(
-                "INSERT INTO matrix.document_source_denials
-                    (id, tenant_id, asset_ref, item_id, reason, mapped_class, server_path)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(new_id("ddn"))
-            .bind(&self.key.tenant)
-            .bind(&self.key.asset_ref)
-            .bind(&denial.item_id)
-            .bind(denial.reason)
-            .bind(&denial.mapped_class)
-            .bind(&denial.server_path)
-            .execute(&mut *self.tx)
-            .await?;
+        insert_denials(&mut self.tx, &self.key, denials).await?;
+        let mut outcome = DocumentPageCommit::default();
+        if let Some(pass) = enumeration {
+            if pass.complete {
+                // Keep already-published positive changes, but roll back
+                // this page's visit marks and inferred deletions if a
+                // cancellation leaves its input cursor in place.
+                let mut sweep = self.tx.begin().await?;
+                mark_seen(&mut sweep, &self.key, self.enumeration_epoch, pass.seen).await?;
+                let deletions =
+                    delete_unseen(&mut sweep, &self.key, self.enumeration_epoch, cancel).await?;
+                if cancel.load(Ordering::Acquire) {
+                    sweep.rollback().await?;
+                    outcome.cancelled = true;
+                } else {
+                    sweep.commit().await?;
+                    outcome.deletions = deletions;
+                    self.enumeration_id = None;
+                }
+            } else {
+                mark_seen(&mut self.tx, &self.key, self.enumeration_epoch, pass.seen).await?;
+                if cursor.is_none() {
+                    self.enumeration_id = None;
+                }
+            }
         }
 
+        let cursor = if outcome.cancelled {
+            self.cursor.as_deref()
+        } else {
+            cursor
+        };
         sqlx::query(
             "UPDATE matrix.document_source_cursors
              SET cursor = $3, items = items + $4, bytes = bytes + $5,
@@ -215,19 +320,131 @@ impl DocumentPage {
                     FROM (SELECT * FROM jsonb_each_text(skips)
                           UNION ALL SELECT * FROM jsonb_each_text($6)) AS counts
                     GROUP BY key) AS totals),
-                 latest_modified_at = greatest(latest_modified_at, $7), updated_at = now()
+                 latest_modified_at = greatest(latest_modified_at, $7), updated_at = now(),
+                 enumeration_id = CASE WHEN $10 THEN enumeration_id ELSE $8 END,
+                 enumeration_epoch = CASE WHEN $10 THEN enumeration_epoch ELSE $9 END
              WHERE tenant_id = $1 AND asset_ref = $2",
         )
         .bind(&self.key.tenant)
         .bind(&self.key.asset_ref)
         .bind(cursor)
-        .bind(meter.items as i64)
+        .bind(meter.items.saturating_add(outcome.deletions) as i64)
         .bind(meter.bytes as i64)
         .bind(sqlx::types::Json(&meter.skips))
         .bind(meter.latest_modified_at)
+        .bind(&self.enumeration_id)
+        .bind(self.enumeration_epoch)
+        .bind(outcome.cancelled)
         .execute(&mut *self.tx)
         .await?;
         self.tx.commit().await?;
-        Ok(())
+        Ok(outcome)
     }
+}
+
+async fn mark_seen(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &DocumentSourceKey,
+    epoch: i64,
+    ids: &[String],
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE matrix.document_source_items SET seen_epoch = $3
+         WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = ANY($4) AND present",
+    )
+    .bind(&key.tenant)
+    .bind(&key.asset_ref)
+    .bind(epoch)
+    .bind(ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn insert_denials(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &DocumentSourceKey,
+    denials: &[DocumentDenial],
+) -> Result<()> {
+    if denials.is_empty() {
+        return Ok(());
+    }
+    QueryBuilder::new(
+        "INSERT INTO matrix.document_source_denials
+             (id, tenant_id, asset_ref, item_id, reason, mapped_class, server_path) ",
+    )
+    .push_values(denials, |mut row, denial| {
+        row.push_bind(new_id("ddn"))
+            .push_bind(&key.tenant)
+            .push_bind(&key.asset_ref)
+            .push_bind(&denial.item_id)
+            .push_bind(denial.reason)
+            .push_bind(&denial.mapped_class)
+            .push_bind(&denial.server_path);
+    })
+    .build()
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn delete_unseen(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &DocumentSourceKey,
+    epoch: i64,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut after: Option<String> = None;
+    let mut deleted = 0;
+    // The cursor row serializes writes for this scope. Walk the item key in
+    // batches so the number of inferred deletes cannot fill worker memory.
+    while !cancel.load(Ordering::Acquire) {
+        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT item_id, mapped_class, server_path FROM matrix.document_source_items
+             WHERE tenant_id = $1 AND asset_ref = $2 AND present
+               AND seen_epoch IS DISTINCT FROM $3 AND ($4::text IS NULL OR item_id > $4)
+             ORDER BY item_id LIMIT 256",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .bind(epoch)
+        .bind(after.as_deref())
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        after = rows.last().map(|row| row.0.clone());
+        let denials: Vec<_> = rows
+            .into_iter()
+            .map(|(item_id, mapped_class, server_path)| DocumentDenial {
+                item_id,
+                reason: "deleted",
+                mapped_class,
+                server_path,
+            })
+            .collect();
+        let ids: Vec<_> = denials
+            .iter()
+            .map(|denial| denial.item_id.as_str())
+            .collect();
+        sqlx::query(
+            "UPDATE matrix.document_source_items
+             SET present = false, principal_digest = NULL, content_hash = NULL,
+                 generation = generation + CASE WHEN server_path IS NULL THEN 0 ELSE 1 END,
+                 mapped_class = NULL, server_path = NULL
+             WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = ANY($3)",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await?;
+        insert_denials(tx, key, &denials).await?;
+        deleted += ids.len() as u64;
+    }
+    Ok(deleted)
 }

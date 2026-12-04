@@ -11,12 +11,16 @@ use std::{
 
 use chrono::Utc;
 use munarium_matrix_docsource::{
-    AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange, DocLimits,
-    DocPosture, DocumentRef, DocumentSource, FetchedDocument, LogicalPath, PrincipalKind,
-    ReadPrincipal, Result,
+    principal_digest, AclSupport, ChangeDetection, ChangePage, Cursor, DocCapabilities, DocChange,
+    DocLimits, DocPosture, DocumentListing, DocumentRef, DocumentSource, EnumerationPass,
+    FetchedDocument, KnownDocument, KnownDocumentLookup, LogicalPath, PrincipalKind, ReadPrincipal,
+    Result, MAX_CURSOR_BYTES,
 };
 use munarium_matrix_server_client::{MockServer, ServerClient, ServerError};
-use munarium_matrix_store::{document_sources::DocumentSourceKey, new_id, MatrixStore};
+use munarium_matrix_store::{
+    document_sources::{DocumentEnumerationPage, DocumentSourceKey},
+    new_id, MatrixStore,
+};
 use munarium_matrix_types::{parse_asset, Asset};
 use munarium_matrix_workers::document_sync::run_document_sync;
 
@@ -37,7 +41,9 @@ spec:
 "#;
 
 struct Source {
-    pages: BTreeMap<String, ChangePage>,
+    pages: BTreeMap<String, DocumentListing>,
+    change_detection: ChangeDetection,
+    expected_known: Vec<(&'static str, Option<KnownDocument>)>,
     cancel_on_fetch: Option<(String, Arc<AtomicBool>)>,
 }
 
@@ -51,7 +57,7 @@ impl DocumentSource for Source {
     }
     fn capabilities(&self) -> DocCapabilities {
         DocCapabilities {
-            change_detection: ChangeDetection::FeedWithDeletions,
+            change_detection: self.change_detection,
             acl_support: AclSupport::PerItem,
             native_export: false,
             version_pinning: true,
@@ -61,6 +67,17 @@ impl DocumentSource for Source {
         unreachable!("sync never uses a probe as proof of item access")
     }
     async fn list_changes(&self, cursor: Option<&Cursor>, _: DocLimits) -> Result<ChangePage> {
+        Ok(self.pages[cursor.map_or("", Cursor::as_str)].page.clone())
+    }
+    async fn list_page(
+        &self,
+        cursor: Option<&Cursor>,
+        _: DocLimits,
+        known: &mut dyn KnownDocumentLookup,
+    ) -> Result<DocumentListing> {
+        for (id, expected) in &self.expected_known {
+            assert_eq!(known.lookup(id).await?, *expected, "known state for {id}");
+        }
         Ok(self.pages[cursor.map_or("", Cursor::as_str)].clone())
     }
     async fn fetch(&self, item: &DocumentRef, _: DocLimits) -> Result<FetchedDocument> {
@@ -111,13 +128,49 @@ fn page(changes: Vec<DocChange>, next: &str, more: bool) -> ChangePage {
 }
 
 fn setup(pages: &[(&str, ChangePage)]) -> Source {
+    listings(
+        &pages
+            .iter()
+            .map(|(cursor, page)| (*cursor, page.clone().into()))
+            .collect::<Vec<_>>(),
+        ChangeDetection::FeedWithDeletions,
+    )
+}
+
+fn listings(pages: &[(&str, DocumentListing)], change_detection: ChangeDetection) -> Source {
     Source {
         pages: pages
             .iter()
             .map(|(cursor, page)| (cursor.to_string(), page.clone()))
             .collect(),
+        change_detection,
+        expected_known: Vec::new(),
         cancel_on_fetch: None,
     }
+}
+
+fn scan(
+    id: &str,
+    scope: &str,
+    first: bool,
+    complete: bool,
+    listing: ChangePage,
+    seen: &[&str],
+) -> DocumentListing {
+    DocumentListing {
+        page: listing,
+        enumeration: Some(EnumerationPass {
+            id: id.into(),
+            scope: scope.into(),
+            first,
+            complete,
+            seen: seen.iter().map(ToString::to_string).collect(),
+        }),
+    }
+}
+
+fn full(pages: &[(&str, DocumentListing)]) -> Source {
+    listings(pages, ChangeDetection::FullEnumeration)
 }
 
 async fn store() -> MatrixStore {
@@ -128,7 +181,10 @@ async fn store() -> MatrixStore {
         .await
         .expect("test database is reachable");
     let _migration = MIGRATION_LOCK.lock().await;
-    store.migrate().await.expect("migration 0008 applies");
+    store
+        .migrate()
+        .await
+        .expect("document-source migrations apply");
     store
 }
 
@@ -214,6 +270,389 @@ async fn upload_failure_preserves_cursor_and_replayed_page_is_idempotent() {
         .unwrap();
     assert_eq!(result.meter.skips["unchanged"], 1);
     assert_eq!(server.document_count(), 1);
+}
+
+fn initial_enumeration(scope: &str, ids: &[&str]) -> Source {
+    let changes = ids
+        .iter()
+        .map(|id| DocChange::Upsert {
+            item: DocumentRef {
+                scope: scope.into(),
+                ..item(id, true)
+            },
+        })
+        .collect();
+    full(&[(
+        "",
+        scan(
+            "initial",
+            scope,
+            true,
+            true,
+            page(changes, "refresh", false),
+            &[],
+        ),
+    )])
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn a_completed_pass_uses_committed_observations_and_omits_items_only_in_its_scope() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let scope = &spec.scope.id;
+    let mut neighboring_spec = spec.clone();
+    neighboring_spec.scope.id = "example-tenant/site-2".into();
+    let neighboring_asset = DocumentSourceKey {
+        tenant: key.tenant.clone(),
+        asset_ref: "neighbor@1".into(),
+    };
+    let neighboring_tenant = DocumentSourceKey {
+        tenant: new_id("docsrc-test"),
+        asset_ref: key.asset_ref.clone(),
+    };
+    for (partition, spec, ids) in [
+        (&key, &spec, &["keep", "gone"][..]),
+        (&neighboring_asset, &neighboring_spec, &["neighbor"][..]),
+        (&neighboring_tenant, &spec, &["tenant-only"][..]),
+    ] {
+        run_document_sync(
+            &store,
+            partition,
+            &initial_enumeration(&spec.scope.id, ids),
+            spec,
+            &clients,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    }
+
+    let wrong_scope = run_document_sync(
+        &store,
+        &key,
+        &full(&[]),
+        &neighboring_spec,
+        &clients,
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wrong_scope.code, "policy_denied");
+
+    let mut first = full(&[(
+        "refresh",
+        scan(
+            "refresh",
+            scope,
+            true,
+            false,
+            page(Vec::new(), "resume", false),
+            &["keep"],
+        ),
+    )]);
+    let kept = item("keep", true);
+    first.expected_known = vec![
+        (
+            "keep",
+            Some(KnownDocument {
+                version: kept.version,
+                path: kept.path,
+                principal_digest: Some(principal_digest(&kept.read_principals)),
+            }),
+        ),
+        ("neighbor", None),
+        ("tenant-only", None),
+    ];
+    run_document_sync(&store, &key, &first, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(cursor(&store, &key).await.as_deref(), Some("resume"));
+    assert!(store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let resumed = full(&[(
+        "resume",
+        scan(
+            "refresh",
+            scope,
+            false,
+            true,
+            page(Vec::new(), "later", false),
+            &[],
+        ),
+    )]);
+    run_document_sync(&store, &key, &resumed, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let events = store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        (&*events[0].item_id, &*events[0].reason),
+        ("gone", "deleted")
+    );
+    assert_eq!(events[0].mapped_class.as_deref(), Some("readers"));
+    assert!(events[0].server_path.is_some());
+    assert!(store
+        .list_document_denials(&neighboring_tenant.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let mut later = full(&[(
+        "later",
+        scan(
+            "later",
+            scope,
+            true,
+            true,
+            page(Vec::new(), "done", false),
+            &["keep"],
+        ),
+    )]);
+    later.expected_known.push(("gone", None));
+    run_document_sync(&store, &key, &later, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .list_document_denials(&key.tenant, "", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(server.document_count(), 4);
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn a_partial_enumeration_and_an_orphaned_completion_do_not_delete_items() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let clients = client(&MockServer::new());
+    let cancel = AtomicBool::new(false);
+    let scope = &spec.scope.id;
+    run_document_sync(
+        &store,
+        &key,
+        &initial_enumeration(scope, &["untouched"]),
+        &spec,
+        &clients,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let partial = full(&[(
+        "refresh",
+        scan(
+            "partial",
+            scope,
+            true,
+            false,
+            page(Vec::new(), "next", false),
+            &[],
+        ),
+    )]);
+    run_document_sync(&store, &key, &partial, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let orphan = full(&[(
+        "next",
+        scan(
+            "wrong-pass",
+            scope,
+            false,
+            true,
+            page(Vec::new(), "lost", false),
+            &[],
+        ),
+    )]);
+    let error = run_document_sync(&store, &key, &orphan, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_asset");
+    assert_eq!(cursor(&store, &key).await.as_deref(), Some("next"));
+    assert!(store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn cancelling_the_terminal_enumeration_page_does_not_infer_deletions() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let scope = &spec.scope.id;
+    run_document_sync(
+        &store,
+        &key,
+        &initial_enumeration(scope, &["absent"]),
+        &spec,
+        &clients,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let mut source = full(&[
+        (
+            "refresh",
+            scan(
+                "refresh",
+                scope,
+                true,
+                false,
+                page(Vec::new(), "next", true),
+                &[],
+            ),
+        ),
+        (
+            "next",
+            scan(
+                "refresh",
+                scope,
+                false,
+                true,
+                page(
+                    vec![DocChange::Upsert {
+                        item: item("replacement", true),
+                    }],
+                    "after",
+                    false,
+                ),
+                &[],
+            ),
+        ),
+    ]);
+    source.cancel_on_fetch = Some(("replacement".into(), cancel.clone()));
+    let outcome = run_document_sync(&store, &key, &source, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert!(outcome.cancelled);
+    assert_eq!(outcome.pages, 1);
+    assert_eq!(cursor(&store, &key).await.as_deref(), Some("next"));
+    assert!(store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(server.document_count(), 1);
+
+    // The same pass must also preserve its cursor if cancellation is
+    // already visible at the completion step after publication.
+    let commit = store
+        .begin_document_page(&key)
+        .await
+        .unwrap()
+        .commit_listing(
+            Some("after"),
+            &BTreeMap::new(),
+            &[],
+            &Default::default(),
+            Some(DocumentEnumerationPage {
+                seen: &["absent".into()],
+                complete: true,
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(commit.cancelled);
+    assert_eq!(commit.deletions, 0);
+    assert_eq!(cursor(&store, &key).await.as_deref(), Some("next"));
+    assert!(store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A visit on the cancelled terminal page cannot keep an item alive
+    // when replay of that page no longer returns it.
+    cancel.store(false, Ordering::Release);
+    let retry = full(&[(
+        "next",
+        scan(
+            "refresh",
+            scope,
+            false,
+            true,
+            page(Vec::new(), "after", false),
+            &[],
+        ),
+    )]);
+    run_document_sync(&store, &key, &retry, &spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let events = store
+        .list_document_denials(&key.tenant, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].item_id, "absent");
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn oversized_cursors_refuse_before_fetch_or_resume() {
+    let store = store().await;
+    let key = key();
+    let spec = spec().spec;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    let oversized = "x".repeat(MAX_CURSOR_BYTES + 1);
+    let outgoing = setup(&[(
+        "",
+        page(
+            vec![DocChange::Upsert {
+                item: item("a", true),
+            }],
+            &oversized,
+            false,
+        ),
+    )]);
+    let error = run_document_sync(&store, &key, &outgoing, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "result_too_large");
+    assert_eq!(cursor(&store, &key).await, None);
+    assert_eq!(server.document_count(), 0);
+
+    // Simulate a checkpoint written by the old, unbounded interface.
+    store
+        .begin_document_page(&key)
+        .await
+        .unwrap()
+        .commit(Some(&oversized), &BTreeMap::new(), &[], &Default::default())
+        .await
+        .unwrap();
+    let must_not_list = setup(&[]);
+    let error = run_document_sync(&store, &key, &must_not_list, &spec, &clients, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "result_too_large");
+    assert_eq!(
+        cursor(&store, &key).await.as_deref(),
+        Some(oversized.as_str())
+    );
+    assert_eq!(server.document_count(), 0);
 }
 
 #[tokio::test]

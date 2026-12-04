@@ -156,8 +156,10 @@ pub enum Scenario {
     /// Expire the initial token. The first list succeeds with its replacement.
     /// The second list is rejected twice, surfacing Denied.
     TokenRefresh,
-    /// The first page contains an item `old/report.txt`. The second contains
-    /// a move of that item to `new/report.txt`.
+    /// Start with `old/report.txt` and rename it to `new/report.txt`. A
+    /// stable-ID source reports a move. A key-based source serves the same
+    /// bytes under a new ID and reports removal followed by addition, or
+    /// completes a fresh enumeration containing only the new key.
     Rename,
     /// An upsert followed by a fetch of a different version.
     VersionRace,
@@ -264,6 +266,115 @@ fn assert_cursor_bound() {
     assert_eq!(page.validate(Some(&oversized), 1), Err(DocError::TooLarge));
 }
 
+async fn assert_rename(source: &dyn DocumentSource, known: &mut KnownItems, limits: DocLimits) {
+    let first = known.list(source, None, limits).await.unwrap().page;
+    let initial = upsert(&first.changes[0]);
+    let old = LogicalPath::new("old/report.txt").unwrap();
+    let new = LogicalPath::new("new/report.txt").unwrap();
+    assert_eq!(initial.path, old);
+    let cursor = first.next_cursor.expect("fixture needs a rename position");
+    if source.stable_identity_across_renames() {
+        let listing = known.list(source, Some(&cursor), limits).await.unwrap();
+        let Some(DocChange::Moved { item, old_path }) = listing.page.changes.first() else {
+            panic!("a stable-ID rename must surface as Moved");
+        };
+        assert_eq!(item.path, new);
+        assert_eq!(
+            (&item.id, &item.scope, old_path),
+            (&initial.id, &initial.scope, &initial.path)
+        );
+        return;
+    }
+
+    assert_ne!(
+        source.capabilities().change_detection,
+        ChangeDetection::None
+    );
+    let before = source.fetch(initial, limits).await.unwrap();
+    before.validate(initial, limits.max_bytes).unwrap();
+    let changes = key_rename_changes(source, known, limits, cursor, initial).await;
+    let [DocChange::Delete { id, scope }, DocChange::Upsert { item }] = changes.as_slice() else {
+        panic!("a key-based rename must remove the old key before adding the new key");
+    };
+    assert_eq!((id, scope), (&initial.id, &initial.scope));
+    assert_ne!(item.id, initial.id);
+    assert_eq!(item.scope, initial.scope);
+    assert_eq!(item.path, new);
+    let after = source.fetch(item, limits).await.unwrap();
+    after.validate(item, limits.max_bytes).unwrap();
+    assert!(
+        before.bytes == after.bytes,
+        "key-based rename changed the bytes"
+    );
+}
+
+async fn key_rename_changes(
+    source: &dyn DocumentSource,
+    known: &mut KnownItems,
+    limits: DocLimits,
+    mut cursor: Cursor,
+    initial: &DocumentRef,
+) -> Vec<DocChange> {
+    let mut pass_id = None;
+    let mut changes = Vec::new();
+    for _ in 0..64 {
+        let listing = known.list(source, Some(&cursor), limits).await.unwrap();
+        let page = listing.page;
+        if let Some(pass) = listing.enumeration {
+            assert_eq!(
+                source.capabilities().change_detection,
+                ChangeDetection::FullEnumeration
+            );
+            assert_eq!(pass.scope, initial.scope);
+            if let Some(id) = &pass_id {
+                assert!(!pass.first && pass.id == *id);
+            } else {
+                assert!(
+                    pass.first && changes.is_empty(),
+                    "rename needs a fresh pass"
+                );
+                pass_id = Some(pass.id);
+            }
+            assert!(
+                !pass.seen.contains(&initial.id),
+                "the old key is still present"
+            );
+            assert!(!page
+                .skipped
+                .iter()
+                .any(|skip| skip.id.as_ref() == Some(&initial.id)));
+            changes.extend(page.changes);
+            if pass.complete {
+                // The worker infers the removal when the fresh pass
+                // completes without observing the old key.
+                changes.insert(
+                    0,
+                    DocChange::Delete {
+                        id: initial.id.clone(),
+                        scope: initial.scope.clone(),
+                    },
+                );
+                return changes;
+            }
+            assert!(page.more, "rename enumeration ended before a complete pass");
+        } else {
+            assert!(pass_id.is_none(), "rename pass metadata is missing");
+            changes.extend(page.changes);
+            if !page.more
+                && changes
+                    .iter()
+                    .any(|event| matches!(event, DocChange::Upsert { .. }))
+            {
+                return changes;
+            }
+        }
+        cursor = page
+            .next_cursor
+            .expect("rename ended before removing and adding its keys");
+    }
+    panic!("key-based rename did not complete within 64 pages");
+}
+
 /// Panics at the first failing invariant. Use it in each connector crate's
 /// async tests, in addition to tests of vendor-specific requests and responses.
 pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
@@ -365,7 +476,8 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                     Err(DocError::Denied)
                 );
             }
-            Rename | Replacement | Deletion | AclRemoval => {
+            Rename => assert_rename(source.as_ref(), &mut known, limits).await,
+            Replacement | Deletion | AclRemoval => {
                 let first = known.list(source.as_ref(), None, limits).await.unwrap();
                 let initial = upsert(&first.page.changes[0]);
                 let first_bytes = if scenario == Replacement {
@@ -386,17 +498,6 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                     .unwrap();
                 let second = listing.page;
                 match scenario {
-                    Rename => {
-                        let DocChange::Moved { item, old_path } = &second.changes[0] else {
-                            panic!("rename must surface as Moved");
-                        };
-                        assert_eq!(initial.path, LogicalPath::new("old/report.txt").unwrap());
-                        assert_eq!(item.path, LogicalPath::new("new/report.txt").unwrap());
-                        assert_eq!(
-                            (&item.id, &item.scope, old_path),
-                            (&initial.id, &initial.scope, &initial.path)
-                        );
-                    }
                     Replacement => {
                         let new = upsert(&second.changes[0]);
                         assert_eq!((&initial.id, &initial.scope), (&new.id, &new.scope));
@@ -509,6 +610,226 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DocCapabilities, DocPosture, EnumerationPass, FetchedDocument};
+
+    struct RenameSource {
+        stable: bool,
+        pages: Vec<DocumentListing>,
+        different_bytes: bool,
+    }
+
+    #[async_trait]
+    impl DocumentSource for RenameSource {
+        fn kind(&self) -> &'static str {
+            "fixture"
+        }
+
+        fn connector_version(&self) -> &'static str {
+            "1"
+        }
+
+        fn capabilities(&self) -> DocCapabilities {
+            let change_detection = if self.pages.iter().any(|page| page.enumeration.is_some()) {
+                ChangeDetection::FullEnumeration
+            } else {
+                ChangeDetection::FeedWithDeletions
+            };
+            DocCapabilities {
+                change_detection,
+                acl_support: AclSupport::None,
+                native_export: false,
+                version_pinning: true,
+            }
+        }
+
+        fn stable_identity_across_renames(&self) -> bool {
+            self.stable
+        }
+
+        async fn probe(&self) -> Result<DocPosture> {
+            unreachable!()
+        }
+
+        async fn list_changes(&self, cursor: Option<&Cursor>, _: DocLimits) -> Result<ChangePage> {
+            Ok(self.scripted_page(cursor).page)
+        }
+
+        async fn list_page(
+            &self,
+            cursor: Option<&Cursor>,
+            _: DocLimits,
+            _: &mut dyn KnownDocumentLookup,
+        ) -> Result<DocumentListing> {
+            Ok(self.scripted_page(cursor))
+        }
+
+        async fn fetch(&self, item: &DocumentRef, _: DocLimits) -> Result<FetchedDocument> {
+            let bytes = if self.different_bytes && item.path.as_str() == "new/report.txt" {
+                b"other"
+            } else {
+                b"bytes"
+            };
+            Ok(FetchedDocument {
+                bytes: bytes.to_vec(),
+                media_type: item.media_type.clone(),
+                version: item.version.clone(),
+            })
+        }
+    }
+
+    impl RenameSource {
+        fn scripted_page(&self, cursor: Option<&Cursor>) -> DocumentListing {
+            let index = cursor.map_or(0, |cursor| cursor.as_str().parse::<usize>().unwrap());
+            self.pages[index].clone()
+        }
+    }
+
+    fn reference(id: &str, path: &str) -> DocumentRef {
+        DocumentRef {
+            id: id.into(),
+            scope: "fixture-scope".into(),
+            path: LogicalPath::new(path).unwrap(),
+            version: "v1".into(),
+            size: Some(5),
+            media_type: "text/plain".into(),
+            modified_at: chrono::DateTime::UNIX_EPOCH,
+            read_principals: vec![],
+            export_media_type: None,
+        }
+    }
+
+    fn rename_page(changes: Vec<DocChange>, next: usize, more: bool) -> DocumentListing {
+        ChangePage {
+            changes,
+            skipped: vec![],
+            next_cursor: Some(Cursor::new(next.to_string())),
+            more,
+        }
+        .into()
+    }
+
+    fn feed_rename() -> RenameSource {
+        let old = reference("old/report.txt", "old/report.txt");
+        let new = reference("new/report.txt", "new/report.txt");
+        let removed = DocChange::Delete {
+            id: old.id.clone(),
+            scope: old.scope.clone(),
+        };
+        RenameSource {
+            stable: false,
+            pages: vec![
+                rename_page(vec![DocChange::Upsert { item: old }], 1, false),
+                rename_page(vec![removed], 2, true),
+                rename_page(vec![DocChange::Upsert { item: new }], 3, false),
+            ],
+            different_bytes: false,
+        }
+    }
+
+    async fn check_rename(source: &RenameSource) {
+        let limits = DocLimits {
+            max_items: 32,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(1),
+        };
+        assert_rename(source, &mut KnownItems::default(), limits).await;
+    }
+
+    #[tokio::test]
+    async fn stable_rename_preserves_id() {
+        let mut source = feed_rename();
+        source.stable = true;
+        source.pages[1] = rename_page(
+            vec![DocChange::Moved {
+                item: reference("old/report.txt", "new/report.txt"),
+                old_path: LogicalPath::new("old/report.txt").unwrap(),
+            }],
+            2,
+            false,
+        );
+        source.pages.truncate(2);
+        check_rename(&source).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "a stable-ID rename must surface as Moved")]
+    async fn stable_rename_rejects_removal_and_addition() {
+        let mut source = feed_rename();
+        source.stable = true;
+        check_rename(&source).await;
+    }
+
+    #[tokio::test]
+    async fn key_rename_removes_and_adds_across_pages() {
+        check_rename(&feed_rename()).await;
+    }
+
+    #[tokio::test]
+    async fn key_rename_detects_removal_from_completed_enumeration() {
+        let mut source = feed_rename();
+        source.pages[1].page.changes.clear();
+        for (index, page) in source.pages.iter_mut().enumerate() {
+            page.enumeration = Some(EnumerationPass {
+                id: if index == 0 { "initial" } else { "renamed" }.into(),
+                scope: "fixture-scope".into(),
+                first: index <= 1,
+                complete: index != 1,
+                seen: vec![],
+            });
+        }
+        check_rename(&source).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "rename enumeration ended before a complete pass")]
+    async fn key_rename_rejects_incomplete_enumeration() {
+        let mut source = feed_rename();
+        source.pages[1] = source.pages.pop().unwrap();
+        source.pages[1].enumeration = Some(EnumerationPass {
+            id: "partial".into(),
+            scope: "fixture-scope".into(),
+            first: true,
+            complete: false,
+            seen: vec![],
+        });
+        check_rename(&source).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(
+        expected = "a key-based rename must remove the old key before adding the new key"
+    )]
+    async fn key_rename_rejects_addition_before_removal() {
+        let mut source = feed_rename();
+        let added = source.pages.pop().unwrap().page.changes.pop().unwrap();
+        source.pages[1].page.changes.insert(0, added);
+        source.pages[1].page.more = false;
+        check_rename(&source).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(
+        expected = "a key-based rename must remove the old key before adding the new key"
+    )]
+    async fn key_rename_rejects_a_move() {
+        let mut source = feed_rename();
+        source.pages[1].page.changes.insert(
+            0,
+            DocChange::Moved {
+                item: reference("old/report.txt", "new/report.txt"),
+                old_path: LogicalPath::new("old/report.txt").unwrap(),
+            },
+        );
+        check_rename(&source).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "key-based rename changed the bytes")]
+    async fn key_rename_rejects_different_bytes() {
+        let mut source = feed_rename();
+        source.different_bytes = true;
+        check_rename(&source).await;
+    }
 
     #[test]
     fn oversized_cursors_are_refused_in_both_directions() {
