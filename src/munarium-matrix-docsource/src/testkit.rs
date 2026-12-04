@@ -3,7 +3,7 @@
 //! supplies vendor-specific responses, while the runner owns the assertions.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     sync::{Arc, Mutex},
     time::Duration,
@@ -19,8 +19,9 @@ use axum::{
 use reqwest::Url;
 
 use crate::{
-    AclSupport, ChangeDetection, Cursor, DocChange, DocError, DocLimits, DocumentRef,
-    DocumentSource, LogicalPath,
+    principal_digest, AclSupport, ChangeDetection, ChangePage, Cursor, DocChange, DocError,
+    DocLimits, DocumentListing, DocumentRef, DocumentSource, KnownDocument, KnownDocumentLookup,
+    LogicalPath, Result, MAX_CURSOR_BYTES,
 };
 
 pub struct ScriptedResponse {
@@ -162,7 +163,9 @@ pub enum Scenario {
     VersionRace,
     /// Two pages upserting the same ID with different bytes and versions.
     Replacement,
-    /// Two pages, upsert followed by delete when supported.
+    /// Two pages, upsert followed by delete when supported. With
+    /// worker-managed enumeration, the second page completes a fresh pass
+    /// that omits the original item.
     Deletion,
     /// Two pages, upsert followed by a strictly smaller read ACL when supported.
     AclRemoval,
@@ -204,9 +207,67 @@ fn upsert(change: &DocChange) -> &DocumentRef {
     }
 }
 
+#[derive(Default)]
+struct KnownItems(BTreeMap<String, KnownDocument>);
+
+#[async_trait]
+impl KnownDocumentLookup for KnownItems {
+    async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>> {
+        Ok(self.0.get(item_id).cloned())
+    }
+}
+
+impl KnownItems {
+    async fn list(
+        &mut self,
+        source: &dyn DocumentSource,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+    ) -> Result<DocumentListing> {
+        let listing = source.list_page(cursor, limits, self).await?;
+        listing.validate(cursor, limits.max_items)?;
+        for change in &listing.page.changes {
+            match change {
+                DocChange::Upsert { item }
+                | DocChange::Moved { item, .. }
+                | DocChange::AccessChanged { item } => {
+                    self.0.insert(
+                        item.id.clone(),
+                        KnownDocument {
+                            path: item.path.clone(),
+                            version: item.version.clone(),
+                            principal_digest: Some(principal_digest(&item.read_principals)),
+                        },
+                    );
+                }
+                DocChange::Delete { id, .. } => {
+                    self.0.remove(id);
+                }
+            }
+        }
+        Ok(listing)
+    }
+}
+
+fn assert_cursor_bound() {
+    let at_limit = "é".repeat(MAX_CURSOR_BYTES / 2);
+    let oversized = Cursor::new(format!("{at_limit}x"));
+    assert!(Cursor::try_new(at_limit).is_ok());
+    let mut page = ChangePage {
+        changes: Vec::new(),
+        skipped: Vec::new(),
+        next_cursor: Some(oversized.clone()),
+        more: false,
+    };
+    assert_eq!(page.validate(None, 1), Err(DocError::TooLarge));
+    page.next_cursor = None;
+    assert_eq!(page.validate(Some(&oversized), 1), Err(DocError::TooLarge));
+}
+
 /// Panics at the first failing invariant. Use it in each connector crate's
 /// async tests, in addition to tests of vendor-specific requests and responses.
 pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
+    assert_cursor_bound();
     let limits = DocLimits {
         max_items: 32,
         max_bytes: 1024 * 1024,
@@ -232,14 +293,18 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
         Redaction,
     ] {
         let mut source = fixture.start(scenario).await;
+        let mut known = KnownItems::default();
         match scenario {
             Pagination => {
                 let mut ids = BTreeSet::new();
                 let mut pages = 0;
                 let mut cursor: Option<Cursor> = None;
                 loop {
-                    let page = source.list_changes(cursor.as_ref(), limits).await.unwrap();
-                    page.validate(cursor.as_ref(), limits.max_items).unwrap();
+                    let page = known
+                        .list(source.as_ref(), cursor.as_ref(), limits)
+                        .await
+                        .unwrap()
+                        .page;
                     assert!(!page.changes.is_empty());
                     for change in &page.changes {
                         assert!(ids.insert(upsert(change).id.clone()));
@@ -259,38 +324,50 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                 assert!(pages >= 3);
             }
             MidPageFailure => {
-                let first = source.list_changes(None, limits).await.unwrap();
+                let first = known
+                    .list(source.as_ref(), None, limits)
+                    .await
+                    .unwrap()
+                    .page;
                 let cursor = first
                     .next_cursor
                     .expect("first page must have a resume cursor");
                 assert!(matches!(
-                    source.list_changes(Some(&cursor), limits).await,
+                    known.list(source.as_ref(), Some(&cursor), limits).await,
                     Err(DocError::Unavailable)
                 ));
                 drop(source);
                 let source = fixture.reopen().await;
-                let second = source.list_changes(Some(&cursor), limits).await.unwrap();
+                let second = known
+                    .list(source.as_ref(), Some(&cursor), limits)
+                    .await
+                    .unwrap()
+                    .page;
                 assert!(!second.changes.is_empty());
                 second.validate(Some(&cursor), limits.max_items).unwrap();
             }
             Throttled => assert_eq!(
-                source.list_changes(None, limits).await,
+                known.list(source.as_ref(), None, limits).await,
                 Err(DocError::Throttled {
                     retry_after: Duration::from_secs(3)
                 })
             ),
             TokenRefresh => {
-                let first = source.list_changes(None, limits).await.unwrap();
+                let first = known
+                    .list(source.as_ref(), None, limits)
+                    .await
+                    .unwrap()
+                    .page;
                 assert_eq!(
-                    source
-                        .list_changes(first.next_cursor.as_ref(), limits)
+                    known
+                        .list(source.as_ref(), first.next_cursor.as_ref(), limits)
                         .await,
                     Err(DocError::Denied)
                 );
             }
             Rename | Replacement | Deletion | AclRemoval => {
-                let first = source.list_changes(None, limits).await.unwrap();
-                let initial = upsert(&first.changes[0]);
+                let first = known.list(source.as_ref(), None, limits).await.unwrap();
+                let initial = upsert(&first.page.changes[0]);
                 let first_bytes = if scenario == Replacement {
                     let fetched = source.fetch(initial, limits).await.unwrap();
                     fetched.validate(initial, limits.max_bytes).unwrap();
@@ -299,10 +376,15 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                     None
                 };
                 let cursor = first
+                    .page
                     .next_cursor
                     .as_ref()
                     .expect("fixture needs two positions");
-                let second = source.list_changes(Some(cursor), limits).await.unwrap();
+                let listing = known
+                    .list(source.as_ref(), Some(cursor), limits)
+                    .await
+                    .unwrap();
+                let second = listing.page;
                 match scenario {
                     Rename => {
                         let DocChange::Moved { item, old_path } = &second.changes[0] else {
@@ -329,10 +411,28 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                             .iter()
                             .any(|e| matches!(e, DocChange::Delete { .. })));
                     }
-                    Deletion => assert!(second.changes.contains(&DocChange::Delete {
-                        id: initial.id.clone(),
-                        scope: initial.scope.clone(),
-                    })),
+                    Deletion => {
+                        if let Some(pass) = listing.enumeration {
+                            assert!(pass.first && pass.complete);
+                            assert_eq!(pass.scope, initial.scope);
+                            assert!(!pass.seen.contains(&initial.id));
+                            assert!(!second
+                                .skipped
+                                .iter()
+                                .any(|skip| skip.id.as_ref() == Some(&initial.id)));
+                            assert!(!second.changes.iter().any(|change| match change {
+                                DocChange::Upsert { item }
+                                | DocChange::Moved { item, .. }
+                                | DocChange::AccessChanged { item } => item.id == initial.id,
+                                DocChange::Delete { .. } => true,
+                            }));
+                        } else {
+                            assert!(second.changes.contains(&DocChange::Delete {
+                                id: initial.id.clone(),
+                                scope: initial.scope.clone(),
+                            }));
+                        }
+                    }
                     AclRemoval if source.capabilities().acl_support == AclSupport::None => {
                         assert!(initial.read_principals.is_empty());
                         assert!(!second
@@ -355,7 +455,11 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                 }
             }
             VersionRace | WrongScope | Oversize => {
-                let page = source.list_changes(None, limits).await.unwrap();
+                let page = known
+                    .list(source.as_ref(), None, limits)
+                    .await
+                    .unwrap()
+                    .page;
                 let mut item = upsert(&page.changes[0]).clone();
                 let mut limits = limits;
                 let expected = match scenario {
@@ -378,26 +482,36 @@ pub async fn assert_conformance(fixture: &mut impl ConnectorFixture) {
                 } else {
                     DocError::Invalid
                 };
-                match source.list_changes(None, limits).await {
+                match known.list(source.as_ref(), None, limits).await {
                     Err(DocError::Invalid) if scenario == InvalidPath => {}
                     result => {
-                        let page = result.unwrap();
+                        let page = result.unwrap().page;
                         assert!(page.changes.is_empty());
                         assert!(page.skipped.iter().any(|skip| skip.reason == reason));
                     }
                 }
             }
             WrongHost => assert_eq!(
-                source.list_changes(None, limits).await,
+                known.list(source.as_ref(), None, limits).await,
                 Err(DocError::OutOfScope)
             ),
             Redaction => {
-                let error = source.list_changes(None, limits).await.unwrap_err();
+                let error = known.list(source.as_ref(), None, limits).await.unwrap_err();
                 let marker = fixture.redaction_marker();
                 assert!(!marker.is_empty());
                 assert!(!format!("{error} {error:?} {:?}", error.to_refusal()).contains(marker));
             }
         }
         fixture.verify_requests(scenario);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_cursors_are_refused_in_both_directions() {
+        assert_cursor_bound();
     }
 }
