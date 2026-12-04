@@ -29,6 +29,10 @@ Matrix 1.1 was never released; the number follows the clients' 1.1.1.
 - Add a read-only [Dropbox document source](docs/adapters/dropbox.md) for
   personal and Business namespaces, with cursor-based changes, revision-checked
   content and visible sharing grants.
+- Add the SharePoint Online and OneDrive document-source crate for Microsoft
+  Graph v1.0. It supports drive delta, deletion and resynchronization, visible
+  sharing grants, and version-verified file downloads. The connector is
+  qualified against a local Graph HTTP fake and awaits worker registration.
 - Add the document-source interface, asset and sync worker for binary
   documents, with Matrix REST and CLI operations for sync, pass reset and
   operator denials. Document sync uses class-specific Server ingest targets

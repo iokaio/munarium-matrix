@@ -27,6 +27,10 @@ silently substitutes a different adapter: it refuses, by name.
 | **[Document sources](document-sources.md)** | Version-pinned binary sync when a connector is registered | — | Resume by cursor and Server path plus content hash | Foundation transport fakes and opt-in PostgreSQL worker tests. Vendor qualification is tracked by connector. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
+| Document connector | Changes | ACL coverage | Verified |
+|---|---|---|---|
+| [SharePoint Online and OneDrive](msgraph.md) | Graph delta, deletion and 410 resync, with a 64 KiB cursor limit | Best effort, unbounded lag | Local Graph HTTP fake |
+
 **What an Enterprise adapter must satisfy** is a specification, not an
 inventory of runs: exact decimals survive the wire at their declared scale; a
 named parameter binds rather than being interpolated into the statement text;

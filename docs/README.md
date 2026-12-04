@@ -18,6 +18,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [adapters/dynamodb.md](adapters/dynamodb.md) | DynamoDB table projection, scan checkpoints, credential setup, and local qualification. |
 | [adapters/document-object-stores.md](adapters/document-object-stores.md) | Document connector setup and coverage for Azure Blob Storage, Amazon S3 and Google Cloud Storage. |
 | [adapters/box.md](adapters/box.md) | Set up the Box document source and assess download qualification, coverage and ACL lag. |
+| [adapters/msgraph.md](adapters/msgraph.md) | SharePoint Online and OneDrive document coverage, authentication, version pinning and ACL limits. |
 | [adapters/document-sources.md](adapters/document-sources.md) | Configure binary document sync, class-specific ingest and operator denials. |
 | [Confluence Cloud document source](adapters/confluence.md) | Configure a space, choose read-only credentials, and assess content, ACL and deletion coverage. |
 | [adapters/gdrive.md](adapters/gdrive.md) | Configure the Google Drive document source and understand its content, permission and deletion coverage. |

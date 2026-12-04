@@ -17,8 +17,8 @@ must declare no deletion detection.
 
 | Asset connector | Store | Change detection | Read ACLs | Native export | Version pinning | Stable rename identity | Verification |
 |---|---|---|---|---|---|---|---|
-| `sharepoint` | SharePoint Online | — | — | — | — | — | Not run |
-| `onedrive` | OneDrive | — | — | — | — | — | Not run |
+| `sharepoint` | [SharePoint Online](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake |
+| `onedrive` | [OneDrive](msgraph.md) | Graph delta with deletes and worker-managed baseline and resync | Best effort, unbounded lag | No | Yes | Yes | Foundation conformance, including Rename, against a local Graph HTTP fake |
 | `gdrive` | [Google Drive](gdrive.md) | Drive changes feed and worker-managed baseline enumeration | Per-item grants, including shared-drive inheritance | Docs, Sheets and Slides to Office | Binary revision and checksum. Native version checked before and after export | Yes | Local Drive HTTP fake and foundation conformance, including Rename |
 | `box` | [Box](box.md) | Full enumeration with advisory user events and confirmed trash events | Visible direct and in-scope inherited grants | None | Box version ID and SHA-1 | Yes | Axum fixture and foundation conformance, including Rename. Live Box qualification pending. |
 | `dropbox` | [Dropbox](dropbox.md) | Cursor feed with stable-ID file deletes and re-baselines for folder tombstones | Visible per-item and inherited grants, distinct link audiences | Advertised DOCX, XLSX, PPTX, PDF | Download and export revision checks | Yes | Axum fake and document-source conformance, including Rename |
