@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: matrix-ci-${{ github.ref }}
+  group: matrix-ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:

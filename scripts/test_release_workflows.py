@@ -40,6 +40,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
         dispatch = unsafe.replace("  workflow_dispatch:", "  workflow_dispatch:\n    inputs:\n      publish:\n        type: boolean")
         self.assertTrue(check(dispatch, False))
 
+    def test_privileged_jobs_require_both_gates(self):
+        self.assertTrue(check(BASE.replace('    environment: release\n', ''), True))
+        write = BASE.replace('      id-token: write', '      contents: write').replace('    if: inputs.publish\n', '')
+        self.assertTrue(check(write, True))
+        secret = BASE.replace('    if: inputs.publish\n', '').replace('      id-token: write', '      contents: read').replace('    runs-on:', '    env:\n      TOKEN: ${{ secrets.EXAMPLE }}\n    runs-on:')
+        self.assertTrue(check(secret, True))
+        self.assertTrue(check(BASE.replace('    environment: release', '    environment: other'), True))
+
+    def test_conjunctive_publish_gate(self):
+        stronger = BASE.replace('if: inputs.publish', "if: inputs.publish && github.ref == 'refs/heads/main'")
+        self.assertEqual(check(stronger, True), [])
+        for bad in ("inputs.publish && true || true", "inputs.publish == false", "!inputs.publish", "true && inputs.publish"):
+            self.assertTrue(check(BASE.replace('if: inputs.publish', 'if: ' + bad), True))
+
     def test_unpinned_and_duplicate(self):
         self.assertTrue(check(BASE.replace('0123456789abcdef0123456789abcdef01234567', 'v4'), True))
         with self.assertRaises(ValueError):

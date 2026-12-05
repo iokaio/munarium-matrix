@@ -1,4 +1,4 @@
-# Ownership of Munarium Matrix. Only a code owner's review satisfies the
+# Ownership of Munarium Matrix. Code-owner rules apply when branch protection requires them.
 # These entries identify the owner of protected files (CONTRIBUTING.md,
 # "Protected files"). Branch rules must require code-owner review to enforce them.
 *   @tylerje

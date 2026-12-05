@@ -25,6 +25,27 @@ Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
 PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
 
+def references_secrets(value):
+    if isinstance(value, dict):
+        return any(references_secrets(k) or references_secrets(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(references_secrets(item) for item in value)
+    return isinstance(value, str) and bool(re.search(r"(?i)\bsecrets\s*\.", value))
+
+
+def publish_gate(value):
+    condition = str(value).strip()
+    if condition.startswith('${{') and condition.endswith('}}'):
+        condition = condition[3:-2].strip()
+    # Restrict the grammar: the first conjunct must be the boolean input itself.
+    # Reject disjunction, even inside later clauses, rather than trying to parse
+    # the Actions expression language as Python.
+    if '||' in condition:
+        return False
+    clauses = condition.split('&&')
+    return clauses[0].strip() == 'inputs.publish' and all(c.strip() for c in clauses[1:])
+
+
 def check(text, release):
     doc = yaml.load(text, Loader=Loader)
     if not isinstance(doc, dict):
@@ -48,10 +69,16 @@ def check(text, release):
             continue
         permissions = job.get("permissions", {})
         privileged = ("environment" in job or permissions == "write-all" or
-                      (isinstance(permissions, dict) and permissions.get("id-token") == "write"))
-        condition = str(job.get("if", "")).strip()
-        if release and privileged and condition not in ("inputs.publish", "${{ inputs.publish }}"):
-            errors.append(f"{name}: privileged job must require inputs.publish")
+                      (isinstance(permissions, dict) and any(v == "write" for v in permissions.values())) or
+                      references_secrets(job) or references_secrets(doc.get("env", {})))
+        if release and privileged:
+            environment = job.get("environment")
+            if isinstance(environment, dict):
+                environment = environment.get("name")
+            if environment != "release":
+                errors.append(f"{name}: privileged job must use environment release")
+            if not publish_gate(job.get("if", "")):
+                errors.append(f"{name}: privileged job must require inputs.publish")
         uses = [job.get("uses")] + [s.get("uses") for s in job.get("steps", []) if isinstance(s, dict)]
         for action in uses:
             if action and not action.startswith("./") and not PIN.fullmatch(action):

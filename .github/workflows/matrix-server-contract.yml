@@ -44,7 +44,7 @@ on:
         default: main
 
 concurrency:
-  group: matrix-server-contract-${{ github.ref }}
+  group: matrix-server-contract-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:

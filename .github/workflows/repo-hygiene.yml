@@ -14,7 +14,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: repo-hygiene-${{ github.ref }}
+  group: repo-hygiene-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
