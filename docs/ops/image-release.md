@@ -46,7 +46,9 @@ source and CI, builds each architecture on its native runner, assembles and
 audits the index, tests both platforms against isolated PostgreSQL, scans the
 images, and cuts the contract bundle. Review the uploaded source CI, contract,
 certification and release evidence, including each build's elapsed time, CLI peak
-memory and disk-use snapshots. The public registry query is read-only.
+memory and disk-use snapshots. A rehearsal queries the public registry
+anonymously; it does not enter the `release` environment or perform an OIDC
+login. The first approved publish exercises that login.
 
 After the maintainer reviews that evidence, dispatch with `publish` enabled.
 The protected `release` job rechecks the archive and evidence, logs into Docker
