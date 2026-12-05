@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+import io
+import json
+import struct
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+from oci import assemble, audit, digest, packed, read_archive, write_archive
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.revision = 'a' * 40
+        self.version = '1.5.0'
+        for arch in ('amd64', 'arm64'):
+            self.make_platform(arch)
+        self.archive = self.root / 'combined.tar'
+        assemble([self.root / 'amd64.tar', self.root / 'arm64.tar'], self.archive)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_platform(self, arch):
+        files = {'oci-layout': packed({'imageLayoutVersion': '1.0.0'})}
+        def add(data):
+            d = digest(data); files['blobs/sha256/' + d[7:]] = data
+            return {'digest': d, 'size': len(data)}
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode='w') as tar:
+            for name in ('munarium-matrix', 'mxctl', 'usr/share/licenses/munarium-matrix/LICENSE', 'usr/share/licenses/munarium-matrix/NOTICE', 'usr/share/licenses/munarium-matrix/THIRD_PARTY_NOTICES.md'):
+                data = bytearray(20); data[:4] = b'\x7fELF'; struct.pack_into('<H', data, 18, {'amd64': 62, 'arm64': 183}[arch])
+                info = tarfile.TarInfo(name); info.size = len(data); tar.addfile(info, io.BytesIO(data))
+        raw = layer.getvalue()
+        labels = {'org.opencontainers.image.source': 'https://github.com/iokaio/munarium-matrix', 'org.opencontainers.image.version': self.version, 'org.opencontainers.image.revision': self.revision}
+        config = add(packed({'os': 'linux', 'architecture': arch, 'config': {'Labels': labels, 'User': 'nonroot', 'Entrypoint': ['/munarium-matrix']}, 'rootfs': {'diff_ids': [digest(raw)]}}))
+        manifest = add(packed({'config': config, 'layers': [add(raw)]}))
+        manifest['platform'] = {'os': 'linux', 'architecture': arch}
+        statement1 = add(packed({'predicateType': 'https://spdx.dev/Document', 'predicate': {'packages': [{'name': n} for n in ('serde', 'sqlx', 'tokio')]}}))
+        statement2 = add(packed({'predicateType': 'https://slsa.dev/provenance/v1', 'predicate': {}}))
+        att = add(packed({'config': add(b'{}'), 'layers': [statement1, statement2]}))
+        att['annotations'] = {'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': manifest['digest']}
+        files['index.json'] = packed({'schemaVersion': 2, 'manifests': [manifest, att]})
+        write_archive(self.root / (arch + '.tar'), files)
+
+    def test_assembly_and_audit(self):
+        result = audit(self.archive, self.revision, self.version, self.root / 'audit')
+        self.assertEqual(set(result['platforms']), {'amd64', 'arm64'})
+        self.assertTrue((self.root / 'audit' / 'arm64.docker.tar').exists())
+
+    def test_identity_and_tampering(self):
+        with self.assertRaises(ValueError):
+            audit(self.archive, 'b' * 40, self.version, self.root / 'audit')
+        files = read_archive(self.archive)
+        name = next(n for n in files if n.startswith('blobs/'))
+        files[name] += b'tampered'
+        write_archive(self.archive, files)
+        with self.assertRaises(ValueError):
+            audit(self.archive, self.revision, self.version, self.root / 'audit')
+
+    def test_duplicate_architecture(self):
+        assemble([self.root / 'amd64.tar', self.root / 'amd64.tar'], self.archive)
+        with self.assertRaises(ValueError):
+            audit(self.archive, self.revision, self.version, self.root / 'audit')
+
+    def test_bad_descriptor_size(self):
+        files = read_archive(self.archive)
+        layout = json.loads(files['index.json']); layout['manifests'][0]['size'] += 1
+        files['index.json'] = packed(layout); write_archive(self.archive, files)
+        with self.assertRaises(ValueError):
+            audit(self.archive, self.revision, self.version, self.root / 'audit')
+
+
+if __name__ == '__main__':
+    unittest.main()
