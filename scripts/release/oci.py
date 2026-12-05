@@ -143,7 +143,7 @@ def audit(path, revision, version, output):
                         seen.add(name)
         required = {'munarium-matrix', 'mxctl'} | {'usr/share/licenses/munarium-matrix/' + n for n in ('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')}
         demand(required <= seen and config['rootfs']['diff_ids'] == diff_ids, 'missing files or layer diff IDs mismatch')
-        predicates, packages = set(), set()
+        image_predicates, packages = set(), set()
         for att in attestations:
             if att['annotations'].get('vnd.docker.reference.digest') != image['digest']:
                 continue
@@ -152,11 +152,11 @@ def audit(path, revision, version, output):
             for layer in statement_manifest['layers']:
                 statement = json.loads(blob(files, layer))
                 subjects = statement.get('subject', [])
-                demand(any(subject.get('digest', {}).get('sha256') == image['digest'][7:] for subject in subjects), 'attestation subject mismatch')
-                predicates.add(statement['predicateType'])
+                if any(subject.get('digest', {}).get('sha256') == image['digest'][7:] for subject in subjects):
+                    image_predicates.add(statement['predicateType'])
                 if 'spdx' in statement['predicateType'].lower():
                     packages.update(p['name'] for p in statement['predicate'].get('packages', []))
-        demand(any('spdx' in p.lower() for p in predicates) and any('slsa.dev/provenance' in p for p in predicates) and {'serde', 'sqlx', 'tokio'} <= packages, 'missing SBOM or provenance')
+        demand(any('spdx' in p.lower() for p in image_predicates) and any('slsa.dev/provenance' in p for p in image_predicates) and {'serde', 'sqlx', 'tokio'} <= packages, 'missing SBOM or provenance')
         docker_files = {manifest['config']['digest'][7:] + '.json': config_bytes}
         names = []
         for number, raw in enumerate(layers):

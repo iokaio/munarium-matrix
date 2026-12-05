@@ -71,7 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           df -B1 . > "$RUNNER_TEMP/build-resources.txt"
-          /usr/bin/time -a -o "$RUNNER_TEMP/build-resources.txt" -f "elapsed_seconds=%e peak_rss_kb=%M" docker buildx build --platform "linux/$ARCH" \
+          /usr/bin/time -a -o "$RUNNER_TEMP/build-resources.txt" -f "elapsed_seconds=%e peak_rss_kb=%M" docker buildx build --platform "linux/$ARCH" --tag "iokaio/munarium-matrix:$VERSION" \
             --build-arg "SOURCE_REVISION=$GITHUB_SHA" --build-arg "BUILD_VERSION=$VERSION" \
             --sbom=SELECT_CATALOGERS=+rust-cargo-lock-cataloger --provenance=mode=max \
             --output "type=oci,dest=platform.tar" .

@@ -25,7 +25,7 @@ class ArchiveTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def make_platform(self, arch, bad_subject=False, nested=False):
+    def make_platform(self, arch, bad_subject=False, nested=False, context_statement=False):
         files = {'oci-layout': packed({'imageLayoutVersion': '1.0.0'})}
         def add(data):
             d = digest(data); files['blobs/sha256/' + d[7:]] = data
@@ -43,7 +43,10 @@ class ArchiveTests(unittest.TestCase):
         subject = '0' * 64 if bad_subject else manifest['digest'][7:]
         statement1 = add(packed({'subject': [{'digest': {'sha256': subject}}], 'predicateType': 'https://spdx.dev/Document', 'predicate': {'packages': [{'name': n} for n in ('serde', 'sqlx', 'tokio')]}}))
         statement2 = add(packed({'subject': [{'digest': {'sha256': subject}}], 'predicateType': 'https://slsa.dev/provenance/v1', 'predicate': {}}))
-        att = add(packed({'config': add(b'{}'), 'layers': [statement1, statement2]}))
+        statements = [statement1, statement2]
+        if context_statement:
+            statements.append(add(packed({'subject': [{'digest': {'sha256': 'f' * 64}}], 'predicateType': 'https://spdx.dev/Document', 'predicate': {'packages': []}})))
+        att = add(packed({'config': add(b'{}'), 'layers': statements}))
         att['annotations'] = {'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': manifest['digest']}
         manifests = [manifest, att]
         if nested:
@@ -73,6 +76,11 @@ class ArchiveTests(unittest.TestCase):
         self.make_platform("arm64", nested=True)
         assemble([self.root / "amd64.tar", self.root / "arm64.tar"], self.archive)
         self.assertEqual(set(audit(self.archive, self.revision, self.version, self.root / "audit")["platforms"]), {"amd64", "arm64"})
+
+    def test_additional_context_sbom_is_allowed(self):
+        self.make_platform("arm64", context_statement=True)
+        assemble([self.root / "amd64.tar", self.root / "arm64.tar"], self.archive)
+        audit(self.archive, self.revision, self.version, self.root / "audit")
 
     def test_wrong_attestation_subject(self):
         self.make_platform("arm64", bad_subject=True)
