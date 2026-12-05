@@ -25,7 +25,7 @@ class ArchiveTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def make_platform(self, arch, bad_subject=False):
+    def make_platform(self, arch, bad_subject=False, nested=False):
         files = {'oci-layout': packed({'imageLayoutVersion': '1.0.0'})}
         def add(data):
             d = digest(data); files['blobs/sha256/' + d[7:]] = data
@@ -45,7 +45,12 @@ class ArchiveTests(unittest.TestCase):
         statement2 = add(packed({'subject': [{'digest': {'sha256': subject}}], 'predicateType': 'https://slsa.dev/provenance/v1', 'predicate': {}}))
         att = add(packed({'config': add(b'{}'), 'layers': [statement1, statement2]}))
         att['annotations'] = {'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': manifest['digest']}
-        files['index.json'] = packed({'schemaVersion': 2, 'manifests': [manifest, att]})
+        manifests = [manifest, att]
+        if nested:
+            wrapped = add(packed({'schemaVersion': 2, 'manifests': manifests}))
+            wrapped['mediaType'] = 'application/vnd.oci.image.index.v1+json'
+            manifests = [wrapped]
+        files['index.json'] = packed({'schemaVersion': 2, 'manifests': manifests})
         write_archive(self.root / (arch + '.tar'), files)
 
     def test_assembly_and_audit(self):
@@ -62,6 +67,12 @@ class ArchiveTests(unittest.TestCase):
         write_archive(self.archive, files)
         with self.assertRaises(ValueError):
             audit(self.archive, self.revision, self.version, self.root / 'audit')
+
+    def test_nested_platform_indexes(self):
+        self.make_platform("amd64", nested=True)
+        self.make_platform("arm64", nested=True)
+        assemble([self.root / "amd64.tar", self.root / "arm64.tar"], self.archive)
+        self.assertEqual(set(audit(self.archive, self.revision, self.version, self.root / "audit")["platforms"]), {"amd64", "arm64"})
 
     def test_wrong_attestation_subject(self):
         self.make_platform("arm64", bad_subject=True)

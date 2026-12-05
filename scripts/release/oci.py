@@ -76,7 +76,13 @@ def assemble(paths, output):
         files = read_archive(path)
         index = json.loads(files['index.json'])
         demand(index.get('schemaVersion') == 2, 'invalid input index')
-        descriptors.extend(index['manifests'])
+        for descriptor in index['manifests']:
+            if descriptor.get('mediaType') == 'application/vnd.oci.image.index.v1+json':
+                nested = json.loads(blob(files, descriptor))
+                demand(nested.get('schemaVersion') == 2 and isinstance(nested.get('manifests'), list), 'invalid nested index')
+                descriptors.extend(nested['manifests'])
+            else:
+                descriptors.append(descriptor)
         for name, data in files.items():
             if name.startswith('blobs/'):
                 if name in combined:
