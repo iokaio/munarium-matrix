@@ -25,12 +25,12 @@ Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
 PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
 
-def references_secrets(value):
+def references_secrets(value, pattern=r"(?i)\bsecrets\s*\."):
     if isinstance(value, dict):
-        return any(references_secrets(k) or references_secrets(v) for k, v in value.items())
+        return any(references_secrets(k, pattern) or references_secrets(v, pattern) for k, v in value.items())
     if isinstance(value, list):
-        return any(references_secrets(item) for item in value)
-    return isinstance(value, str) and bool(re.search(r"(?i)\bsecrets\s*\.", value))
+        return any(references_secrets(item, pattern) for item in value)
+    return isinstance(value, str) and bool(re.search(pattern, value))
 
 
 def publish_gate(value):
@@ -71,7 +71,9 @@ def check(text, release):
         privileged = ("environment" in job or permissions == "write-all" or
                       (isinstance(permissions, dict) and any(v == "write" for v in permissions.values())) or
                       references_secrets(job) or references_secrets(doc.get("env", {})))
-        if release and privileged:
+        token_pattern = r"(?i)\bsecrets\s*\.\s*DOCKERHUB_TOKEN\b"
+        uses_dockerhub_token = references_secrets(job, token_pattern) or references_secrets(doc.get("env", {}), token_pattern)
+        if (release and privileged) or uses_dockerhub_token:
             environment = job.get("environment")
             if isinstance(environment, dict):
                 environment = environment.get("name")
