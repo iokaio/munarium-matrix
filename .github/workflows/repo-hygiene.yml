@@ -8,16 +8,19 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "31 5 * * *"
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: repo-hygiene-${{ github.ref }}
+  group: repo-hygiene-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   hygiene:
+    permissions:
+      contents: read
     name: private material, licences and notices
     runs-on: ubuntu-latest
     steps:
@@ -62,3 +65,10 @@ jobs:
           if [ "$(git rev-list --count HEAD 2>/dev/null || echo 0)" -gt 0 ]; then
             ./gitleaks git . --config .gitleaks.toml --no-banner --redact --exit-code 1
           fi
+
+      - name: release workflow guard
+        run: |
+          python3 -m pip install PyYAML==6.0.2
+          python3 -m unittest discover -s scripts -p test_release_workflows.py
+          python3 -m unittest discover -s scripts/release -p "test_*.py"
+          python3 scripts/release_workflows.py

@@ -5,11 +5,8 @@
 # nothing here is path-filtered.
 name: matrix-ci
 
-# The default token is read-only. Any job that needs more (packages: write for
-# an image push, id-token: write for OIDC) raises it for itself, so a new job
-# cannot silently inherit write access to the repository.
-permissions:
-  contents: read
+# Each job grants its own token permissions; new jobs inherit none.
+permissions: {}
 
 on:
   push:
@@ -18,11 +15,13 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: matrix-ci-${{ github.ref }}
+  group: matrix-ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   gates:
+    permissions:
+      contents: read
     name: fmt · clippy · deny · boundaries
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +84,8 @@ jobs:
         run: python3 scripts/third_party_notices.py --check --cargo-target x86_64-unknown-linux-musl
 
   contract:
+    permissions:
+      contents: read
     name: contract schemas and examples
     runs-on: ubuntu-latest
     steps:
@@ -123,6 +124,8 @@ jobs:
           fi
 
   test:
+    permissions:
+      contents: read
     name: unit · store · conformance
     runs-on: ubuntu-latest
     steps:
@@ -189,6 +192,8 @@ jobs:
           cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi --check docs/api/openapi.json
 
   image:
+    permissions:
+      contents: read
     name: image builds distroless
     runs-on: ubuntu-latest
     steps:
@@ -210,6 +215,8 @@ jobs:
   # MUNARIUM_MATRIX_TEST_URL and SKIPS OUT LOUD without it; here the variable
   # is set, so a skip line is a failure.
   clients:
+    permissions:
+      contents: read
     name: python · dotnet · java clients — offline, then live against this branch's Matrix
     runs-on: ubuntu-latest
     needs: [gates]

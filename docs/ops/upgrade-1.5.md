@@ -77,5 +77,5 @@ and apply the required denials through the
   `MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL` at an owned disposable Matrix
   database. Neither tier establishes vendor-service coverage.
 
-See the [1.5.0 release notes](../../CHANGELOG.md#150--unreleased-the-standalone-repository)
+See the [1.5.0 release notes](../../CHANGELOG.md#150--the-standalone-repository)
 for REST changes, landing qualification and open validations.

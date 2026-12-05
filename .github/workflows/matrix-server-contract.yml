@@ -27,9 +27,8 @@
 # a peer's binary in a test is not a dependency edge.
 name: matrix-server-contract
 
-# Read-only by default; a job that needs more raises it for itself.
-permissions:
-  contents: read
+# Each job grants its own token permissions.
+permissions: {}
 
 on:
   push:
@@ -45,7 +44,7 @@ on:
         default: main
 
 concurrency:
-  group: matrix-server-contract-${{ github.ref }}
+  group: matrix-server-contract-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:

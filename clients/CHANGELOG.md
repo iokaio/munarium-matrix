@@ -4,6 +4,11 @@ The Python, .NET and Java clients for Munarium Matrix. Releases before 1.5.0
 were cut from `iokaio/munarium`, where these clients lived beside the Server
 clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
+## 1.5.1 — maintenance release (unreleased)
+
+The Python, .NET and Java packages align with Matrix 1.5.1. Their API and
+supported Matrix minors are unchanged.
+
 ## 1.5.0 — unreleased, the standalone repository
 
 Matrix 1.5.0 aligns with Munarium Server 1.5.0. Matrix 1.1 through 1.4 were

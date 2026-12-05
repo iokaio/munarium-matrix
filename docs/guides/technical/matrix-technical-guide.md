@@ -1364,7 +1364,7 @@ from a secret provider; this table names references and nonsecret controls.
 | `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` | Used when `MUNARIUM_MATRIX_STATIC_TOKENS` is unset or blank | Path to a file with the same comma-separated entries. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | Optional reference | Server bearer secret reference. |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.0` | Lockstep target. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.1` | Lockstep target. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | `64` | Process work ceiling. |
 | `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | true | Require asset host admission. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | None | Root for landing `file` objects. |
