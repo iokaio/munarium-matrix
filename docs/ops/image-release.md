@@ -47,18 +47,21 @@ audits the index, tests both platforms against isolated PostgreSQL, scans the
 images, and cuts the contract bundle. Review the uploaded source CI, contract,
 certification and release evidence, including each build's elapsed time, CLI peak
 memory and disk-use snapshots. A rehearsal queries the public registry
-anonymously; it does not enter the `release` environment or perform an OIDC
-login. The first approved publish exercises that login.
+anonymously and fails if the version tag already exists; it does not enter the
+`release` environment or perform an OIDC login. The first approved publish
+exercises that login.
 
 After the maintainer reviews that evidence, dispatch with `publish` enabled.
 The protected `release` job rechecks the archive and evidence, logs into Docker
-Hub with OIDC, refuses an existing version, publishes the audited index as
-`X.Y.Z`, `X.Y`, and `sha-<full-revision>`, and signs and verifies its digest.
-Select `move_latest` only when that tag should move. Native runners then verify
-the signature and exercise each pulled platform. Review the publication and
-pulled-image evidence. A failure after the first push can leave tags published;
-inspect the registry before deciding how to recover. Release notes, Docker Hub
-README and immutable-tag updates remain manual.
+Hub with OIDC, and pushes the audited index as `sha-<full-revision>`. It signs
+and verifies the digest before creating `X.Y.Z` and moving `X.Y`. Select
+`move_latest` only when `latest` should also move. A retry can resume when an
+existing version or source tag already points to the audited digest; it refuses
+either tag if it points elsewhere. Native runners then verify the signature and
+exercise each pulled platform. Review the publication and pulled-image evidence.
+A failure can leave the source tag or some release tags published; inspect the
+registry before retrying. Release notes, Docker Hub README and immutable-tag
+updates remain manual.
 
 ## Verify an image signature
 

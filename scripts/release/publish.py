@@ -37,7 +37,12 @@ def tags(binary):
     return set(result)
 
 
-def publish(binary, archive, audit, receipts, source, move_latest):
+IDENTITY = 'https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main'
+ISSUER = 'https://token.actions.githubusercontent.com'
+
+
+def publish(binary, archive, audit, receipts, source, move_latest, signature_path):
+    signature_path.unlink(missing_ok=True)
     with archive.open('rb') as stream:
         checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
     problems = validate(audit, receipts, checksum, source)
@@ -45,35 +50,46 @@ def publish(binary, archive, audit, receipts, source, move_latest):
         raise ValueError('; '.join(problems))
     version, revision, digest = audit['version'], audit['revision'], audit['digest']
     current = tags(binary)
-    if version in current:
-        raise ValueError('version already exists')
     sha_tag = 'sha-' + revision
     old_digests = {tag: invoke(binary, 'image', 'digest', REPO + ':' + tag) for tag in sorted(current)}
+    if version in current and old_digests[version] != digest:
+        raise ValueError('existing version names a different digest')
     if sha_tag in current and old_digests[sha_tag] != digest:
         raise ValueError('existing source tag names a different digest')
-    invoke(binary, 'image', 'import', REPO + ':' + version, str(archive))
-    if invoke(binary, 'image', 'digest', REPO + ':' + version) != digest:
-        raise ValueError('published index differs from audited index')
-    aliases = [version.rsplit('.', 1)[0], sha_tag]
+    if sha_tag not in current:
+        invoke(binary, 'image', 'import', REPO + ':' + sha_tag, str(archive))
+    if invoke(binary, 'image', 'digest', REPO + ':' + sha_tag) != digest:
+        raise ValueError('published source tag differs from audited index')
+    image = REPO + '@' + digest
+    invoke('cosign', 'sign', '--yes', image)
+    verification = invoke('cosign', 'verify', '--certificate-identity', IDENTITY,
+                          '--certificate-oidc-issuer', ISSUER, image)
+    signature_path.write_text(verification + '\n', encoding='utf-8')
+    if invoke(binary, 'image', 'digest', REPO + ':' + sha_tag) != digest:
+        raise ValueError('source tag changed before promotion')
+    aliases = [version, version.rsplit('.', 1)[0]]
     if move_latest:
         aliases.append('latest')
     for alias in aliases:
-        if alias != sha_tag or sha_tag not in current:
-            invoke(binary, 'image', 'copy', REPO + '@' + digest, REPO + ':' + alias)
+        if alias != version or alias not in current:
+            invoke(binary, 'image', 'copy', image, REPO + ':' + alias)
         if invoke(binary, 'image', 'digest', REPO + ':' + alias) != digest:
             raise ValueError(f'published tag {alias} differs from audited index')
     movable = {version.rsplit('.', 1)[0]} | ({'latest'} if move_latest else set())
+    # Cosign can update this digest's signature tag while adding a signature.
+    movable.add('sha256-' + digest[7:] + '.sig')
     for tag, previous in old_digests.items():
         if tag not in movable and invoke(binary, 'image', 'digest', REPO + ':' + tag) != previous:
             raise ValueError(f'previous tag {tag} changed during publication')
-    return {'status': 'passed', 'image': REPO + '@' + digest, 'version': version,
-            'revision': revision, 'tags': [version] + aliases}
+    return {'status': 'passed', 'image': image, 'version': version,
+            'revision': revision, 'tags': [sha_tag] + aliases}
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('archive', type=Path); parser.add_argument('evidence', type=Path)
-    parser.add_argument('output', type=Path); parser.add_argument('--move-latest', action='store_true')
+    parser.add_argument('output', type=Path); parser.add_argument('--signature', type=Path, required=True)
+    parser.add_argument('--move-latest', action='store_true')
     args = parser.parse_args()
     folder = args.evidence
     audit = json.loads((folder / 'audit.json').read_text(encoding='utf-8'))
@@ -82,7 +98,7 @@ def main():
     source = json.loads((folder / 'source-ci.json').read_text(encoding='utf-8'))
     with tempfile.TemporaryDirectory(prefix='matrix-regctl-') as tmp:
         client = Path(tmp) / 'regctl'; registry_client(client)
-        result = publish(client, args.archive, audit, receipts, source, args.move_latest)
+        result = publish(client, args.archive, audit, receipts, source, args.move_latest, args.signature)
     args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(result['image'])
 

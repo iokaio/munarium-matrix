@@ -191,6 +191,9 @@ jobs:
           name: source-ci
           path: evidence
       - name: Read the public registry
+        if: ${{ !inputs.publish }}
+        env:
+          VERSION: ${{ inputs.version }}
         run: python3 scripts/release/preflight.py
       - name: Recheck and combine the evidence
         id: record
@@ -248,7 +251,10 @@ jobs:
           username: iokaio
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
-      - name: Import certified index and verify tags
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.3
+      - name: Import, sign, verify and promote the certified index
         id: publish
         env:
           MOVE_LATEST: ${{ inputs.move_latest }}
@@ -256,18 +262,8 @@ jobs:
           set -euo pipefail
           args=()
           if [ "$MOVE_LATEST" = true ]; then args+=(--move-latest); fi
-          python3 scripts/release/publish.py candidate.tar evidence publication.json "${args[@]}"
+          python3 scripts/release/publish.py candidate.tar evidence publication.json --signature signature.json "${args[@]}"
           echo "image=$(python3 -c 'import json; print(json.load(open("publication.json"))["image"])')" >> "$GITHUB_OUTPUT"
-      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-        with:
-          cosign-release: v3.1.3
-      - name: Sign and verify
-        env:
-          IMAGE: ${{ steps.publish.outputs.image }}
-        run: |
-          set -euo pipefail
-          cosign sign --yes "$IMAGE"
-          cosign verify --certificate-identity 'https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main' --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE" > signature.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: publication
