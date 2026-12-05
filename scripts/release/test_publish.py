@@ -52,6 +52,21 @@ class PublishTests(unittest.TestCase):
                 publish.publish('regctl', self.archive, self.audit, self.receipts, self.source, False)
             invoke.assert_not_called()
 
+    def test_previous_version_is_rechecked(self):
+        calls = []
+        def registry(binary, *args):
+            calls.append(args)
+            if args[:2] == ('tag', 'ls'):
+                return '["1.4.0"]'
+            if args[:2] == ('image', 'digest') and args[-1].endswith(':1.4.0'):
+                return 'sha256:' + ('f' if sum(c[:2] == ('image', 'digest') and c[-1].endswith(':1.4.0') for c in calls) == 1 else 'e') * 64
+            if args[:2] == ('image', 'digest'):
+                return self.digest
+            return ''
+        with patch.object(publish, 'invoke', registry):
+            with self.assertRaisesRegex(ValueError, 'previous tag'):
+                publish.publish('regctl', self.archive, self.audit, self.receipts, self.source, False)
+
     def test_registry_errors_do_not_become_absence(self):
         with patch.object(publish, 'invoke', return_value='null'):
             with self.assertRaises(ValueError):

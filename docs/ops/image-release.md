@@ -18,8 +18,8 @@ create tags, or write release notes.
    tags to the maintainer and to prevent bypass. Require full SHA pins for
    Actions and enforce two-factor authentication for organization members.
 3. Configure the `release` environment with `@tylerje` as required reviewer,
-   self-review allowed, no administrator bypass and deployments restricted to
-   `main`. Review the rules before enabling the first publish.
+   self-review allowed, a 10-minute wait timer, no administrator bypass and
+   deployments restricted to `main`. Review the rules before enabling the first publish.
 4. Configure the Docker Hub OIDC connection to grant image push only to the
    Matrix repository. Restrict the subject to this repository, this workflow on
    `refs/heads/main`, and the `release` environment. GitHub's default subject
@@ -44,7 +44,8 @@ version. `publish` and `move_latest` default to false. A rehearsal checks the
 source and CI, builds each architecture on its native runner, assembles and
 audits the index, tests both platforms against isolated PostgreSQL, scans the
 images, and cuts the contract bundle. Review the uploaded source CI, contract,
-certification and release evidence. The public registry query is read-only.
+certification and release evidence, including each build's elapsed time, CLI peak
+memory and disk-use snapshots. The public registry query is read-only.
 
 After the maintainer reviews that evidence, dispatch with `publish` enabled.
 The protected `release` job rechecks the archive and evidence, logs into Docker

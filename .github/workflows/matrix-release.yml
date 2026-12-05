@@ -70,14 +70,20 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          docker buildx build --platform "linux/$ARCH" \
+          df -B1 . > "$RUNNER_TEMP/build-resources.txt"
+          /usr/bin/time -a -o "$RUNNER_TEMP/build-resources.txt" -f "elapsed_seconds=%e peak_rss_kb=%M" docker buildx build --platform "linux/$ARCH" \
             --build-arg "SOURCE_REVISION=$GITHUB_SHA" --build-arg "BUILD_VERSION=$VERSION" \
             --sbom=SELECT_CATALOGERS=+rust-cargo-lock-cataloger --provenance=mode=max \
             --output "type=oci,dest=platform.tar" .
+          du -b platform.tar >> "$RUNNER_TEMP/build-resources.txt"
+          df -B1 . >> "$RUNNER_TEMP/build-resources.txt"
+          cp "$RUNNER_TEMP/build-resources.txt" build-resources.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: platform-${{ matrix.arch }}
-          path: platform.tar
+          path: |
+            platform.tar
+            build-resources.txt
           compression-level: 0
           if-no-files-found: error
 

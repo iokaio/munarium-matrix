@@ -48,7 +48,8 @@ def publish(binary, archive, audit, receipts, source, move_latest):
     if version in current:
         raise ValueError('version already exists')
     sha_tag = 'sha-' + revision
-    if sha_tag in current and invoke(binary, 'image', 'digest', REPO + ':' + sha_tag) != digest:
+    old_digests = {tag: invoke(binary, 'image', 'digest', REPO + ':' + tag) for tag in sorted(current)}
+    if sha_tag in current and old_digests[sha_tag] != digest:
         raise ValueError('existing source tag names a different digest')
     invoke(binary, 'image', 'import', REPO + ':' + version, str(archive))
     if invoke(binary, 'image', 'digest', REPO + ':' + version) != digest:
@@ -61,6 +62,10 @@ def publish(binary, archive, audit, receipts, source, move_latest):
             invoke(binary, 'image', 'copy', REPO + '@' + digest, REPO + ':' + alias)
         if invoke(binary, 'image', 'digest', REPO + ':' + alias) != digest:
             raise ValueError(f'published tag {alias} differs from audited index')
+    movable = {version.rsplit('.', 1)[0]} | ({'latest'} if move_latest else set())
+    for tag, previous in old_digests.items():
+        if tag not in movable and invoke(binary, 'image', 'digest', REPO + ':' + tag) != previous:
+            raise ValueError(f'previous tag {tag} changed during publication')
     return {'status': 'passed', 'image': REPO + '@' + digest, 'version': version,
             'revision': revision, 'tags': [version] + aliases}
 
