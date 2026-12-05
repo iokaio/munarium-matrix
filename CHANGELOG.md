@@ -6,7 +6,8 @@ Matrix 1.5.1 prepares the first image release from this repository’s signed
 workflow. The image release process now builds and certifies both architectures
 on native runners, publishes the audited index, and verifies its signature and
 pulled images. The wire contract remains `0.1.0`; there are no Matrix API
-changes since 1.5.0. The Python, .NET and Java clients share version 1.5.1.
+changes since 1.5.0. The default Server lockstep target is 1.5.1, and the
+Python, .NET and Java clients share that version.
 
 ## 1.5.0 — the standalone repository
 
