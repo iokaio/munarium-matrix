@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+import unittest
+
+from release_workflows import check
+
+
+BASE = '''
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  publish:
+    if: inputs.publish
+    environment: release
+    permissions:
+      id-token: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567
+'''
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_valid(self):
+        self.assertEqual(check(BASE, True), [])
+
+    def test_trigger(self):
+        for trigger in ('pull_request', 'pull_request_target', 'workflow_run', 'issue_comment', 'push'):
+            self.assertTrue(check(BASE.replace('  workflow_dispatch:', f'  {trigger}:'), True))
+
+    def test_privileged_condition(self):
+        for condition in ('true', 'inputs.publish || true', 'inputs.publish == false'):
+            self.assertTrue(check(BASE.replace('if: inputs.publish', f'if: {condition}'), True))
+        self.assertTrue(check(BASE.replace('    if: inputs.publish\n', ''), True))
+        self.assertTrue(check(BASE.replace('    environment: release\n', '').replace('    if: inputs.publish\n', ''), True))
+
+    def test_unpinned_and_duplicate(self):
+        self.assertTrue(check(BASE.replace('0123456789abcdef0123456789abcdef01234567', 'v4'), True))
+        with self.assertRaises(ValueError):
+            check(BASE.replace('permissions: {}', 'permissions: {}\npermissions: {}'), True)
+
+
+if __name__ == '__main__':
+    unittest.main()

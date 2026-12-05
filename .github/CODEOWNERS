@@ -2,3 +2,14 @@
 # pull-request gate on main; anyone else's approval is a welcome comment, not the gate.
 # The protected files (CONTRIBUTING.md, "Protected files") change only through the owner.
 *   @tylerje
+
+/.github/workflows/ @tylerje
+/.github/CODEOWNERS @tylerje
+/scripts/release* @tylerje
+/scripts/test_release* @tylerje
+/deploy/publication/ @tylerje
+/**/Dockerfile* @tylerje
+/Dockerfile* @tylerje
+/clients/release.json @tylerje
+/docs/ops/ @tylerje
+/docs/contract-publication.md @tylerje
