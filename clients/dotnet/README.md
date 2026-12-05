@@ -32,7 +32,7 @@ its project file:
 </ItemGroup>
 ```
 
-NuGet has **1.1.1**; the checkout is **1.2.0** (unreleased), the first version
+NuGet has **1.1.1**; the checkout is **1.5.0** (unreleased), the first version
 prepared in iokaio/munarium-matrix, with no API changes. Published versions are
 recorded in the [clients front door](../README.md#installation-and-publication).
 
@@ -176,9 +176,11 @@ here as a silent field drop.
 
 ## Versioning
 
-This package targets Matrix `1.2.0`, whose wire surface is unchanged from
-Matrix `1.0.0`; `MatrixClient.TargetVersion` says so in code. A version bump
-on the wire surface bumps them together.
+This package targets Matrix `1.5.0` (`MatrixClient.TargetVersion`) and supports
+the existing client operations on Matrix 1.5 and 1.0. Validating or applying
+`DocumentSource` and `DataSource` assets with `cosmos` or `dynamodb` requires
+Matrix 1.5. Dedicated document-source and denial operations require Matrix 1.5
+and direct REST calls. See the [client compatibility notes](../README.md#compatibility).
 
 ## Tests
 

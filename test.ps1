@@ -4,7 +4,8 @@
 [CmdletBinding()]
 param(
     [switch]$Postgres, [switch]$BlackBox, [switch]$Gates,
-    [switch]$Browser, [switch]$MySql, [switch]$All, [string]$ReceiptPath
+    [switch]$Browser, [switch]$MySql, [switch]$All, [string]$ReceiptPath,
+    [ValidateRange(0, 65535)][int]$PostgresPort
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/tools/validation.ps1"
@@ -18,7 +19,7 @@ foreach ($tier in 'Postgres','BlackBox','Gates','Browser','MySql') {
 Push-Location $PSScriptRoot
 try {
     New-ValidationRun ($selected -join '+') $PSScriptRoot $ReceiptPath -NotRequested $notRequested
-    Add-MatrixValidationTiers $Postgres $BlackBox $Gates $Browser $MySql
+    Add-MatrixValidationTiers $Postgres $BlackBox $Gates $Browser $MySql $PostgresPort
     $code = Invoke-ValidationRun
 } catch {
     Write-Error 'Matrix validation could not initialize; no successful receipt.' -ErrorAction Continue

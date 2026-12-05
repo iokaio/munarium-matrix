@@ -31,8 +31,8 @@ answering a turn; see the [release notes](CHANGELOG.md#accepted-limitations).
 | Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | 1.0.0 | [Java](java/README.md#install) |
 
 Registry versions were verified on **2026-09-15**, when they were published
-from `iokaio/munarium`. The source manifests here are **1.2.0 (unreleased)**,
-the first release prepared in this repository, with no API change. Installing
+from `iokaio/munarium`. The source manifests here are **1.5.0 (unreleased)**,
+the first release prepared in this repository. Installing
 from a registry is the normal path; each language README also shows how to
 build from a checkout.
 
@@ -54,7 +54,27 @@ registry already has.
 **[`compatibility.json`](compatibility.json) is the authoritative record.** It
 names the Matrix release the clients target (`target_matrix`, which must be
 the version this checkout builds) and the Matrix minors each client supports:
-**1.2 and 1.0** for the 1.2.0 clients, whose wire surfaces are identical.
+**1.5 and 1.0** for the 1.5.0 clients. The window covers the target minor and
+the previous released Matrix minor. Matrix 1.1 through 1.4 were never
+released. Existing client methods use REST operations available in both minors.
+
+Matrix 1.5 adds the following to the 1.0.0 wire surface.
+
+- REST adds list, apply, read, sync, status and pass reset under
+  `/v1/document-sources`, plus list and acknowledge under `/v1/document-denials`.
+  OpenAPI adds `DocumentSourceItemStatus`, `PendingDocumentDenial` and
+  `PendingDocumentDenials`. Item status can include export provenance. These
+  packages expose their existing asset methods. Use Matrix 1.5 and the
+  [REST reference](../docs/api/rest.md#document-sources-and-denials--control-matrix-15)
+  to call any of the dedicated document routes directly.
+- Asset validation accepts `DocumentSource` and the `cosmos` and `dynamodb`
+  adapter kinds on `DataSource`. These assets require Matrix 1.5 even when
+  submitted through the existing generic asset methods. Typed `DocumentSource`
+  parse failures return a redacted diagnostic.
+- The refusal registry adds `invalid_asset` for document-source validation
+  failures and uses `result_too_large` for oversized document-source cursors.
+- The gRPC and MCP operations and the versioned cross-repository wire schemas
+  retain their 1.0.0 shapes. The contract version remains `0.1.0`.
 
 ## Development
 

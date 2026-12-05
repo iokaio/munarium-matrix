@@ -11,7 +11,9 @@ description = "Asset kinds (DataSource, QueryContract, ClaimMapping) and REST DT
 munarium-matrix-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+regex = { workspace = true }
 serde_saphyr = { workspace = true }
 utoipa = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+uuid = { workspace = true }

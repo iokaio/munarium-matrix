@@ -16,10 +16,8 @@ three pushes while the laptop stayed green:
     graph".
   * the migration rule banned a retype on the laptop and not in CI.
 
-So: one implementation, one target, one answer everywhere. The target is the
-one that SHIPS (`x86_64-unknown-linux-musl`, the Dockerfile's), because the
-graph worth ruling on is the deployed graph, and pinning it is what stops a
-laptop and a runner from disagreeing again.
+The dependency checks resolve for musl, as the Dockerfile does, so laptops
+and runners see the same graph. The TLS rule covers both image architectures.
 
 Exit 1 on any violation, naming it. Stdlib only.
 """
@@ -35,6 +33,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # The graph that ships. Not the host's: see the docstring.
 TARGET = "x86_64-unknown-linux-musl"
+TLS_TARGETS = (TARGET, "aarch64-unknown-linux-musl")
 
 # Ground rule 1: matrix/ never depends on a server/ crate. The official Rust
 # client path-depends on three of them, so this also catches "just use the
@@ -72,20 +71,26 @@ ENTERPRISE_ADAPTERS = [
 # rule is falsifiable in both directions: an Enterprise adapter appearing here
 # fails, and a core adapter going missing fails too.
 CORE_ADAPTERS = {
+    "munarium-matrix-adapter-cosmos",
+    "munarium-matrix-adapter-dynamodb",
     "munarium-matrix-adapter-landing",
     "munarium-matrix-adapter-postgres",
     "munarium-matrix-adapter-mysql",
     "munarium-matrix-adapter-sqlserver",
 }
 
-# Cargo features this workspace is allowed to declare. Empty, deliberately:
-# every feature it declared was empty, gated code needing absent crates, and
-# was never built by CI. A feature added without a CI job that builds it is the
-# defect this list exists to prevent -- add the job, then add the name here.
-ALLOWED_FEATURES: set[str] = set()
+# Cargo features this workspace is allowed to declare. Key by crate and
+# feature, so another crate cannot reuse a name to evade the CI requirement.
+ALLOWED_FEATURES = {
+    ("munarium-matrix-docsource", "testkit"),  # CI clippy and tests build all features.
+}
+DEV_ONLY_FEATURES = {("munarium-matrix-docsource", "testkit")}
 
-# Ground rule 3: rustls only. Named exactly, never by prefix.
+# Ground rule 3: rustls with ring. Named exactly, never by prefix.
 TLS_BANNED = [
+    "aws-lc-fips-sys",
+    "aws-lc-rs",
+    "aws-lc-sys",
     "openssl",
     "openssl-sys",
     "openssl-macros",
@@ -102,9 +107,9 @@ TLS_BANNED = [
 TLS_ALLOWED = {"openssl-probe": "rustls-native-certs' CA-path finder; links nothing"}
 
 
-def tree(args: list[str]) -> list[str]:
+def tree(args: list[str], target: str = TARGET) -> list[str]:
     out = subprocess.run(
-        ["cargo", "tree", "--edges", "normal", "--prefix", "none", "--target", TARGET, *args],
+        ["cargo", "tree", "--locked", "--edges", "normal", "--prefix", "none", "--target", target, *args],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -112,7 +117,7 @@ def tree(args: list[str]) -> list[str]:
     if out.returncode != 0:
         print(out.stdout)
         print(out.stderr, file=sys.stderr)
-        sys.exit(f"cargo tree failed: {' '.join(args)}")
+        sys.exit(f"cargo tree failed for {target}: {' '.join(args)}")
     # "name v1.2.3 (path)" -> "name"
     return sorted({line.split()[0] for line in out.stdout.splitlines() if line.strip()})
 
@@ -142,7 +147,7 @@ def core_adapter_failures(workspace: list[str]) -> list[str]:
     failures = []
     for extra in sorted(found - CORE_ADAPTERS):
         failures.append(
-            f"{extra} is in the workspace graph but is not one of the four core adapters"
+            f"{extra} is in the workspace graph but is not one of the {len(CORE_ADAPTERS)} core adapters"
         )
     for missing in sorted(CORE_ADAPTERS - found):
         failures.append(
@@ -151,8 +156,8 @@ def core_adapter_failures(workspace: list[str]) -> list[str]:
     return failures
 
 
-def unexercised_feature_failures() -> list[str]:
-    """Every Cargo feature declared by a workspace member must be allowlisted."""
+def cargo_feature_failures() -> list[str]:
+    """Check CI coverage and enforce test-only features on dependency edges."""
     out = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=ROOT,
@@ -163,15 +168,31 @@ def unexercised_feature_failures() -> list[str]:
     meta = json.loads(out.stdout)
     failures = []
     for pkg in meta["packages"]:
-        for feature in pkg.get("features", {}):
+        features = pkg.get("features", {})
+        for feature in features:
             if feature == "default":
                 continue
-            if feature not in ALLOWED_FEATURES:
+            if (pkg["name"], feature) not in ALLOWED_FEATURES:
                 failures.append(
                     f"{pkg['name']} declares feature '{feature}', which no CI job builds. "
                     "Add a job that builds it, then add the name to ALLOWED_FEATURES "
                     "in scripts/boundaries.py."
                 )
+        for crate, feature in DEV_ONLY_FEATURES:
+            if crate == pkg["name"] and feature in features.get("default", []):
+                failures.append(f"{crate} enables dev-only feature '{feature}' by default")
+            for dep in pkg["dependencies"]:
+                if dep["kind"] == "dev" or dep["name"] != crate:
+                    continue
+                alias = dep.get("rename") or crate
+                activations = {f"{alias}/{feature}", f"{alias}?/{feature}"}
+                forwards_feature = any(
+                    activations.intersection(enabled) for enabled in features.values()
+                )
+                if feature in dep["features"] or forwards_feature:
+                    failures.append(
+                        f"{pkg['name']} enables {crate}/{feature} outside dev-dependencies"
+                    )
     return failures
 
 
@@ -189,9 +210,11 @@ def main() -> int:
         if crate in core:
             failures.append(f"munarium-matrix-core must not depend on {crate}")
 
-    for crate in TLS_BANNED:
-        if crate in workspace:
-            failures.append(f"{crate} entered the graph; rustls only (ground rule 3)")
+    for target in TLS_TARGETS:
+        graph = workspace if target == TARGET else tree(["--workspace"], target)
+        for crate in TLS_BANNED:
+            if crate in graph:
+                failures.append(f"{crate} entered the {target} graph; rustls with ring only (ground rule 3)")
 
     # The open/Enterprise line, made mechanical -- and checked where a mistake
     # would actually be made: in the source and the manifests.
@@ -203,7 +226,7 @@ def main() -> int:
     # No feature this workspace declares may go unbuilt by CI. This is the rule
     # whose absence let an empty `enterprise-adapters` feature gate ~2,300 lines
     # that no gate ever compiled.
-    failures.extend(unexercised_feature_failures())
+    failures.extend(cargo_feature_failures())
 
     # A migration that drops, retypes or renames is how an operator loses data
     # during a rolling deploy. Crude on purpose: a rule that cannot be argued
@@ -225,9 +248,10 @@ def main() -> int:
     allowed = ", ".join(f"{k} ({v})" for k, v in TLS_ALLOWED.items() if k in workspace)
     print(
         f"boundaries: {len(workspace)} crates in the shipping graph ({TARGET}): "
-        f"no server crate, core is pure, rustls only, migrations additive; "
+        f"no server crate, core is pure, rustls with ring only on both musl targets, migrations additive; "
         f"exactly the {len(CORE_ADAPTERS)} core adapters, no Enterprise adapter named "
-        f"anywhere in source or manifests, no unexercised Cargo feature"
+        f"anywhere in source or manifests, no unexercised Cargo feature, "
+        f"dev-only features confined to dev-dependencies"
         + (f"; allowed beside rustls: {allowed}" if allowed else "")
     )
     return 0

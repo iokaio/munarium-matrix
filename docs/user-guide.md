@@ -13,6 +13,7 @@ vocabulary; it never widens the contract.
 | Asset | What it declares | Guide |
 |---|---|---|
 | `DataSource` | Adapter kind, connection metadata, `credentialRef`, egress allowlist, the role posture the source principal must have, limits, sync policy | below |
+| `DocumentSource` | Document connector, credential references, egress, verified scope, byte limit and Server ingest targets by class | [document sources](adapters/document-sources.md) |
 | `QueryContract` | One reviewed SQL statement per dialect, typed parameters, the tables and columns it may read, the result schema, verified questions | [mode B](guides/mode-b-query.md) |
 | `DataView` / `MetricView` | Closed lists of measures and dimensions over a native aggregate or a provider's semantic layer | [mode B](guides/mode-b-query.md) |
 | `ClaimMapping` | Row identity, properties, aliases, temporal meaning, shadow or authoritative mode, authority scopes | [mode C](guides/mode-c-reconcile.md) |
@@ -76,6 +77,20 @@ peer supplies them. Failed verified questions exit 3 after printing the reply.
 `mxctl` formats replies for human use and exits 2 for usage errors or 3 for
 local validation findings and failed verified questions. Use [the exported
 profile](contract-publication.md) when testing existing `mmctl matrix` scripts.
+
+### Document commands in Matrix 1.5
+
+| `mxctl` command | Access and result |
+|---|---|
+| `list document-sources [--all]` | List current assets or all versions with any authenticated role. |
+| `info document-sources <name>` | Read the stored asset YAML. Use `name@version` for a specific version. |
+| `sync-documents <name>` | Queue a document sync with `rw` and return its job ID. |
+| `reset-document-pass <name>` | Reset a stuck enumeration with `mgmt`. |
+| `document-denials list [--after <id>]` | List pending denial events with `mgmt`. |
+| `document-denials acknowledge <id>` | Record completion with `mgmt` after confirming the denial in Server. |
+
+Read item upload status and export provenance through the
+[document-source REST API](api/rest.md#document-sources-and-denials--control-matrix-15).
 
 ## Prove it against the source
 

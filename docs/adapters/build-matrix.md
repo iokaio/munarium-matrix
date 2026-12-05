@@ -19,10 +19,17 @@ silently substitutes a different adapter: it refuses, by name.
 | Adapter | Mode A (materialize) | Mode B (query) | Replay level | Verified |
 |---|---|---|---|---|
 | **postgres** | snapshot + watermark + **cdc** (logical replication) | yes | `sealed_result` | compose, 7/7 in the `cdc.*` set; watermark advance and the source's declared columns each pinned by their own scenario |
-| **landing** | manifest + snapshot, over `file` and Azure Blob (`store: az`, managed identity) | refused `not_covered` — an export serves materialization, not query contracts | `sealed_result` | `file` locally; the blob transport over managed identity |
+| **[landing](#landing)** | manifest + snapshot, over `file` and Azure Blob (`store: az`, managed identity) | `not_covered` | `sealed_result` | filesystem adapter/worker scenarios and a Server 1.4.0 fixture test. Earlier Azure managed-identity coverage predates 1.5. |
 | **mysql** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `mysql` tier |
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
+| [**cosmos**](cosmos.md) | snapshot + watermark, deletion detection unavailable | `not_covered` — declared projections only | `sealed_result` | Axum fake and Linux vNext emulator (AMD64). Live service testing pending. |
+| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | `not_covered` | `sealed_result` | Axum protocol tests and DynamoDB Local 3.3.2 on amd64. Live service and worker coverage testing pending. |
+| **[Document sources](document-sources.md)** | Version-pinned binary sync when a connector is registered | — | Resume by cursor and Server path plus content hash | Foundation transport fakes and opt-in PostgreSQL worker tests. See local and live validation by connector. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
+
+The [document connector matrix](document-sources.md#connector-coverage) lists
+change detection, ACL coverage, registration and validation for all nine
+connectors.
 
 **What an Enterprise adapter must satisfy** is a specification, not an
 inventory of runs: exact decimals survive the wire at their declared scale; a
@@ -258,23 +265,50 @@ message refuses rather than panics.
 
 ## landing
 
-Immutable CSV/JSONL exports over `file://` or, since, an **Azure
-Blob container** read with the process's managed identity (`connection:
-{store: az, account, container, prefix}`; the blob endpoint is the egress
-host and must be in `allowHosts`; the identity needs `Storage Blob Data
-Reader` on the container). The blob transport arrived well after the
-filesystem one — for weeks the live scenario "manifest sync from blob via
-managed identity" existed on paper and could not run, and the docs index said
-"`file` only" as if that were a choice. The client is `object_store`'s, built
-`from_env()` exactly as the server's own blob store is, because Azure Container
-Apps have no classic IMDS and a client built any other way black-holes against
-a link-local address.
+The core runtime opens `adapter: landing` for immutable CSV and JSONL exports.
+For `connection.store: file` (default), give the worker read access to the
+export under `MUNARIUM_MATRIX_FILE_ROOT`. Set `connection.manifest` and the
+manifest's file paths relative to that root. See the
+[filesystem example](../../fixtures/clearview/landing/public.source.yaml).
+
+For `connection.store: az` (also `azure`), set `account`, `container`, optional
+`prefix`, and `manifest` (default `manifest.json`). The Azure manifest and
+data paths are relative to the prefix. Grant the process identity **Storage
+Blob Data Reader** on the container and list `<account>.blob.core.windows.net`
+in `egress.allowHosts`. The Azure transport uses `object_store`'s environment
+credential chain, including the hosted managed identity endpoint on Azure
+Container Apps. No per-asset Azure secret is required for managed identity.
+
+Filesystem `prefix` is a known limitation. It is concatenated directly with
+`manifest.json` when `manifest` is omitted and is ignored when `manifest` is
+set. It does not scope paths inside the manifest. Set an explicit root-relative
+manifest and root-relative file paths or mount the export as the root. See the
+[Mode A guide](../guides/mode-a-materialize.md#materializing-a-filesystem-export).
 
 Refuses `execute` by design (`capabilities().query_contracts == false`), and
-refuses any sync mode but manifest/snapshot, because an immutable export has no
-watermark and no change feed and declaring either "would be a support claim we
-cannot honour". No S3 or GCS transport: nothing needs one yet, and a transport
-with no live proof is a support claim too.
+refuses watermark, CDC and CDF with `not_covered`. A new export does not
+generate deletion events for rows missing from it. MySQL and SQL Server
+watermark reads likewise cannot detect deletions. PostgreSQL deletion detection
+requires its CDC path.
+
+Landing supports per-class principals with separate exports and class
+destinations. Source-native policy delegation is unavailable. Filesystem and
+storage permissions govern who can open each export. The adapter has no
+per-document ACL mapping or denial propagation.
+
+The ClearView filesystem scenarios cover the Mode A worker through upload and
+count sealing against a recording peer. They exercise retry after partial
+upload, checkpoint advancement, source rename, hash and type drift, truncation,
+projection, capability refusals and evidence class clearance. See
+[qualification cycle `cvu70001`](../../conformance/results/cvu70001.json) and
+the [Mode A guide](../guides/mode-a-materialize.md#materializing-a-filesystem-export).
+
+The worker applies per-run row and byte limits. An oversized export may need
+an adjusted limit or a smaller export. The adapter verifies file hashes and
+types before publishing, and reports failures through codes such as
+`landing_root_unset`, `missing_manifest` and `schema_drift`. For partial
+publication, retry the job from the same checkpoint. **Live validation — To
+be validated** for 1.5. The recorded Server fixture used Server 1.4.0.
 
 ## mysql
 
@@ -331,6 +365,12 @@ columns the source DECLARED — the seventh, added, which is when
 this row stopped claiming a mode nothing tested.
 
 ## sqlserver
+
+In 1.5, the `ring`-backed rustls configuration offers TLS 1.2 and 1.3.
+The negotiated version depends on the server and TDS protocol. The
+[TLS tests](../../src/munarium-matrix-adapter-sqlserver/tests/tls_versions.rs)
+cover the configured protocol versions and provide an opt-in Server fixture
+connection check.
 
 **The third SQL engine behind the same seam** (built, and
 the first one whose differences from Postgres are about *guarantees* rather

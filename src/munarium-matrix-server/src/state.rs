@@ -70,6 +70,7 @@ pub struct AppState {
     /// fills it at start-up through [`AppState::with_adapters`]; a kind nobody
     /// registered is refused by name rather than mis-served.
     pub adapters: Arc<crate::adapters::AdapterRegistry>,
+    pub document_connectors: Arc<crate::document_sources::DocumentConnectorRegistry>,
 }
 
 impl AppState {
@@ -105,6 +106,22 @@ impl AppState {
         server_version: Option<String>,
         adapters: Arc<crate::adapters::AdapterRegistry>,
     ) -> Arc<Self> {
+        Self::with_registries(
+            config,
+            store,
+            server_version,
+            adapters,
+            Arc::new(crate::document_sources::DocumentConnectorRegistry::builtins()),
+        )
+    }
+
+    pub fn with_registries(
+        config: Config,
+        store: MatrixStore,
+        server_version: Option<String>,
+        adapters: Arc<crate::adapters::AdapterRegistry>,
+        document_connectors: Arc<crate::document_sources::DocumentConnectorRegistry>,
+    ) -> Arc<Self> {
         let server_compatibility =
             crate::compat::compare(&config.target_server_version, server_version.as_deref());
         Arc::new(Self {
@@ -116,6 +133,7 @@ impl AppState {
             draining: std::sync::atomic::AtomicBool::new(false),
             metrics: Arc::new(crate::metrics::Metrics::default()),
             adapters,
+            document_connectors,
         })
     }
 
@@ -211,7 +229,37 @@ mod tests {
             draining: std::sync::atomic::AtomicBool::new(false),
             metrics: Arc::new(crate::metrics::Metrics::default()),
             adapters: Arc::new(crate::adapters::AdapterRegistry::new()),
+            document_connectors: Arc::new(
+                crate::document_sources::DocumentConnectorRegistry::builtins(),
+            ),
         }
+    }
+
+    #[tokio::test]
+    async fn cosmos_dispatches_directly_with_an_empty_extension_registry() {
+        use munarium_matrix_types::{assets::AdapterKind, parse_asset, Asset};
+
+        let yaml = include_str!("../../../fixtures/assets/valid/cosmos.yaml");
+        let Asset::DataSource(mut source) = parse_asset(yaml).unwrap() else {
+            panic!("Cosmos fixture must parse as a data source");
+        };
+        assert_eq!(source.spec.adapter, AdapterKind::Cosmos);
+        assert_eq!(source.spec.adapter.as_str(), "cosmos");
+
+        let stock = AppState::new(
+            config(AuthMode::Disabled),
+            MatrixStore::disconnected_for_tests(),
+        );
+        assert!(stock.adapters.is_empty());
+        let adapter = crate::runtime::open_adapter(&stock, &source).await.unwrap();
+        assert_eq!(adapter.kind(), "cosmos");
+
+        source.spec.adapter = AdapterKind::Databricks;
+        let Err(refusal) = crate::runtime::open_adapter(&stock, &source).await else {
+            panic!("an unregistered extension kind must be refused");
+        };
+        assert_eq!(refusal.code, "adapter_not_available");
+        assert!(refusal.message.contains("'databricks'"));
     }
 
     // A runtime is needed even for a LAZY pool: sqlx spawns its pool

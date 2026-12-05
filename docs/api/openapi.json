@@ -104,6 +104,27 @@
         ],
         "type": "object"
       },
+      "DocumentSourceItemStatus": {
+        "description": "Matrix's last committed publication of a document-source item.",
+        "properties": {
+          "assetRef": {
+            "type": "string"
+          },
+          "itemId": {
+            "type": "string"
+          },
+          "provenance": {},
+          "serverPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assetRef",
+          "itemId",
+          "serverPath"
+        ],
+        "type": "object"
+      },
       "Finding": {
         "description": "A validation finding. `code` is the stable identity; the message is for a\nhuman and may be reworded without breaking a test.",
         "properties": {
@@ -475,6 +496,66 @@
           "run_id",
           "mapping",
           "state"
+        ],
+        "type": "object"
+      },
+      "PendingDocumentDenial": {
+        "properties": {
+          "assetRef": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "itemId": {
+            "type": "string"
+          },
+          "mappedClass": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "serverPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "assetRef",
+          "itemId",
+          "reason",
+          "observedAt"
+        ],
+        "type": "object"
+      },
+      "PendingDocumentDenials": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/PendingDocumentDenial"
+            },
+            "type": "array"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "events"
         ],
         "type": "object"
       },
@@ -982,7 +1063,7 @@
   "info": {
     "description": "The structured-evidence plane. Registers formal data sources, materializes governed record collections, executes verified query contracts, and seals typed evidence into munarium-server. The cross-tree contract with the server is contract/ in iokaio/munarium-matrix.",
     "title": "munarium-matrix",
-    "version": "1.2.0"
+    "version": "1.5.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1288,6 +1369,198 @@
           }
         },
         "summary": "Run the data view’s verified questions and record the table definition’s fingerprint (rw)"
+      }
+    },
+    "/v1/document-denials": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingDocumentDenials"
+                }
+              }
+            },
+            "description": "pending denials"
+          }
+        },
+        "summary": "List pending document denials (mgmt)"
+      }
+    },
+    "/v1/document-denials/{id}/acknowledge": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "responses": {
+          "200": {
+            "description": "acknowledged"
+          },
+          "404": {
+            "description": "not found"
+          }
+        },
+        "summary": "Acknowledge a document denial applied by the operator (mgmt)"
+      }
+    },
+    "/v1/document-sources": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "assets"
+          }
+        },
+        "summary": "List document sources (control role)"
+      },
+      "post": {
+        "responses": {
+          "200": {
+            "description": "applied"
+          },
+          "422": {
+            "description": "validation findings"
+          }
+        },
+        "summary": "Apply a document source (rw)"
+      }
+    },
+    "/v1/document-sources/{name}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "asset YAML"
+          },
+          "404": {
+            "description": "not found"
+          }
+        },
+        "summary": "Read an applied document source (control role)"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "/v1/document-sources/{name}/reset-pass": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "responses": {
+          "200": {
+            "description": "asset reference and whether an active pass was reset"
+          },
+          "403": {
+            "description": "management role required"
+          },
+          "404": {
+            "description": "document source not found"
+          }
+        },
+        "summary": "Reset an active document enumeration pass (mgmt)"
+      }
+    },
+    "/v1/document-sources/{name}/status": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "itemId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentSourceItemStatus"
+                }
+              }
+            },
+            "description": "document upload status"
+          },
+          "403": {
+            "description": "management role required"
+          },
+          "404": {
+            "description": "document upload not found"
+          }
+        },
+        "summary": "Read a committed document upload and its Matrix provenance (mgmt)"
+      }
+    },
+    "/v1/document-sources/{name}/sync": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "responses": {
+          "202": {
+            "description": "queued job id"
+          },
+          "422": {
+            "description": "connector unavailable in this build"
+          }
+        },
+        "summary": "Enqueue document sync (rw)"
       }
     },
     "/v1/journal": {

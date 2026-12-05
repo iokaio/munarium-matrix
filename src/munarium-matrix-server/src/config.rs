@@ -154,6 +154,8 @@ pub struct Config {
     pub boot_secret: String,
 }
 
+const DEFAULT_TARGET_SERVER_VERSION: &str = "1.5.0";
+
 fn env(key: &str) -> Option<String> {
     std::env::var(format!("MUNARIUM_MATRIX_{key}"))
         .ok()
@@ -239,6 +241,9 @@ impl Config {
             );
         }
 
+        let db_max_conns = env_parse("DB_MAX_CONNS", 10u32)?;
+        validate_pool_size(role, db_max_conns)?;
+
         Ok(Config {
             role,
             http_addr: env_or("HTTP_ADDR", "0.0.0.0:8180"),
@@ -248,11 +253,11 @@ impl Config {
                 a => Some(a.to_string()),
             },
             database_url,
-            db_max_conns: env_parse("DB_MAX_CONNS", 10u32)?,
+            db_max_conns,
             auth,
             server_url: env("SERVER_URL"),
             server_token_ref: env("SERVER_TOKEN_REF"),
-            target_server_version: env_or("TARGET_SERVER_VERSION", "1.0.0"),
+            target_server_version: env_or("TARGET_SERVER_VERSION", DEFAULT_TARGET_SERVER_VERSION),
             promotion_min_identity_precision: env_parse("PROMOTION_MIN_IDENTITY_PRECISION", 0.95)?,
             promotion_min_value_conformance: env_parse("PROMOTION_MIN_VALUE_CONFORMANCE", 0.99)?,
             admin_enabled: match env_or("ADMIN", "enabled").as_str() {
@@ -275,6 +280,21 @@ impl Config {
             file_root: env("FILE_ROOT"),
         })
     }
+}
+
+fn validate_pool_size(role: Role, connections: u32) -> Result<(), String> {
+    let minimum = match role {
+        Role::Sync => 2,
+        Role::All => 3,
+        _ => return Ok(()),
+    };
+    if connections < minimum {
+        return Err(format!(
+            "MUNARIUM_MATRIX_DB_MAX_CONNS must be at least {minimum} for the {} role",
+            role.as_str()
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve a secret by reference. `env:NAME` reads an environment variable,
@@ -308,6 +328,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_server_target_matches_server_1_5_across_patches() {
+        assert_eq!(DEFAULT_TARGET_SERVER_VERSION, "1.5.0");
+        for actual in ["1.5.0", "1.5.7"] {
+            assert_eq!(
+                crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some(actual)).as_str(),
+                "exact"
+            );
+        }
+    }
+
+    #[test]
+    fn default_server_target_reports_server_1_4_as_minor_behind() {
+        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("1.4.7"));
+        assert_eq!(verdict, crate::compat::Compatibility::MinorBehind);
+        assert_eq!(verdict.as_str(), "minor_behind");
+        assert!(!verdict.is_fatal());
+    }
+
+    #[test]
+    fn default_server_target_refuses_server_2() {
+        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("2.0.0"));
+        assert_eq!(verdict, crate::compat::Compatibility::MajorMismatch);
+        assert!(verdict.is_fatal());
+    }
+
+    #[test]
     fn roles_parse_and_gate_the_right_planes() {
         assert_eq!("sync".parse::<Role>().unwrap(), Role::Sync);
         assert!("gateway".parse::<Role>().is_err());
@@ -321,6 +367,15 @@ mod tests {
             !Role::Query.runs_sync(),
             "a query container refuses sync work"
         );
+    }
+
+    #[test]
+    fn pool_minimum_leaves_room_for_refresh_and_shared_api_work() {
+        for (role, minimum) in [(Role::Sync, 2), (Role::All, 3)] {
+            assert!(validate_pool_size(role, minimum - 1).is_err());
+            assert!(validate_pool_size(role, minimum).is_ok());
+        }
+        assert!(validate_pool_size(Role::Control, 1).is_ok());
     }
 
     #[test]

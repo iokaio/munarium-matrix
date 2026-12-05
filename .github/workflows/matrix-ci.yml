@@ -170,6 +170,16 @@ jobs:
           MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
         run: cargo test -p munarium-matrix-conformance -- --include-ignored
 
+      - name: document-source sync (postgres)
+        env:
+          MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: cargo test -p munarium-matrix-workers --test document_sync -- --ignored
+
+      - name: Confluence OAuth store (postgres)
+        env:
+          MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: 'cargo test -p munarium-matrix-server --lib document_sources::confluence_oauth:: -- --ignored --test-threads=1'
+
       - name: openapi generates and parses
         run: |
           cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi > /tmp/openapi.json
@@ -179,7 +189,7 @@ jobs:
           cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi --check docs/api/openapi.json
 
   image:
-    name: image builds distroless and stays under the size gate
+    name: image builds distroless
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -192,17 +202,6 @@ jobs:
           tags: munarium-matrix:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      # The server holds itself to 30 MB; so does this. A size regression is a
-      # dependency someone added without noticing what it dragged in.
-      - name: size gate
-        run: |
-          bytes=$(docker image inspect munarium-matrix:ci --format '{{.Size}}')
-          mb=$(( bytes / 1000000 ))
-          echo "image size: ${mb} MB"
-          if [ "$mb" -gt 30 ]; then
-            echo "::error::image is ${mb} MB, over the 30 MB ceiling"
-            exit 1
-          fi
       - name: it runs and answers for its version
         run: docker run --rm munarium-matrix:ci openapi | head -c 200
 

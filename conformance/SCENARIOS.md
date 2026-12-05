@@ -15,6 +15,23 @@ is a claim with no test.
 | `sync.replayed_checkpoint_creates_no_duplicates` | G4 | 2 | offline |
 | `sync.coverage_reports_excluded_rows` | G4 | 2 | offline |
 | `sync.drift_refuses_then_compat_accepts` | G7 | 2 | offline |
+| `landing.replay_keeps_documents_and_sealed_count` | G1 | 2 | offline |
+| `landing.partial_upload_retries_without_sealing_early` | G4 | 2 | offline |
+| `landing.checkpoint_tracks_the_next_manifest` | G3 | 2 | offline |
+| `landing.renamed_source_has_a_new_document_namespace` | G4 | 2 | offline |
+| `landing.manifest_hash_drift_refuses_before_upload` | G7 | 2 | offline |
+| `landing.manifest_type_drift_refuses_before_upload` | G7 | 2 | offline |
+| `landing.row_limit_is_disclosed_in_sealed_coverage` | G4 | 2 | offline |
+| `landing.declared_projection_bounds_rendered_records` | G6 | 2 | offline |
+| `landing.unavailable_capabilities_refuse` | G7 | 2 | offline |
+| `landing.separate_exports_bind_separate_class_principals` | G6 | 2 | offline |
+| `evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation` | G5 | 3 | postgres |
+| `evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim` | G1 | 4 | offline |
+| `dynamodb.scan_declares_sealed_replay_without_a_source_snapshot` | G2 | 2 | offline |
+| `dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key` | G1 | 2 | dynamodb-fake |
+| `dynamodb.service_data_limit_can_end_a_page_before_the_requested_limit` | G4 | 2 | dynamodb-fake |
+| `dynamodb.fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name` | G5 | 2 | dynamodb-fake |
+| `dynamodb.refuses_mode_b_and_per_class_credentials` | G7 | 2 | offline |
 | `postgres.watermark_advances_and_an_unchanged_source_reads_nothing` | G4 | 2 | postgres |
 | `postgres.watermark_reads_the_columns_the_source_declared` | G4 | 2 | postgres |
 | `policy.denied_column_never_appears_anywhere` | G6 | 2 | offline |
@@ -95,21 +112,22 @@ is a claim with no test.
 
 ## Guarantee coverage
 
-- **G1**: 12 scenario(s)
-- **G2**: 3 scenario(s)
-- **G3**: 4 scenario(s)
-- **G4**: 13 scenario(s)
-- **G5**: 2 scenario(s)
-- **G6**: 17 scenario(s)
-- **G7**: 23 scenario(s)
+- **G1**: 15 scenario(s)
+- **G2**: 4 scenario(s)
+- **G3**: 5 scenario(s)
+- **G4**: 17 scenario(s)
+- **G5**: 4 scenario(s)
+- **G6**: 19 scenario(s)
+- **G7**: 27 scenario(s)
 
 ## Tiers, and whether they have ever run
 
 | Tier | Scenarios | Run against a real thing? |
 |---|---|---|
+| `dynamodb-fake` | 3 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
 | `http` | 7 | yes — compose, $0 |
 | `mysql` | 7 | yes — compose, $0, behind a profile and a variable |
-| `offline` | 40 | yes — every push, $0 |
-| `postgres` | 17 | yes — compose, $0 |
+| `offline` | 53 | yes — every push, $0 |
+| `postgres` | 18 | yes — compose, $0 |
 | `sqlserver` | 7 | yes — compose, $0, behind a profile and a variable |

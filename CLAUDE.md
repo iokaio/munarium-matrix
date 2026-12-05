@@ -50,8 +50,22 @@ supplement that coverage. Keep AGENTS.md and CLAUDE.md aligned.
 
 1. Confirm the working directory, Git remote, branch and working-tree status.
    Similar names do not make sibling repositories interchangeable: Matrix lived
-   in `iokaio/munarium` until 1.2.0 and moved here; the Server stays there. For
+   in `iokaio/munarium` before moving here; the Server stays there. This
+   repository may be checked out on its own or as the `matrix/` submodule of
+   `iokaio/munarium`; either way this file governs work in it, and its Git
+   remote, branch and status are this repository's, not the parent's. Commit and
+   push here first; the parent repository then moves its submodule pointer. For
    PR work, verify the actual base and head before reviewing, editing or pushing.
+   When work spans this repository and Munarium, name every file so it resolves
+   to the right repository. A relative path resolves against the reader's current
+   checkout or page, so a Server path written from here opens the wrong file or
+   none. In reports, handoffs, terminal output and agent briefs, give another
+   repository's files as absolute local paths or as `iokaio/munarium` paths with
+   the revision. In PR descriptions, issues and comments, link files with full
+   `https://github.com/<owner>/<repo>/blob/<ref>/<path>` URLs, because relative
+   links there do not resolve to repository files. In committed Markdown, use
+   relative links only within the same repository and pinned full URLs for the
+   other one.
 2. Read the relevant implementation, tests, documentation and diff. Identify the
    expected behavior and the smallest coherent change that satisfies the request.
 3. Preserve unrelated edits, untracked files and work owned by another person or
@@ -135,9 +149,8 @@ Rules for these files:
   fails; register a scenario, do not edit the table. Every cited conformance
   cycle has a results file, and `scripts/doclint.py` fails on a cycle the
   repository cannot show or a dead relative link in any Markdown file.
-- **One version from 1.2.0.** The service, its image, the Helm chart's
-  `appVersion` and the three clients share a major and minor version; a client
-  minor never runs ahead of the service minor it was qualified against.
+- **One version from 1.5.0.** The service, its image, the Helm chart's
+  `appVersion` and the three clients share one version number.
   `clients/check_compatibility.py` fails when manifests disagree.
 - Preserve declared query scopes, row filters, column masks and watermark
   semantics across every affected path. A read that escapes its declared scope,
@@ -163,7 +176,7 @@ its posture does not change in that program. Three integrations are planned and
 tracked in the public hub, `github.com/iokaio/munarium-platform`: registering
 approved query capabilities with Munarium Registry, accepting the platform's
 verified identity context, and assembling evidence packets for Munarium Council.
-They are not capabilities of 1.2.0. Do not implement a cross-component contract
+They are not capabilities of 1.5.0. Do not implement a cross-component contract
 here without the hub decision record that defines it; this repository may narrow
 what it accepts, it may not redefine what a platform contract means.
 
@@ -223,7 +236,7 @@ checks are:
 | All contributions | From root: `py check_license.py`, `py scripts/private_material_scan.py`, `py scripts/doclint.py`, `py scripts/boundaries.py`, `gitleaks dir . --config .gitleaks.toml`, and `git diff --check` |
 | The service | `./test.ps1` (offline: unit tests, boundaries, contract checks, doclint); `-Gates` for fmt and clippy; `-Postgres`, `-BlackBox`, `-MySql`, `-Browser`, `-All` for the tiers that need Docker |
 | Formatter, lints, tests | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; `cargo deny check` |
-| The contract | `python3 contract/publish.py --check` |
+| The contract | `python3 contract/publish.py --check <dir>` against the existing vendored contract directory |
 | Clients | `py clients/check_compatibility.py` and `py clients/check_license.py`; then the language's gates: `ruff check`, `ruff format --check`, `mypy`, `pytest` for Python; `dotnet build` (warnings are errors) and `dotnet test` for .NET; `./gradlew build` for Java |
 
 Use `python` or `python3` where `py` is unavailable. Run live tiers only against

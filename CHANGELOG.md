@@ -1,38 +1,112 @@
 # Munarium Matrix — release notes
 
-## 1.2.0 — unreleased, the standalone repository
+## 1.5.0 — unreleased, the standalone repository
 
-Matrix and its three clients move from `iokaio/munarium` (`matrix/` and
-`clients/matrix-*`) to their own repository, `iokaio/munarium-matrix`, and the
-service, its container image and its clients take one version number, 1.2.0.
-Matrix 1.1 was never released; the number follows the clients' 1.1.1.
+Matrix and its Python, .NET and Java clients move to `iokaio/munarium-matrix`.
+The service, container build, Helm app version and client packages use 1.5.0
+and align with Munarium Server 1.5.0. The 1.5.0 clients support their existing
+operations on Matrix 1.0 and 1.5. See [client compatibility](clients/README.md#compatibility).
 
-- **No wire change.** The REST, gRPC and MCP surfaces, the contract under
-  `contract/` (VERSION unchanged), the asset grammar and the refusal registry
-  are the 1.0.0 ones. The clients' API is unchanged.
-- Update rustls to 0.23.45 and refresh third-party notices.
-- The workspace, the Helm chart (`0.2.0`, app `1.2.0`) and the client
-  packages name this repository. The Server's vendored copy of the contract,
-  `server/contract/matrix/` in `iokaio/munarium`, is unchanged; a future
-  contract version is re-vendored there from a published cut.
-- Local validation receipts use this repository's own copy of the shared
-  receipt runner (`tools/validation.ps1`) and are written under
-  `scratch/validation/`. The contract drift check against the Server's
-  vendored copy runs when a Server checkout is at hand and is otherwise
-  recorded as not requested.
-- The image builds for `linux/amd64` and `linux/arm64`, both compiled on the
-  builder's CPU with the Munarium Server's cross-compilation recipe
-  (tonistiigi/xx), verified static, labelled with source, revision and version,
-  and carrying `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES.md` under
-  `/usr/share/licenses/munarium-matrix/`.
-- The compose `server-source` profile builds the Server from a sibling
-  `iokaio/munarium` checkout (`../munarium/server`, or `MUNARIUM_SERVER_SOURCE`).
+### New integrations
 
-### Accepted limitations
+- Add [Azure Cosmos DB for NoSQL](docs/adapters/cosmos.md) for Mode A
+  snapshots and watermarks, typed projections, and container or logical
+  partition scopes.
+- Add [DynamoDB](docs/adapters/dynamodb.md) for Mode A table scans with typed
+  projections, checkpointed segments, optional FIPS endpoints and timestamp
+  lookback. Supports the standard, GovCloud (US) and China partitions.
+- Add [document sources](docs/adapters/document-sources.md) for version-pinned
+  documents, class-specific Server ingest, resumable enumeration and operator
+  denials. Register [Dropbox](docs/adapters/dropbox.md), [Confluence Cloud](docs/adapters/confluence.md),
+  and [Azure Blob, S3 and Google Cloud Storage](docs/adapters/document-object-stores.md).
+  Ship [Box](docs/adapters/box.md), [Google Drive](docs/adapters/gdrive.md),
+  and [SharePoint Online and OneDrive](docs/adapters/msgraph.md) as libraries.
+- Add filesystem landing qualification for replay, partial upload, manifest
+  changes, projection, class separation, and count evidence. Add fictional
+  Mode B and C evaluation fixtures and scenarios for truncation, promotion and
+  rollback. The recorded Server fixture check used Server 1.4.0.
+  See [qualification results](conformance/results/cvu70001.json) and [fixtures](fixtures/clearview/README.md).
 
-- `contract/README.md` still describes the single-repository layout. It is part
-  of the published contract bundle, so it changes with the next contract cut,
-  never by a hand edit.
+### API
+
+- Add eight [REST operations](docs/api/rest.md#document-sources-and-denials--control-matrix-15)
+  for document-source list, apply, read, sync, upload status and pass reset,
+  plus denial list and acknowledgement. OpenAPI adds `DocumentSourceItemStatus`,
+  `PendingDocumentDenial` and `PendingDocumentDenials`.
+- Add the `DocumentSource` asset, `cosmos` and `dynamodb` DataSource adapter
+  kinds, and their apply-time checks. A typed `DocumentSource` parse error
+  returns a redacted diagnostic.
+- Add `invalid_asset` and map document connector errors to existing refusal
+  codes, including `result_too_large` for cursors over 64 KiB. The
+  cross-repository contract version remains `0.1.0`. See the
+  [refusal registry](docs/errors.md#document-sync-and-asset-errors).
+- Add `mxctl` document-source list and info, sync, pass reset and denial
+  commands. The Rust client adds sync, reset and denial list and acknowledgement
+  helpers. See the [user guide](docs/user-guide.md#document-commands-in-matrix-15).
+- Extend the document connector interface with exact-path, descendant and
+  active-pass lookups, pass supersession and verified skips that retire prior
+  uploads. Persist optional derived provenance, limited to 8 KiB and screened
+  for secret-shaped fields. See the [connector interface guide](docs/adapters/document-sources.md).
+
+### Configuration and operations
+
+- Apply additive PostgreSQL migrations 0008–0010 for document state,
+  enumeration, provenance and the encrypted Confluence OAuth store.
+  Refresh is serialized across replicas. Prerelease developer databases
+  with an earlier 0009 have a different migration checksum.
+- Require `MUNARIUM_MATRIX_DB_MAX_CONNS` of at least 2 for `sync` or 3 for
+  `all`. Default the target Server to `1.5.0` in the runtime, Compose and
+  Helm chart 0.3.0. Connector secret references and egress hosts are
+  documented by connector. See the [upgrade guide](docs/ops/upgrade-1.5.md).
+- Add CI and local PostgreSQL tier coverage for document sync and the
+  Confluence OAuth store, with OAuth tests run serially. See the
+  [CI workflow](.github/workflows/matrix-ci.yml) and [upgrade notes](docs/ops/upgrade-1.5.md#behaviour-and-validation-changes).
+
+### Behaviour changes
+
+- Complete enumeration passes before inferring omissions. A replacement
+  pass can supersede one previously active pass without inferring deletions.
+  For ACL-free connectors, a committed `sourceClass` change queues denials
+  for earlier uploads to a different class.
+- Shared document HTTP transport exposes vendor status and supports
+  jittered retries with `Retry-After`, quota-reset headers and connector
+  fallback delays. See [document transport behaviour](docs/adapters/document-sources.md#configure-an-asset).
+- SQL Server offers TLS 1.2 and 1.3 using rustls with `ring`. Negotiation
+  depends on the TDS protocol and server. AWS-LC is removed from both
+  musl release dependency graphs. Update the dependency checks and notices,
+  and bump `url` to 2.5.9 and `pin-project-lite` to 0.2.19.
+- Remove the CI 30 MB image size gate. Build both static binaries with
+  Cargo's release profile (`opt-level = 3`, fat LTO and stripping) for
+  `linux/amd64` and `linux/arm64`.
+
+### Fixes
+
+- Use verified cumulative Server bulk-session completion totals. Previously,
+  the client summed cumulative chunk counts and double-counted files already
+  recognized at session open. A non-completed session or a manifest count
+  mismatch now fails the upload.
+- Bound retries for transient Microsoft Graph VM IMDS failures, including
+  404, 410 and attempt timeouts. See [Graph retry behaviour](docs/adapters/msgraph.md#change-content-and-access-coverage).
+
+### Known limitations
+
+- **Live validation — To be validated.** All nine document connectors and
+  both NoSQL adapters await vendor-service qualification. Box, Google Drive,
+  SharePoint and OneDrive remain unregistered until validated.
+  See the [support matrix](docs/adapters/build-matrix.md).
+- Filesystem landing concatenates `connection.prefix` with `manifest.json`
+  when the manifest is omitted, and does not scope data paths. Use an explicit
+  root-relative manifest and root-relative data paths. The recorded fixture
+  runs do not establish Server 1.5 or customer coverage.
+  See the [landing adapter](docs/adapters/build-matrix.md#landing).
+- Document-source denials require operator action in Server. Source changes
+  can be detected only within the connector's documented scope and ACL
+  visibility. See the [denial workflow](docs/adapters/document-sources.md#sync-and-apply-pending-denials).
+- Cosmos DB and DynamoDB provide Mode A only. Neither detects deletions.
+  DynamoDB's scheduled worker coverage still needs qualification for empty
+  filtered batches with open cursors and watermark exclusions.
+- The published contract bundle's README still describes the single-repo
+  layout. Its update belongs to the next versioned contract cut.
 
 ## 1.0.0
 

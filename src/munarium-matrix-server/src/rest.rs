@@ -378,6 +378,22 @@ async fn get_datasource(
 ) -> ApiResult<Response> {
     get_kind(&state, &headers, "DataSource", &name).await
 }
+
+async fn list_document_sources(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AssetListResponse>> {
+    list_kind(&state, &headers, "DocumentSource", &q).await
+}
+
+async fn get_document_source(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    get_kind(&state, &headers, "DocumentSource", &name).await
+}
 async fn list_contracts(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ListQuery>,
@@ -1741,6 +1757,31 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route("/v1/assets/validate", post(validate_asset))
             .route("/v1/datasources", get(list_datasources).post(apply_asset))
             .route("/v1/datasources/{name}", get(get_datasource))
+            .route(
+                "/v1/document-sources",
+                get(list_document_sources).post(apply_asset),
+            )
+            .route("/v1/document-sources/{name}", get(get_document_source))
+            .route(
+                "/v1/document-sources/{name}/status",
+                get(crate::document_sources::item_status),
+            )
+            .route(
+                "/v1/document-sources/{name}/sync",
+                post(crate::document_sources::enqueue),
+            )
+            .route(
+                "/v1/document-sources/{name}/reset-pass",
+                post(crate::document_sources::reset_pass),
+            )
+            .route(
+                "/v1/document-denials",
+                get(crate::document_sources::list_denials),
+            )
+            .route(
+                "/v1/document-denials/{id}/acknowledge",
+                post(crate::document_sources::acknowledge_denial),
+            )
             .route("/v1/contracts", get(list_contracts).post(apply_asset))
             .route("/v1/contracts/{name}", get(get_contract))
             .route("/v1/metricviews", get(list_metric_views).post(apply_asset))

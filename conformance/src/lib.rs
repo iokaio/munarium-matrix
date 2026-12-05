@@ -15,6 +15,8 @@
 #![allow(clippy::result_large_err)]
 
 pub mod admin_tier;
+#[cfg(test)]
+mod landing;
 pub mod measure;
 pub mod scenarios;
 
@@ -164,6 +166,108 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
     },
     ScenarioInfo {
         name: "sync.drift_refuses_then_compat_accepts",
+        guarantee: "G7",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.replay_keeps_documents_and_sealed_count",
+        guarantee: "G1",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.partial_upload_retries_without_sealing_early",
+        guarantee: "G4",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.checkpoint_tracks_the_next_manifest",
+        guarantee: "G3",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.renamed_source_has_a_new_document_namespace",
+        guarantee: "G4",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.manifest_hash_drift_refuses_before_upload",
+        guarantee: "G7",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.manifest_type_drift_refuses_before_upload",
+        guarantee: "G7",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.row_limit_is_disclosed_in_sealed_coverage",
+        guarantee: "G4",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.declared_projection_bounds_rendered_records",
+        guarantee: "G6",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.unavailable_capabilities_refuse",
+        guarantee: "G7",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "landing.separate_exports_bind_separate_class_principals",
+        guarantee: "G6",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation",
+        guarantee: "G5",
+        phase: "3",
+        tier: "postgres",
+    },
+    ScenarioInfo {
+        name: "evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim",
+        guarantee: "G1",
+        phase: "4",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "dynamodb.scan_declares_sealed_replay_without_a_source_snapshot",
+        guarantee: "G2",
+        phase: "2",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key",
+        guarantee: "G1",
+        phase: "2",
+        tier: "dynamodb-fake",
+    },
+    ScenarioInfo {
+        name: "dynamodb.service_data_limit_can_end_a_page_before_the_requested_limit",
+        guarantee: "G4",
+        phase: "2",
+        tier: "dynamodb-fake",
+    },
+    ScenarioInfo {
+        name: "dynamodb.fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name",
+        guarantee: "G5",
+        phase: "2",
+        tier: "dynamodb-fake",
+    },
+    ScenarioInfo {
+        name: "dynamodb.refuses_mode_b_and_per_class_credentials",
         guarantee: "G7",
         phase: "2",
         tier: "offline",
@@ -689,6 +793,7 @@ pub fn scenarios_markdown() -> String {
         let n = SCENARIOS.iter().filter(|s| s.tier == tier).count();
         let state = match tier {
             "offline" => "yes — every push, $0",
+            "dynamodb-fake" => "local AWS protocol fake — adapter and workspace tests, $0",
             "postgres" | "grpc" | "http" => "yes — compose, $0",
             "mysql" | "sqlserver" => "yes — compose, $0, behind a profile and a variable",
             _ => "unrecorded — add it to this table",
@@ -712,20 +817,25 @@ mod tests {
     /// checks against real ingress; they were removed from this registry
     /// rather than implemented twice.
     ///
-    /// The scrape is deliberately crude: it reads this crate's own sources and
-    /// looks for a function whose name matches the scenario's, so adding a row
-    /// without a test fails here rather than in a cycle that costs money.
+    /// Look for a matching test function in the crate that runs the scenario.
+    /// Adapter-specific fake tiers are exercised by the workspace test run.
     #[test]
     fn every_registered_scenario_has_a_test() {
         let src = concat!(
             include_str!("scenarios.rs"),
+            include_str!("landing.rs"),
             include_str!("admin_tier.rs"),
             include_str!("lib.rs"),
         );
+        let dynamodb_src = include_str!("../../src/munarium-matrix-adapter-dynamodb/src/tests.rs");
         let missing: Vec<&str> = SCENARIOS
             .iter()
-            .map(|s| s.name)
-            .filter(|name| {
+            .filter_map(|scenario| {
+                let name = scenario.name;
+                let src = match scenario.tier {
+                    "dynamodb-fake" => dynamodb_src,
+                    _ => src,
+                };
                 // Two conventions are in use, both fine. Most scenarios encode
                 // the prefix in the function name
                 // (`canon.identity_is_stable` -> `fn canon_identity_is_stable`);
@@ -734,7 +844,8 @@ mod tests {
                 // Accept either, or this check becomes a rename campaign.
                 let full = name.replace('.', "_");
                 let suffix = name.split_once('.').map(|(_, s)| s).unwrap_or(name);
-                !src.contains(&format!("fn {full}(")) && !src.contains(&format!("fn {suffix}("))
+                (!src.contains(&format!("fn {full}(")) && !src.contains(&format!("fn {suffix}(")))
+                    .then_some(name)
             })
             .collect();
         assert!(

@@ -140,29 +140,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "aws-lc-rs"
-version = "1.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce2b2dcc879c3bae0d371e77c99f2238400ef24ec001394befa67b6e543add9e"
-dependencies = [
- "aws-lc-sys",
- "zeroize",
-]
-
-[[package]]
-name = "aws-lc-sys"
-version = "0.44.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f09fae7be8bb3174e05c6afdb34199e6dc0c7c04ba9fa237b1967adfbde27483"
-dependencies = [
- "cc",
- "cmake",
- "dunce",
- "fs_extra",
- "pkg-config",
-]
-
-[[package]]
 name = "axum"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -304,6 +281,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-buffer"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "borsh"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -374,8 +360,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ad534f4357a5264cce5019c989cf66a4f0dc4e0d1b1d15f8aacec0ff7360273"
 dependencies = [
  "find-msvc-tools",
- "jobserver",
- "libc",
  "shlex",
 ]
 
@@ -412,15 +396,6 @@ dependencies = [
  "num-traits",
  "serde",
  "windows-link",
-]
-
-[[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -495,6 +470,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
+name = "crc-fast"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
+dependencies = [
+ "digest 0.10.7",
+ "spin 0.10.1",
+]
+
+[[package]]
 name = "crossbeam-queue"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -517,6 +502,15 @@ checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
  "typenum",
+]
+
+[[package]]
+name = "crypto-common"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -557,10 +551,20 @@ version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
- "block-buffer",
+ "block-buffer 0.10.4",
  "const-oid",
- "crypto-common",
+ "crypto-common 0.1.7",
  "subtle",
+]
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer 0.12.1",
+ "crypto-common 0.2.2",
 ]
 
 [[package]]
@@ -579,12 +583,6 @@ name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
-
-[[package]]
-name = "dunce"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "either"
@@ -696,7 +694,7 @@ checksum = "da0e4dd2a88388a1f4ccc7c9ce104604dab68d9f408dc34cd45823d5a9069095"
 dependencies = [
  "futures-core",
  "futures-sink",
- "spin",
+ "spin 0.9.9",
 ]
 
 [[package]]
@@ -713,18 +711,12 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
-
-[[package]]
-name = "fs_extra"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "funty"
@@ -943,7 +935,7 @@ version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
- "digest",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -1005,6 +997,15 @@ name = "humantime"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+
+[[package]]
+name = "hybrid-array"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
+dependencies = [
+ "typenum",
+]
 
 [[package]]
 name = "hyper"
@@ -1310,16 +1311,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jobserver"
-version = "0.1.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-dependencies = [
- "getrandom 0.4.3",
- "libc",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1336,7 +1327,7 @@ version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 dependencies = [
- "spin",
+ "spin 0.9.9",
 ]
 
 [[package]]
@@ -1434,7 +1425,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
 dependencies = [
  "cfg-if",
- "digest",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -1468,7 +1469,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "munarium-matrix-adapter"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -1485,8 +1486,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "munarium-matrix-adapter-cosmos"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64",
+ "chrono",
+ "munarium-matrix-adapter",
+ "munarium-matrix-core",
+ "munarium-matrix-types",
+ "reqwest 0.12.28",
+ "ring",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "munarium-matrix-adapter-dynamodb"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64",
+ "chrono",
+ "hex",
+ "httpdate",
+ "munarium-matrix-adapter",
+ "munarium-matrix-core",
+ "munarium-matrix-types",
+ "quick-xml",
+ "reqwest 0.12.28",
+ "ring",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "munarium-matrix-adapter-landing"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1508,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-adapter-mysql"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1523,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-adapter-postgres"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1541,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-adapter-sqlserver"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1556,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-cli"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "munarium-matrix-adapter",
  "munarium-matrix-client",
@@ -1569,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-client"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "munarium-matrix-core",
  "munarium-matrix-types",
@@ -1582,11 +1627,12 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-conformance"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "chrono",
  "munarium-matrix-adapter",
+ "munarium-matrix-adapter-dynamodb",
  "munarium-matrix-adapter-landing",
  "munarium-matrix-adapter-mysql",
  "munarium-matrix-adapter-postgres",
@@ -1611,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-core"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "base64",
  "chrono",
@@ -1625,8 +1671,172 @@ dependencies = [
 ]
 
 [[package]]
+name = "munarium-matrix-docsource"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "chrono",
+ "hex",
+ "httpdate",
+ "munarium-matrix-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
+name = "munarium-matrix-docsource-box"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "chrono",
+ "hex",
+ "httpdate",
+ "munarium-matrix-docsource",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "uuid",
+]
+
+[[package]]
+name = "munarium-matrix-docsource-confluence"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "chrono",
+ "hex",
+ "munarium-matrix-docsource",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "munarium-matrix-docsource-dropbox"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "chrono",
+ "hex",
+ "httpdate",
+ "munarium-matrix-docsource",
+ "munarium-matrix-types",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "uuid",
+]
+
+[[package]]
+name = "munarium-matrix-docsource-gdrive"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64",
+ "chrono",
+ "hex",
+ "httpdate",
+ "md-5 0.10.6",
+ "munarium-matrix-docsource",
+ "munarium-matrix-store",
+ "munarium-matrix-types",
+ "munarium-matrix-workers",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "munarium-matrix-docsource-msgraph"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64",
+ "chrono",
+ "hex",
+ "httpdate",
+ "munarium-matrix-docsource",
+ "percent-encoding",
+ "reqwest 0.12.28",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "munarium-matrix-docsource-objstore"
+version = "1.5.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "mime",
+ "munarium-matrix-docsource",
+ "munarium-matrix-server-client",
+ "munarium-matrix-store",
+ "munarium-matrix-types",
+ "munarium-matrix-workers",
+ "object_store",
+ "percent-encoding",
+ "quick-xml",
+ "reqwest 0.13.4",
+ "ring",
+ "rsa",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "munarium-matrix-proto"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "munarium-matrix-core",
@@ -1642,26 +1852,34 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-server"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
  "chrono",
  "hex",
  "munarium-matrix-adapter",
+ "munarium-matrix-adapter-cosmos",
+ "munarium-matrix-adapter-dynamodb",
  "munarium-matrix-adapter-landing",
  "munarium-matrix-adapter-mysql",
  "munarium-matrix-adapter-postgres",
  "munarium-matrix-adapter-sqlserver",
  "munarium-matrix-core",
+ "munarium-matrix-docsource",
+ "munarium-matrix-docsource-confluence",
+ "munarium-matrix-docsource-dropbox",
+ "munarium-matrix-docsource-objstore",
  "munarium-matrix-proto",
  "munarium-matrix-server-client",
  "munarium-matrix-store",
  "munarium-matrix-types",
  "munarium-matrix-workers",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -1673,13 +1891,15 @@ dependencies = [
  "tracing-subscriber",
  "utoipa",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "munarium-matrix-server-client"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
+ "axum 0.8.9",
  "base64",
  "chrono",
  "hex",
@@ -1696,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-store"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1714,34 +1934,41 @@ dependencies = [
 
 [[package]]
 name = "munarium-matrix-types"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "munarium-matrix-core",
+ "regex",
  "serde",
  "serde-saphyr",
  "serde_json",
  "thiserror",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]
 name = "munarium-matrix-workers"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "chrono",
  "csv",
+ "hex",
  "munarium-matrix-adapter",
  "munarium-matrix-adapter-landing",
  "munarium-matrix-core",
+ "munarium-matrix-docsource",
  "munarium-matrix-server-client",
  "munarium-matrix-store",
  "munarium-matrix-types",
+ "regex",
  "reqwest 0.12.28",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
+ "sqlx",
  "tokio",
  "tracing",
 ]
@@ -1810,6 +2037,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "crc-fast",
  "form_urlencoded",
  "futures-channel",
  "futures-core",
@@ -1820,6 +2048,7 @@ dependencies = [
  "humantime",
  "hyper",
  "itertools 0.15.0",
+ "md-5 0.11.0",
  "parking_lot",
  "percent-encoding",
  "quick-xml",
@@ -1926,9 +2155,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs1"
@@ -2480,7 +2709,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8573f03f5883dcaebdfcf4725caa1ecb9c15b2ef50c43a07b816e06799bb12d"
 dependencies = [
  "const-oid",
- "digest",
+ "digest 0.10.7",
  "num-bigint-dig",
  "num-integer",
  "num-traits",
@@ -2544,7 +2773,6 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
- "aws-lc-rs",
  "log",
  "once_cell",
  "ring",
@@ -2618,7 +2846,6 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
- "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -2783,7 +3010,7 @@ checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
- "digest",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -2794,7 +3021,7 @@ checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
- "digest",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -2828,7 +3055,7 @@ version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
- "digest",
+ "digest 0.10.7",
  "rand_core 0.6.4",
 ]
 
@@ -2891,6 +3118,12 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
  "lock_api",
 ]
+
+[[package]]
+name = "spin"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "spki"
@@ -3014,7 +3247,7 @@ dependencies = [
  "bytes",
  "chrono",
  "crc",
- "digest",
+ "digest 0.10.7",
  "dotenvy",
  "either",
  "futures-channel",
@@ -3027,7 +3260,7 @@ dependencies = [
  "hmac",
  "itoa",
  "log",
- "md-5",
+ "md-5 0.10.6",
  "memchr",
  "once_cell",
  "percent-encoding",
@@ -3069,7 +3302,7 @@ dependencies = [
  "home",
  "itoa",
  "log",
- "md-5",
+ "md-5 0.10.6",
  "memchr",
  "once_cell",
  "rand 0.8.8",
@@ -3238,9 +3471,9 @@ dependencies = [
 
 [[package]]
 name = "tiberius-ng"
-version = "0.13.0"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb18d9e9c6e67186e4c0e31e30ab960b1245d11336d046759fedbd79c754e89f"
+checksum = "0547bd8c7db99af35a56113ca3b01c333780ea6fb982c53d86af73dcbd64568c"
 dependencies = [
  "async-trait",
  "asynchronous-codec",
@@ -3666,9 +3899,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -4216,6 +4449,9 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"

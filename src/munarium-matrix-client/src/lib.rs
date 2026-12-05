@@ -209,6 +209,44 @@ impl MatrixClient {
         .await
     }
 
+    pub async fn sync_documents(&self, source: &str) -> Result<JobAccepted> {
+        Self::send(self.req(
+            reqwest::Method::POST,
+            &format!("/v1/document-sources/{source}/sync"),
+        ))
+        .await
+    }
+
+    pub async fn document_denials(
+        &self,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<PendingDocumentDenials> {
+        let mut request = self
+            .req(reqwest::Method::GET, "/v1/document-denials")
+            .query(&[("limit", limit)]);
+        if let Some(after) = after {
+            request = request.query(&[("after", after)]);
+        }
+        Self::send(request).await
+    }
+
+    pub async fn reset_document_pass(&self, source: &str) -> Result<serde_json::Value> {
+        Self::send(self.req(
+            reqwest::Method::POST,
+            &format!("/v1/document-sources/{source}/reset-pass"),
+        ))
+        .await
+    }
+
+    pub async fn acknowledge_document_denial(&self, id: &str) -> Result<serde_json::Value> {
+        Self::send(self.req(
+            reqwest::Method::POST,
+            &format!("/v1/document-denials/{id}/acknowledge"),
+        ))
+        .await
+    }
+
     pub async fn promotion_status(&self, mapping: &str) -> Result<PromotionStatus> {
         Self::send(self.req(
             reqwest::Method::GET,

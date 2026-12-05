@@ -25,7 +25,7 @@ For Maven:
 </dependency>
 ```
 
-Maven Central has **1.0.0** as of 2026-09-15; the checkout is **1.2.0**
+Maven Central has **1.0.0** as of 2026-09-15; the checkout is **1.5.0**
 (unreleased), the first version prepared in iokaio/munarium-matrix, with no API
 changes. See the
 [clients front door](../README.md#installation-and-publication) for all packages.
@@ -38,7 +38,7 @@ Or use a composite build, adjusting the path for your checkout:
 // settings.gradle.kts
 includeBuild("path/to/munarium-matrix/clients/java")
 // build.gradle.kts
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.2.0") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.0") }
 ```
 
 **One runtime dependency: Jackson databind.** REST rides `java.net.http`,
@@ -187,8 +187,11 @@ this client, or invent a union that nothing on the wire writes.
 
 ## Versioning
 
-This library targets Matrix `1.2.0`, whose wire surface is unchanged from
-Matrix `1.0.0`. A version bump on the wire surface bumps them together.
+This library targets Matrix `1.5.0` and supports the existing client operations
+on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
+assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source
+and denial operations require Matrix 1.5 and direct REST calls. See the
+[client compatibility notes](../README.md#compatibility).
 
 ## Tests
 

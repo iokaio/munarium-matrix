@@ -2,11 +2,11 @@
 
 The structured-evidence plane as a Kubernetes release: **one Deployment per
 runtime role** (`control`, `query`, `sync`, `reconcile` — or a single `all`),
-a Service per role, and nothing else. Chart `0.2.0`, app `1.2.0`. The Server version Matrix checks at
-boot is separate: `server.lockstepVersion`.
+a Service per role, and nothing else. Chart `0.3.0` deploys Matrix `1.5.0` and
+targets Munarium Server `1.5.0` by default (`server.lockstepVersion`).
 
-**Status: installed and probed on a real cluster, 2026-08-30** (kind, one
-node, a Postgres carrying the fixture's own `matrix_owner` posture). Five pods
+**Historical chart smoke test** (kind, 2026-08-30, with the fixture's
+`matrix_owner` PostgreSQL role). Five pods
 — control, query ×2, sync, reconcile — reached Ready, the store migrated into
 schema `matrix`, and the properties worth having were checked rather than
 assumed:
@@ -54,21 +54,20 @@ split, not an operator's environment.
 
 ## Composition with the server chart
 
-The two charts are installed side by side, not nested — ground rule 1 keeps
-the trees apart, and a sub-chart would put Matrix's values under the server's
-key. Wire them with two values:
+Install the two charts side by side. Supply images built for Matrix 1.5.0 and
+Munarium Server 1.5.0.
 
 ```
 # server release: where the turn path reaches Matrix, and where a browser
 # reaches its console (the /admin/matrix reciprocal link).
 helm upgrade --install munarium server/deploy/helm/munarium \
-  --set image.repository=iokaio/munarium --set image.tag=1.1.1 \
+  --set image.repository=<your-server-image> --set image.tag=1.5.0 \
   --set matrix.baseUrl=http://munarium-matrix-query:8180 \
   --set matrix.adminUrl=https://matrix.example.com/admin
 
 # matrix release: where Matrix seals evidence and reads the ledger.
 helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
-  --set image.repository=<your-matrix-image> --set image.tag=1.2.0 \
+  --set image.repository=<your-matrix-image> --set image.tag=1.5.0 \
   --set server.url=http://munarium-server:8080 \
   --set database.secretName=munarium-matrix-db \
   --set server.tokenSecretName=munarium-matrix-server-token
@@ -78,23 +77,44 @@ helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
 and nothing else, and a server that could reach the registry would be a server
 that could rewrite its own contracts.
 
+With the default target, Matrix reports `exact` in `/version` for Server 1.5.x.
+
 ## Values
 
 | Key | Default | What it does |
 |---|---|---|
-| `image.repository` / `image.tag` | _(required)_ / `"1.2.0"` | the image; `helm install` refuses without a repository, and the tag is the update lever |
+| `image.repository` / `image.tag` | _(required)_ / `"1.5.0"` | Matrix image repository and tag |
 | `roles[]` | control 1 · query 2 (grpc) · sync 1 · reconcile 1 | one Deployment + Service each; `grpc: true` exposes 50151 on that role |
 | `database.secretName` / `.key` | `munarium-matrix-db` / `url` | `MUNARIUM_MATRIX_DATABASE_URL` from an existing Secret |
 | `server.url` | `http://munarium-server:8080` | `MUNARIUM_MATRIX_SERVER_URL` |
-| `server.lockstepVersion` | `"1.0.0"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
+| `server.lockstepVersion` | `"1.5.0"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
 | `server.tokenSecretName` / `.tokenKey` | `munarium-matrix-server-token` / `token` | the server token Matrix seals with |
 | `staticTokens` | demo literals | `MUNARIUM_MATRIX_STATIC_TOKENS`; replace them |
-| `credentials[]` | `[]` | `{ref, secretName, key}` → `MUNARIUM_MATRIX_SECRET_<REF>` |
-| `egressDefaultDeny` | `true` | a source reaches only its own `egress.allowHosts` |
-| `workloadIdentity.clientId` | `""` | Azure workload identity for `store: az` landing sources; empty = no annotation |
+| `credentials[]` | `[]` | Maps `{ref, secretName, key}` to `MUNARIUM_MATRIX_SECRET_<REF>` on each role. Matrix uppercases `ref` and replaces hyphens with underscores. |
+| `egressDefaultDeny` | `true` | Sets `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` for the runtime's DataSource egress checks. Document connectors, Cosmos DB and DynamoDB enforce their own asset allowlists. |
+| `workloadIdentity.clientId` | `""` | With a client ID, the chart configures the service account and `AZURE_CLIENT_ID` for the Azure workload identity webhook. |
 | `admin` | `enabled` | `MUNARIUM_MATRIX_ADMIN`; `disabled` unmounts the console |
 | `metrics.scrapeAnnotations` | `true` | Prometheus annotations for `/metrics` on 9190 |
 | `resources` | 100m/128Mi – 1/512Mi | per pod |
+
+For example, map the `confluence-key` credential reference to a key in an
+existing Secret. Use the same mapping on every sync replica. Configure the
+other connector and Server ingest references in the same way.
+
+```yaml
+credentials:
+  - ref: confluence-key
+    secretName: matrix-confluence
+    key: encryption-key
+egressDefaultDeny: true
+```
+
+Set `egress.allowHosts` on each asset using the
+[adapter and connector guides](../../../docs/adapters/build-matrix.md). The
+chart's setting controls application egress checks. Configure pod network
+policy in the cluster. The chart uses the runtime's default pool size of 10.
+If your deployment overlays `MUNARIUM_MATRIX_DB_MAX_CONNS`, use at least 2
+for `sync` or 3 for `all`. See the [upgrade guide](../../../docs/ops/upgrade-1.5.md).
 
 ## Render it
 

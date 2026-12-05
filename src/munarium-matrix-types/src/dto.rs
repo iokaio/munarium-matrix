@@ -377,6 +377,34 @@ pub struct JobAccepted {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDocumentDenial {
+    pub id: String,
+    pub asset_ref: String,
+    pub item_id: String,
+    pub reason: String,
+    pub mapped_class: Option<String>,
+    pub server_path: Option<String>,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PendingDocumentDenials {
+    pub events: Vec<PendingDocumentDenial>,
+    pub next: Option<String>,
+}
+
+/// Matrix's last committed publication of a document-source item.
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSourceItemStatus {
+    pub asset_ref: String,
+    pub item_id: String,
+    pub server_path: String,
+    pub provenance: Option<serde_json::Value>,
+}
+
 /// `POST /v1/mappings/{name}/promote`. The decision id is the
 /// operator's record — a ticket, a change number — and it is required, because
 /// a promotion nobody can trace to a decision is a promotion nobody made.

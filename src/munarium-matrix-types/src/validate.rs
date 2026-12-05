@@ -9,8 +9,205 @@
 use crate::assets::*;
 use munarium_matrix_core::checkpoint::validate_sync;
 use munarium_matrix_core::result::{Column, ResultSchema, RowIdRule};
+use munarium_matrix_core::secret_shape::{carries_userinfo, normalize_key, sensitive_key};
 use munarium_matrix_core::value::ColumnType;
 use serde::{Deserialize, Serialize};
+
+/// Validate the shared fields and any connector settings needed during apply.
+pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> {
+    use crate::document_sources::{
+        compile_document_glob, confluence, DocumentConnector, MAX_DOCUMENT_BYTES,
+    };
+    use std::collections::BTreeSet;
+
+    fn relative_path(value: &str) -> bool {
+        value.len() <= 1024
+            && !value.contains(['\\', '\0', ':'])
+            && value != "evidence"
+            && !value.starts_with("evidence/")
+            && !value.split('/').any(|part| matches!(part, "" | "." | ".."))
+    }
+
+    fn reference(value: &str) -> bool {
+        if let Some(path) = value.strip_prefix("file:") {
+            return !path.is_empty() && !path.contains(['\0', '\n', '\r', '=', '?', '#']);
+        }
+        let name = value.strip_prefix("env:").unwrap_or(value);
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            && !name.starts_with("eyJ")
+            && !name.starts_with("sk-")
+    }
+
+    fn non_secret_setting(key: &str, value: &str) -> bool {
+        let key = normalize_key(key);
+        !key.is_empty()
+            && (matches!(key.as_str(), "tokenendpoint" | "tokenurl") || !sensitive_key(&key))
+            && !carries_userinfo(value)
+            && !value.starts_with("eyJ")
+            && !value.starts_with("sk-")
+            && !value.starts_with("xoxb-")
+            && !value.contains(['\0', '?', '#', '\n', '\r'])
+            && !value.to_ascii_lowercase().contains("password=")
+            && !value.contains("BEGIN PRIVATE KEY")
+    }
+
+    let mut findings = check_envelope(&doc.api_version, &doc.kind, "DocumentSource", &doc.metadata);
+    let spec = &doc.spec;
+    let mut require = |ok: bool, code: &str, path: &str, message: &str| {
+        if !ok {
+            findings.push(Finding::new(code, path, message));
+        }
+    };
+    require(
+        (1..=MAX_DOCUMENT_BYTES).contains(&spec.max_bytes),
+        "document-source.max-bytes",
+        "spec.maxBytes",
+        "maxBytes must be between 1 and 67108864",
+    );
+    require(
+        !spec.scope.id.trim().is_empty() && !spec.scope.id.chars().any(char::is_control),
+        "document-source.scope",
+        "spec.scope.id",
+        "declare a stable vendor scope identity",
+    );
+    require(
+        spec.scope.path_prefix.as_deref().is_none_or(relative_path),
+        "document-source.path-prefix",
+        "spec.scope.pathPrefix",
+        "use a non-reserved relative path",
+    );
+    require(
+        spec.scope
+            .include
+            .iter()
+            .chain(&spec.scope.exclude)
+            .all(|pattern| compile_document_glob(pattern).is_some()),
+        "document-source.glob",
+        "spec.scope",
+        "use case-sensitive globs with *, ?, or a whole ** segment",
+    );
+    require(
+        !spec.scope.media_types.is_empty()
+            && spec.scope.media_types.iter().all(|mime| {
+                let token = |value: &str| {
+                    !value.is_empty()
+                        && value.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'-' | b'+' | b'.' | b'_')
+                        })
+                };
+                mime.split_once('/')
+                    .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
+            }),
+        "document-source.media-types",
+        "spec.scope.mediaTypes",
+        "list concrete media types, such as application/pdf",
+    );
+    require(
+        !spec.egress.allow_hosts.is_empty()
+            && spec.egress.allow_hosts.iter().all(|host| {
+                looks_like_a_hostname(host)
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok()
+            }),
+        "document-source.egress",
+        "spec.egress.allowHosts",
+        "list exact host names or IP addresses without ports",
+    );
+    require(
+        spec.connection
+            .settings
+            .iter()
+            .all(|(key, value)| non_secret_setting(key, value)),
+        "document-source.connection",
+        "spec.connection.settings",
+        "use credentialRefs for secrets and URLs without credentials or query strings",
+    );
+    require(
+        spec.connection
+            .credential_refs
+            .values()
+            .all(|value| reference(value)),
+        "document-source.credential-ref",
+        "spec.connection.credentialRefs",
+        "use env:, file:, or a Matrix secret reference",
+    );
+    require(
+        spec.acl_mapping.iter().all(|(principal, class)| {
+            principal.split_once(':').is_some_and(|(kind, id)| {
+                matches!(kind, "user" | "group")
+                    && !id.trim().is_empty()
+                    && !id.chars().any(char::is_control)
+            }) && spec.server_targets.contains_key(class)
+        }),
+        "document-source.acl-mapping",
+        "spec.aclMapping",
+        "map stable user: or group: IDs to configured Server classes",
+    );
+    if spec.connector.requires_source_class() {
+        require(
+            spec.source_class
+                .as_ref()
+                .is_some_and(|class| spec.server_targets.contains_key(class))
+                && spec.acl_mapping.is_empty(),
+            "document-source.source-class",
+            "spec.sourceClass",
+            "sources without ACL support need a configured Server class and no ACL mapping",
+        );
+    } else {
+        let connector = spec.connector.as_str();
+        require(
+            spec.source_class.is_none(),
+            "document-source.source-class",
+            "spec.sourceClass",
+            &format!("connector '{connector}' supports ACLs and does not accept sourceClass"),
+        );
+        require(
+            !spec.acl_mapping.is_empty(),
+            "document-source.acl-mapping",
+            "spec.aclMapping",
+            &format!("connector '{connector}' requires a non-empty aclMapping"),
+        );
+    }
+
+    let mut principals = BTreeSet::new();
+    let mut credentials = BTreeSet::new();
+    let mut prefixes = BTreeSet::new();
+    require(
+        spec.server_targets.iter().all(|(class, target)| {
+            let prefix = target.path_prefix.as_str();
+            !class.trim().is_empty() && !target.label.trim().is_empty()
+                && !target.principal.trim().is_empty()
+                && !target.principal.chars().any(char::is_control)
+                && prefix.len() <= 900 && relative_path(prefix)
+                && reference(&target.credential_ref)
+                && principals.insert(target.principal.as_str())
+                && credentials.insert(target.credential_ref.as_str())
+                && prefixes.insert(prefix)
+        }) && !prefixes.iter().any(|prefix| {
+            let child = format!("{prefix}/");
+            prefixes.range(child.as_str()..).next().is_some_and(|candidate| candidate.starts_with(&child))
+        }),
+        "document-source.targets", "spec.serverTargets",
+        "each class needs a distinct upload principal and credential reference and a disjoint path prefix of at most 900 bytes",
+    );
+    if spec.connector == DocumentConnector::Confluence {
+        if let Err(error) = confluence::Connection::parse(spec) {
+            findings.push(Finding::new(
+                "document-source.confluence",
+                "spec.connection",
+                error.to_string(),
+            ));
+        }
+    }
+    findings
+}
 
 /// A validation finding. `code` is the stable identity; the message is for a
 /// human and may be reworded without breaking a test.
@@ -53,27 +250,6 @@ fn looks_like_a_literal_secret(s: &str) -> bool {
         || t.contains("BEGIN PRIVATE KEY")
 }
 
-/// A URL whose authority carries credentials — `scheme://user:pass@host`.
-///
-/// `contains("://")` was the rule until 2026-08-30, and it refused every
-/// plain URL: a Cube or dbt Semantic Layer source is REACHED at a base URL
-/// (`http://cube:4000`), so no semantic provider could have been registered
-/// at all — the same shape of false positive as the 40-character hostname
-/// rule above, found the same way, by a source that could not be applied.
-/// What actually matters is userinfo, which is a credential in a field that
-/// is not `credentialRef`.
-fn carries_userinfo(t: &str) -> bool {
-    let Some((_scheme, rest)) = t.split_once("://") else {
-        // No scheme: a bare `user:pass@host` is still a credential in a
-        // connection value, and a bare `host:port` is not.
-        return t
-            .split_once('@')
-            .is_some_and(|(userinfo, _)| userinfo.contains(':') && !userinfo.contains('/'));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.contains('@')
-}
-
 /// The RFC shape of a DNS name: two or more labels of 1..=63 characters from
 /// `[A-Za-z0-9-]`, joined by `.`, 253 characters or fewer. Deliberately
 /// narrower than "contains a dot": a base64url token may contain `-` and `_`
@@ -90,6 +266,16 @@ fn looks_like_a_hostname(t: &str) -> bool {
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
+}
+
+/// The account label used to derive a Cosmos DB data-plane host.
+pub fn is_cosmos_account_name(name: &str) -> bool {
+    (3..=44).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// A plain, unquoted Postgres identifier: what a replication slot or a
@@ -188,6 +374,25 @@ fn connection_str(spec: &DataSourceSpec, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A bounded regional identifier suitable for a DynamoDB endpoint label.
+pub fn is_dynamodb_region(region: &str) -> bool {
+    let Some((prefix, rest)) = region.split_once('-') else {
+        return false;
+    };
+    let Some((location, index)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    region.len() <= 32
+        && prefix.len() == 2
+        && !location.split('-').any(|part| part.starts_with("iso"))
+        && prefix.bytes().all(|b| b.is_ascii_lowercase())
+        && location
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
     let mut f = check_envelope(&doc.api_version, &doc.kind, "DataSource", &doc.metadata);
     let spec = &doc.spec;
@@ -205,7 +410,11 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
     // level down, and is the more likely one.
     for (k, v) in &spec.connection {
         if let Some(s) = v.as_str() {
-            if looks_like_a_literal_secret(s) {
+            let cosmos_account =
+                spec.adapter == AdapterKind::Cosmos && k == "account" && is_cosmos_account_name(s);
+            let dynamodb_region =
+                spec.adapter == AdapterKind::Dynamodb && k == "region" && is_dynamodb_region(s);
+            if !(cosmos_account || dynamodb_region) && looks_like_a_literal_secret(s) {
                 f.push(Finding::new(
                     "credential.literal",
                     &format!("spec.connection.{k}"),
@@ -376,6 +585,68 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
                     "spec.connection.dataset",
                     "a bigquery source names its default dataset: a contract's unqualified \
                      table name has nothing to resolve against without one",
+                ));
+            }
+        }
+        AdapterKind::Cosmos => {
+            if connection_str(spec, "database").is_none() {
+                f.push(Finding::new(
+                    "datasource.cosmos-no-database",
+                    "spec.connection.database",
+                    "a Cosmos DB source names the database containing its sync entity",
+                ));
+            }
+            let origin = if connection_str(spec, "auth").as_deref() == Some("emulator_key") {
+                "emulatorEndpoint"
+            } else {
+                "account"
+            };
+            if connection_str(spec, origin).is_none() {
+                f.push(Finding::new(
+                    "datasource.cosmos-no-origin",
+                    &format!("spec.connection.{origin}"),
+                    format!("a Cosmos DB source needs '{origin}' to determine its egress host"),
+                ));
+            }
+        }
+        AdapterKind::Dynamodb => {
+            use munarium_matrix_core::checkpoint::{DeleteSemantics, SyncMode};
+            let scan = spec.sync.as_ref().is_some_and(|sync| {
+                matches!(sync.mode, SyncMode::Snapshot | SyncMode::Watermark)
+                    && sync.cdc.is_none()
+                    && matches!(sync.deletes, None | Some(DeleteSemantics::Unsupported))
+                    && !sync.projection.is_empty()
+            });
+            let attributes = spec
+                .connection
+                .get("attributes")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|attributes| !attributes.is_empty());
+            let region = connection_str(spec, "region");
+            if !region.as_deref().is_some_and(is_dynamodb_region) {
+                let named_region = region.as_deref().filter(|region| {
+                    region.len() <= 32
+                        && region.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        })
+                        && ["eusc-", "us-iso", "eu-iso"]
+                            .iter()
+                            .any(|prefix| region.starts_with(prefix))
+                });
+                f.push(Finding::new(
+                    "datasource.dynamodb-scan",
+                    "spec.connection.region",
+                    named_region.map_or_else(
+                        || "DynamoDB needs a valid AWS, GovCloud (US), or China region".to_string(),
+                        |region| format!("DynamoDB region '{region}' is unsupported"),
+                    ),
+                ));
+            }
+            if !attributes || !scan || spec.snapshot.is_some() {
+                f.push(Finding::new(
+                    "datasource.dynamodb-scan",
+                    "spec",
+                    "DynamoDB needs a region, typed attributes and a snapshot or watermark projection. Scan supplies no deletion events or snapshot marker.",
                 ));
             }
         }
@@ -1220,6 +1491,39 @@ mod secret_heuristic_tests {
         assert!(!looks_like_a_literal_secret(
             "adb-1234567890123456.11.azuredatabricks.net"
         ));
+    }
+
+    #[test]
+    fn only_a_valid_cosmos_account_field_is_exempt_from_secret_detection() {
+        let yaml = include_str!("../../../fixtures/assets/valid/cosmos.yaml");
+        let crate::Asset::DataSource(mut doc) = crate::parse_asset(yaml).unwrap() else {
+            panic!("expected a DataSource fixture");
+        };
+        let account = format!("sk-{}", "a".repeat(41));
+        let secret_fields = |doc: &DataSourceDoc| {
+            validate_data_source(doc)
+                .into_iter()
+                .filter(|finding| finding.code == "credential.literal")
+                .map(|finding| finding.path)
+                .collect::<Vec<_>>()
+        };
+
+        doc.spec
+            .connection
+            .insert("account".into(), account.clone().into());
+        assert!(secret_fields(&doc).is_empty());
+        doc.spec
+            .connection
+            .insert("other".into(), account.clone().into());
+        assert_eq!(secret_fields(&doc), ["spec.connection.other"]);
+        doc.spec.connection.remove("other");
+
+        doc.spec.adapter = AdapterKind::Postgres;
+        assert_eq!(secret_fields(&doc), ["spec.connection.account"]);
+        doc.spec.adapter = AdapterKind::Cosmos;
+        let invalid = format!("{}-", &account[..43]);
+        doc.spec.connection.insert("account".into(), invalid.into());
+        assert_eq!(secret_fields(&doc), ["spec.connection.account"]);
     }
 
     #[test]
