@@ -31,9 +31,8 @@ answering a turn; see the [release notes](CHANGELOG.md#accepted-limitations).
 | Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | 1.0.0 | [Java](java/README.md#install) |
 
 Registry versions were verified on **2026-09-15**, when they were published
-from `iokaio/munarium`. The source manifests here are **1.5.0 (unreleased)**,
-the first release prepared in this repository. Installing
-from a registry is the normal path; each language README also shows how to
+from `iokaio/munarium`. The source manifests here are **1.5.1**, prepared for
+release. Installing from a registry is the normal path; each language README also shows how to
 build from a checkout.
 
 Official packages are published from
@@ -54,7 +53,7 @@ registry already has.
 **[`compatibility.json`](compatibility.json) is the authoritative record.** It
 names the Matrix release the clients target (`target_matrix`, which must be
 the version this checkout builds) and the Matrix minors each client supports:
-**1.5 and 1.0** for the 1.5.0 clients. The window covers the target minor and
+**1.5 and 1.0** for the 1.5.1 clients. The window covers the target minor and
 the previous released Matrix minor. Matrix 1.1 through 1.4 were never
 released. Existing client methods use REST operations available in both minors.
 

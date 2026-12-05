@@ -12,8 +12,8 @@ provider, never writes a server table, and never issues DDL or DML against a
 customer source.
 
 
-> **Status.** Munarium Matrix **1.5.0** is unreleased. It adds Mode A
-> data sources and a document sync worker alongside the `control`, `query`,
+> **Status.** Munarium Matrix **1.5.1** is prepared for release. It builds on 1.5’s
+> Mode A data sources and document sync worker alongside the `control`, `query`,
 > `sync` and `reconcile` roles. See the [release notes](CHANGELOG.md),
 > [1.0 to 1.5 upgrade guide](docs/ops/upgrade-1.5.md) and [documentation index](docs/README.md).
 >
@@ -52,7 +52,7 @@ This repository holds Matrix, its contract, and its Python, .NET and Java
 clients ([clients/](clients/README.md)). They moved from
 [iokaio/munarium](https://github.com/iokaio/munarium) beside Munarium Server,
 which stays there. The service, container image, Helm app version and clients
-share version 1.5.0.
+share version 1.5.1.
 
 `iokaio/munarium` includes this repository as a Git submodule at `matrix/`, so
 Server and Matrix can be read side by side from one checkout
@@ -63,7 +63,7 @@ contribution rules and CI. Matrix and Server still share no crate or path
 dependency; they meet only at the versioned wire contract in [contract/](contract/).
 
 Matrix is versioned and released here. This release aligns with Munarium Server
-1.5.0 (see
+1.5.1 (see
 [Server versions and verification](https://github.com/iokaio/munarium/blob/main/server/CONTAINER.md#versions-and-verification)).
 
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
@@ -155,11 +155,11 @@ source; building the container does not install that command on your host.
 Contracts and mappings must be applied before verification or reconciliation.
 See [the user guide](docs/user-guide.md) for the full asset workflow.
 
-To exercise evidence sealing, build or supply a Munarium Server 1.5.0 image
+To exercise evidence sealing, build or supply a Munarium Server 1.5.1 image
 and configure Matrix's peer. Run from the repository root with your image tag.
 
 ```powershell
-$env:MUNARIUM_SERVER_IMAGE = '<your-server-image>:1.5.0'
+$env:MUNARIUM_SERVER_IMAGE = '<your-server-image>:1.5.1'
 $env:MUNARIUM_MATRIX_COMPOSE_SERVER_URL = 'http://munarium-server:8080'
 docker compose --profile server up -d --build
 ```
@@ -169,7 +169,7 @@ evidence fail without that peer. The optional Server publishes port 18080. To bu
 instead, clone [iokaio/munarium](https://github.com/iokaio/munarium) beside this
 repository and use the `server-source` profile (`MUNARIUM_SERVER_SOURCE` names
 another `server/` directory).
-Matrix 1.5.0 reports `exact` for a Server 1.5.x peer.
+Matrix 1.5.1 reports `exact` for a Server 1.5.x peer.
 
 ## The five ideas worth knowing
 
@@ -278,7 +278,7 @@ Live analytics tiers belong to Munarium Matrix Enterprise.
 | `MUNARIUM_MATRIX_STATIC_TOKENS` | `token:tenant:role,...` where role is `rw` \| `ro` \| `mgmt` |
 | `MUNARIUM_MATRIX_SERVER_URL` | munarium-server base URL |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | reference to the server token; resolved at call time |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Lockstep target (default `1.5.0`). A major mismatch refuses to start. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Lockstep target (default `1.5.1`). A major mismatch refuses to start. |
 | `MUNARIUM_MATRIX_SECRET_<NAME>` | Bare credential reference, uppercased with hyphens replaced by underscores. Used for source credentials, Server ingest targets and the Confluence OAuth encryption key. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | Root mount for filesystem `landing` manifests and export files. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | per-role ceiling |

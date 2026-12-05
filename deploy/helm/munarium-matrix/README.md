@@ -2,8 +2,8 @@
 
 The structured-evidence plane as a Kubernetes release: **one Deployment per
 runtime role** (`control`, `query`, `sync`, `reconcile` — or a single `all`),
-a Service per role, and nothing else. Chart `0.3.0` deploys Matrix `1.5.0` and
-targets Munarium Server `1.5.0` by default (`server.lockstepVersion`).
+a Service per role, and nothing else. Chart `0.3.1` deploys Matrix `1.5.1` and
+targets Munarium Server `1.5.1` by default (`server.lockstepVersion`).
 
 **Historical chart smoke test** (kind, 2026-08-30, with the fixture's
 `matrix_owner` PostgreSQL role). Five pods
@@ -54,20 +54,20 @@ split, not an operator's environment.
 
 ## Composition with the server chart
 
-Install the two charts side by side. Supply images built for Matrix 1.5.0 and
-Munarium Server 1.5.0.
+Install the two charts side by side. Supply images built for Matrix 1.5.1 and
+Munarium Server 1.5.1.
 
 ```
 # server release: where the turn path reaches Matrix, and where a browser
 # reaches its console (the /admin/matrix reciprocal link).
 helm upgrade --install munarium server/deploy/helm/munarium \
-  --set image.repository=<your-server-image> --set image.tag=1.5.0 \
+  --set image.repository=<your-server-image> --set image.tag=1.5.1 \
   --set matrix.baseUrl=http://munarium-matrix-query:8180 \
   --set matrix.adminUrl=https://matrix.example.com/admin
 
 # matrix release: where Matrix seals evidence and reads the ledger.
 helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
-  --set image.repository=<your-matrix-image> --set image.tag=1.5.0 \
+  --set image.repository=<your-matrix-image> --set image.tag=1.5.1 \
   --set server.url=http://munarium-server:8080 \
   --set database.secretName=munarium-matrix-db \
   --set server.tokenSecretName=munarium-matrix-server-token
@@ -83,11 +83,11 @@ With the default target, Matrix reports `exact` in `/version` for Server 1.5.x.
 
 | Key | Default | What it does |
 |---|---|---|
-| `image.repository` / `image.tag` | _(required)_ / `"1.5.0"` | Matrix image repository and tag |
+| `image.repository` / `image.tag` | _(required)_ / `"1.5.1"` | Matrix image repository and tag |
 | `roles[]` | control 1 · query 2 (grpc) · sync 1 · reconcile 1 | one Deployment + Service each; `grpc: true` exposes 50151 on that role |
 | `database.secretName` / `.key` | `munarium-matrix-db` / `url` | `MUNARIUM_MATRIX_DATABASE_URL` from an existing Secret |
 | `server.url` | `http://munarium-server:8080` | `MUNARIUM_MATRIX_SERVER_URL` |
-| `server.lockstepVersion` | `"1.5.0"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
+| `server.lockstepVersion` | `"1.5.1"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
 | `server.tokenSecretName` / `.tokenKey` | `munarium-matrix-server-token` / `token` | the server token Matrix seals with |
 | `staticTokens` | demo literals | `MUNARIUM_MATRIX_STATIC_TOKENS`; replace them |
 | `credentials[]` | `[]` | Maps `{ref, secretName, key}` to `MUNARIUM_MATRIX_SECRET_<REF>` on each role. Matrix uppercases `ref` and replaces hyphens with underscores. |

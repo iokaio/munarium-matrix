@@ -71,7 +71,8 @@ Later images released by this workflow use:
 https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main
 ```
 
-For a later image, replace `<digest>` with its resolved digest:
+For Matrix 1.5.1, resolve `docker.io/iokaio/munarium-matrix:1.5.1` and replace
+`<digest>` with its resolved digest:
 
 ```sh
 cosign verify --certificate-identity 'https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main' \

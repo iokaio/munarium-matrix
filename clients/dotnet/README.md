@@ -32,9 +32,8 @@ its project file:
 </ItemGroup>
 ```
 
-NuGet has **1.1.1**; the checkout is **1.5.0** (unreleased), the first version
-prepared in iokaio/munarium-matrix, with no API changes. Published versions are
-recorded in the [clients front door](../README.md#installation-and-publication).
+NuGet had **1.1.1** as of 2026-09-15. The checkout is **1.5.1**, prepared for
+release with no API changes. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
 ## Use
 
@@ -176,7 +175,7 @@ here as a silent field drop.
 
 ## Versioning
 
-This package targets Matrix `1.5.0` (`MatrixClient.TargetVersion`) and supports
+This package targets Matrix `1.5.1` (`MatrixClient.TargetVersion`) and supports
 the existing client operations on Matrix 1.5 and 1.0. Validating or applying
 `DocumentSource` and `DataSource` assets with `cosmos` or `dynamodb` requires
 Matrix 1.5. Dedicated document-source and denial operations require Matrix 1.5

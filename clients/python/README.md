@@ -19,9 +19,8 @@ Or install from the repository root:
 python -m pip install ./clients/python
 ```
 
-PyPI has **1.1.1**; the checkout is **1.5.0** (unreleased), the first version
-prepared in iokaio/munarium-matrix, with no API changes. Published versions are
-recorded in the [clients front door](../README.md#installation-and-publication).
+PyPI had **1.1.1** as of 2026-09-15. The checkout is **1.5.1**, prepared for
+release with no API changes. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
 One runtime dependency, `httpx` — the same choice the server's Python client
 made, for the same reasons: one library for sync and async, a timeout that is
@@ -132,7 +131,7 @@ terminal state.
 
 ## Versioning
 
-This package targets Matrix `1.5.0` and supports the existing client operations
+This package targets Matrix `1.5.1` and supports the existing client operations
 on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
 assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source
 and denial operations require Matrix 1.5 and direct REST calls. See the
