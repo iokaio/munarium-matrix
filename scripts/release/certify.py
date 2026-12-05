@@ -44,6 +44,7 @@ def wait(call, attempts=60):
 
 
 def certify(arch, audit_dir, output, pulled_image=None):
+    output.unlink(missing_ok=True)
     audit = json.loads((audit_dir / 'audit.json').read_text(encoding='utf-8'))
     if audit['status'] != 'passed' or arch not in audit['platforms']:
         raise ValueError('passing audit for this platform is required')
@@ -57,9 +58,10 @@ def certify(arch, audit_dir, output, pulled_image=None):
     checks = []
     try:
         docker('network', 'create', network); network_created = True
+        owned.append(pg)
         docker('run', '-d', '--name', pg, '--network', network,
                '-e', 'POSTGRES_USER=publication', '-e', 'POSTGRES_PASSWORD=local-test',
-               '-e', 'POSTGRES_DB=publication', PG); owned.append(pg)
+               '-e', 'POSTGRES_DB=publication', PG)
         def ready_pg():
             if docker('exec', pg, 'pg_isready', '-U', 'publication', check=False).returncode:
                 raise ValueError('PostgreSQL is not ready')
@@ -70,13 +72,14 @@ def certify(arch, audit_dir, output, pulled_image=None):
         observed = docker('image', 'inspect', platform['image'], '--format', '{{.Id}}').stdout.strip()
         if observed != platform['config']:
             raise ValueError('loaded image config differs from audit')
+        owned.append(app)
         docker('run', '-d', '--name', app, '--platform', 'linux/' + arch, '--network', network,
                '-p', '127.0.0.1::8180', '-p', '127.0.0.1::9190',
                '-e', 'MUNARIUM_MATRIX_ROLE=all', '-e', 'MUNARIUM_MATRIX_GRPC_ADDR=disabled',
                '-e', f'MUNARIUM_MATRIX_DATABASE_URL=postgres://matrix_owner:local-owner@{pg}:5432/publication',
                '-e', 'MUNARIUM_MATRIX_AUTH_MODE=static',
                '-e', 'MUNARIUM_MATRIX_STATIC_TOKENS=publication-rw:publication:rw,publication-mgmt:publication:mgmt',
-               '-e', 'MUNARIUM_MATRIX_LOG=warn', platform['image']); owned.append(app)
+               '-e', 'MUNARIUM_MATRIX_LOG=warn', platform['image'])
         def base(port):
             return 'http://' + docker('port', app, str(port) + '/tcp').stdout.strip()
         url, ops = base(8180), base(9190)

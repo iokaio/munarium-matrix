@@ -57,6 +57,7 @@ class CertificationTests(unittest.TestCase):
             if args[:2] == ('image', 'inspect'):
                 return SimpleNamespace(returncode=0, stdout='sha256:wrong')
             return self.docker(*args, **kwargs)
+        (self.root / "result.json").write_text("stale", encoding="utf-8")
         with patch.object(certify, 'docker', invalid):
             with self.assertRaises(ValueError):
                 certify.certify('amd64', self.root, self.root / 'result.json')

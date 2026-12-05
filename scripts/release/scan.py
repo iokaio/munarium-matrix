@@ -29,6 +29,7 @@ def scanner_binary(archive, expected):
 
 
 def scan(arch, audit_dir, output):
+    output.unlink(missing_ok=True)
     audit = json.loads((audit_dir / 'audit.json').read_text(encoding='utf-8'))
     if audit['status'] != 'passed' or arch not in audit['platforms']:
         raise ValueError('passing image audit required')
