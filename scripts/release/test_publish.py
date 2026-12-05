@@ -16,6 +16,7 @@ class PublishTests(unittest.TestCase):
         self.audit = {'status': 'passed', 'revision': 'a' * 40, 'version': '1.5.0', 'digest': self.digest,
                       'archive_sha256': hashlib.sha256(b'archive').hexdigest(),
                       'platforms': {a: {'config': 'sha256:' + ('c' if a == 'amd64' else 'd') * 64} for a in ('amd64', 'arm64')}}
+        self.source = {'status': 'passed', 'revision': self.audit['revision'], 'version': self.audit['version'], 'workflow_runs': [1]}
         self.receipts = {}
         for a in ('amd64', 'arm64'):
             common = {'status': 'passed', 'revision': self.audit['revision'], 'digest': self.digest, 'architecture': a, 'config': self.audit['platforms'][a]['config']}
@@ -36,25 +37,25 @@ class PublishTests(unittest.TestCase):
 
     def test_publishes_verified_aliases(self):
         with patch.object(publish, 'invoke', self.invoke):
-            result = publish.publish('regctl', self.archive, self.audit, self.receipts, True)
+            result = publish.publish('regctl', self.archive, self.audit, self.receipts, self.source, True)
         self.assertEqual(result['tags'], ['1.5.0', '1.5', 'sha-' + 'a' * 40, 'latest'])
         self.assertEqual(sum(c[:2] == ('image', 'copy') for c in self.calls), 3)
 
     def test_existing_version_and_bad_evidence_never_import(self):
         with patch.object(publish, 'invoke', return_value='["1.5.0"]') as invoke:
             with self.assertRaises(ValueError):
-                publish.publish('regctl', self.archive, self.audit, self.receipts, False)
+                publish.publish('regctl', self.archive, self.audit, self.receipts, self.source, False)
             self.assertEqual(invoke.call_count, 1)
         self.archive.write_bytes(b'changed')
         with patch.object(publish, 'invoke') as invoke:
             with self.assertRaises(ValueError):
-                publish.publish('regctl', self.archive, self.audit, self.receipts, False)
+                publish.publish('regctl', self.archive, self.audit, self.receipts, self.source, False)
             invoke.assert_not_called()
 
     def test_registry_errors_do_not_become_absence(self):
         with patch.object(publish, 'invoke', return_value='null'):
             with self.assertRaises(ValueError):
-                publish.publish('regctl', self.archive, self.audit, self.receipts, False)
+                publish.publish('regctl', self.archive, self.audit, self.receipts, self.source, False)
 
 
 if __name__ == '__main__':

@@ -37,10 +37,10 @@ def tags(binary):
     return set(result)
 
 
-def publish(binary, archive, audit, receipts, move_latest):
+def publish(binary, archive, audit, receipts, source, move_latest):
     with archive.open('rb') as stream:
         checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
-    problems = validate(audit, receipts, checksum)
+    problems = validate(audit, receipts, checksum, source)
     if problems:
         raise ValueError('; '.join(problems))
     version, revision, digest = audit['version'], audit['revision'], audit['digest']
@@ -74,9 +74,10 @@ def main():
     audit = json.loads((folder / 'audit.json').read_text(encoding='utf-8'))
     receipts = {(arch, kind): json.loads((folder / f'{kind}-{arch}.json').read_text(encoding='utf-8'))
                 for arch in ('amd64', 'arm64') for kind in ('container', 'scan')}
+    source = json.loads((folder / 'source-ci.json').read_text(encoding='utf-8'))
     with tempfile.TemporaryDirectory(prefix='matrix-regctl-') as tmp:
         client = Path(tmp) / 'regctl'; registry_client(client)
-        result = publish(client, args.archive, audit, receipts, args.move_latest)
+        result = publish(client, args.archive, audit, receipts, source, args.move_latest)
     args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(result['image'])
 
