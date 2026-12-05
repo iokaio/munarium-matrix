@@ -506,7 +506,7 @@ impl Transport {
                 })?;
                 let _ =
                     self.retry_quota
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tokens| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |tokens| {
                             Some((tokens + last_retry_cost).min(MAX_RETRY_TOKENS))
                         });
                 return Ok((decoded, bytes.len()));
@@ -582,7 +582,7 @@ impl Transport {
             || hints.http.is_some_and(|delay| delay > MAX_RETRY_DELAY)
             || self
                 .retry_quota
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tokens| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |tokens| {
                     tokens.checked_sub(cost)
                 })
                 .is_err()
