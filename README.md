@@ -31,6 +31,8 @@ customer source.
 > needs. See [NOTICE](NOTICE) and [SUPPORT.md](SUPPORT.md).
 >
 
+For image publication and signature verification, see the [image release guide](docs/ops/image-release.md). Matrix client packages publish through `iokaio/munarium-clients-publish`.
+
 ## New in 1.5
 
 - Mode A materialization from [Azure Cosmos DB for NoSQL](docs/adapters/cosmos.md)

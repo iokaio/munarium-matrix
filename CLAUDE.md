@@ -206,8 +206,13 @@ what it accepts, it may not redefine what a platform contract means.
 - Do not run global Docker pruning, broad Git cleaning, destructive resets, forced
   pushes, history rewrites, production migrations, deployments, releases,
   image pushes or package publishing without specific authorization covering
-  that action and target. Client packages publish through
-  `iokaio/munarium-clients-publish`, never from here.
+  that action and target. Matrix images self-publish through
+  [matrix-release.yml](.github/workflows/matrix-release.yml) after the
+  protections and evidence review in [the release guide](docs/ops/image-release.md).
+  Matrix 1.5.0 used the `iokaio/munarium-int` matrix-release workflow signing
+  identity; later self-published images use this repository's matrix-release
+  workflow identity, both specified in the release guide. Client packages publish
+  through `iokaio/munarium-clients-publish`, never from here.
 - Protected policy and legal files, `.github/`, `contract/`, signing and release
   settings are maintainer-controlled under `CONTRIBUTING.md`. Do not disable
   protections, alter ownership or add scanner exceptions to pass CI.
@@ -308,9 +313,10 @@ split the work or explain in the PR template why one review is coherent.
   resolved conversations and a conflict-free merge. Pending or unknown status is
   not success. After a code change, validate the new head; older green checks do
   not cover it.
-- `main` requires a pull request, linear history, resolved conversations and the
-  `signed-off` and `private material, licences and notices` checks; the
-  protection applies to administrators too. Follow CONTRIBUTING.md's
+- Before the first self-published release, the maintainer must protect `main`
+  with a pull request, linear history, resolved conversations and the required
+  checks, including `signed-off` and `private material, licences and notices`,
+  with no administrator bypass. Follow CONTRIBUTING.md's
   squash-merge default with `gh pr merge --squash --match-head-commit <reviewed-sha>`.
   Never bypass checks or change repository protections to force a merge.
 - Preserve contributor attribution and valid DCO sign-offs through the merge:
