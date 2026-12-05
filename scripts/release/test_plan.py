@@ -22,6 +22,10 @@ class PlanTests(unittest.TestCase):
     def test_passing(self):
         self.assertEqual(self.check(), [])
 
+    def test_path_with_ref_suffix(self):
+        self.runs[0]["path"] += "@main"
+        self.assertEqual(self.check(), [])
+
     def test_bad_input(self):
         for version in ('1.5.1', '01.5.0', '1.5.0;id', '1.5'):
             self.assertTrue(self.check(version))

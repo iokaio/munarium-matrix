@@ -34,7 +34,7 @@ def validate(version, revision, ref, workspace_version, workflow_runs, jobs_by_r
     if version != workspace_version:
         errors.append('version differs from Cargo workspace')
     for workflow, required in REQUIRED.items():
-        runs = [r for r in workflow_runs if r.get('path') == '.github/workflows/' + workflow
+        runs = [r for r in workflow_runs if r.get('path', '').split('@', 1)[0] == '.github/workflows/' + workflow
                 and r.get('head_sha') == revision and r.get('event') == 'push'
                 and r.get('head_branch') == 'main']
         if not runs:
@@ -73,7 +73,7 @@ def main():
     runs = [run for page in pages for run in page['workflow_runs']]
     jobs = {}
     for run in runs:
-        if run.get('path', '').removeprefix('.github/workflows/') in REQUIRED and run.get('head_sha') == revision and run.get('event') == 'push' and run.get('head_branch') == 'main':
+        if run.get('path', '').split('@', 1)[0].removeprefix('.github/workflows/') in REQUIRED and run.get('head_sha') == revision and run.get('event') == 'push' and run.get('head_branch') == 'main':
             pages = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100&filter=latest")
             jobs[run['id']] = [job for page in pages for job in page['jobs']]
     errors = validate(version, revision, ref, workspace_version, runs, jobs)

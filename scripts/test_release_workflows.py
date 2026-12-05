@@ -34,6 +34,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(check(BASE.replace('    if: inputs.publish\n', ''), True))
         self.assertTrue(check(BASE.replace('    environment: release\n', '').replace('    if: inputs.publish\n', ''), True))
 
+    def test_write_all_and_release_identification(self):
+        unsafe = BASE.replace("    if: inputs.publish\n", "").replace("    environment: release\n", "").replace("    permissions:\n      id-token: write", "    permissions: write-all")
+        self.assertTrue(check(unsafe, True))
+        dispatch = unsafe.replace("  workflow_dispatch:", "  workflow_dispatch:\n    inputs:\n      publish:\n        type: boolean")
+        self.assertTrue(check(dispatch, False))
+
     def test_unpinned_and_duplicate(self):
         self.assertTrue(check(BASE.replace('0123456789abcdef0123456789abcdef01234567', 'v4'), True))
         with self.assertRaises(ValueError):

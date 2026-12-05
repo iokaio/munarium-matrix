@@ -33,8 +33,11 @@ def check(text, release):
     jobs = doc.get("jobs", {})
     if not isinstance(jobs, dict):
         raise ValueError("jobs must be a mapping")
+    triggers = doc.get("on")
+    dispatch = triggers.get("workflow_dispatch", {}) if isinstance(triggers, dict) else {}
+    inputs = dispatch.get("inputs", {}) if isinstance(dispatch, dict) else {}
+    release = release or (isinstance(inputs, dict) and "publish" in inputs)
     if release:
-        triggers = doc.get("on")
         if not isinstance(triggers, dict) or set(triggers) != {"workflow_dispatch"}:
             errors.append("release must use workflow_dispatch only")
         if doc.get("permissions") != {}:
@@ -44,7 +47,8 @@ def check(text, release):
             errors.append(f"{name}: job must be a mapping")
             continue
         permissions = job.get("permissions", {})
-        privileged = "environment" in job or (isinstance(permissions, dict) and permissions.get("id-token") == "write")
+        privileged = ("environment" in job or permissions == "write-all" or
+                      (isinstance(permissions, dict) and permissions.get("id-token") == "write"))
         condition = str(job.get("if", "")).strip()
         if release and privileged and condition not in ("inputs.publish", "${{ inputs.publish }}"):
             errors.append(f"{name}: privileged job must require inputs.publish")

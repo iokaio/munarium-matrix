@@ -23,6 +23,10 @@ class EvidenceTests(unittest.TestCase):
             receipts = copy.deepcopy(self.receipts); receipts[key][field] = value
             self.assertTrue(validate(self.audit, receipts, 'c' * 64, self.source))
 
+    def test_source_ci_identity_required(self):
+        self.source["revision"] = "d" * 40
+        self.assertTrue(validate(self.audit, self.receipts, "c" * 64, self.source))
+
     def test_missing_platform(self):
         del self.receipts[('arm64', 'scan')]
         self.assertTrue(validate(self.audit, self.receipts, 'c' * 64, self.source))
