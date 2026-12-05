@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise one audited native Matrix image against isolated PostgreSQL."""
 import argparse
+import hashlib
 import json
 import subprocess
+import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -43,6 +46,33 @@ def wait(call, attempts=60):
             time.sleep(2)
 
 
+def saved_config_digest(image, arch):
+    # Select the platform explicitly when checking images from either store.
+    with tempfile.TemporaryDirectory(prefix='matrix-image-check-') as directory:
+        archive = Path(directory) / 'image.tar'
+        docker('image', 'save', '--platform', 'linux/' + arch, '--output', str(archive), image)
+        with tarfile.open(archive, 'r:') as saved:
+            members = saved.getmembers()
+            by_name = {m.name: m for m in members}
+            if len(by_name) != len(members):
+                raise ValueError('duplicate saved image member')
+            manifest_member = by_name.get('manifest.json')
+            if not manifest_member or not manifest_member.isfile():
+                raise ValueError('saved image manifest missing')
+            manifest = json.load(saved.extractfile(manifest_member))
+            if not isinstance(manifest, list) or len(manifest) != 1:
+                raise ValueError('expected one saved image platform')
+            config_name = manifest[0]['Config']
+            config_member = by_name.get(config_name)
+            if not config_member or not config_member.isfile():
+                raise ValueError('saved image config missing')
+            data = saved.extractfile(config_member).read()
+            config = json.loads(data)
+            if config.get('os') != 'linux' or config.get('architecture') != arch:
+                raise ValueError('saved image platform differs from audit')
+            return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
 def certify(arch, audit_dir, output, pulled_image=None):
     output.unlink(missing_ok=True)
     audit = json.loads((audit_dir / 'audit.json').read_text(encoding='utf-8'))
@@ -63,13 +93,13 @@ def certify(arch, audit_dir, output, pulled_image=None):
                '-e', 'POSTGRES_USER=publication', '-e', 'POSTGRES_PASSWORD=local-test',
                '-e', 'POSTGRES_DB=publication', PG)
         def ready_pg():
-            if docker('exec', pg, 'pg_isready', '-U', 'publication', check=False).returncode:
+            if docker('exec', pg, 'pg_isready', '-h', '127.0.0.1', '-U', 'publication', '-d', 'publication', check=False).returncode:
                 raise ValueError('PostgreSQL is not ready')
         wait(ready_pg)
         docker('exec', pg, 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'publication', '-d', 'publication', '-c', "CREATE ROLE matrix_owner LOGIN PASSWORD 'local-owner'; CREATE SCHEMA matrix AUTHORIZATION matrix_owner; REVOKE ALL ON SCHEMA public FROM PUBLIC;")
         if not pulled_image:
             docker('load', '--input', str(audit_dir / (arch + '.docker.tar')))
-        observed = docker('image', 'inspect', platform['image'], '--format', '{{.Id}}').stdout.strip()
+        observed = saved_config_digest(platform['image'], arch)
         if observed != platform['config']:
             raise ValueError('loaded image config differs from audit')
         owned.append(app)
