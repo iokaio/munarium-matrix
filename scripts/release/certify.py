@@ -43,11 +43,13 @@ def wait(call, attempts=60):
             time.sleep(2)
 
 
-def certify(arch, audit_dir, output):
+def certify(arch, audit_dir, output, pulled_image=None):
     audit = json.loads((audit_dir / 'audit.json').read_text(encoding='utf-8'))
     if audit['status'] != 'passed' or arch not in audit['platforms']:
         raise ValueError('passing audit for this platform is required')
-    platform = audit['platforms'][arch]
+    platform = dict(audit['platforms'][arch])
+    if pulled_image:
+        platform['image'] = pulled_image
     network = 'matrix-release-' + uuid.uuid4().hex[:12]
     pg, app = network + '-pg', network + '-app'
     owned = []
@@ -63,7 +65,8 @@ def certify(arch, audit_dir, output):
                 raise ValueError('PostgreSQL is not ready')
         wait(ready_pg)
         docker('exec', pg, 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'publication', '-d', 'publication', '-c', "CREATE ROLE matrix_owner LOGIN PASSWORD 'local-owner'; CREATE SCHEMA matrix AUTHORIZATION matrix_owner; REVOKE ALL ON SCHEMA public FROM PUBLIC;")
-        docker('load', '--input', str(audit_dir / (arch + '.docker.tar')))
+        if not pulled_image:
+            docker('load', '--input', str(audit_dir / (arch + '.docker.tar')))
         observed = docker('image', 'inspect', platform['image'], '--format', '{{.Id}}').stdout.strip()
         if observed != platform['config']:
             raise ValueError('loaded image config differs from audit')
@@ -113,5 +116,6 @@ if __name__ == '__main__':
     parser.add_argument('architecture', choices=('amd64', 'arm64'))
     parser.add_argument('audit_directory', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--pulled-image')
     args = parser.parse_args()
-    certify(args.architecture, args.audit_directory, args.output)
+    certify(args.architecture, args.audit_directory, args.output, args.pulled_image)

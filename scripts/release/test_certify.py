@@ -46,6 +46,12 @@ class CertificationTests(unittest.TestCase):
         self.assertEqual(sum(c[:2] == ('rm', '-fv') for c in self.calls), 2)
         self.assertTrue(any(c[:2] == ('network', 'rm') for c in self.calls))
 
+    def test_pulled_image_is_checked_without_loading_archive(self):
+        with patch.object(certify, "docker", self.docker), patch.object(certify, "request", self.request):
+            certify.certify("amd64", self.root, self.root / "result.json", "example@sha256:123")
+        self.assertFalse(any(c[0] == "load" for c in self.calls))
+        self.assertTrue(any(c[:2] == ("image", "inspect") and c[2] == "example@sha256:123" for c in self.calls))
+
     def test_bad_config_prevents_receipt_and_cleans_up(self):
         def invalid(*args, **kwargs):
             if args[:2] == ('image', 'inspect'):
