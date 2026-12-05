@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Assemble and inspect OCI archives without registry access."""
 import argparse
+import base64
 import gzip
 import hashlib
 import io
@@ -48,7 +49,13 @@ def read_archive(path):
 def blob(files, descriptor):
     value = descriptor['digest']
     demand(bool(DIGEST.fullmatch(value)), 'invalid descriptor digest')
-    data = files['blobs/sha256/' + value[7:]]
+    name = 'blobs/sha256/' + value[7:]
+    data = files.get(name)
+    if 'data' in descriptor:
+        inline = base64.b64decode(descriptor['data'], validate=True)
+        demand(data is None or data == inline, 'inline descriptor differs from blob')
+        data = inline
+    demand(data is not None, 'descriptor blob missing')
     demand(len(data) == descriptor['size'] and digest(data) == value, 'descriptor mismatch')
     return data
 
@@ -138,6 +145,8 @@ def audit(path, revision, version, output):
             blob(files, statement_manifest['config'])
             for layer in statement_manifest['layers']:
                 statement = json.loads(blob(files, layer))
+                subjects = statement.get('subject', [])
+                demand(any(subject.get('digest', {}).get('sha256') == image['digest'][7:] for subject in subjects), 'attestation subject mismatch')
                 predicates.add(statement['predicateType'])
                 if 'spdx' in statement['predicateType'].lower():
                     packages.update(p['name'] for p in statement['predicate'].get('packages', []))

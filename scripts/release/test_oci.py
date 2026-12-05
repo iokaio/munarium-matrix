@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import base64
 import io
 import json
 import struct
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from oci import assemble, audit, digest, packed, read_archive, write_archive
+from oci import assemble, audit, blob, digest, packed, read_archive, write_archive
 
 
 class ArchiveTests(unittest.TestCase):
@@ -24,7 +25,7 @@ class ArchiveTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def make_platform(self, arch):
+    def make_platform(self, arch, bad_subject=False):
         files = {'oci-layout': packed({'imageLayoutVersion': '1.0.0'})}
         def add(data):
             d = digest(data); files['blobs/sha256/' + d[7:]] = data
@@ -39,8 +40,9 @@ class ArchiveTests(unittest.TestCase):
         config = add(packed({'os': 'linux', 'architecture': arch, 'config': {'Labels': labels, 'User': 'nonroot', 'Entrypoint': ['/munarium-matrix']}, 'rootfs': {'diff_ids': [digest(raw)]}}))
         manifest = add(packed({'config': config, 'layers': [add(raw)]}))
         manifest['platform'] = {'os': 'linux', 'architecture': arch}
-        statement1 = add(packed({'predicateType': 'https://spdx.dev/Document', 'predicate': {'packages': [{'name': n} for n in ('serde', 'sqlx', 'tokio')]}}))
-        statement2 = add(packed({'predicateType': 'https://slsa.dev/provenance/v1', 'predicate': {}}))
+        subject = '0' * 64 if bad_subject else manifest['digest'][7:]
+        statement1 = add(packed({'subject': [{'digest': {'sha256': subject}}], 'predicateType': 'https://spdx.dev/Document', 'predicate': {'packages': [{'name': n} for n in ('serde', 'sqlx', 'tokio')]}}))
+        statement2 = add(packed({'subject': [{'digest': {'sha256': subject}}], 'predicateType': 'https://slsa.dev/provenance/v1', 'predicate': {}}))
         att = add(packed({'config': add(b'{}'), 'layers': [statement1, statement2]}))
         att['annotations'] = {'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': manifest['digest']}
         files['index.json'] = packed({'schemaVersion': 2, 'manifests': [manifest, att]})
@@ -61,10 +63,26 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit(self.archive, self.revision, self.version, self.root / 'audit')
 
+    def test_wrong_attestation_subject(self):
+        self.make_platform("arm64", bad_subject=True)
+        assemble([self.root / "amd64.tar", self.root / "arm64.tar"], self.archive)
+        with self.assertRaises(ValueError):
+            audit(self.archive, self.revision, self.version, self.root / "audit")
+
     def test_duplicate_architecture(self):
         assemble([self.root / 'amd64.tar', self.root / 'amd64.tar'], self.archive)
         with self.assertRaises(ValueError):
             audit(self.archive, self.revision, self.version, self.root / 'audit')
+
+    def test_inline_descriptor_is_verified(self):
+        data = b"{}"
+        descriptor = {"digest": digest(data), "size": len(data), "data": base64.b64encode(data).decode()}
+        self.assertEqual(blob({}, descriptor), data)
+        with self.assertRaises(ValueError):
+            blob({"blobs/sha256/" + descriptor["digest"][7:]: b"different"}, descriptor)
+        descriptor["digest"] = "sha256:" + "0" * 64
+        with self.assertRaises(ValueError):
+            blob({}, descriptor)
 
     def test_bad_descriptor_size(self):
         files = read_archive(self.archive)
