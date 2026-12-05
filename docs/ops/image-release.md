@@ -13,7 +13,8 @@ create tags, or write release notes.
    Matrix `main`; establish protection equivalent to `iokaio/munarium`, with
    required CI checks, `signed-off`, pull requests, linear history, and no force
    push or deletion. Apply the rules to administrators without bypass. Require
-   code-owner review for the protected release files where supported.
+   code-owner review for the protected release files when another eligible
+   reviewer is available; an author cannot approve their own pull request.
 2. Configure tag rulesets to restrict creation, update and deletion of release
    tags to the maintainer and to prevent bypass. Require full SHA pins for
    Actions and enforce two-factor authentication for organization members.
