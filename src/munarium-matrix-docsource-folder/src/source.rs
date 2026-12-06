@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     content_version, media_type, relative, scope_id, selected, skip_reason, snapshot_fingerprint,
-    FolderRoot,
+    FolderEntry, FolderRoot,
 };
 
 /// Confines all reads to the operator's base and one asset-relative path.
@@ -32,6 +32,13 @@ pub struct FolderDocumentSource {
     scope: String,
     include: Vec<String>,
     exclude: Vec<String>,
+    snapshot: Arc<Mutex<Option<CachedSnapshot>>>,
+}
+
+struct CachedSnapshot {
+    pass: String,
+    fingerprint: String,
+    entries: Arc<Vec<FolderEntry>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -141,10 +148,20 @@ impl FolderDocumentSource {
             scope: spec.scope.id.clone(),
             include: spec.scope.include.clone(),
             exclude: spec.scope.exclude.clone(),
+            snapshot: Arc::new(Mutex::new(None)),
         })
     }
 
     async fn scan(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<PageData> {
+        self.scan_known(cursor, limits, None).await
+    }
+
+    async fn scan_known(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        mut known: Option<&mut dyn KnownDocumentLookup>,
+    ) -> Result<PageData> {
         let previous = cursor
             .map(|cursor| {
                 serde_json::from_str::<Position>(cursor.as_str()).map_err(|_| DocError::Invalid)
@@ -156,12 +173,26 @@ impl FolderDocumentSource {
         let base = self.base.clone();
         let path = self.path.clone();
         let scope = self.scope.clone();
-        let include = self.include.clone();
-        let exclude = self.exclude.clone();
-        bounded(limits.timeout, move || {
+        let cache = self.snapshot.clone();
+        let (entries, fingerprint, position, supersede) = bounded(limits.timeout, move || {
             let root = FolderRoot::open(&base, &path)?;
-            let entries = root.snapshot()?;
-            let fingerprint = snapshot_fingerprint(&entries)?;
+            let cached = {
+                let cache = cache.lock().map_err(|_| DocError::Unavailable)?;
+                previous.as_ref().and_then(|pos| {
+                    cache
+                        .as_ref()
+                        .filter(|item| item.pass == pos.pass && item.fingerprint == pos.fingerprint)
+                        .map(|item| (item.entries.clone(), item.fingerprint.clone()))
+                })
+            };
+            let (entries, fingerprint) = match cached {
+                Some(cached) => cached,
+                None => {
+                    let entries = Arc::new(root.snapshot()?);
+                    let fingerprint = snapshot_fingerprint(&entries)?;
+                    (entries, fingerprint)
+                }
+            };
             let (position, supersede) = match previous {
                 Some(pos) if pos.fingerprint == fingerprint => (pos, None),
                 Some(pos) => (
@@ -185,41 +216,114 @@ impl FolderDocumentSource {
                     None,
                 ),
             };
+            *cache.lock().map_err(|_| DocError::Unavailable)? = Some(CachedSnapshot {
+                pass: position.pass.clone(),
+                fingerprint: fingerprint.clone(),
+                entries: entries.clone(),
+            });
             if position.offset > entries.len() || limits.max_items == 0 {
                 return Err(DocError::Invalid);
             }
+            Ok((entries, fingerprint, position, supersede))
+        })
+        .await?;
+
+        // Only consult stored metadata for items on this page. A missing or
+        // incompatible record falls back to reading and hashing the file.
+        let mut unchanged = BTreeMap::new();
+        let mut count = 0;
+        for entry in entries.iter().skip(position.offset) {
+            if entry.failure.is_none()
+                && !selected_for_scan(&entry.path, &self.include, &self.exclude)?
+            {
+                continue;
+            }
+            if count == limits.max_items {
+                break;
+            }
+            count += 1;
+            if entry.failure.is_some() || skip_reason(entry, limits.max_bytes).is_some() {
+                continue;
+            }
+            if let Some(known) = known.as_deref_mut() {
+                if let (Some(size), Some(modified), Some((known_size, known_modified))) = (
+                    entry.size,
+                    entry.modified,
+                    known.folder_metadata(&entry.path).await?,
+                ) {
+                    let modified: DateTime<Utc> = modified.into();
+                    if size == known_size && modified == known_modified {
+                        unchanged.insert(entry.path.clone(), ());
+                    }
+                }
+            }
+        }
+
+        let base = self.base.clone();
+        let path = self.path.clone();
+        let scope = self.scope.clone();
+        let include = self.include.clone();
+        let exclude = self.exclude.clone();
+        let cache = self.snapshot.clone();
+        bounded(limits.timeout, move || {
+            let root = FolderRoot::open(&base, &path)?;
             let first = position.offset == 0;
             let mut changes = Vec::new();
             let mut skipped = Vec::new();
+            let mut seen = Vec::new();
             let mut provenance = BTreeMap::new();
             let mut retire = Vec::new();
             let mut offset = position.offset;
             let mut incomplete = position.incomplete;
-            while offset < entries.len() && changes.len() + skipped.len() < limits.max_items {
+            while offset < entries.len()
+                && changes.len() + skipped.len() + seen.len() < limits.max_items
+            {
                 let entry = &entries[offset];
                 offset += 1;
-                if !selected_for_scan(&entry.path, &include, &exclude)? {
-                    continue;
-                }
-                let reason = skip_reason(entry, limits.max_bytes)
-                    .or_else(|| (entry.path.len() > 256).then_some(DocError::Invalid));
-                if let Some(reason) = reason {
-                    let reason = if reason == DocError::OutOfScope {
-                        DocError::Invalid
-                    } else {
-                        reason
-                    };
-                    if reason == DocError::Temporary && partial_download(&entry.path) {
-                        incomplete = true;
-                    }
-                    retire.push(skipped.len());
+                if let Some(reason) = entry.failure {
+                    incomplete = true;
                     skipped.push(DocSkip {
                         id: Some(entry.path.clone()),
                         reason,
                     });
                     continue;
                 }
-                let bytes = root.read_bounded(&entry.path, limits.max_bytes)?;
+                if !selected_for_scan(&entry.path, &include, &exclude)? {
+                    continue;
+                }
+                let reason = skip_reason(entry, limits.max_bytes)
+                    .or_else(|| (entry.path.len() > 256).then_some(DocError::Invalid));
+                if let Some(reason) = reason {
+                    if reason == DocError::OutOfScope
+                        || (reason == DocError::Temporary && partial_download(&entry.path))
+                    {
+                        incomplete = true;
+                    } else {
+                        retire.push(skipped.len());
+                    }
+                    skipped.push(DocSkip {
+                        id: Some(entry.path.clone()),
+                        reason,
+                    });
+                    continue;
+                }
+                if unchanged.contains_key(&entry.path) {
+                    seen.push(entry.path.clone());
+                    continue;
+                }
+                let bytes = match root.read_bounded(&entry.path, limits.max_bytes) {
+                    Ok(bytes) => bytes,
+                    Err(reason) => {
+                        // A single unstable or inaccessible file must not block
+                        // the rest of the page or authorize a deletion sweep.
+                        incomplete = true;
+                        skipped.push(DocSkip {
+                            id: Some(entry.path.clone()),
+                            reason,
+                        });
+                        continue;
+                    }
+                };
                 let version = content_version(&bytes);
                 let media = media_type(&entry.path)
                     .ok_or(DocError::UnsupportedMedia)?
@@ -256,8 +360,11 @@ impl FolderDocumentSource {
                 changes.push(DocChange::Upsert { item });
             }
             let more = offset < entries.len();
-            if snapshot_fingerprint(&root.snapshot()?)? != fingerprint {
-                return Err(DocError::VersionChanged);
+            if !more {
+                *cache.lock().map_err(|_| DocError::Unavailable)? = None;
+                if !incomplete && snapshot_fingerprint(&root.snapshot()?)? != fingerprint {
+                    return Err(DocError::VersionChanged);
+                }
             }
             let next = if more {
                 Some(Cursor::try_new(
@@ -285,7 +392,7 @@ impl FolderDocumentSource {
                             scope,
                             first,
                             complete: !more && !incomplete,
-                            seen: vec![],
+                            seen,
                         }),
                     },
                     provenance,
@@ -317,6 +424,15 @@ impl DocumentSource for FolderDocumentSource {
     fn stable_identity_across_renames(&self) -> bool {
         false
     }
+    fn incomplete_cursor(&self, cursor: &Cursor) -> Result<Cursor> {
+        let mut position: Position =
+            serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
+        if position.scope != self.scope {
+            return Err(DocError::OutOfScope);
+        }
+        position.incomplete = true;
+        Cursor::try_new(serde_json::to_string(&position).map_err(|_| DocError::Invalid)?)
+    }
     async fn probe(&self) -> Result<DocPosture> {
         let base = self.base.clone();
         let path = self.path.clone();
@@ -334,9 +450,9 @@ impl DocumentSource for FolderDocumentSource {
         &self,
         cursor: Option<&Cursor>,
         limits: DocLimits,
-        _known: &mut dyn KnownDocumentLookup,
+        known: &mut dyn KnownDocumentLookup,
     ) -> Result<DocumentSyncPage> {
-        let data = self.scan(cursor, limits).await?;
+        let data = self.scan_known(cursor, limits, Some(known)).await?;
         let mut page = DocumentSyncPage::from(data.listing);
         if let Some(pass) = data.supersede {
             page = page.superseding(pass);
@@ -490,7 +606,14 @@ spec:
             source.fetch(&item, limits).await.unwrap_err(),
             DocError::VersionChanged
         );
-        let replacement = source.scan(Some(&cursor), limits).await.unwrap();
+        let cached = source.scan(Some(&cursor), limits).await.unwrap();
+        let last_cursor = cached.listing.listing.page.next_cursor.unwrap();
+        assert_eq!(
+            source.scan(Some(&last_cursor), limits).await.err(),
+            Some(DocError::VersionChanged)
+        );
+        let reopened = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let replacement = reopened.scan(Some(&cursor), limits).await.unwrap();
         assert!(replacement.supersede.is_some());
         assert!(replacement.listing.listing.enumeration.unwrap().first);
     }
@@ -511,6 +634,109 @@ spec:
         assert!(data.listing.listing.page.changes.is_empty());
         assert_eq!(data.listing.listing.page.skipped[0].reason, DocError::Empty);
         assert!(data.listing.listing.enumeration.unwrap().complete);
+    }
+
+    #[tokio::test]
+    async fn matching_known_metadata_is_seen_without_an_upsert() {
+        struct Known(u64, DateTime<Utc>);
+        #[async_trait]
+        impl KnownDocumentLookup for Known {
+            async fn lookup(
+                &mut self,
+                _: &str,
+            ) -> Result<Option<munarium_matrix_docsource::KnownDocument>> {
+                Ok(None)
+            }
+            async fn folder_metadata(&mut self, _: &str) -> Result<Option<(u64, DateTime<Utc>)>> {
+                Ok(Some((self.0, self.1)))
+            }
+        }
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let mut known = Known(metadata.len(), metadata.modified().unwrap().into());
+        let source = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 4,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let page = source
+            .list_sync_page(None, limits, &mut known)
+            .await
+            .unwrap()
+            .listing
+            .listing;
+        assert!(page.page.changes.is_empty());
+        assert_eq!(page.enumeration.unwrap().seen, vec!["a.txt"]);
+        std::fs::write(&file, b"changed length").unwrap();
+        let page = source
+            .list_sync_page(None, limits, &mut known)
+            .await
+            .unwrap()
+            .listing
+            .listing;
+        assert_eq!(page.page.changes.len(), 1);
+        assert!(page.enumeration.unwrap().seen.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_entry_is_skipped_without_blocking_valid_documents() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("bad:name.txt"), b"invalid name").unwrap();
+        std::fs::write(folder.join("good.txt"), b"valid").unwrap();
+        let source = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 8,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let result = source.scan(None, limits).await.unwrap().listing.listing;
+        assert_eq!(result.page.changes.len(), 1);
+        assert_eq!(result.page.skipped.len(), 1);
+        assert_eq!(result.page.skipped[0].reason, DocError::Invalid);
+        assert!(!result.enumeration.unwrap().complete);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_name_and_symlink_are_skipped_without_a_deletion_sweep() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("good.txt"), b"valid").unwrap();
+        let invalid_name = std::ffi::OsString::from_vec(b"invalid-\xff.txt".to_vec());
+        std::fs::write(folder.join(invalid_name), b"invalid name").unwrap();
+        symlink("good.txt", folder.join("link.txt")).unwrap();
+
+        let source = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 8,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let data = source.scan(None, limits).await.unwrap();
+        let listing = data.listing.listing;
+        assert_eq!(listing.page.changes.len(), 1);
+        assert_eq!(listing.page.skipped.len(), 2);
+        assert!(listing
+            .page
+            .skipped
+            .iter()
+            .any(|skip| skip.reason == DocError::Invalid));
+        assert!(listing.page.skipped.iter().any(|skip| {
+            skip.id.as_deref() == Some("link.txt") && skip.reason == DocError::OutOfScope
+        }));
+        assert!(data.retire.is_empty());
+        assert!(!listing.enumeration.unwrap().complete);
     }
 
     #[tokio::test]
@@ -560,5 +786,34 @@ spec:
             .listing;
         assert!(!last.page.more);
         assert!(!last.enumeration.unwrap().complete);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_failure_marks_the_resume_cursor_incomplete() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"first").unwrap();
+        std::fs::write(folder.join("b.txt"), b"second").unwrap();
+        let source = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 1,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let first = source.scan(None, limits).await.unwrap().listing.listing;
+        let cursor = source
+            .incomplete_cursor(&first.page.next_cursor.unwrap())
+            .unwrap();
+        let reopened = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let last = reopened
+            .scan(Some(&cursor), limits)
+            .await
+            .unwrap()
+            .listing
+            .listing;
+        assert!(!last.page.more);
+        assert!(!last.enumeration.unwrap().complete);
+        assert_eq!(last.page.changes.len(), 1);
     }
 }

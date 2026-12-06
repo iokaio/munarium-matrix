@@ -143,6 +143,16 @@ def matrix_workspace_version() -> str:
     return d["workspace"]["package"]["version"]
 
 
+def rust_client_version() -> str:
+    manifest = tomllib.loads((ROOT.parent / "src/munarium-matrix-client/Cargo.toml").read_text(encoding="utf-8"))
+    version = manifest["package"]["version"]
+    if version == {"workspace": True}:
+        return matrix_workspace_version()
+    if isinstance(version, str):
+        return version
+    raise ValueError("Rust client version must be explicit or inherited from the workspace")
+
+
 # The Matrix release each client says it targets. The Python and Java clients
 # read `/version` and carry no target constant.
 TARGET_CONSTANTS = {
@@ -158,6 +168,8 @@ def matrix_target_problems(record: dict) -> list[str]:
     workspace = matrix_workspace_version()
     if target != workspace:
         bad.append(f"target_matrix is {target} but this checkout builds Matrix {workspace} (../Cargo.toml)")
+    if rust_client_version() != target:
+        bad.append(f"matrix-rust: client version must equal the target Matrix version {target}")
     minor = ".".join(target.split(".")[:2])
     for lang, entry in record["clients"].items():
         ranges = entry.get("supported_matrix")
@@ -214,8 +226,8 @@ def main() -> int:
         print(f"check_compatibility: {len(bad)} problem(s) -- "
               "fix the manifest or the record, whichever is wrong")
         return 1
-    print(f"check_compatibility: {len(READERS)} client(s) -- version, package id, "
-          "registry, publishability and Matrix target/ranges agree with compatibility.json -- ok")
+    print(f"check_compatibility: {len(READERS)} published clients and the workspace Rust client -- "
+          "versions and published-client metadata agree with the Matrix target -- ok")
     return 0
 
 

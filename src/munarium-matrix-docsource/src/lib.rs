@@ -584,6 +584,12 @@ pub struct KnownDocument {
 pub trait KnownDocumentLookup: Send {
     async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>>;
 
+    /// Metadata of a previously ingested folder item, when available.
+    /// Connectors must read and hash the file when this information is absent.
+    async fn folder_metadata(&mut self, _item_id: &str) -> Result<Option<(u64, DateTime<Utc>)>> {
+        Ok(None)
+    }
+
     /// Check whether an earlier committed page marked this present item as
     /// seen in the active enumeration pass. Returns false without an
     /// active pass or a matching mark. Track observations on the current
@@ -733,6 +739,12 @@ pub trait DocumentSource: Send + Sync {
     /// completed enumeration.
     fn stable_identity_across_renames(&self) -> bool {
         true
+    }
+
+    /// Carry an item-level failure across a paged enumeration. Connectors
+    /// that support partial pages override this for their own cursor format.
+    fn incomplete_cursor(&self, _cursor: &Cursor) -> Result<Cursor> {
+        Err(DocError::Invalid)
     }
 
     async fn probe(&self) -> Result<DocPosture>;

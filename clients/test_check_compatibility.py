@@ -2,6 +2,7 @@
 import copy
 import json
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import check_compatibility as gate
@@ -20,6 +21,10 @@ class CompatibilityTests(unittest.TestCase):
             record['clients']['matrix-dotnet']['version'] = version
             with self.subTest(version=version):
                 self.assertTrue(any('client version must equal' in problem for problem in gate.matrix_target_problems(record)))
+
+    def test_rust_client_version_drift_is_rejected(self):
+        with patch.object(gate, 'rust_client_version', return_value='1.5.1'):
+            self.assertTrue(any('matrix-rust' in problem for problem in gate.matrix_target_problems(self.record)))
 
 
 if __name__ == '__main__':

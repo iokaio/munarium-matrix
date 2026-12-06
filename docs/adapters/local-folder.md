@@ -131,6 +131,12 @@ operations have a 30-second worker budget; a timed-out operation can hold the
 shared filesystem slot until the underlying operating-system call returns.
 When a selected download has a partial-file suffix, Matrix marks the scan
 incomplete and does not infer deletions until a later scan completes.
+An entry that cannot be read or whose name cannot be represented is also
+reported as a skip and leaves the scan incomplete. A skipped symbolic link or
+other non-regular item likewise prevents a deletion sweep. An empty file is
+different: a completed scan can retire its previously uploaded document. Avoid
+truncating a file in place while a poll is running; write a replacement under a
+temporary name and rename it into place when complete.
 
 The source walks recursively and sorts entries. It limits a traversal to
 100,000 entries and 64 directory levels. A source item path longer than 256
@@ -141,6 +147,28 @@ Only a completed enumeration can infer that a previously uploaded file is
 missing. Matrix records a pending `deleted` denial for the operator to apply
 in Server; it does not automatically delete the Server copy. A rename is a
 deletion and a new item. Changes use SHA-256 of the file bytes as the version.
+
+Each pass walks and sorts the tree once and, before completing a successful
+pass, walks it again to check that the snapshot has not changed. Pages reuse
+the first snapshot; a process restart requires another walk. Each poll compares
+the size and modification time of known files with their stored provenance.
+Matching files are marked seen without reading their contents. New or changed
+files are read and hashed, then read again for the version-checked upload.
+Large folders and changed files therefore consume filesystem I/O and memory;
+split a busy or large tree into smaller sources if passes exceed the timeout.
+
+The metadata shortcut cannot detect a same-size rewrite that retains the same
+modification time, including one within the filesystem's timestamp granularity.
+Use a filesystem and update process that changes the modification time for each
+rewrite. The final snapshot check also means a continuously changing folder can
+prevent a pass from completing: Matrix retries without advancing the completed
+checkpoint or inferring deletions. Let the folder settle or split it into
+smaller sources.
+
+Confinement rejects links that escape the root, but a hard link within the
+mount is an ordinary file and is accepted. Mount only material the source is
+authorized to read, and use a read-only mount; a read-only mount does not
+remove access to sensitive files already linked into it.
 
 ## Governance and diagnostics
 

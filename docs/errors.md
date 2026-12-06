@@ -203,13 +203,15 @@ Document connector failures use the shared refusal classes and codes.
 | Service or transport unavailable, including throttling | `source_unavailable`. Throttling includes `retry_after_seconds`, rounded up and capped at 900 seconds. |
 | Invalid connector configuration, cursor, request or vendor response | `invalid_asset` |
 | File, page or cursor exceeds a byte limit | `result_too_large` |
-| Unsupported media | `not_covered` |
+| Unsupported media, an empty file, or a temporary file | `not_covered` |
 | Listed version cannot be pinned | `source_stale` |
 
 An item-level skip is recorded in the sync journal instead of failing the job
 when the connector or worker can safely proceed. Skip reasons such as
-`unsupported_media`, `too_large` and `version_changed` describe individual
-items. `deleted`, `moved` and `acl_removed` are pending denial event reasons.
+`unsupported_media`, `too_large`, `empty`, `temporary`, `unavailable`,
+`out_of_scope` and `version_changed` describe individual items. Folder skips
+are also available through the source skips endpoint. `deleted`, `moved` and
+`acl_removed` are pending denial event reasons.
 See the [worker and operator workflow](adapters/document-sources.md#sync-and-apply-pending-denials).
 
 Apply errors can return an `asset-invalid` HTTP problem with status `400`
@@ -230,6 +232,7 @@ immutable version or Confluence grant key change returns `409` with the
 | `document-source.acl-mapping`, `document-source.source-class` | Declare one source class or map proven grants as required by the connector. |
 | `document-source.targets` | Give each Server target a distinct credential, principal and disjoint relative `pathPrefix` of at most 900 UTF-8 bytes. The same reserved paths and character rules apply as for `scope.pathPrefix`. |
 | `document-source.confluence` | Check the Confluence site, space, identity, auth mode, credential references and required hosts. |
+| `document-source.folder` | Use a relative folder path, an empty host allowlist and credential list, a derived scope ID, and a configured source class; see the [folder configuration](adapters/local-folder.md#source-configuration). |
 | `datasource.cosmos-no-database`, `datasource.cosmos-no-origin` | Declare the database and the account or emulator origin for the selected auth mode. |
 | `datasource.dynamodb-scan` | Check the region and supported scan declaration, including the typed attributes, sync mode and watermark options. |
 

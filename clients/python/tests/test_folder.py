@@ -63,3 +63,12 @@ def test_folder_source_rejects_invalid_size(max_bytes: int) -> None:
         FolderSource(
             "docs", 1, "files", "readers", target, max_bytes=max_bytes
         ).as_dict()
+
+
+def test_folder_source_rejects_non_integer_and_out_of_range_values() -> None:
+    target = FolderTarget("fictional", "uploads/readers", "loader", "env:INGEST")
+    for version in (0, 2**32):
+        with pytest.raises(ValueError):
+            FolderSource("docs", version, "files", "readers", target).as_dict()
+    with pytest.raises(ValueError):
+        FolderSource("docs", 1, "files", "readers", target, max_bytes=True).as_dict()

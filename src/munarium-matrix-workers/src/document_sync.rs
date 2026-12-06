@@ -159,8 +159,8 @@ pub async fn run_document_sync(
         }
         let retiring_skips: BTreeSet<_> = listed.skip_retirements().keys().copied().collect();
         let mut listed = listed.listing;
-        let enumeration = listed.listing.enumeration;
-        let page = listed.listing.page;
+        let mut enumeration = listed.listing.enumeration;
+        let mut page = listed.listing.page;
         if !page.more && enumeration.as_ref().is_some_and(|pass| !pass.complete) {
             tx.close_incomplete_enumeration();
         }
@@ -186,11 +186,20 @@ pub async fn run_document_sync(
         }
         for (index, skip) in page.skipped.into_iter().enumerate() {
             match skip.reason {
-                DocError::UnsupportedMedia
-                | DocError::TooLarge
-                | DocError::Invalid
-                | DocError::Empty
-                | DocError::Temporary => {
+                reason
+                    if matches!(
+                        reason,
+                        DocError::UnsupportedMedia
+                            | DocError::TooLarge
+                            | DocError::Invalid
+                            | DocError::Empty
+                            | DocError::Temporary
+                    ) || (source.kind() == "folder"
+                        && matches!(
+                            reason,
+                            DocError::Unavailable | DocError::VersionChanged | DocError::OutOfScope
+                        )) =>
+                {
                     plan.meter.items += 1;
                     plan.skip(skip.reason.reason());
                     if source.kind() == "folder" {
@@ -239,6 +248,7 @@ pub async fn run_document_sync(
         };
 
         let mut uploads = BTreeMap::<String, Vec<UploadDocument>>::new();
+        let mut folder_fetch_failed = false;
         for (
             id,
             PlannedFetch {
@@ -254,13 +264,25 @@ pub async fn run_document_sync(
             }
             let fetched = tokio::time::timeout(limits.timeout, source.fetch(&item, limits))
                 .await
-                .map_err(|_| DocError::Unavailable.to_refusal())?
+                .unwrap_or(Err(DocError::Unavailable))
                 .and_then(|fetched| {
                     fetched.validate(&item, limits.max_bytes)?;
                     Ok(fetched)
                 });
             let fetched = match fetched {
                 Ok(fetched) => fetched,
+                Err(error) if source.kind() == "folder" => {
+                    // Keep the previously committed item, record the failed
+                    // read, and prohibit a deletion sweep for this pass.
+                    folder_fetch_failed = true;
+                    plan.items.remove(&id);
+                    plan.denials.retain(|denial| denial.item_id != id);
+                    *plan.meter.skips.entry(error.reason()).or_default() += 1;
+                    tx.record_skip(&id, error.reason())
+                        .await
+                        .map_err(store_refusal)?;
+                    continue;
+                }
                 Err(error @ (DocError::TooLarge | DocError::UnsupportedMedia)) => {
                     *plan.meter.skips.entry(error.reason()).or_default() += 1;
                     continue;
@@ -299,6 +321,26 @@ pub async fn run_document_sync(
                 plan.meter.unchanged += 1;
             } else {
                 uploads.entry(class).or_default().push(document);
+            }
+        }
+
+        if folder_fetch_failed {
+            if page.more {
+                page.next_cursor = Some(
+                    source
+                        .incomplete_cursor(
+                            page.next_cursor
+                                .as_ref()
+                                .ok_or_else(|| DocError::Invalid.to_refusal())?,
+                        )
+                        .map_err(DocError::to_refusal)?,
+                );
+            } else {
+                let pass = enumeration
+                    .as_mut()
+                    .ok_or_else(|| DocError::Invalid.to_refusal())?;
+                pass.complete = false;
+                tx.close_incomplete_enumeration();
             }
         }
 
@@ -396,6 +438,46 @@ impl KnownDocumentLookup for StoredKnownDocuments<'_> {
                 })
             })
             .transpose()
+    }
+
+    async fn folder_metadata(
+        &mut self,
+        item_id: &str,
+    ) -> Result<Option<(u64, chrono::DateTime<Utc>)>, DocError> {
+        let Some(item) = self
+            .0
+            .item(item_id)
+            .await
+            .map_err(|_| DocError::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        if !item.present || item.server_path.is_none() || item.content_hash.is_none() {
+            return Ok(None);
+        }
+        let Some(provenance) = item
+            .provenance
+            .and_then(|value| serde_json::from_value::<DocumentProvenance>(value).ok())
+        else {
+            return Ok(None);
+        };
+        if provenance.source_item_id != item_id
+            || provenance.source_version != item.version
+            || provenance.exporter_version != "folder@1"
+            || provenance.attributes.get("source_kind").map(String::as_str) != Some("folder")
+        {
+            return Ok(None);
+        }
+        let metadata = provenance
+            .attributes
+            .get("size")
+            .and_then(|size| size.parse().ok())
+            .zip(provenance.attributes.get("mtime").and_then(|mtime| {
+                chrono::DateTime::parse_from_rfc3339(mtime)
+                    .ok()
+                    .map(|value| value.with_timezone(&Utc))
+            }));
+        Ok(metadata)
     }
 
     async fn visited_in_active_pass(&mut self, item_id: &str) -> Result<bool, DocError> {

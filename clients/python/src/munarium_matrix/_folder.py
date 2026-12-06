@@ -72,9 +72,14 @@ class FolderSource:
     media_types: tuple[str, ...] = FOLDER_MEDIA_TYPES
 
     def as_dict(self) -> dict[str, Any]:
-        if self.version < 1 or not 1 <= self.max_bytes <= 64 * 1024 * 1024:
+        if (
+            type(self.version) is not int
+            or not 1 <= self.version <= 2**32 - 1
+            or type(self.max_bytes) is not int
+            or not 1 <= self.max_bytes <= 64 * 1024 * 1024
+        ):
             raise ValueError(
-                "version must be positive and max_bytes must be 1 to 67108864"
+                "version must be 1 to 4294967295 and max_bytes must be 1 to 67108864"
             )
         scope = folder_scope_id(self.name, self.path, self.source_class)
         return {
