@@ -95,6 +95,19 @@ impl CompileScope {
         self.denied_columns = columns.iter().map(|c| c.to_lowercase()).collect();
         self
     }
+
+    /// Preserve source identifier case for engines whose property names are
+    /// case-sensitive. Denied names remain case-insensitive and conservative.
+    pub fn new_case_sensitive(
+        tables: &[String],
+        columns: &[String],
+        parameters: &[String],
+    ) -> Self {
+        let mut scope = Self::new(tables, columns, parameters);
+        scope.tables = tables.iter().cloned().collect();
+        scope.columns = columns.iter().cloned().collect();
+        scope
+    }
 }
 
 /// A statement that survived the walk.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Strict compiler for the supported Cosmos NoSQL query subset.
 
-use super::{check_column, refuse, CompileScope, CompiledStatement, Result};
+use super::{refuse, CompileScope, CompiledStatement, Result};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, SelectItem,
     SetExpr, Statement, TableFactor, UnaryOperator, Value,
@@ -11,6 +11,15 @@ use sqlparser::parser::Parser;
 
 /// Compile a single-container query against the declared source properties.
 pub fn compile(sql: &str, scope: &CompileScope) -> Result<CompiledStatement> {
+    compile_for_source(sql, scope, None, None)
+}
+
+fn compile_for_source(
+    sql: &str,
+    scope: &CompileScope,
+    source: Option<&str>,
+    source_columns: Option<&[String]>,
+) -> Result<CompiledStatement> {
     if scope.tables.len() != 1 {
         return Err(refuse(
             "Cosmos contracts must declare exactly one container",
@@ -81,7 +90,12 @@ pub fn compile(sql: &str, scope: &CompileScope) -> Result<CompiledStatement> {
         return Err(refuse("unsupported Cosmos container reference"));
     }
     let table = &name.0[0].value;
-    if !scope.tables.contains(&table.to_lowercase()) {
+    if source.is_some_and(|expected| table != expected) {
+        return Err(refuse(
+            "Cosmos statement is outside the configured container",
+        ));
+    }
+    if !scope.tables.contains(table) {
         return Err(refuse("Cosmos container was not declared"));
     }
     let binding = match alias {
@@ -93,20 +107,20 @@ pub fn compile(sql: &str, scope: &CompileScope) -> Result<CompiledStatement> {
     };
     for item in &select.projection {
         match item {
-            SelectItem::UnnamedExpr(e) => expression(e, binding, scope)?,
+            SelectItem::UnnamedExpr(e) => expression(e, binding, scope, source_columns)?,
             SelectItem::ExprWithAlias { expr, alias } if alias.quote_style.is_none() => {
-                expression(expr, binding, scope)?
+                expression(expr, binding, scope, source_columns)?
             }
             _ => return Err(refuse("Cosmos projections must name declared properties")),
         }
     }
     if let Some(e) = &select.selection {
-        expression(e, binding, scope)?;
+        expression(e, binding, scope, source_columns)?;
     }
     match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) if modifiers.is_empty() => {
             for e in exprs {
-                expression(e, binding, scope)?;
+                expression(e, binding, scope, source_columns)?;
             }
         }
         _ => return Err(refuse("unsupported Cosmos GROUP BY")),
@@ -119,7 +133,7 @@ pub fn compile(sql: &str, scope: &CompileScope) -> Result<CompiledStatement> {
             if item.nulls_first.is_some() || item.with_fill.is_some() {
                 return Err(refuse("unsupported Cosmos ORDER BY modifier"));
             }
-            expression(&item.expr, binding, scope)?;
+            expression(&item.expr, binding, scope, source_columns)?;
         }
     }
     let canonical = statements[0].to_string();
@@ -131,6 +145,42 @@ pub fn compile(sql: &str, scope: &CompileScope) -> Result<CompiledStatement> {
         parameter_order: order,
         plan_hash: crate::canon::hash_hex(canonical.as_bytes()),
     })
+}
+
+/// Recheck a compiled statement against the adapter's configured container
+/// and projection before sending it to the Cosmos gateway. Values are not
+/// passed here, and the `@` placeholders are only names.
+pub fn validate_bound(
+    sql: &str,
+    container: &str,
+    columns: &[String],
+    parameter_names: &[String],
+) -> Result<()> {
+    let mut input = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            input.push(c);
+            if quoted && chars.peek() == Some(&'\'') {
+                input.push(chars.next().unwrap());
+            } else {
+                quoted = !quoted;
+            }
+        } else if !quoted && c == '@' {
+            input.push(':');
+        } else if !quoted && c == ':' {
+            return Err(refuse("unexpected Cosmos parameter syntax"));
+        } else {
+            input.push(c);
+        }
+    }
+    let scope = CompileScope::new_case_sensitive(&[container.to_owned()], columns, parameter_names);
+    let checked = compile_for_source(&input, &scope, Some(container), Some(columns))?;
+    if checked.sql != sql {
+        return Err(refuse("Cosmos bound statement did not round trip"));
+    }
+    Ok(())
 }
 
 fn cosmos_parameters(sql: &str, order: &[String]) -> String {
@@ -160,14 +210,35 @@ fn cosmos_parameters(sql: &str, order: &[String]) -> String {
     out
 }
 
-fn expression(expr: &Expr, binding: &str, scope: &CompileScope) -> Result<()> {
+fn expression(
+    expr: &Expr,
+    binding: &str,
+    scope: &CompileScope,
+    source_columns: Option<&[String]>,
+) -> Result<()> {
     match expr {
         Expr::CompoundIdentifier(parts)
             if parts.len() == 2
                 && parts.iter().all(|p| p.quote_style.is_none())
                 && parts[0].value == binding =>
         {
-            check_column(&parts[1].value, scope)
+            if source_columns.is_some_and(|columns| !columns.contains(&parts[1].value)) {
+                return Err(refuse(
+                    "Cosmos property is outside the configured projection",
+                ));
+            }
+            let property = &parts[1].value;
+            if scope.denied_columns.contains(&property.to_lowercase()) {
+                return Err(crate::Refusal::policy_denied(format!(
+                    "Cosmos property '{property}' is denied by policy"
+                )));
+            }
+            if !scope.columns.contains(property) {
+                return Err(refuse(format!(
+                    "Cosmos property '{property}' was not declared"
+                )));
+            }
+            Ok(())
         }
         Expr::Value(Value::Placeholder(_))
         | Expr::Value(Value::Number(_, _))
@@ -192,14 +263,14 @@ fn expression(expr: &Expr, binding: &str, scope: &CompileScope) -> Result<()> {
                 | BinaryOperator::Or,
             right,
         } => {
-            expression(left, binding, scope)?;
-            expression(right, binding, scope)
+            expression(left, binding, scope, source_columns)?;
+            expression(right, binding, scope, source_columns)
         }
         Expr::Nested(e)
         | Expr::UnaryOp {
             op: UnaryOperator::Not | UnaryOperator::Plus | UnaryOperator::Minus,
             expr: e,
-        } => expression(e, binding, scope),
+        } => expression(e, binding, scope, source_columns),
         Expr::Function(f)
             if f.name.0.len() == 1
                 && f.name.0[0].quote_style.is_none()
@@ -221,7 +292,9 @@ fn expression(expr: &Expr, binding: &str, scope: &CompileScope) -> Result<()> {
                 return Err(refuse("unsupported Cosmos aggregate arguments"));
             }
             match &args.args[0] {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => expression(e, binding, scope),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+                    expression(e, binding, scope, source_columns)
+                }
                 _ => Err(refuse("unsupported Cosmos aggregate argument")),
             }
         }
@@ -341,5 +414,45 @@ mod tests {
         let mut scope = scope();
         scope.tables.insert("other".into());
         assert!(compile("SELECT c.region FROM orders c", &scope).is_err());
+    }
+
+    #[test]
+    fn bound_query_must_match_the_configured_container_and_projection() {
+        let columns = vec!["region".into(), "created".into()];
+        let names = vec!["as_of".into()];
+        let good = "SELECT c.region FROM orders c WHERE c.created <= @as_of";
+        validate_bound(good, "orders", &columns, &names).unwrap();
+        assert!(validate_bound(good, "Orders", &columns, &names).is_err());
+        assert!(validate_bound(good, "orders", &["region".into()], &names).is_err());
+        assert!(
+            validate_bound("SELECT c.Region FROM orders c", "orders", &columns, &names).is_err()
+        );
+        assert!(validate_bound(good, "orders", &columns, &[]).is_err());
+        assert!(validate_bound("DELETE FROM orders", "orders", &columns, &names).is_err());
+        validate_bound(
+            "SELECT c.region FROM orders c WHERE c.region = '@as_of'",
+            "orders",
+            &columns,
+            &names,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cosmos_source_names_are_case_sensitive_but_denials_are_conservative() {
+        let scope = CompileScope::new_case_sensitive(
+            &["Orders".into()],
+            &["orderDate".into(), "secret".into(), "Secret".into()],
+            &[],
+        )
+        .deny(&["secret".into()]);
+        assert!(compile("SELECT c.orderDate FROM Orders c", &scope).is_ok());
+        assert!(compile("SELECT c.orderdate FROM Orders c", &scope).is_err());
+        assert_eq!(
+            compile("SELECT c.Secret FROM Orders c", &scope)
+                .unwrap_err()
+                .code,
+            "policy_denied"
+        );
     }
 }

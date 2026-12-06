@@ -778,7 +778,7 @@ pub fn compile_scope_for_dialect(
     if dialect != "cosmos" {
         return compile_scope(spec);
     }
-    munarium_matrix_core::compile::CompileScope::new(
+    munarium_matrix_core::compile::CompileScope::new_case_sensitive(
         &spec.reads.tables,
         &spec.reads.columns,
         &spec.parameters.keys().cloned().collect::<Vec<_>>(),

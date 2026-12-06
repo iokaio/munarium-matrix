@@ -256,7 +256,7 @@ spec:
 
         // A result alias and a parameter name are not declarations to read
         // identically named source properties.
-        for name in ["pipeline_amount", "as_of"] {
+        for name in ["pipeline_amount", "as_of", "Region"] {
             let changed = cosmos.replace("SUM(c.amount)", &format!("SUM(c.{name})"));
             let findings = parse_asset(&changed).unwrap().validate();
             assert!(
