@@ -197,6 +197,42 @@ public final class MatrixClient implements AutoCloseable {
         return read("POST", "/v1/datasources/" + seg(source) + "/sync", null, JobAccepted.class);
     }
 
+    /** Queue a document-source sync (rw). */
+    public JobAccepted syncDocuments(String source) {
+        return read("POST", "/v1/document-sources/" + seg(source) + "/sync", null, JobAccepted.class);
+    }
+
+    /** Read an uploaded item and its provenance (mgmt). */
+    public JsonNode documentStatus(String source, String itemId) {
+        return readTree("GET", "/v1/document-sources/" + seg(source) + "/status", params(Map.of("itemId", itemId)));
+    }
+
+    /** List skipped items (mgmt). */
+    public JsonNode documentSkips(String source, String after, int limit) {
+        var query = new java.util.LinkedHashMap<String, String>();
+        query.put("limit", String.valueOf(limit));
+        if (after != null) query.put("after", after);
+        return readTree("GET", "/v1/document-sources/" + seg(source) + "/skips", params(query));
+    }
+
+    /** List pending document denials (mgmt). */
+    public JsonNode documentDenials(String after, int limit) {
+        var query = new java.util.LinkedHashMap<String, String>();
+        query.put("limit", String.valueOf(limit));
+        if (after != null) query.put("after", after);
+        return readTree("GET", "/v1/document-denials", params(query));
+    }
+
+    /** Acknowledge a denial applied in Server (mgmt). */
+    public JsonNode acknowledgeDocumentDenial(String id) {
+        return readTree("POST", "/v1/document-denials/" + seg(id) + "/acknowledge", null);
+    }
+
+    /** Discard an incomplete document pass (mgmt). */
+    public JsonNode resetDocumentPass(String source) {
+        return readTree("POST", "/v1/document-sources/" + seg(source) + "/reset-pass", null);
+    }
+
     // -- contracts and views --------------------------------------------------
 
     /**
