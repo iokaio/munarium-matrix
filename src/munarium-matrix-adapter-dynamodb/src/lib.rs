@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod metadata;
+mod partiql_execute;
 pub mod partiql_pagination;
 mod scan;
 mod transport;
@@ -469,6 +470,28 @@ impl SourceAdapter for DynamoAdapter {
         Err(Refusal::not_covered(
             "DynamoDB serves Mode A through Scan. Mode B requires a separate PartiQL decision.",
         ))
+    }
+
+    async fn execute_with_schema(
+        &self,
+        statement: &str,
+        parameters: &BoundParameters,
+        identity: &EffectiveIdentity,
+        limits: Limits,
+        schema: &munarium_matrix_core::ResultSchema,
+    ) -> Result<ExecutedResult> {
+        self.require_posture()?;
+        if identity.credential_ref.is_some() {
+            return Err(Refusal::policy_delegation_unavailable(
+                "DynamoDB cannot assume a per-class credential",
+            ));
+        }
+        tokio::time::timeout(
+            Duration::from_millis(limits.timeout_ms),
+            self.execute_partiql(statement, parameters, limits, schema),
+        )
+        .await
+        .map_err(|_| Refusal::deadline_exceeded("DynamoDB query exceeded its deadline"))?
     }
 }
 

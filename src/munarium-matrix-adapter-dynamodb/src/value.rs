@@ -67,56 +67,6 @@ pub fn partiql_parameter(value: &Value) -> Result<Json> {
     }
 }
 
-#[cfg(test)]
-mod parameter_tests {
-    use super::*;
-    use serde_json::json;
-    use std::str::FromStr;
-
-    #[test]
-    fn encodes_typed_values_without_interpolating_them() {
-        let injection = "x' OR true; DELETE FROM Accounts";
-        assert_eq!(
-            partiql_parameter(&Value::String(injection.into())).unwrap(),
-            json!({"S": injection})
-        );
-        assert_eq!(
-            partiql_parameter(&Value::Int64(-42)).unwrap(),
-            json!({"N": "-42"})
-        );
-        assert_eq!(
-            partiql_parameter(&Value::Bytes(vec![0, 255])).unwrap(),
-            json!({"B": "AP8="})
-        );
-        assert_eq!(
-            partiql_parameter(&Value::Null).unwrap(),
-            json!({"NULL": true})
-        );
-        assert_eq!(
-            partiql_parameter(&Value::Decimal {
-                value: Decimal::from_str("1.5").unwrap(),
-                scale: 2
-            })
-            .unwrap(),
-            json!({"N": "1.50"})
-        );
-    }
-
-    #[test]
-    fn refuses_lossy_or_unsupported_values() {
-        assert!(partiql_parameter(&Value::Decimal {
-            value: Decimal::from_str("1.234").unwrap(),
-            scale: 2
-        })
-        .is_err());
-        assert!(partiql_parameter(&Value::Float64(1.5)).is_err());
-        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00.123456789Z")
-            .unwrap()
-            .to_utc();
-        assert!(partiql_parameter(&Value::TimestampTz(timestamp)).is_err());
-    }
-}
-
 impl Attribute {
     pub(crate) fn valid(&self) -> bool {
         use AttributeKind::*;
@@ -376,5 +326,55 @@ fn document(tag: &str, value: &Json) -> Option<Json> {
             Some(Json::Array(items))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+    use serde_json::json;
+    use std::str::FromStr;
+
+    #[test]
+    fn encodes_typed_values_without_interpolating_them() {
+        let injection = "x' OR true; DELETE FROM Accounts";
+        assert_eq!(
+            partiql_parameter(&Value::String(injection.into())).unwrap(),
+            json!({"S": injection})
+        );
+        assert_eq!(
+            partiql_parameter(&Value::Int64(-42)).unwrap(),
+            json!({"N": "-42"})
+        );
+        assert_eq!(
+            partiql_parameter(&Value::Bytes(vec![0, 255])).unwrap(),
+            json!({"B": "AP8="})
+        );
+        assert_eq!(
+            partiql_parameter(&Value::Null).unwrap(),
+            json!({"NULL": true})
+        );
+        assert_eq!(
+            partiql_parameter(&Value::Decimal {
+                value: Decimal::from_str("1.5").unwrap(),
+                scale: 2
+            })
+            .unwrap(),
+            json!({"N": "1.50"})
+        );
+    }
+
+    #[test]
+    fn refuses_lossy_or_unsupported_values() {
+        assert!(partiql_parameter(&Value::Decimal {
+            value: Decimal::from_str("1.234").unwrap(),
+            scale: 2
+        })
+        .is_err());
+        assert!(partiql_parameter(&Value::Float64(1.5)).is_err());
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00.123456789Z")
+            .unwrap()
+            .to_utc();
+        assert!(partiql_parameter(&Value::TimestampTz(timestamp)).is_err());
     }
 }
