@@ -100,10 +100,8 @@ fn identity_for(class: &munarium_matrix_workers::ResolvedClass) -> EffectiveIden
 
 /// Pick the class this job runs as.
 ///
-/// A multi-class source syncs once per class, because one collection carries
-/// exactly one authorization class — that is what makes a citation resolvable
-/// by clearance instead of by filtering after the fact. The job's `entity`
-/// field carries the class name selected when the scheduler fanned out.
+/// The job's `entity` field carries the class name selected when the job was
+/// enqueued. Each run uses exactly that class.
 fn class_for<'a>(
     classes: &'a [munarium_matrix_workers::ResolvedClass],
     job: &ClaimedJob,
