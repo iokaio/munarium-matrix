@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     content_version, media_type, relative, scope_id, selected, skip_reason, snapshot_fingerprint,
-    FolderRoot,
+    FolderEntry, FolderRoot,
 };
 
 /// Confines all reads to the operator's base and one asset-relative path.
@@ -32,6 +32,13 @@ pub struct FolderDocumentSource {
     scope: String,
     include: Vec<String>,
     exclude: Vec<String>,
+    snapshot: Arc<Mutex<Option<CachedSnapshot>>>,
+}
+
+struct CachedSnapshot {
+    pass: String,
+    fingerprint: String,
+    entries: Arc<Vec<FolderEntry>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -141,6 +148,7 @@ impl FolderDocumentSource {
             scope: spec.scope.id.clone(),
             include: spec.scope.include.clone(),
             exclude: spec.scope.exclude.clone(),
+            snapshot: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -158,10 +166,26 @@ impl FolderDocumentSource {
         let scope = self.scope.clone();
         let include = self.include.clone();
         let exclude = self.exclude.clone();
+        let cache = self.snapshot.clone();
         bounded(limits.timeout, move || {
             let root = FolderRoot::open(&base, &path)?;
-            let entries = root.snapshot()?;
-            let fingerprint = snapshot_fingerprint(&entries)?;
+            let cached = {
+                let cache = cache.lock().map_err(|_| DocError::Unavailable)?;
+                previous.as_ref().and_then(|pos| {
+                    cache
+                        .as_ref()
+                        .filter(|item| item.pass == pos.pass && item.fingerprint == pos.fingerprint)
+                        .map(|item| (item.entries.clone(), item.fingerprint.clone()))
+                })
+            };
+            let (entries, fingerprint) = match cached {
+                Some(cached) => cached,
+                None => {
+                    let entries = Arc::new(root.snapshot()?);
+                    let fingerprint = snapshot_fingerprint(&entries)?;
+                    (entries, fingerprint)
+                }
+            };
             let (position, supersede) = match previous {
                 Some(pos) if pos.fingerprint == fingerprint => (pos, None),
                 Some(pos) => (
@@ -185,6 +209,11 @@ impl FolderDocumentSource {
                     None,
                 ),
             };
+            *cache.lock().map_err(|_| DocError::Unavailable)? = Some(CachedSnapshot {
+                pass: position.pass.clone(),
+                fingerprint: fingerprint.clone(),
+                entries: entries.clone(),
+            });
             if position.offset > entries.len() || limits.max_items == 0 {
                 return Err(DocError::Invalid);
             }
@@ -274,8 +303,11 @@ impl FolderDocumentSource {
                 changes.push(DocChange::Upsert { item });
             }
             let more = offset < entries.len();
-            if snapshot_fingerprint(&root.snapshot()?)? != fingerprint {
-                return Err(DocError::VersionChanged);
+            if !more {
+                *cache.lock().map_err(|_| DocError::Unavailable)? = None;
+                if snapshot_fingerprint(&root.snapshot()?)? != fingerprint {
+                    return Err(DocError::VersionChanged);
+                }
             }
             let next = if more {
                 Some(Cursor::try_new(
@@ -508,7 +540,14 @@ spec:
             source.fetch(&item, limits).await.unwrap_err(),
             DocError::VersionChanged
         );
-        let replacement = source.scan(Some(&cursor), limits).await.unwrap();
+        let cached = source.scan(Some(&cursor), limits).await.unwrap();
+        let last_cursor = cached.listing.listing.page.next_cursor.unwrap();
+        assert_eq!(
+            source.scan(Some(&last_cursor), limits).await.err(),
+            Some(DocError::VersionChanged)
+        );
+        let reopened = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let replacement = reopened.scan(Some(&cursor), limits).await.unwrap();
         assert!(replacement.supersede.is_some());
         assert!(replacement.listing.listing.enumeration.unwrap().first);
     }
