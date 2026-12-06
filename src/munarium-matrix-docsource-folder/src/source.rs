@@ -198,28 +198,46 @@ impl FolderDocumentSource {
             while offset < entries.len() && changes.len() + skipped.len() < limits.max_items {
                 let entry = &entries[offset];
                 offset += 1;
-                if !selected_for_scan(&entry.path, &include, &exclude)? {
-                    continue;
-                }
-                let reason = skip_reason(entry, limits.max_bytes)
-                    .or_else(|| (entry.path.len() > 256).then_some(DocError::Invalid));
-                if let Some(reason) = reason {
-                    let reason = if reason == DocError::OutOfScope {
-                        DocError::Invalid
-                    } else {
-                        reason
-                    };
-                    if reason == DocError::Temporary && partial_download(&entry.path) {
-                        incomplete = true;
-                    }
-                    retire.push(skipped.len());
+                if let Some(reason) = entry.failure {
+                    incomplete = true;
                     skipped.push(DocSkip {
                         id: Some(entry.path.clone()),
                         reason,
                     });
                     continue;
                 }
-                let bytes = root.read_bounded(&entry.path, limits.max_bytes)?;
+                if !selected_for_scan(&entry.path, &include, &exclude)? {
+                    continue;
+                }
+                let reason = skip_reason(entry, limits.max_bytes)
+                    .or_else(|| (entry.path.len() > 256).then_some(DocError::Invalid));
+                if let Some(reason) = reason {
+                    if reason == DocError::OutOfScope
+                        || (reason == DocError::Temporary && partial_download(&entry.path))
+                    {
+                        incomplete = true;
+                    } else {
+                        retire.push(skipped.len());
+                    }
+                    skipped.push(DocSkip {
+                        id: Some(entry.path.clone()),
+                        reason,
+                    });
+                    continue;
+                }
+                let bytes = match root.read_bounded(&entry.path, limits.max_bytes) {
+                    Ok(bytes) => bytes,
+                    Err(reason) => {
+                        // A single unstable or inaccessible file must not block
+                        // the rest of the page or authorize a deletion sweep.
+                        incomplete = true;
+                        skipped.push(DocSkip {
+                            id: Some(entry.path.clone()),
+                            reason,
+                        });
+                        continue;
+                    }
+                };
                 let version = content_version(&bytes);
                 let media = media_type(&entry.path)
                     .ok_or(DocError::UnsupportedMedia)?
@@ -511,6 +529,27 @@ spec:
         assert!(data.listing.listing.page.changes.is_empty());
         assert_eq!(data.listing.listing.page.skipped[0].reason, DocError::Empty);
         assert!(data.listing.listing.enumeration.unwrap().complete);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_entry_is_skipped_without_blocking_valid_documents() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("bad:name.txt"), b"invalid name").unwrap();
+        std::fs::write(folder.join("good.txt"), b"valid").unwrap();
+        let source = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 8,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let result = source.scan(None, limits).await.unwrap().listing.listing;
+        assert_eq!(result.page.changes.len(), 1);
+        assert_eq!(result.page.skipped.len(), 1);
+        assert_eq!(result.page.skipped[0].reason, DocError::Invalid);
+        assert!(!result.enumeration.unwrap().complete);
     }
 
     #[tokio::test]

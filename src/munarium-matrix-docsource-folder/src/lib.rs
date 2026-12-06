@@ -149,6 +149,14 @@ impl FolderRoot {
 
     /// List a bounded, deterministic view without following symlinks.
     pub fn snapshot(&self) -> Result<Vec<FolderEntry>> {
+        fn failed(path: String, reason: DocError, out: &mut Vec<FolderEntry>) {
+            out.push(FolderEntry {
+                path,
+                size: None,
+                modified: None,
+                failure: Some(reason),
+            });
+        }
         fn walk(dir: &Dir, prefix: &str, depth: usize, out: &mut Vec<FolderEntry>) -> Result<()> {
             if depth > 64 {
                 return Err(DocError::TooLarge);
@@ -157,46 +165,107 @@ impl FolderRoot {
                 if out.len() >= 100_000 {
                     return Err(DocError::TooLarge);
                 }
-                let entry = entry.map_err(|_| DocError::Unavailable)?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| DocError::Invalid)?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        failed(
+                            format!("{prefix}/__unreadable_entry_{}", out.len())
+                                .trim_start_matches('/')
+                                .to_owned(),
+                            DocError::Unavailable,
+                            out,
+                        );
+                        continue;
+                    }
+                };
+                let raw_name = entry.file_name();
+                let name = match raw_name.clone().into_string() {
+                    Ok(name) => name,
+                    Err(_) => {
+                        let name = format!(
+                            "__invalid_name_{}",
+                            hex::encode(Sha256::digest(raw_name.as_encoded_bytes()))
+                        );
+                        let path = if prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{prefix}/{name}")
+                        };
+                        failed(path, DocError::Invalid, out);
+                        continue;
+                    }
+                };
                 let path = if prefix.is_empty() {
                     name
                 } else {
                     format!("{prefix}/{name}")
                 };
-                relative(&path)?;
-                if path.len() > 1024 {
-                    return Err(DocError::TooLarge);
+                if relative(&path).is_err() || path.len() > 256 {
+                    let name = format!(
+                        "__invalid_name_{}",
+                        hex::encode(Sha256::digest(path.as_bytes()))
+                    );
+                    failed(name, DocError::Invalid, out);
+                    continue;
                 }
-                let kind = entry.file_type().map_err(|_| DocError::Unavailable)?;
+                let kind = match entry.file_type() {
+                    Ok(kind) => kind,
+                    Err(_) => {
+                        failed(path, DocError::Unavailable, out);
+                        continue;
+                    }
+                };
                 if temporary(&path) || kind.is_symlink() {
                     out.push(FolderEntry {
                         path,
                         size: None,
                         modified: None,
+                        failure: None,
                     });
                 } else if kind.is_dir() {
-                    let child = entry.open_dir().map_err(|_| DocError::Unavailable)?;
-                    walk(&child, &path, depth + 1, out)?;
+                    let child = match entry.open_dir() {
+                        Ok(child) => child,
+                        Err(_) => {
+                            failed(path, DocError::Unavailable, out);
+                            continue;
+                        }
+                    };
+                    match walk(&child, &path, depth + 1, out) {
+                        Ok(()) => {}
+                        Err(DocError::Unavailable) => failed(path, DocError::Unavailable, out),
+                        Err(reason) => return Err(reason),
+                    }
                 } else if kind.is_file() {
-                    let meta = entry.metadata().map_err(|_| DocError::Unavailable)?;
+                    let meta = match entry.metadata() {
+                        Ok(meta) => meta,
+                        Err(_) => {
+                            failed(path, DocError::Unavailable, out);
+                            continue;
+                        }
+                    };
+                    let modified = match meta.modified() {
+                        Ok(modified) => modified.into_std(),
+                        Err(_) => {
+                            failed(path, DocError::Unavailable, out);
+                            continue;
+                        }
+                    };
+                    if modified.duration_since(std::time::UNIX_EPOCH).is_err() {
+                        failed(path, DocError::Invalid, out);
+                        continue;
+                    }
                     out.push(FolderEntry {
                         path,
                         size: Some(meta.len()),
-                        modified: Some(
-                            meta.modified()
-                                .map_err(|_| DocError::Unavailable)?
-                                .into_std(),
-                        ),
+                        modified: Some(modified),
+                        failure: None,
                     });
                 } else {
                     out.push(FolderEntry {
                         path,
                         size: None,
                         modified: None,
+                        failure: None,
                     });
                 }
             }
@@ -269,6 +338,8 @@ pub struct FolderEntry {
     pub path: String,
     pub size: Option<u64>,
     pub modified: Option<std::time::SystemTime>,
+    /// An entry-level failure which leaves the scan incomplete.
+    pub failure: Option<DocError>,
 }
 
 /// Bind a paged traversal to the names and metadata observed at its start.
@@ -286,6 +357,9 @@ pub fn snapshot_fingerprint(entries: &[FolderEntry]) -> Result<String> {
         previous = Some(&entry.path);
         hash.update((entry.path.len() as u64).to_be_bytes());
         hash.update(entry.path.as_bytes());
+        if let Some(reason) = entry.failure {
+            hash.update(reason.reason().as_bytes());
+        }
         match (entry.size, entry.modified) {
             (Some(size), Some(modified)) => {
                 let time = modified
@@ -313,6 +387,7 @@ mod tests {
             path: path.into(),
             size: Some(size),
             modified: Some(std::time::UNIX_EPOCH),
+            failure: None,
         };
         assert_eq!(
             skip_reason(&entry("empty.md", 0), 100),

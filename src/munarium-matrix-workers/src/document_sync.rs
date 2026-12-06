@@ -186,11 +186,20 @@ pub async fn run_document_sync(
         }
         for (index, skip) in page.skipped.into_iter().enumerate() {
             match skip.reason {
-                DocError::UnsupportedMedia
-                | DocError::TooLarge
-                | DocError::Invalid
-                | DocError::Empty
-                | DocError::Temporary => {
+                reason
+                    if matches!(
+                        reason,
+                        DocError::UnsupportedMedia
+                            | DocError::TooLarge
+                            | DocError::Invalid
+                            | DocError::Empty
+                            | DocError::Temporary
+                    ) || (source.kind() == "folder"
+                        && matches!(
+                            reason,
+                            DocError::Unavailable | DocError::VersionChanged | DocError::OutOfScope
+                        )) =>
+                {
                     plan.meter.items += 1;
                     plan.skip(skip.reason.reason());
                     if source.kind() == "folder" {
