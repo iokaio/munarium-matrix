@@ -108,6 +108,38 @@ fn fictional_query_document_source_wires_the_adapter() {
     DynamoConfig::from_data_source(&source).unwrap();
 }
 
+#[test]
+fn class_query_configuration_requires_a_declared_unambiguous_credential() {
+    let yaml = include_str!("../../../fixtures/dynamodb-query-document/source.yaml");
+    let munarium_matrix_types::Asset::DataSource(mut source) =
+        munarium_matrix_types::parse_asset(yaml).unwrap()
+    else {
+        panic!("data source");
+    };
+    source.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+    source.spec.authorization.classes[0].name = "low".into();
+    source.spec.authorization.classes[0].credential_ref = Some("env:LOW_CLASS".into());
+    let mut high = source.spec.authorization.classes[0].clone();
+    high.name = "high".into();
+    high.credential_ref = Some("env:HIGH_CLASS".into());
+    source.spec.authorization.classes.push(high);
+    assert!(DynamoConfig::from_data_source(&source).is_err());
+    assert!(DynamoConfig::from_data_source_for_class(&source, "low", "env:LOW_CLASS").is_ok());
+    assert!(DynamoConfig::from_data_source_for_class(&source, "high", "env:HIGH_CLASS").is_ok());
+    for (class, reference) in [
+        ("low", "env:HIGH_CLASS"),
+        ("missing", "env:LOW_CLASS"),
+        ("low", ""),
+    ] {
+        assert!(matches!(
+            DynamoConfig::from_data_source_for_class(&source, class, reference),
+            Err(refusal) if refusal.code == "policy_delegation_unavailable"
+        ));
+    }
+    source.spec.authorization.classes[1].name = "low".into();
+    assert!(DynamoConfig::from_data_source_for_class(&source, "low", "env:LOW_CLASS").is_err());
+}
+
 fn description() -> JsonValue {
     json!({"Table": {
         "TableName": "Inventory", "TableStatus": "ACTIVE", "TableId": "test-table", "CreationDateTime": 1730000000.0,
@@ -472,6 +504,10 @@ async fn dynamodb_declared_projection_changes_the_schema_fingerprint() {
 // Verify the raw HTTP body and request headers independently of production's
 // ring signer. The two signers share neither key derivation nor canonicalizer.
 fn valid_fake_signature(headers: &HeaderMap, body: &[u8]) -> bool {
+    valid_signature_for(headers, body, "FictionalLocalKey", "local-emulator-only")
+}
+
+fn valid_signature_for(headers: &HeaderMap, body: &[u8], access: &str, secret: &str) -> bool {
     fn mac(key: &[u8], message: &[u8]) -> [u8; 32] {
         let mut inner_pad = [0x36; 64];
         let mut outer_pad = [0x5c; 64];
@@ -505,12 +541,12 @@ fn valid_fake_signature(headers: &HeaderMap, body: &[u8]) -> bool {
         "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
         hex::encode(Sha256::digest(canonical))
     );
-    let day = mac(b"AWS4local-emulator-only", &date.as_bytes()[..8]);
+    let day = mac(format!("AWS4{secret}").as_bytes(), &date.as_bytes()[..8]);
     let region = mac(&day, b"us-east-1");
     let service = mac(&region, b"dynamodb");
     let signing = mac(&service, b"aws4_request");
     let expected = hex::encode(mac(&signing, text.as_bytes()));
-    header("authorization") == format!("AWS4-HMAC-SHA256 Credential=FictionalLocalKey/{scope}, SignedHeaders={ordered}, Signature={expected}")
+    header("authorization") == format!("AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={ordered}, Signature={expected}")
 }
 
 impl Drop for Fake {
@@ -1848,6 +1884,142 @@ async fn mode_b_class_credentials_never_fall_back_to_the_ambient_client() {
         assert_eq!(refusal.code, "policy_delegation_unavailable");
     }
     fake.complete();
+}
+
+#[tokio::test]
+async fn mode_b_class_bound_clients_use_only_their_own_credentials() {
+    use munarium_matrix_core::result::{ResultSchema, RowIdRule};
+
+    async fn handle(
+        State(seen): State<Arc<Mutex<Vec<String>>>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let authorization = headers["authorization"].to_str().unwrap();
+        let (class, access, secret) = if authorization.contains("FixtureLowKey/") {
+            ("low", "FixtureLowKey", "local-only-low")
+        } else if authorization.contains("FixtureHighKey/") {
+            ("high", "FixtureHighKey", "local-only-high")
+        } else {
+            panic!("unexpected credential identity");
+        };
+        assert!(valid_signature_for(&headers, &body, access, secret));
+        let target = headers["x-amz-target"].to_str().unwrap();
+        seen.lock().unwrap().push(format!("{class}:{target}"));
+        match target {
+            "DynamoDB_20120810.DescribeTable" => Json(description()).into_response(),
+            "DynamoDB_20120810.ExecuteStatement" => {
+                let request: JsonValue = serde_json::from_slice(&body).unwrap();
+                if request["Parameters"][0]["S"] == "expired" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"__type": "ExpiredTokenException"})),
+                    )
+                        .into_response();
+                }
+                Json(json!({"Items": [{"id": {"S": class}}]})).into_response()
+            }
+            _ => panic!("unexpected operation"),
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().fallback(handle).with_state(seen.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = DynamoConfig {
+        emulator_endpoint: Some(endpoint),
+        ..config()
+    };
+    let low_secret =
+        json!({"accessKeyId":"FixtureLowKey", "secretAccessKey":"local-only-low"}).to_string();
+    let high_secret =
+        json!({"accessKeyId":"FixtureHighKey", "secretAccessKey":"local-only-high"}).to_string();
+    let low =
+        DynamoAdapter::new_for_class(source.clone(), "low", "env:LOW_CLASS", &low_secret).unwrap();
+    let high = DynamoAdapter::new_for_class(source.clone(), "high", "env:HIGH_CLASS", &high_secret)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&low.transport, &high.transport));
+    let identity_for = |class: &str, reference: &str| EffectiveIdentity {
+        class: Some(class.into()),
+        credential_ref: Some(reference.into()),
+        principal: class.into(),
+    };
+    let low_identity = identity_for("low", "env:LOW_CLASS");
+    let high_identity = identity_for("high", "env:HIGH_CLASS");
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let parameters = BoundParameters {
+        positional: vec![Value::String("customer-1".into())],
+        index: [("customer".into(), 0)].into_iter().collect(),
+    };
+    let statement = "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?";
+    for (adapter, identity, expected) in [
+        (&low, &low_identity, "low"),
+        (&high, &high_identity, "high"),
+    ] {
+        let result = adapter
+            .execute_with_schema(statement, &parameters, identity, limits(), &schema)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.result.rows[0].cells[0],
+            Value::String(expected.into())
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    for wrong in [&high_identity, &identity()] {
+        assert_eq!(
+            low.execute_with_schema(statement, &parameters, wrong, limits(), &schema)
+                .await
+                .unwrap_err()
+                .code,
+            "policy_delegation_unavailable"
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    assert_eq!(
+        low.read_batch(
+            "Inventory",
+            &["id".into(), "modified.on".into()],
+            &start(),
+            ReadMode::of(SyncMode::Snapshot),
+            &identity(),
+            limits(),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "policy_delegation_unavailable"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    let expired = BoundParameters {
+        positional: vec![Value::String("expired".into())],
+        ..parameters.clone()
+    };
+    assert_eq!(
+        low.execute_with_schema(statement, &expired, &low_identity, limits(), &schema)
+            .await
+            .unwrap_err()
+            .code,
+        "credential_unresolved"
+    );
+    // Rejected static class credentials do not refresh from the ambient chain.
+    assert_eq!(seen.lock().unwrap().len(), 5);
+    for invalid in ["not-json", "{}", r#"{"accessKeyId":"FixtureLowKey"}"#] {
+        let refusal =
+            match DynamoAdapter::new_for_class(source.clone(), "low", "env:LOW_CLASS", invalid) {
+                Ok(_) => panic!("invalid class secret was accepted"),
+                Err(refusal) => refusal,
+            };
+        assert_eq!(refusal.code, "credential_unresolved");
+        assert!(!refusal.message.contains(invalid));
+    }
+    task.abort();
 }
 
 #[tokio::test]

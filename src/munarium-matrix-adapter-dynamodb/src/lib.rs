@@ -106,6 +106,47 @@ impl DynamoConfig {
                 "DynamoDB uses one ambient AWS identity and at most one class without a class credential",
             ));
         }
+        Self::decode_data_source(doc)
+    }
+
+    /// Read a source declaration for Mode B under one explicitly named class.
+    /// The class must carry the same credential reference selected by the caller.
+    pub fn from_data_source_for_class(
+        doc: &DataSourceDoc,
+        class: &str,
+        credential_ref: &str,
+    ) -> Result<Self> {
+        let spec = &doc.spec;
+        if spec.adapter != AdapterKind::Dynamodb || validate_data_source(doc).iter().any(is_error) {
+            return Err(Refusal::not_covered(
+                "invalid DynamoDB DataSource declaration",
+            ));
+        }
+        let mut matching = spec
+            .authorization
+            .classes
+            .iter()
+            .filter(|candidate| candidate.name == class);
+        let selected = matching.next();
+        if class.trim().is_empty()
+            || credential_ref.trim().is_empty()
+            || !matches!(
+                spec.authorization.strategy,
+                AuthorizationStrategy::PerClassPrincipals | AuthorizationStrategy::SourceNative
+            )
+            || selected.and_then(|candidate| candidate.credential_ref.as_deref())
+                != Some(credential_ref)
+            || matching.next().is_some()
+        {
+            return Err(Refusal::policy_delegation_unavailable(
+                "DynamoDB class credential is not declared by the source",
+            ));
+        }
+        Self::decode_data_source(doc)
+    }
+
+    fn decode_data_source(doc: &DataSourceDoc) -> Result<Self> {
+        let spec = &doc.spec;
         let sync = spec.sync.as_ref().ok_or_else(|| {
             Refusal::not_covered("DynamoDB needs a snapshot or watermark sync declaration")
         })?;
@@ -146,9 +187,15 @@ impl DynamoConfig {
 pub struct DynamoAdapter {
     config: DynamoConfig,
     transport: Arc<Transport>,
+    class_binding: Option<ClassBinding>,
     fingerprint: SchemaFingerprint,
     table: Arc<Mutex<Option<Arc<Table>>>>,
     projection_expression: String,
+}
+
+struct ClassBinding {
+    class: String,
+    credential_ref: String,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +245,38 @@ impl DynamoAdapter {
             Transport::aws(&config.region, config.fips, &config.egress)?
         };
         Self::with_transport(config, transport)
+    }
+
+    /// Open an isolated Mode B client for one class and its resolved secret.
+    /// The secret is JSON containing `accessKeyId`, `secretAccessKey`, and an
+    /// optional `sessionToken`. The JSON document is not retained or logged;
+    /// the client holds the parsed credentials for its lifetime.
+    /// The host must resolve the selected class's reference and build the
+    /// configuration with [`DynamoConfig::from_data_source_for_class`].
+    pub fn new_for_class(
+        config: DynamoConfig,
+        class: &str,
+        credential_ref: &str,
+        resolved_secret: &str,
+    ) -> Result<Self> {
+        if class.trim().is_empty() || credential_ref.trim().is_empty() {
+            return Err(Refusal::policy_delegation_unavailable(
+                "DynamoDB class execution requires a class and credential reference",
+            ));
+        }
+        let transport = Transport::for_class(
+            &config.region,
+            config.fips,
+            config.emulator_endpoint.as_deref(),
+            &config.egress,
+            resolved_secret,
+        )?;
+        let mut adapter = Self::with_transport(config, transport)?;
+        adapter.class_binding = Some(ClassBinding {
+            class: class.into(),
+            credential_ref: credential_ref.into(),
+        });
+        Ok(adapter)
     }
 
     fn with_transport(mut config: DynamoConfig, transport: Transport) -> Result<Self> {
@@ -274,6 +353,7 @@ impl DynamoAdapter {
         Ok(Self {
             config,
             transport: Arc::new(transport),
+            class_binding: None,
             fingerprint,
             table: Arc::new(Mutex::new(None)),
             projection_expression,
@@ -462,9 +542,9 @@ impl SourceAdapter for DynamoAdapter {
         limits: Limits,
     ) -> Result<RecordBatch> {
         self.require_posture()?;
-        if identity.credential_ref.is_some() {
+        if self.class_binding.is_some() || identity.credential_ref.is_some() {
             return Err(Refusal::policy_delegation_unavailable(
-                "DynamoDB uses one ambient IAM identity and cannot assume a per-class credential",
+                "DynamoDB Scan requires its source-native identity",
             ));
         }
         if entity != self.config.table
@@ -512,10 +592,16 @@ impl SourceAdapter for DynamoAdapter {
         schema: &munarium_matrix_core::ResultSchema,
     ) -> Result<ExecutedResult> {
         self.require_posture()?;
-        if identity.credential_ref.is_some() {
-            return Err(Refusal::policy_delegation_unavailable(
-                "DynamoDB cannot assume a per-class credential",
-            ));
+        match (&self.class_binding, &identity.credential_ref) {
+            (None, None) => {}
+            (Some(binding), Some(reference))
+                if identity.class.as_deref() == Some(binding.class.as_str())
+                    && reference == &binding.credential_ref => {}
+            _ => {
+                return Err(Refusal::policy_delegation_unavailable(
+                    "DynamoDB query identity does not match its class-bound client",
+                ));
+            }
         }
         tokio::time::timeout(
             Duration::from_millis(limits.timeout_ms),
