@@ -38,6 +38,14 @@ function Test-MatrixPinnedImage {
     return (($Image -replace ':pg16@','@') -in $RepoDigests)
 }
 
+function Assert-MatrixValidationImage([string]$image) {
+    # Inspect the exact digest reference. Docker Desktop's image list can show
+    # a platform manifest digest instead of the pinned multi-platform digest.
+    try { $imageId = (Invoke-ValidationCommand docker @('image','inspect',$image,'--format','{{.Id}}') -Capture) -join '' }
+    catch { throw 'missing_image' }
+    if ($imageId -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
+}
+
 function Start-MatrixValidationPostgres {
     $image = 'pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b'
     Invoke-ValidationCommand docker @('info','--format','{{.ServerVersion}}')
