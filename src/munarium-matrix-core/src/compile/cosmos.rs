@@ -149,13 +149,14 @@ fn compile_for_source(
 
 /// Recheck a compiled statement against the adapter's configured container
 /// and projection before sending it to the Cosmos gateway. Values are not
-/// passed here, and the `@` placeholders are only names.
+/// passed here, and the `@` placeholders are only names. Returns whether the
+/// query groups rows, which requires special gateway completeness handling.
 pub fn validate_bound(
     sql: &str,
     container: &str,
     columns: &[String],
     parameter_names: &[String],
-) -> Result<()> {
+) -> Result<bool> {
     let mut input = String::new();
     let mut chars = sql.chars().peekable();
     let mut quoted = false;
@@ -180,7 +181,16 @@ pub fn validate_bound(
     if checked.sql != sql {
         return Err(refuse("Cosmos bound statement did not round trip"));
     }
-    Ok(())
+    let (rewritten, _) = parameters(&input, parameter_names)?;
+    let statements = Parser::parse_sql(&GenericDialect {}, &rewritten)
+        .map_err(|e| refuse(format!("Cosmos statement did not parse: {e}")))?;
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return Err(refuse("Cosmos contracts require exactly one SELECT"));
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(refuse("Cosmos contracts require SELECT"));
+    };
+    Ok(matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if !exprs.is_empty()))
 }
 
 fn cosmos_parameters(sql: &str, order: &[String]) -> String {

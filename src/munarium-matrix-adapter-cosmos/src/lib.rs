@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod projection;
+mod query;
 mod transport;
 mod watermark;
 
@@ -328,6 +329,7 @@ impl CosmosAdapter {
             query: format!("SELECT {fields} FROM c"),
             parameters: vec![],
             composite_index: None,
+            session_consistency: false,
         };
         if let Some(position) = &position {
             position.apply(&mut query);
@@ -549,6 +551,27 @@ impl SourceAdapter for CosmosAdapter {
         _limits: Limits,
     ) -> Result<ExecutedResult> {
         Err(Refusal::not_covered(QUERY_REFUSAL))
+    }
+
+    async fn execute_with_schema(
+        &self,
+        statement: &str,
+        parameters: &BoundParameters,
+        identity: &EffectiveIdentity,
+        limits: Limits,
+        schema: &munarium_matrix_core::ResultSchema,
+    ) -> Result<ExecutedResult> {
+        if identity.credential_ref.is_some() {
+            return Err(Refusal::policy_delegation_unavailable(
+                "Cosmos DB does not substitute a per-call credential for its configured identity",
+            ));
+        }
+        tokio::time::timeout(
+            Duration::from_millis(limits.timeout_ms),
+            self.execute_query(statement, parameters, limits, schema),
+        )
+        .await
+        .map_err(|_| timeout())?
     }
 }
 

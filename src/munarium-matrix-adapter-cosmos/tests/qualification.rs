@@ -164,6 +164,111 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn schema_aware_queries_bind_values_and_read_every_page() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule, Value as Cell};
+    let fixture = Fixture::open(vec![
+        Reply::page(&[r#"{"id":"a","amount":0.125}"#], Some(PAGE_TOKEN)),
+        Reply::page(&[r#"{"id":"b","amount":0.5}"#], None),
+    ])
+    .await;
+    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
+        Ok::<_, ()>(fictional_key())
+    })
+    .unwrap();
+    let schema = ResultSchema {
+        columns: vec![
+            Column::new("id", "id", ColumnType::String).key(),
+            Column::new("amount", "amount", ColumnType::Decimal).scale(3),
+        ],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let hostile = "' OR true; DELETE FROM c --";
+    let parameters = BoundParameters {
+        positional: vec![Cell::String(hostile.into())],
+        index: [("region".into(), 0)].into_iter().collect(),
+    };
+    let result = adapter
+        .execute_with_schema(
+            "SELECT c.id, c.amount FROM orders c WHERE c.region = @region",
+            &parameters,
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.result.rows.len(), 2);
+    assert_eq!(
+        result.result.rows[0].cells[1].canonical_text().as_deref(),
+        Some("0.125")
+    );
+    assert!(!result.result.truncated);
+    assert_eq!(
+        result.isolation.as_deref(),
+        Some("session consistency; no snapshot isolation")
+    );
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].header("x-ms-consistency-level"),
+        Some("Session")
+    );
+    assert_eq!(
+        requests[1].header("x-ms-session-token"),
+        Some(SESSION_TOKEN)
+    );
+    assert_eq!(requests[0].body["parameters"][0]["value"], hostile);
+    assert!(!requests[0].body["query"]
+        .as_str()
+        .unwrap()
+        .contains(hostile));
+}
+
+#[tokio::test]
+async fn schema_aware_queries_refuse_partial_or_ambiguous_results() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    for (replies, expected) in [
+        (
+            vec![
+                Reply::page(&[r#"{"id":"a"}"#], Some(PAGE_TOKEN)),
+                Reply::page(&[r#"{"id":"b"}"#], None),
+            ],
+            "result_too_large",
+        ),
+        (
+            vec![Reply::page(&[r#"{"id":"a","id":"b"}"#], None)],
+            "source_unavailable",
+        ),
+    ] {
+        let fixture = Fixture::open(replies).await;
+        let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
+            Ok::<_, ()>(fictional_key())
+        })
+        .unwrap();
+        let mut budget = limits();
+        budget.max_rows = 1;
+        let error = adapter
+            .execute_with_schema(
+                "SELECT c.id FROM orders c",
+                &BoundParameters::default(),
+                &identity(),
+                budget,
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, expected);
+        fixture.requests();
+    }
+}
+
+#[tokio::test]
 async fn rejects_policy_delegation_and_discloses_unsupported_sync_declarations() {
     let fixture = Fixture::open(vec![]).await;
     let valid = source(&fixture.origin, true);
