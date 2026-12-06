@@ -715,6 +715,7 @@ mod tests {
             entity: "one".into(),
             attempts: 1,
             is_document: false,
+            is_query_document: false,
         };
         assert_eq!(
             class_for(std::slice::from_ref(&class), &job).unwrap().name,

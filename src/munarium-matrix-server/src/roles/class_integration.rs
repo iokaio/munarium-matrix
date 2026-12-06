@@ -193,6 +193,7 @@ async fn two_classes_use_their_own_rows_and_evidence() {
             entity: class.into(),
             attempts: 1,
             is_document: false,
+            is_query_document: false,
         };
         let refusal = run_one_sync(&state, &job).await.unwrap_err();
         assert_eq!(refusal.code, "sync_destination_not_isolated");
