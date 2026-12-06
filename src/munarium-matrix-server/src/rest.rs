@@ -1101,9 +1101,7 @@ pub(crate) async fn op_enqueue_sync(
         ))
     })?;
 
-    // One job per authorization class: a collection carries exactly one class,
-    // so a multi-class source needs one run each. Fanning out here rather than
-    // inside the worker keeps each job independently retryable.
+    crate::roles::require_single_sync_destination(&source.spec.authorization)?;
     let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     let mut jobs = Vec::new();
     for class in &classes {

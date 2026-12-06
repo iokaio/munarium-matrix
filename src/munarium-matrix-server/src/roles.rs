@@ -119,6 +119,19 @@ fn class_for<'a>(
         })
 }
 
+pub(crate) fn require_single_sync_destination(
+    authorization: &munarium_matrix_types::assets::AuthorizationSpec,
+) -> Result<(), Refusal> {
+    if authorization.classes.len() > 1 {
+        return Err(Refusal::new(
+            munarium_matrix_core::RefusalClass::Denied,
+            "sync_destination_not_isolated",
+            "Matrix cannot verify distinct destinations for these classes; give each class its own destination, or split the source",
+        ));
+    }
+    Ok(())
+}
+
 fn require_class_sync_supported(
     source: &DataSourceDoc,
     class: &munarium_matrix_workers::ResolvedClass,
@@ -191,6 +204,7 @@ async fn sync_loop(state: Arc<AppState>) {
 async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Refusal> {
     let tenant = &job.tenant_id;
     let source = runtime::load_data_source(state, tenant, &job.target).await?;
+    require_single_sync_destination(&source.spec.authorization)?;
     let classes = resolve_classes(&source.spec.authorization)?;
     let class = class_for(&classes, job)?;
     require_class_sync_supported(&source, class)?;
@@ -677,6 +691,40 @@ mod tests {
         assert_eq!(
             class_for(&[class], &job).unwrap_err().code,
             "policy_delegation_unavailable"
+        );
+    }
+
+    #[test]
+    fn sync_requires_one_class_when_destinations_cannot_be_verified() {
+        use munarium_matrix_types::assets::{
+            AuthorizationClassSpec, AuthorizationSpec, AuthorizationStrategy,
+        };
+        let class = AuthorizationClassSpec {
+            name: "one".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: None,
+        };
+        let mut authorization = AuthorizationSpec {
+            strategy: AuthorizationStrategy::PerClassPrincipals,
+            classes: vec![class.clone()],
+            max_authorization_classes: 16,
+        };
+        assert!(require_single_sync_destination(&authorization).is_ok());
+        authorization.classes.push(class);
+        let error = require_single_sync_destination(&authorization).unwrap_err();
+        assert_eq!(error.code, "sync_destination_not_isolated");
+        assert_eq!(error.class, munarium_matrix_core::RefusalClass::Denied);
+        assert!(error
+            .message
+            .contains("give each class its own destination"));
+        assert!(error.message.contains("split the source"));
+        authorization.strategy = AuthorizationStrategy::SourceNative;
+        assert_eq!(
+            require_single_sync_destination(&authorization)
+                .unwrap_err()
+                .code,
+            "sync_destination_not_isolated"
         );
     }
 

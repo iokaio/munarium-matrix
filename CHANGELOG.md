@@ -5,6 +5,7 @@
 ### Fixed
 
 - Mode B queries, DataView and MetricView reads, sync and reconcile use the authorization class's own credential.
+- Mode A sync refuses multiple authorization classes when separate destinations cannot be verified.
 
 ## 1.5.1 — maintenance release (unreleased)
 

@@ -48,6 +48,25 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         let asset = munarium_matrix_types::parse_asset(yaml).unwrap();
         store.apply_asset(&tenant, &asset, yaml).await.unwrap();
     }
+    let all_classes = format!("      - {{ name: a, accessLevel: 0, credentialRef: 'env:{env_a}' }}\n      - {{ name: b, accessLevel: 1, credentialRef: 'env:{env_b}' }}\n");
+    for (class, level, reference) in [("a", 0, &env_a), ("b", 1, &env_b)] {
+        let one_class = format!(
+            "      - {{ name: {class}, accessLevel: {level}, credentialRef: 'env:{reference}' }}\n"
+        );
+        let single = source
+            .replace(
+                "name: fixture, version: 1",
+                &format!("name: fixture-{class}, version: 1"),
+            )
+            .replace(&all_classes, &one_class);
+        assert_ne!(single, source);
+        let asset = munarium_matrix_types::parse_asset(&single).unwrap();
+        let munarium_matrix_types::Asset::DataSource(single_source) = &asset else {
+            panic!("data source")
+        };
+        assert_eq!(single_source.spec.authorization.classes.len(), 1);
+        store.apply_asset(&tenant, &asset, &single).await.unwrap();
+    }
     let captures = Arc::new(Mutex::new(Captures::default()));
     let app = Router::new()
         .route(
@@ -131,6 +150,20 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         role: "rw".into(),
         disabled_mode: false,
     };
+    let refusal = crate::rest::op_enqueue_sync(&state, &caller, "fixture", None, "test")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.0.refusal.unwrap()["code"],
+        "sync_destination_not_isolated"
+    );
+    let queued_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM matrix.sync_jobs WHERE tenant_id=$1")
+            .bind(&tenant)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(queued_count, 0);
     for (class, level, expected_id) in [("a", 0, 1), ("b", 1, 2)] {
         let intent: QueryIntent = serde_json::from_value(json!({"contract_version":"0.1.0", "kind":"structured_query", "contract":"class-query", "parameters":{}, "authorization":{"tenant":tenant,"access_level":level,"compartments":[]}, "limits":{"max_rows":100,"max_bytes":100000}})).unwrap();
         let (block, _) = crate::execute::execute_intent_timed(
@@ -161,7 +194,13 @@ async fn two_classes_use_their_own_rows_and_evidence() {
             attempts: 1,
             is_document: false,
         };
-        run_one_sync(&state, &job).await.unwrap();
+        let refusal = run_one_sync(&state, &job).await.unwrap_err();
+        assert_eq!(refusal.code, "sync_destination_not_isolated");
+        let single_job = ClaimedJob {
+            target: format!("fixture-{class}"),
+            ..job
+        };
+        run_one_sync(&state, &single_job).await.unwrap();
         let queued = store
             .enqueue_mapping(&tenant, "class-mapping", class)
             .await
@@ -188,10 +227,10 @@ async fn two_classes_use_their_own_rows_and_evidence() {
                 .iter()
                 .find(|upload| upload["metadata"]["class"] == class)
                 .unwrap();
-            assert!(upload["filename"]
-                .as_str()
-                .unwrap()
-                .ends_with(&format!("/{id}.md")));
+            assert_eq!(
+                upload["filename"].as_str().unwrap(),
+                format!("fixture-{class}/{table}/{id}.md")
+            );
             let class_manifests: Vec<_> = captures
                 .manifests
                 .iter()

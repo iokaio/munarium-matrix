@@ -31,7 +31,9 @@ Class-specific credentials open a separate connection for PostgreSQL, MySQL and
 SQL Server. PostgreSQL CDC requires source-native credentials; it refuses a
 class-specific credential. Landing, Cosmos DB, DynamoDB and registered Enterprise
 adapters currently refuse class-specific credential binding. Probe and
-introspection describe the DataSource principal.
+introspection describe the DataSource principal. Mode A refuses multi-class
+sources because this release cannot verify distinct destinations; see the
+[Mode A guide](../guides/mode-a-materialize.md).
 
 Sync checkpoints and schema fingerprints are stored per source version and
 authorization class. On upgrade, Matrix copies a legacy checkpoint when its
