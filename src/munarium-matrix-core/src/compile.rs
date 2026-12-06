@@ -784,4 +784,19 @@ mod tests {
     fn an_unknown_dialect_is_refused_rather_than_guessed() {
         assert!(compile(GOOD, "oracle", &scope()).is_err());
     }
+
+    #[test]
+    fn sql_adapter_dialects_compile_qualified_tables_and_bind_parameters() {
+        for (dialect, table) in [
+            ("mysql", "crm.opportunities"),
+            ("sqlserver", "dbo.opportunities"),
+        ] {
+            let scope = CompileScope::new(&[table.into()], &["region".into()], &["region".into()]);
+            let sql = format!("SELECT COUNT(*) AS n FROM {table} WHERE region = :region");
+            let compiled = compile(&sql, dialect, &scope)
+                .unwrap_or_else(|error| panic!("{dialect}: {error:?}"));
+            assert_eq!(compiled.parameter_order, ["region"]);
+            assert!(compiled.sql.contains("$1"), "{dialect}");
+        }
+    }
 }
