@@ -4,7 +4,7 @@ mod support;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use munarium_matrix_adapter::{ReadMode, SourceAdapter};
+use munarium_matrix_adapter::{BoundParameters, ReadMode, SourceAdapter};
 use munarium_matrix_adapter_cosmos::CosmosAdapter;
 use munarium_matrix_core::checkpoint::SyncMode;
 use reqwest::{Client, StatusCode};
@@ -224,6 +224,101 @@ async fn official_emulator_snapshot_and_watermark() {
     assert!(resumed.next_checkpoint.is_none());
 
     check_undefined_composite_positions(&client, &origin, &docs_url).await;
+    check_query_captures(&client, &origin, &docs_url).await;
+}
+
+async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule, Value as Cell};
+    let adapter =
+        CosmosAdapter::from_source(&source(origin, true), |_| Ok::<_, ()>(fictional_key()))
+            .unwrap();
+    let schema = ResultSchema {
+        columns: vec![
+            Column::new("id", "id", ColumnType::String).key(),
+            Column::new("units", "units", ColumnType::Int64),
+        ],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let parameters = BoundParameters {
+        positional: vec![Cell::String("west".into())],
+        index: [("region".into(), 0)].into_iter().collect(),
+    };
+    let statement = "SELECT c.id, c.units FROM orders c WHERE c.region = @region";
+    let first = adapter
+        .execute_with_schema(statement, &parameters, &identity(), limits(), &schema)
+        .await
+        .unwrap();
+    assert_eq!(first.result.rows.len(), 2);
+    insert_fixture(
+        client,
+        docs_url,
+        "west",
+        &json!({"id":"capture-new","region":"west","units":7,"amount":0.125,"active":true}),
+    )
+    .await;
+    let second = adapter
+        .execute_with_schema(statement, &parameters, &identity(), limits(), &schema)
+        .await
+        .unwrap();
+    assert_eq!(second.result.rows.len(), 3);
+    assert_ne!(
+        munarium_matrix_core::logical_result_hash(&first.result),
+        munarium_matrix_core::logical_result_hash(&second.result)
+    );
+    let mut tight = limits();
+    tight.max_rows = 1;
+    let error = adapter
+        .execute_with_schema(statement, &parameters, &identity(), tight, &schema)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "result_too_large");
+
+    // A GROUP BY response cannot be assumed complete merely because the REST
+    // gateway omitted a continuation. Observe the pinned emulator separately;
+    // the adapter continues to refuse grouped queries until completeness is
+    // established for the supported gateway path.
+    let grouped = client.post(docs_url)
+        .header("x-ms-version", "2018-12-31")
+        .header("x-ms-documentdb-isquery", "true")
+        .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
+        .header("x-ms-max-item-count", "1")
+        .header("content-type", "application/query+json")
+        .json(&json!({"query":"SELECT c.units, COUNT(1) AS n FROM orders c GROUP BY c.units","parameters":[]}))
+        .send().await.unwrap();
+    let grouped_status = grouped.status();
+    let continuation = grouped
+        .headers()
+        .get("x-ms-continuation")
+        .is_some_and(|v| !v.is_empty());
+    let body: Value = grouped.json().await.unwrap();
+    let groups = body
+        .get("Documents")
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    println!("GROUP BY gateway probe: status={grouped_status}, groups={groups:?}, continuation={continuation}");
+    assert_eq!(grouped_status, StatusCode::OK);
+    assert_eq!(groups, Some(2));
+    assert!(!continuation);
+    let grouped_schema = ResultSchema {
+        columns: vec![
+            Column::new("units", "units", ColumnType::Int64).key(),
+            Column::new("n", "n", ColumnType::Int64),
+        ],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let refusal = adapter
+        .execute_with_schema(
+            "SELECT c.units, COUNT(1) AS n FROM orders c GROUP BY c.units",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+            &grouped_schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "not_covered");
 }
 
 async fn insert_fixture(client: &Client, docs_url: &str, partition: &str, document: &Value) {
