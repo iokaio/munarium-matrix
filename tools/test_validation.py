@@ -30,7 +30,13 @@ class MatrixRunnerTests(unittest.TestCase):
                 "& (Join-Path $PSScriptRoot 'fixture.ps1')\nexit $LASTEXITCODE\n",
                 encoding="utf-8",
             )
-            result = subprocess.run([PWSH, "-NoProfile", "-File", str(caller)], capture_output=True, text=True, timeout=45)
+            result = subprocess.run(
+                [PWSH, "-NoProfile", "-File", str(caller)],
+                capture_output=True,
+                text=True,
+                timeout=45,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             return json.loads((root / "receipt.json").read_text())
 
@@ -86,6 +92,12 @@ function Invoke-MatrixTests {
             return
         }
         if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost shared state' }
+        $queryFilter = $Arguments | Where-Object { $_ -eq 'changed_fingerprint_reverifies_and_failed_result_blocks_execution' }
+        if ($queryFilter) {
+            $script:Validation.Current['fixture_filter'] = $queryFilter
+            $script:Validation.Current['fixture_arguments'] = @($Arguments)
+            return
+        }
         $script:Validation.Current['fixture_filter'] = $Arguments[3]
     }
 }
@@ -109,11 +121,15 @@ Add-MatrixValidationTiers $true $false $false $false $false
         filters = [s["fixture_filter"] for s in receipt["steps"] if "fixture_filter" in s]
         self.assertEqual(filters, [
             "scenarios::postgres::", "scenarios::cdc::", "document_sync",
-            "document_sources::confluence_oauth::",
+            "document_sources::confluence_oauth::", "changed_fingerprint_reverifies_and_failed_result_blocks_execution",
         ])
         self.assertEqual(steps["matrix.confluence-oauth"]["fixture_arguments"], [
             "test", "-p", "munarium-matrix-server", "--lib",
             "document_sources::confluence_oauth::", "--", "--ignored", "--test-threads=1",
+        ])
+        self.assertEqual(steps["matrix.query-reverification"]["fixture_arguments"], [
+            "test", "-p", "munarium-matrix-server", "--lib",
+            "changed_fingerprint_reverifies_and_failed_result_blocks_execution", "--", "--ignored",
         ])
 
 

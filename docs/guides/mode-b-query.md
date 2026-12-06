@@ -79,10 +79,12 @@ mxctl verify open-pipeline-by-region     # exit 3 if any question failed
 
 Verification reads the source fingerprint before and after the questions. If it
 changes during the run, Matrix refuses the verification; otherwise the response
-includes the observed fingerprint. Run verification again after a source schema
-change. Automatic re-verification on fingerprint changes is not yet implemented
-for query contracts. A failed question means the contract's declared expectation
-did not hold for that run.
+includes the observed fingerprint. A query contract with verified questions is
+verified before its first execution and again when its source fingerprint
+changes. Matrix reserves additional source budget for those questions before
+running them. A failed latest verification refuses execution until a passing
+verification is recorded or the fingerprint changes. A failed question means
+the contract's declared expectation did not hold for that run.
 
 `verify` answers 200 with per-question outcomes even when questions fail: a
 failed question is a result, not a transport error. The exit code is what lets
