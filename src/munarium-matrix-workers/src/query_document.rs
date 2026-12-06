@@ -237,14 +237,16 @@ pub fn check_compiled_history(
         &statement,
         dialect,
     )?;
-    let uses_slice = compiled.parameter_order.iter().any(|name| {
-        contract.spec.parameters.get(name).is_some_and(|parameter| parameter.ty == ColumnType::Date)
-            && matches!(section.parameters.get(name), Some(QueryDocumentBinding::Slice(binding)) if binding.slice)
-    });
-    if !uses_slice
-        || !munarium_matrix_core::query_document::compiled_history_field_is_referenced(
+    let slice_names: Vec<_> = compiled.parameter_order.iter().filter(|name| {
+        contract.spec.parameters.get(*name).is_some_and(|parameter| parameter.ty == ColumnType::Date)
+            && matches!(section.parameters.get(*name), Some(QueryDocumentBinding::Slice(binding)) if binding.slice)
+    }).cloned().collect();
+    if slice_names.is_empty()
+        || !munarium_matrix_core::query_document::compiled_history_predicate(
             &compiled.sql,
             field,
+            &slice_names,
+            &compiled.parameter_order,
         )
     {
         return Err(Refusal::invalid("query_document_history_required", "compiled historical statement must reference the effective-time field and a slice-bound Date parameter"));
@@ -614,6 +616,39 @@ mod tests {
                 .insert(dialect.into(), spec);
             check_compiled_history(&contract, &document.spec.sections[0], dialect)
                 .unwrap_or_else(|refusal| panic!("{dialect}: {refusal:?}"));
+            let reverse = if dialect == "cosmos" {
+                "SELECT c.region FROM opportunities c WHERE :as_of >= c.updated_at"
+            } else {
+                "SELECT region FROM opportunities WHERE :as_of >= updated_at"
+            };
+            contract
+                .spec
+                .statement_by_dialect
+                .get_mut(dialect)
+                .unwrap()
+                .inline = Some(reverse.into());
+            check_compiled_history(&contract, &document.spec.sections[0], dialect)
+                .unwrap_or_else(|refusal| panic!("{dialect} reversed: {refusal:?}"));
+            let wrong = reverse.replace(">=", "<=");
+            contract
+                .spec
+                .statement_by_dialect
+                .get_mut(dialect)
+                .unwrap()
+                .inline = Some(wrong);
+            assert_eq!(
+                check_compiled_history(&contract, &document.spec.sections[0], dialect)
+                    .unwrap_err()
+                    .code,
+                "query_document_history_required",
+                "{dialect}"
+            );
+            contract
+                .spec
+                .statement_by_dialect
+                .get_mut(dialect)
+                .unwrap()
+                .inline = Some(statement.into());
             let mut unbound = document.spec.sections[0].clone();
             unbound.parameters.remove("as_of");
             assert_eq!(

@@ -67,8 +67,10 @@ by a versioned record or event item. `effectiveTimeField` defaults to absent;
 past slices require it to appear in `reads.columns` and in a direct comparison
 to a slice-bound Date parameter in each reviewed dialect statement, using an
 unquoted field identifier. The comparison must be a top-level `AND` conjunct,
-without parentheses around it. The check refuses historical filters containing
-`OR` or `NOT`, file-backed statements, and more complex comparisons; use an
+without parentheses around it, and bound the field at or before the slice:
+`field <= :slice`, `field < :slice`, `field = :slice`, `:slice >= field`,
+`:slice > field`, or `:slice = field`. The check refuses historical filters containing
+`OR` or `NOT`, multiple `WHERE` clauses, set operations, file-backed statements, and more complex comparisons; use an
 inline reviewed statement with a direct comparison. Before execution Matrix
 also checks that the selected compiled statement retains the field and a
 slice-bound Date parameter. The assertion covers the data *and*
@@ -115,7 +117,10 @@ The Matrix gRPC control API provides `RunQueryDocument` and
 worker processes queued jobs but does not create a recurring schedule.
 
 Bind a Server collection to the output prefix, with access controls at least
-as restrictive as the declared document class. Build and activate its index
+as restrictive as the declared document class. Matrix does not send the document
+class with the bulk upload; the collection configuration controls access.
+Paths are unique across Matrix tenants in the shared Server namespace, so give
+each tenant an exclusive prefix. Build and activate its index
 before searching it. The prefix must be exclusive to this Matrix deployment:
 Server bulk ingest permits path replacement, and the Matrix store cannot lock
 other deployments or writers. A result contains each section's evidence ID and
@@ -149,11 +154,11 @@ job must still be checked for publication or a refusal.
 | `result_truncated` | Narrow the reviewed query or raise authorized limits and run a new document; incomplete results are not published. |
 | `policy_denied` or `policy_delegation_unavailable` | Check each declared source class and the document's access level and compartments. |
 | `not_covered` or `asset_invalid` | Check the pinned contract, date and typed bindings against the declaration. |
-| Upload or status remains pending | Check the worker, Server connectivity and the original reservation. A retry re-executes the contracts and can refuse after data changes or a date boundary. Investigate the Server path before recovery. |
+| Upload or status remains pending | Check the worker and Server connectivity, then retry the same document version and slice. Matrix resumes the stored capture without re-executing its sources. |
 
 See the [refusal registry](../errors.md) for the complete vocabulary. A failed
-section prevents publication of the entire document. Changing source policies
-or losing the ability to reproduce a result can prevent retry. Matrix does not
+section prevents publication of the entire document. An unconfirmed upload can
+be retried using its stored bytes and evidence. Matrix does not
 implement a republish or supersession operation; same-result reruns preserve the
 first capture, and changed results are refused.
 

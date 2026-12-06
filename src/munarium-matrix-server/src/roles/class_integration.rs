@@ -66,6 +66,17 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         };
         assert_eq!(single_source.spec.authorization.classes.len(), 1);
         store.apply_asset(&tenant, &asset, &single).await.unwrap();
+        let single_mapping = mapping
+            .replace(
+                "name: class-mapping, version: 1",
+                &format!("name: class-mapping-{class}, version: 1"),
+            )
+            .replace("source: fixture", &format!("source: fixture-{class}"));
+        let asset = munarium_matrix_types::parse_asset(&single_mapping).unwrap();
+        store
+            .apply_asset(&tenant, &asset, &single_mapping)
+            .await
+            .unwrap();
     }
     let captures = Arc::new(Mutex::new(Captures::default()));
     let app = Router::new()
@@ -133,7 +144,7 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         auth: AuthMode::Disabled,
         server_url: Some(server_url),
         server_token_ref: None,
-        target_server_version: "1.5.1".into(),
+        target_server_version: "1.5.2".into(),
         max_concurrency: 4,
         egress_default_deny: true,
         log_format_json: false,
@@ -150,6 +161,59 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         role: "rw".into(),
         disabled_mode: false,
     };
+    for refusal in [
+        crate::rest::op_probe(&state, &caller, "fixture", None, "test")
+            .await
+            .unwrap_err(),
+        crate::rest::op_introspect(&state, &caller, "fixture", None, "test")
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            refusal.0.refusal.unwrap()["code"],
+            "policy_delegation_unavailable"
+        );
+    }
+    let mapping_job = ClaimedJob {
+        id: "reconcile-multi".into(),
+        tenant_id: tenant.clone(),
+        target: "class-mapping".into(),
+        entity: "a".into(),
+        attempts: 1,
+        is_document: false,
+        is_query_document: false,
+    };
+    assert_eq!(
+        run_one_reconcile(&state, &mapping_job)
+            .await
+            .unwrap_err()
+            .code,
+        "sync_destination_not_isolated"
+    );
+    let one_class =
+        format!("      - {{ name: a, accessLevel: 0, credentialRef: 'env:{env_a}' }}\n");
+    let cdc_source = source
+        .replace("name: fixture, version: 1", "name: fixture-cdc, version: 1")
+        .replace(&all_classes, &one_class)
+        .replace("mode: watermark", "mode: cdc");
+    let cdc_mapping = mapping
+        .replace(
+            "name: class-mapping, version: 1",
+            "name: class-cdc, version: 1",
+        )
+        .replace("source: fixture", "source: fixture-cdc");
+    for yaml in [&cdc_source, &cdc_mapping] {
+        let asset = munarium_matrix_types::parse_asset(yaml).unwrap();
+        store.apply_asset(&tenant, &asset, yaml).await.unwrap();
+    }
+    let cdc_job = ClaimedJob {
+        target: "class-cdc".into(),
+        ..mapping_job
+    };
+    assert_eq!(
+        run_one_reconcile(&state, &cdc_job).await.unwrap_err().code,
+        "cdc_class_credentials_not_supported"
+    );
     let refusal = crate::rest::op_enqueue_sync(&state, &caller, "fixture", None, "test")
         .await
         .unwrap_err();
@@ -203,7 +267,7 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         };
         run_one_sync(&state, &single_job).await.unwrap();
         let queued = store
-            .enqueue_mapping(&tenant, "class-mapping", class)
+            .enqueue_mapping(&tenant, &format!("class-mapping-{class}"), class)
             .await
             .unwrap();
         let mapping_job = store

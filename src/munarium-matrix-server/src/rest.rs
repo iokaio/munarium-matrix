@@ -965,7 +965,9 @@ pub(crate) async fn op_probe(
 ) -> ApiResult<ProbeResponse> {
     let name = name.to_string();
     // Load first, so a typo is a 404 rather than a connection attempt.
-    let wiring = crate::runtime::wire(state, &caller.tenant, &name).await?;
+    let source = crate::runtime::load_data_source(state, &caller.tenant, &name).await?;
+    crate::runtime::require_unclassified_source(&source)?;
+    let wiring = crate::runtime::wire_source(state, source).await?;
     let started = std::time::Instant::now();
     let result = wiring.adapter.probe().await;
     let elapsed = started.elapsed().as_millis() as u64;
@@ -1033,7 +1035,9 @@ pub(crate) async fn op_introspect(
     via: &str,
 ) -> ApiResult<IntrospectResponse> {
     let name = name.to_string();
-    let wiring = crate::runtime::wire(state, &caller.tenant, &name).await?;
+    let source = crate::runtime::load_data_source(state, &caller.tenant, &name).await?;
+    crate::runtime::require_unclassified_source(&source)?;
+    let wiring = crate::runtime::wire_source(state, source).await?;
     let (posture, fingerprint) = wiring.adapter.introspect().await?;
 
     // Each posture check is reported individually. A single boolean would hide

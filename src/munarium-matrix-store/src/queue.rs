@@ -110,9 +110,22 @@ impl MatrixStore {
         asset_ref: &str,
         slice: chrono::NaiveDate,
     ) -> Result<String> {
+        let mut tx = self.pool().begin().await?;
+        let lock_key = format!("query-document:{tenant}:{asset_ref}:{slice}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+        let existing: Option<String> = sqlx::query_scalar("SELECT id FROM matrix.sync_jobs WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND is_query_document AND state IN ('queued', 'running') ORDER BY created_at, id LIMIT 1")
+            .bind(tenant).bind(asset_ref).bind(slice.to_string()).fetch_optional(&mut *tx).await?;
+        if let Some(id) = existing {
+            tx.commit().await?;
+            return Ok(id);
+        }
         let id = new_id("sjb");
         sqlx::query("INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, is_query_document) VALUES ($1,$2,$3,$4,true)")
-            .bind(&id).bind(tenant).bind(asset_ref).bind(slice.to_string()).execute(self.pool()).await?;
+            .bind(&id).bind(tenant).bind(asset_ref).bind(slice.to_string()).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(id)
     }
 

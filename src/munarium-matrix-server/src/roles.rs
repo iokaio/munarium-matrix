@@ -495,8 +495,10 @@ async fn run_one_reconcile(state: &Arc<AppState>, job: &ClaimedJob) -> Result<()
         }
     };
     let source = runtime::load_data_source(state, tenant, &mapping.spec.source).await?;
+    require_single_sync_destination(&source.spec.authorization)?;
     let classes = resolve_classes(&source.spec.authorization)?;
     let class = class_for(&classes, job)?;
+    require_class_sync_supported(&source, class)?;
     let wiring = runtime::wire_for_class(state, source, class).await?;
     let identity = identity_for(class);
 

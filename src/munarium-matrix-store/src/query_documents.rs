@@ -47,6 +47,51 @@ impl LockedQueryDocument {
 }
 
 impl MatrixStore {
+    /// Lock an unfinished capture by its immutable document version and date.
+    pub async fn lock_pending_query_document(
+        &self,
+        tenant: &str,
+        document_ref: &str,
+        slice: chrono::NaiveDate,
+    ) -> Result<Option<LockedQueryDocument>> {
+        type Row = (
+            String,
+            String,
+            chrono::NaiveDate,
+            String,
+            Vec<u8>,
+            serde_json::Value,
+            String,
+        );
+        let mut transaction = self.pool().begin().await?;
+        let row: Option<Row> = sqlx::query_as("SELECT path, document_ref, slice_date, fingerprint, body, metadata, state FROM matrix.query_document_publications WHERE tenant_id = $1 AND document_ref = $2 AND slice_date = $3 AND state = 'pending' FOR UPDATE")
+            .bind(tenant).bind(document_ref).bind(slice).fetch_optional(&mut *transaction).await?;
+        Ok(row.map(
+            |(path, document_ref, slice, fingerprint, body, metadata, state)| LockedQueryDocument {
+                transaction,
+                document: StagedQueryDocument {
+                    tenant: tenant.into(),
+                    path,
+                    document_ref,
+                    slice,
+                    fingerprint,
+                    body,
+                    metadata,
+                    published: state == "published",
+                },
+            },
+        ))
+    }
+
+    pub async fn has_pending_query_document(
+        &self,
+        tenant: &str,
+        document_ref: &str,
+        slice: chrono::NaiveDate,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM matrix.query_document_publications WHERE tenant_id = $1 AND document_ref = $2 AND slice_date = $3 AND state = 'pending')")
+            .bind(tenant).bind(document_ref).bind(slice).fetch_one(self.pool()).await?)
+    }
     /// The latest job per date, with the independently persisted publication
     /// state. A failed rerun does not erase a previously published slice.
     pub async fn list_query_document_slices(

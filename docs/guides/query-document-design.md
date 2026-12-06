@@ -91,10 +91,9 @@ Re-running the same slice with the same section results is a no-op, preserving t
 original captured time and evidence references. A changed result refuses rather
 than overwriting the document. This avoids inventing a supersession protocol
 before one exists. If an upload is not confirmed, Matrix retains its original
-bytes. A retry re-executes the contracts and sends those bytes only if the results still
-match. The retry can be refused if the source changed or the UTC date advanced
-without preserved history; an operator must investigate the reservation and
-Server state. A manifest diff does not provide an atomic create-only operation.
+bytes. A retry of a pending reservation sends those bytes without re-executing
+the sources, even if the source or UTC date has changed. A manifest diff does
+not provide an atomic create-only operation.
 
 Server bulk ingest permits replacement at an existing path. The Matrix
 reservation can coordinate only workers sharing its store; it cannot stop an

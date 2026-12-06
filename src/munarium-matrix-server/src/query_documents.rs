@@ -41,13 +41,25 @@ pub(crate) async fn enqueue_slice(
         .map_err(|_| Refusal::policy_denied("query-document execution requires a write role"))?;
     let document = load_document(state, &caller.tenant, name).await?;
     let today = chrono::Utc::now().date_naive();
-    if document.spec.sections.is_empty() {
+    if !munarium_matrix_types::validate::is_valid(
+        &munarium_matrix_types::validate::validate_query_document(&document),
+    ) {
         return Err(Refusal::invalid(
             "asset_invalid",
-            "query document has no sections",
+            "query document declaration is invalid",
         ));
     }
-    for section in &document.spec.sections {
+    if !document.spec.slices.dates.contains(&slice) {
+        return Err(Refusal::not_covered(
+            "slice is not declared by the query document",
+        ));
+    }
+    let pending = state
+        .store
+        .has_pending_query_document(&caller.tenant, &document.metadata.asset_ref(), slice)
+        .await
+        .map_err(|e| Refusal::source_unavailable(format!("query-document status: {e}")))?;
+    for section in document.spec.sections.iter().filter(|_| !pending) {
         let contract =
             crate::runtime::load_contract(state, &caller.tenant, &section.contract).await?;
         munarium_matrix_workers::query_document::prepare_section(
@@ -276,7 +288,33 @@ pub async fn publish_slice(
     document: &QueryDocumentDoc,
     slice: chrono::NaiveDate,
 ) -> Result<PublicationOutcome, Refusal> {
+    caller
+        .require_rw()
+        .map_err(|_| Refusal::policy_denied("query-document execution requires a write role"))?;
+    if !munarium_matrix_types::validate::is_valid(
+        &munarium_matrix_types::validate::validate_query_document(document),
+    ) {
+        return Err(Refusal::invalid(
+            "asset_invalid",
+            "query document declaration is invalid",
+        ));
+    }
+    if !document.spec.slices.dates.contains(&slice) {
+        return Err(Refusal::not_covered(
+            "slice is not declared by the query document",
+        ));
+    }
     let server = crate::runtime::open_server_client(state)?;
+    if let Some(lock) = state
+        .store
+        .lock_pending_query_document(&caller.tenant, &document.metadata.asset_ref(), slice)
+        .await
+        .map_err(|e| {
+            Refusal::source_unavailable(format!("query-document publication store: {e}"))
+        })?
+    {
+        return publish_locked(server.as_ref(), lock, &document.metadata.name).await;
+    }
     let executed = execute_slice(state, caller, document, slice).await?;
     let proposed = render_staged(document, &caller.tenant, slice, &executed)?;
     publish_staged(
@@ -298,6 +336,14 @@ async fn publish_staged(
         munarium_matrix_store::StoreError::Conflict(_) => Refusal::invalid("query_document_slice_changed", "this slice path already has a different reserved result; choose a new document name"),
         other => Refusal::source_unavailable(format!("query-document publication store: {other}")),
     })?;
+    publish_locked(server, lock, name).await
+}
+
+async fn publish_locked(
+    server: &dyn munarium_matrix_server_client::ServerClient,
+    lock: munarium_matrix_store::query_documents::LockedQueryDocument,
+    name: &str,
+) -> Result<PublicationOutcome, Refusal> {
     let path = lock.document.path.clone();
     if lock.document.published {
         return Ok(PublicationOutcome {
@@ -439,13 +485,16 @@ mod tests {
     struct EvidenceAndIngest {
         evidence: Vec<String>,
         uploads: Vec<(String, String)>,
+        fail_upload: bool,
     }
 
     #[tokio::test]
     #[ignore = "needs the disposable T0 PostgreSQL fixture"]
     async fn joined_query_documents_publish_separate_slices() {
         use crate::config::{AuthMode, Config, Role};
-        use axum::{extract::State, routing::post, Json, Router};
+        use axum::{
+            extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+        };
         use munarium_matrix_types::Asset;
 
         let store_url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL")
@@ -494,13 +543,22 @@ mod tests {
                 post(
                     |State(fake): State<Arc<std::sync::Mutex<EvidenceAndIngest>>>,
                      Json(request): Json<serde_json::Value>| async move {
+                        let mut fake = fake.lock().unwrap();
+                        if std::mem::take(&mut fake.fail_upload) {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({"error":"fixture"})),
+                            )
+                                .into_response();
+                        }
                         let path = request["files"][0]["filename"].as_str().unwrap().to_owned();
                         let bytes = request["files"][0]["content_base64"]
                             .as_str()
                             .unwrap()
                             .to_owned();
-                        fake.lock().unwrap().uploads.push((path, bytes));
+                        fake.uploads.push((path, bytes));
                         Json(serde_json::json!({"stored":1,"skipped_existing":0,"failed":0}))
+                            .into_response()
                     },
                 ),
             )
@@ -552,7 +610,7 @@ mod tests {
             auth: AuthMode::Disabled,
             server_url: Some(server_url),
             server_token_ref: None,
-            target_server_version: "1.5.1".into(),
+            target_server_version: "1.5.2".into(),
             max_concurrency: 4,
             egress_default_deny: true,
             log_format_json: false,
@@ -673,7 +731,24 @@ mod tests {
             assert!(fake.uploads.is_empty());
         }
 
+        fake.lock().unwrap().fail_upload = true;
+        assert!(publish_slice(&state, &caller, &document, yesterday)
+            .await
+            .is_err());
+        assert_eq!(fake.lock().unwrap().evidence.len(), 2);
+        sqlx::query("INSERT INTO crm.query_document_events (event_id, account_id, effective_on, amount, private_note) VALUES ($1,$2,$3,30,'hidden-fixture')")
+            .bind(account + 3).bind(account).bind(yesterday).execute(&admin).await.unwrap();
         let first = publish_slice(&state, &caller, &document, yesterday)
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.lock().unwrap().evidence.len(),
+            2,
+            "resume must not execute sources again"
+        );
+        sqlx::query("DELETE FROM crm.query_document_events WHERE event_id = $1")
+            .bind(account + 3)
+            .execute(&admin)
             .await
             .unwrap();
         let second_sql = include_str!("../../../fixtures/query-documents/second-slice.sql")
@@ -697,6 +772,7 @@ mod tests {
         assert!(
             first_body.contains("| 10 |")
                 && !first_body.contains("| 20 |")
+                && !first_body.contains("| 30 |")
                 && !first_body.contains("hidden-fixture")
         );
         drop(first_row);
@@ -868,10 +944,12 @@ mod tests {
                 .unwrap()
                 .already_published
         );
-        let job_id = store
-            .enqueue_query_document(&tenant, "test@1", staged.slice)
-            .await
-            .unwrap();
+        let (job_a, job_b) = tokio::join!(
+            store.enqueue_query_document(&tenant, "test@1", staged.slice),
+            store.enqueue_query_document(&tenant, "test@1", staged.slice)
+        );
+        let job_id = job_a.unwrap();
+        assert_eq!(job_id, job_b.unwrap(), "active jobs must be deduplicated");
         let statuses = store
             .list_query_document_slices(&tenant, "test@1", &[staged.slice])
             .await
@@ -884,6 +962,13 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
+        assert_eq!(
+            store
+                .enqueue_query_document(&tenant, "test@1", staged.slice)
+                .await
+                .unwrap(),
+            job_id
+        );
         let mut job = munarium_matrix_store::queue::ClaimedJob {
             id: job_id.clone(),
             tenant_id: tenant.clone(),
@@ -910,8 +995,14 @@ mod tests {
             statuses[0].refusal.as_ref().unwrap()["code"],
             "query_document_slice_changed"
         );
-        sqlx::query("DELETE FROM matrix.sync_jobs WHERE id = $1")
+        let next_job = store
+            .enqueue_query_document(&tenant, "test@1", staged.slice)
+            .await
+            .unwrap();
+        assert_ne!(next_job, job_id);
+        sqlx::query("DELETE FROM matrix.sync_jobs WHERE id = $1 OR id = $2")
             .bind(&job_id)
+            .bind(&next_job)
             .execute(store.pool())
             .await
             .unwrap();

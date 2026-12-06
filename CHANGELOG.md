@@ -30,6 +30,11 @@
 
 ### Fixed
 
+- Query-document backfills require an upper-bound slice predicate in the reviewed and compiled statements.
+- Pending query-document uploads resume their stored capture; active jobs for a slice are deduplicated.
+- Query-document rendering escapes Markdown, distinguishes nulls and orders rows deterministically (`query-documents@2`).
+- Probe, introspection and reconciliation apply the source's class restrictions.
+- Drain queued sync jobs before upgrading; jobs created before class selection was recorded must be submitted again.
 - DynamoDB Local requires an explicit development opt-in outside tests.
 - Compile MySQL and SQL Server contracts using their declared dialect names.
 - Query-document captures check Date bindings and historical effective-time filters.
@@ -37,7 +42,11 @@
 - Mode A sync refuses multiple authorization classes when separate destinations cannot be verified.
 - Bind query parameters in the order the statement uses them.
 
-## 1.5.1 — maintenance release (unreleased)
+### Known limits
+
+- Interactive Mode B selects the first declared class when permitted classes have the same access level; an explicit tie-break policy is deferred to a later release.
+
+## 1.5.1 — maintenance release
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed
 workflow. The image release process now builds and certifies both architectures

@@ -144,21 +144,51 @@ pub fn compile(statement: &str, scope: &Scope<'_>) -> Result<CompiledStatement> 
     if position < tokens.len() {
         keyword(&tokens, &mut position, "WHERE")?;
         loop {
-            let name = word(&tokens, &mut position)?;
-            attribute(&name, scope)?;
+            let first_parameter = match tokens.get(position) {
+                Some(Token::Parameter(parameter)) => {
+                    position += 1;
+                    Some(parameter.clone())
+                }
+                _ => None,
+            };
+            let first_attribute = if first_parameter.is_none() {
+                Some(word(&tokens, &mut position)?)
+            } else {
+                None
+            };
             let Some(Token::Compare(operator)) = tokens.get(position) else {
                 return Err(invalid("only comparison predicates are supported"));
             };
+            let operator = operator.clone();
             position += 1;
-            let Some(Token::Parameter(parameter)) = tokens.get(position) else {
-                return Err(invalid("PartiQL predicates require bound parameters"));
+            let (name, parameter, operator) = if let Some(parameter) = first_parameter {
+                let name = word(&tokens, &mut position)?;
+                let operator = match operator.as_str() {
+                    "<" => ">",
+                    "<=" => ">=",
+                    ">" => "<",
+                    ">=" => "<=",
+                    "=" => "=",
+                    _ => return Err(invalid("unsupported PartiQL comparison")),
+                };
+                (name, parameter, operator.to_string())
+            } else {
+                let Some(Token::Parameter(parameter)) = tokens.get(position) else {
+                    return Err(invalid("PartiQL predicates require bound parameters"));
+                };
+                position += 1;
+                (
+                    first_attribute.expect("attribute was parsed"),
+                    parameter.clone(),
+                    operator,
+                )
             };
-            if !scope.parameters.contains(parameter) {
+            attribute(&name, scope)?;
+            if !scope.parameters.contains(&parameter) {
                 return Err(invalid("PartiQL parameter is not declared"));
             }
-            position += 1;
             key_bounded |= name == scope.partition_key && operator == "=";
-            order.push(parameter.clone());
+            order.push(parameter);
             filters.push(format!("\"{name}\" {operator} ?"));
             if position == tokens.len() {
                 break;
@@ -193,6 +223,36 @@ pub fn compile(statement: &str, scope: &Scope<'_>) -> Result<CompiledStatement> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_first_comparisons_are_normalized_without_changing_direction() {
+        let attributes = BTreeSet::from(["effective_at".to_string()]);
+        let denied = BTreeSet::new();
+        let parameters = BTreeSet::from(["as_of".to_string()]);
+        let scope = Scope {
+            table: "events",
+            attributes: &attributes,
+            denied: &denied,
+            parameters: &parameters,
+            partition_key: "",
+            allow_scan: true,
+        };
+        for (operator, expected) in [
+            (">=", "<="),
+            (">", "<"),
+            ("=", "="),
+            ("<=", ">="),
+            ("<", ">"),
+        ] {
+            let statement =
+                format!("SELECT effective_at FROM events WHERE :as_of {operator} effective_at");
+            let compiled = compile(&statement, &scope).unwrap();
+            assert!(compiled
+                .sql
+                .contains(&format!("\"effective_at\" {expected} ?")));
+            assert_eq!(compiled.parameter_order, ["as_of"]);
+        }
+    }
 
     #[test]
     fn accepts_a_bounded_query_and_binds_every_occurrence() {

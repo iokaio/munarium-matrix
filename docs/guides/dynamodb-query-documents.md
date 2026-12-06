@@ -111,7 +111,8 @@ table and is not query isolation.
 A capture-now slice uses the current UTC date; without preserved history every
 Date parameter must bind to that slice. A past slice requires the reviewed
 contract to declare `history.preservesHistory: true` and an effective-time
-attribute, with a direct comparison to a slice-bound Date parameter. The
+attribute, with a direct upper-bound comparison to a slice-bound Date parameter
+as described in the [historical-slice rules](query-documents.md#historical-slices). The
 assertion must be true of the retained data and the reviewed query, including
 updates and deletions. A filter on a current-state table does not reconstruct
 overwritten or removed items. The fixture therefore makes no history claim and

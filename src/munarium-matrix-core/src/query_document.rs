@@ -2,40 +2,64 @@
 //! Pure rendering for sealed query-document sections.
 
 use crate::derivation::ComputedDerivation;
-use crate::result::{RowIdRule, TypedResult};
+use crate::result::TypedResult;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-pub const QUERY_DOCUMENT_RENDER_VERSION: &str = "query-documents@1";
+pub const QUERY_DOCUMENT_RENDER_VERSION: &str = "query-documents@2";
 
-/// Check an identifier in the compiler's executable statement, excluding
-/// comments, string literals and parameter names.
-pub fn compiled_history_field_is_referenced(statement: &str, field: &str) -> bool {
+/// Verify the predicate in the compiler's executable statement, mapping its
+/// positional placeholders back to the declared parameter names.
+pub fn compiled_history_predicate(
+    statement: &str,
+    field: &str,
+    names: &[String],
+    parameter_order: &[String],
+) -> bool {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::tokenizer::{Token, Tokenizer};
 
     let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
         return false;
     };
-    let mut previous = None;
+    let mut question_index = 0;
+    let mut normalized = Vec::new();
     for token in tokens {
-        if matches!(token, Token::Whitespace(_)) {
-            continue;
+        match &token {
+            Token::Placeholder(value) if value == "?" => {
+                let Some(name) = parameter_order.get(question_index) else {
+                    return false;
+                };
+                question_index += 1;
+                normalized.push(format!(":{name}"));
+            }
+            Token::Placeholder(value) if value.starts_with('$') => {
+                let Some(index) = value[1..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                else {
+                    return false;
+                };
+                let Some(name) = parameter_order.get(index) else {
+                    return false;
+                };
+                normalized.push(format!(":{name}"));
+            }
+            _ => normalized.push(token.to_string()),
         }
-        if matches!(&token, Token::Word(word) if word.value == field)
-            && !matches!(previous, Some(Token::Colon | Token::AtSign))
-        {
-            return true;
-        }
-        previous = Some(token);
     }
-    false
+    history_predicate(&normalized.join(" "), field, names, true)
 }
 
 /// Conservatively recognize a direct effective-time comparison in a reviewed
 /// statement. The ordinary dialect compiler must still accept the statement
 /// before it can execute. Strings and comments never count as identifiers.
 pub fn history_field_compares_to_slice(statement: &str, field: &str, names: &[String]) -> bool {
+    history_predicate(statement, field, names, false)
+}
+
+fn history_predicate(statement: &str, field: &str, names: &[String], compiled: bool) -> bool {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::tokenizer::{Token, Tokenizer};
 
@@ -46,8 +70,21 @@ pub fn history_field_compares_to_slice(statement: &str, field: &str, names: &[St
         .into_iter()
         .filter(|token| !matches!(token, Token::Whitespace(_)))
         .collect();
-    let is_word = |token: &Token, name: &str| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value == name);
+    let is_word = |token: &Token, name: &str| matches!(token, Token::Word(word) if (compiled || word.quote_style.is_none()) && word.value == name);
     let keyword = |token: &Token, name: &str| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(name));
+    if tokens
+        .iter()
+        .filter(|token| keyword(token, "where"))
+        .count()
+        != 1
+        || tokens.iter().any(|token| {
+            ["union", "intersect", "except"]
+                .iter()
+                .any(|name| keyword(token, name))
+        })
+    {
+        return false;
+    }
     let Some(start) = tokens.iter().position(|token| keyword(token, "where")) else {
         return false;
     };
@@ -90,12 +127,8 @@ pub fn history_field_compares_to_slice(statement: &str, field: &str, names: &[St
             _ => 0,
         }
     };
-    let comparison = |token: &Token| {
-        matches!(
-            token,
-            Token::Eq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
-        )
-    };
+    let field_first = |token: &Token| matches!(token, Token::Eq | Token::Lt | Token::LtEq);
+    let parameter_first = |token: &Token| matches!(token, Token::Eq | Token::Gt | Token::GtEq);
     let starts_conjunct = |start: usize| {
         let mut depth = 0_i32;
         for token in &filter[..start] {
@@ -127,7 +160,7 @@ pub fn history_field_compares_to_slice(statement: &str, field: &str, names: &[St
         };
         if is_word(token, field)
             && (index == 0 || !matches!(filter[index - 1], Token::Colon | Token::AtSign))
-            && filter.get(index + 1).is_some_and(comparison)
+            && filter.get(index + 1).is_some_and(field_first)
             && len > 0
             && starts_conjunct(field_start)
             && ends_conjunct(index + 2 + len)
@@ -135,13 +168,27 @@ pub fn history_field_compares_to_slice(statement: &str, field: &str, names: &[St
             return true;
         }
         let len = parameter_len(&filter[index..]);
-        if len > 0
-            && filter.get(index + len).is_some_and(comparison)
+        let field_index = index + len + 1;
+        let field_len = if filter
+            .get(field_index)
+            .is_some_and(|token| is_word(token, field))
+        {
+            1
+        } else if matches!(filter.get(field_index), Some(Token::Word(_)))
+            && matches!(filter.get(field_index + 1), Some(Token::Period))
             && filter
-                .get(index + len + 1)
+                .get(field_index + 2)
                 .is_some_and(|token| is_word(token, field))
+        {
+            3
+        } else {
+            0
+        };
+        if len > 0
+            && filter.get(index + len).is_some_and(parameter_first)
+            && field_len > 0
             && starts_conjunct(index)
-            && ends_conjunct(index + len + 2)
+            && ends_conjunct(field_index + field_len)
         {
             return true;
         }
@@ -206,6 +253,15 @@ fn escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '|' => out.push_str("&#124;"),
             '\\' => out.push_str("&#92;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '(' => out.push_str("&#40;"),
+            ')' => out.push_str("&#41;"),
+            '!' => out.push_str("&#33;"),
+            '*' => out.push_str("&#42;"),
+            '#' => out.push_str("&#35;"),
+            '`' => out.push_str("&#96;"),
+            '_' => out.push_str("&#95;"),
             '\n' | '\r' => out.push_str("<br>"),
             c if c.is_control() => out.push_str("&#xfffd;"),
             c => out.push(c),
@@ -299,11 +355,7 @@ pub fn render_query_document(
             .rows
             .iter()
             .map(|row| {
-                let values: Vec<_> = row
-                    .cells
-                    .iter()
-                    .map(|cell| cell.canonical_text().unwrap_or_default())
-                    .collect();
+                let values: Vec<_> = row.cells.iter().map(|cell| cell.canonical_text()).collect();
                 let bytes: Vec<_> = row
                     .cells
                     .iter()
@@ -312,12 +364,13 @@ pub fn render_query_document(
                 (bytes, values)
             })
             .collect();
-        if result.schema.row_id_rule == RowIdRule::Keys {
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
-        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, values) in rows {
             for value in values {
-                write!(body, "| {} ", escape(&value)).unwrap();
+                match value {
+                    Some(value) => write!(body, "| {} ", escape(&value)).unwrap(),
+                    None => body.push_str("| *NULL* "),
+                }
             }
             body.push_str("|\n");
         }
@@ -342,18 +395,108 @@ pub fn render_query_document(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn history_predicates_enforce_direction_for_all_placeholder_styles() {
+        let names = vec!["as_of".to_string()];
+        for (dialect, marker) in [
+            ("postgres", "$1"),
+            ("mysql", "$1"),
+            ("sqlserver", "$1"),
+            ("dynamodb-partiql", "?"),
+            ("cosmos", "@as_of"),
+        ] {
+            for (operator, allowed) in [
+                ("<=", true),
+                ("<", true),
+                ("=", true),
+                (">=", false),
+                (">", false),
+            ] {
+                let raw = format!("SELECT value FROM records WHERE effective_at {operator} :as_of");
+                let compiled =
+                    format!("SELECT value FROM records WHERE effective_at {operator} {marker}");
+                assert_eq!(
+                    super::history_field_compares_to_slice(&raw, "effective_at", &names),
+                    allowed,
+                    "{dialect} {raw}"
+                );
+                assert_eq!(
+                    super::compiled_history_predicate(&compiled, "effective_at", &names, &names),
+                    allowed,
+                    "{dialect} {compiled}"
+                );
+            }
+            for (operator, allowed) in [
+                (">=", true),
+                (">", true),
+                ("=", true),
+                ("<=", false),
+                ("<", false),
+            ] {
+                let raw =
+                    format!("SELECT value FROM records WHERE :as_of {operator} r.effective_at");
+                let compiled =
+                    format!("SELECT value FROM records WHERE {marker} {operator} r.effective_at");
+                assert_eq!(
+                    super::history_field_compares_to_slice(&raw, "effective_at", &names),
+                    allowed,
+                    "{dialect} {raw}"
+                );
+                assert_eq!(
+                    super::compiled_history_predicate(&compiled, "effective_at", &names, &names),
+                    allowed,
+                    "{dialect} {compiled}"
+                );
+            }
+            for suffix in [
+                " OR value = 1",
+                " UNION SELECT value FROM records WHERE value = 1",
+                " AND value IN (SELECT value FROM records WHERE value = 1)",
+            ] {
+                let raw = format!("SELECT value FROM records WHERE effective_at <= :as_of{suffix}");
+                assert!(
+                    !super::history_field_compares_to_slice(&raw, "effective_at", &names),
+                    "{dialect} {raw}"
+                );
+                let sql =
+                    format!("SELECT value FROM records WHERE effective_at <= {marker}{suffix}");
+                assert!(
+                    !super::compiled_history_predicate(&sql, "effective_at", &names, &names),
+                    "{dialect} {sql}"
+                );
+            }
+        }
+    }
+    #[test]
     fn compiler_quoted_history_field_is_recognized() {
-        assert!(super::compiled_history_field_is_referenced(
+        assert!(super::compiled_history_predicate(
             "SELECT \"region\" FROM \"events\" WHERE \"effective_on\" <= ?",
             "effective_on",
+            &["as_of".into()],
+            &["as_of".into()],
         ));
-        assert!(!super::compiled_history_field_is_referenced(
+        assert!(!super::compiled_history_predicate(
             "SELECT 'effective_on' FROM events WHERE region = ?",
             "effective_on",
+            &["as_of".into()],
+            &["as_of".into()],
+        ));
+        let names = ["as_of".into()];
+        let order = ["other".into(), "as_of".into()];
+        assert!(!super::compiled_history_predicate(
+            "SELECT effective_on FROM events WHERE effective_on <= $1 AND other = $2",
+            "effective_on",
+            &names,
+            &order,
+        ));
+        assert!(!super::compiled_history_predicate(
+            "SELECT effective_on FROM events WHERE effective_on <= ? AND other = ?",
+            "effective_on",
+            &names,
+            &order,
         ));
     }
     use super::*;
-    use crate::{AuthorizationClass, Column, ColumnType, ResultSchema, Row, Value};
+    use crate::{AuthorizationClass, Column, ColumnType, ResultSchema, Row, RowIdRule, Value};
 
     fn result() -> TypedResult {
         TypedResult {
@@ -393,6 +536,54 @@ mod tests {
                 .unwrap()
                 .to_utc(),
         }
+    }
+
+    #[test]
+    fn escapes_markdown_distinguishes_null_and_sorts_position_rows() {
+        assert_eq!(
+            escape("[]()!*#`_<>|\\"),
+            "&#91;&#93;&#40;&#41;&#33;&#42;&#35;&#96;&#95;&lt;&gt;&#124;&#92;"
+        );
+        let mut data = TypedResult {
+            schema: ResultSchema {
+                columns: vec![Column::new("text", "text", ColumnType::String).nullable()],
+                row_id_rule: RowIdRule::Position,
+                order_by: vec!["text".into()],
+            },
+            rows: vec![
+                Row::new(vec![Value::String("z".into())]),
+                Row::new(vec![Value::String("[]()!*#`_<>|\\".into())]),
+                Row::new(vec![Value::Null]),
+                Row::new(vec![Value::String("".into())]),
+            ],
+            truncated: false,
+            denied_columns: vec![],
+            authorization_class: AuthorizationClass::default(),
+        };
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        let params = BTreeMap::new();
+        let render = |data: &TypedResult| {
+            render_query_document("reports", "sample", date, &[section(data, &params, "ev")])
+                .unwrap()
+                .body
+        };
+        let first = render(&data);
+        assert!(first.contains("| *NULL* |"));
+        assert!(first.contains("|  |"));
+        assert!(first.contains("&#91;&#93;&#40;&#41;&#33;&#42;&#35;&#96;&#95;&lt;&gt;&#124;&#92;"));
+        data.rows.reverse();
+        let second = render(&data);
+        let table = |body: &str| {
+            body.split("### Results\n\n")
+                .nth(1)
+                .unwrap()
+                .split("\n### Derivations")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(table(&first), table(&second));
+        assert!(first.contains("Render version: query-documents@2"));
     }
 
     #[test]

@@ -759,7 +759,7 @@ mod verification_tests {
             auth: crate::config::AuthMode::Disabled,
             server_url: None,
             server_token_ref: None,
-            target_server_version: "1.5.1".into(),
+            target_server_version: "1.5.2".into(),
             max_concurrency: 1,
             egress_default_deny: true,
             log_format_json: false,
