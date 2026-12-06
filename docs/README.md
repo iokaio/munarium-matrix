@@ -28,6 +28,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [api/rest.md](api/rest.md) | The REST surface, beside the generated [openapi.json](api/openapi.json). |
 | [guides/mode-a-materialize.md](guides/mode-a-materialize.md) | Mode A: render source rows into a governed collection, and why a watermark cannot see a delete. |
 | [guides/mode-b-query.md](guides/mode-b-query.md) | Mode B: contracts, metric views and native data views — one execution path, and what makes a result sealable. |
+| [Query-document coordination design](guides/query-document-design.md) | Proposed declaration and history names for query-document and NoSQL work; not yet implemented. |
 | [guides/mode-c-reconcile.md](guides/mode-c-reconcile.md) | Mode C: shadow first, the two promotion gates, and why rollback is supersession. |
 | [Image release](ops/image-release.md) | Rehearse, publish and verify Matrix container images. |
 | [ops/runbooks.md](ops/runbooks.md) | Resnapshot, retention and legal holds, the circuit breaker — each with the reasoning that decides whether to act. |

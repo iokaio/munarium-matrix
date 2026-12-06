@@ -1,0 +1,99 @@
+# Query-document declaration: coordination design
+
+This is the proposed declaration for the 1.5.2 query-document work. It is not
+implemented in this revision: Matrix cannot yet apply this asset or run it.
+The names below coordinate the query-document and NoSQL query-contract work.
+
+A `QueryDocument` is a separate asset with an ordered `spec.sections` list.
+Each section names an existing reviewed `QueryContract` and binds its declared
+parameters. A reserved slice binding supplies the same date to each section;
+the other bindings are literal typed values. The declaration contains no
+statement text and does not select an adapter or dialect. Each section executes
+through its contract's ordinary Mode B path and seals its own evidence.
+
+```yaml
+apiVersion: munarium.ioka.io/v1
+kind: QueryDocument
+metadata:
+  name: monthly-pipeline
+  version: 1
+spec:
+  outputPrefix: reports/pipeline
+  authorizationClass:
+    accessLevel: 2
+    compartments: [sales]
+  slices:
+    dates: ["2026-09-30", "2026-10-31"]
+  sections:
+    - name: opportunities
+      contract: open-opportunities@1
+      sourceClass: sales
+      parameters:
+        as_of: { slice: true }
+    - name: accounts
+      contract: active-accounts@1
+      sourceClass: sales
+      parameters:
+        as_of: { slice: true }
+```
+
+The intended path is `<outputPrefix>/<document-name>/<slice>.md`. A section's
+contract description, bindings, typed result, derivations, completeness,
+snapshot information, evidence ID and logical result hash appear in that
+section. Sections retain declaration order. Their reads may occur at different
+times and have different snapshot markers; the document must not claim a
+shared atomic snapshot unless that is independently established. A failure to
+execute or seal any section prevents publication of the whole document.
+
+The document class is mandatory. Each section's `sourceClass` must resolve an
+explicitly declared source class under the existing authorization rules, and the document
+class must dominate every section's class. A source-native fallback class is
+not a declaration of a document class. Collection access must enforce the
+document class; metadata alone is not an access control.
+
+## History declaration
+
+The proposed optional `spec.history` on a `QueryContract` names a reviewed
+historical-read capability independently of the adapter:
+
+```yaml
+spec:
+  history:
+    preservesHistory: true
+    effectiveTimeField: effective_at
+```
+
+`preservesHistory` asserts that the data and the reviewed statement together
+can reconstruct the state for the requested slice, including updates and
+deletions. `effectiveTimeField` identifies the date or timestamp attribute or
+column used by a versioned-record or event-item design. It is optional for an
+engine-native historical read that does not use such a field. This declaration
+is an operator assertion, not proof that retention, version selection or the
+statement is correct. A field name alone cannot establish historical coverage;
+for example, filtering current records by `updated_at` cannot recover deleted
+or overwritten records. The normal contract review and adapter limits still
+apply.
+
+Without `history.preservesHistory: true`, a section may only capture the
+current run date or the period end being closed, and a past backfill is refused.
+Every section must satisfy that rule independently. A truncated section is
+refused; the document is not published with incomplete results presented as
+complete.
+
+## Publication and retries
+
+A slice path is immutable. The intended implementation records the publication
+decision durably and coordinates concurrent workers before upload. Re-running
+the same slice with the same section results is a no-op, preserving the
+original captured time and evidence references. A changed result refuses rather
+than overwriting the document. This avoids inventing a supersession protocol
+before one exists. The design must also recover safely when a worker stops
+between Server upload and recording completion; a manifest diff by itself does
+not provide an atomic create-only operation.
+
+The existing queue runs submitted work but does not establish a recurring
+calendar schedule. An operator scheduler or cron can submit slices until a
+recurring scheduler is implemented. The cross-repository evidence and bulk
+ingest wire contract is expected to remain unchanged; Matrix's own REST and
+gRPC APIs need new operations. This remains to be confirmed during
+implementation.
