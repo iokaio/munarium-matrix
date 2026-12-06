@@ -252,7 +252,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         contract::{EvidenceBlock, QueryIntent},
         Asset,
     };
-    use munarium_matrix_workers::{execute_with_result, ExecuteContext};
+    use munarium_matrix_workers::{execute_with_result, verify, ExecuteContext};
     let adapter =
         CosmosAdapter::from_source(&source(origin, true), |_| Ok::<_, ()>(fictional_key()))
             .unwrap();
@@ -295,6 +295,10 @@ spec:
       id: {type: string, key: true}
       units: {type: int64}
     columnOrder: [id, units]
+  verifiedQuestions:
+    - question: Orders in west
+      parameters: {region: west}
+      expect: {rows: 2}
 "#,
     )
     .unwrap();
@@ -339,6 +343,27 @@ spec:
     assert_eq!(
         first_manifest.artifact_hash,
         artifact_hash(&server.evidence_bytes(&evidence_id).unwrap())
+    );
+    let verified = verify(&worker_adapter, &server, &contract, "fixture", &ctx).await;
+    assert_eq!(verified.len(), 1);
+    assert!(verified[0].ok, "{:?}", verified[0].failures);
+    assert_eq!(
+        verified[0].logical_result_hash.as_deref(),
+        Some(first_manifest.logical_result_hash.as_str())
+    );
+    let before_fingerprint = worker_adapter.introspect().await.unwrap().1.fingerprint;
+    let mut changed_source = source(origin, true);
+    changed_source.spec.connection["columns"][4]["scale"] = json!(6);
+    let changed_adapter = support::query_adapter::QueryTestAdapter(
+        CosmosAdapter::from_source(&changed_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
+    );
+    let after_fingerprint = changed_adapter.introspect().await.unwrap().1.fingerprint;
+    assert_ne!(before_fingerprint, after_fingerprint);
+    let reverified = verify(&changed_adapter, &server, &contract, "fixture", &ctx).await;
+    assert!(reverified[0].ok, "{:?}", reverified[0].failures);
+    assert_eq!(
+        reverified[0].logical_result_hash.as_deref(),
+        Some(first_manifest.logical_result_hash.as_str())
     );
     insert_fixture(
         client,
