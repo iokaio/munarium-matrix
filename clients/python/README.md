@@ -65,8 +65,15 @@ while `mgmt` reads status, skips and denials or resets a pass.
 from munarium_matrix import FolderSource, FolderTarget, MatrixClient
 
 target = FolderTarget("documents", "uploads/documents", "loader", "env:INGEST_TOKEN")
-source = FolderSource("docs", 1, "documents", "readers", target,
-                      include=("**/*.md",), exclude=("drafts/**",))
+source = FolderSource(
+    "docs",
+    1,
+    "documents",
+    "readers",
+    target,
+    include=("**/*.md",),
+    exclude=("drafts/**",),
+)
 with MatrixClient("http://127.0.0.1:18190", token="rw-token") as mx:
     mx.apply(source.to_json())
     mx.sync_documents("docs")
