@@ -44,6 +44,8 @@ const IDLE_POLL: Duration = Duration::from_secs(2);
 /// database that is down, say. Longer than the idle poll so a broken store does
 /// not become a hot loop against itself.
 const ERROR_BACKOFF: Duration = Duration::from_secs(10);
+/// A folder is re-enumerated at most once per minute while the service runs.
+const FOLDER_POLL_SECONDS: i64 = 60;
 
 /// Spawn the loops this role calls for.
 pub fn spawn(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
@@ -54,6 +56,8 @@ pub fn spawn(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
         tracing::info!(worker = "sync", "role loop starting");
         let s = state.clone();
         handles.push(tokio::spawn(async move { sync_loop(s).await }));
+        let s = state.clone();
+        handles.push(tokio::spawn(async move { folder_poll_loop(s).await }));
     }
     if role.runs_reconcile() {
         tracing::info!(worker = "reconcile", "role loop starting");
@@ -64,6 +68,26 @@ pub fn spawn(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
     // caller holding the other end of the deadline. Queueing it would add
     // latency to something already on the turn path.
     handles
+}
+
+async fn folder_poll_loop(state: Arc<AppState>) {
+    loop {
+        if draining(&state) {
+            return;
+        }
+        match state
+            .store
+            .enqueue_due_folder_poll(FOLDER_POLL_SECONDS)
+            .await
+        {
+            Ok(true) => continue,
+            Ok(false) => tokio::time::sleep(IDLE_POLL).await,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not schedule folder polling");
+                tokio::time::sleep(ERROR_BACKOFF).await;
+            }
+        }
+    }
 }
 
 fn worker_id(state: &AppState, kind: &str) -> String {
@@ -136,7 +160,9 @@ async fn sync_loop(state: Arc<AppState>) {
         match state.store.claim_sync_job(&worker, job_lease_secs()).await {
             Ok(Some(job)) => {
                 let id = job.id.clone();
-                let outcome = if job.is_document {
+                let outcome = if job.is_query_document {
+                    crate::query_documents::run_job(&state, &job).await
+                } else if job.is_document {
                     crate::document_sources::run_job(&state, &job).await
                 } else {
                     run_one_sync(&state, &job).await
@@ -155,7 +181,16 @@ async fn sync_loop(state: Arc<AppState>) {
                         ("failed", Some(r.message.as_str()))
                     }
                 };
-                if let Err(e) = state.store.finish_sync_job(&id, status, detail).await {
+                let finish = if job.is_query_document {
+                    state
+                        .store
+                        .finish_query_document_job(&job, outcome.as_ref().err())
+                        .await
+                        .map(|_| ())
+                } else {
+                    state.store.finish_sync_job(&id, status, detail).await
+                };
+                if let Err(e) = finish {
                     // The one genuinely bad case: we cannot record what
                     // happened, so the job may be re-claimed after its lease
                     // expires. Say so loudly.
@@ -625,9 +660,10 @@ mod tests {
     async fn each_role_spawns_only_the_loops_it_owns() {
         // The loop count IS the role contract: a query container that spawned a
         // sync loop would quietly compete for jobs it was never scaled for.
-        assert_eq!(spawn(state_with_role(Role::Sync)).len(), 1);
+        // Sync owns both the job consumer and the folder-poll scheduler.
+        assert_eq!(spawn(state_with_role(Role::Sync)).len(), 2);
         assert_eq!(spawn(state_with_role(Role::Reconcile)).len(), 1);
-        assert_eq!(spawn(state_with_role(Role::All)).len(), 2);
+        assert_eq!(spawn(state_with_role(Role::All)).len(), 3);
         assert_eq!(
             spawn(state_with_role(Role::Control)).len(),
             0,
@@ -651,7 +687,7 @@ mod tests {
         state.draining.store(true, Ordering::Relaxed);
 
         let handles = spawn(state);
-        assert_eq!(handles.len(), 2);
+        assert_eq!(handles.len(), 3);
         let stopped = tokio::time::timeout(Duration::from_secs(2), async {
             for h in handles {
                 h.await.expect("a role loop must not panic on the way out");

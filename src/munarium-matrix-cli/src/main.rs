@@ -19,7 +19,7 @@ USAGE
 COMMANDS
   apply -f <file>            Apply an asset (including DataSource and DocumentSource)
   validate -f <file>         Validate without applying (local when no server is set)
-  list <kind> [--all]        kind: datasources | document-sources | contracts | mappings
+  list <kind> [--all]        kind: datasources | document-sources | contracts | query-documents | mappings
   info <kind> <name>         Print the applied YAML, verbatim
   journal [--limit N]        Recent journal entries (mgmt token)
   health                     Per-source health
@@ -29,6 +29,8 @@ COMMANDS
   verify-view <view>         Run a metric view's questions and record its fingerprint (exit 3 if any fail)
   sync <source>              Enqueue a sync run, one job per authorization class
   sync-documents <source>    Enqueue a document-source sync
+  query-documents run <name> --slice <YYYY-MM-DD>  Enqueue a query-document slice
+  query-documents slices <name>                    List slice statuses
   reset-document-pass <source>  Restart a stuck enumeration (Matrix mgmt token)
   document-denials list [--after <id>]  List pending denials (Matrix mgmt token)
   document-denials acknowledge <id>    Acknowledge a denial applied in Server
@@ -84,6 +86,7 @@ fn kind_path(kind: &str) -> Option<&'static str> {
     match kind {
         "datasources" | "datasource" | "ds" => Some("datasources"),
         "document-sources" | "document-source" => Some("document-sources"),
+        "query-documents" | "query-document" => Some("query-documents"),
         "contracts" | "contract" => Some("contracts"),
         "mappings" | "mapping" => Some("mappings"),
         "metricviews" | "metricview" | "mv" => Some("metricviews"),
@@ -99,6 +102,44 @@ async fn run(args: &[String]) -> i32 {
     };
 
     match cmd {
+        "query-documents" => {
+            let client = client();
+            match (args.get(1).map(String::as_str), args.get(2)) {
+                (Some("run"), Some(name)) => {
+                    let Some(slice) = flag(args, "--slice") else {
+                        eprintln!("query-documents run needs --slice YYYY-MM-DD");
+                        return 2;
+                    };
+                    match client.run_query_document(name, slice).await {
+                        Ok(result) => {
+                            println!("{}", result.jobs.join("\n"));
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("{error}");
+                            1
+                        }
+                    }
+                }
+                (Some("slices"), Some(name)) => match client.query_document_slices(name).await {
+                    Ok(result) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&result).expect("slice status serializes")
+                        );
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        1
+                    }
+                },
+                _ => {
+                    eprintln!("query-documents needs run <name> --slice <date> or slices <name>");
+                    2
+                }
+            }
+        }
         "sync-documents" => {
             let Some(source) = args.get(1) else {
                 eprintln!("sync-documents needs a document source name");
@@ -622,5 +663,19 @@ fn print_findings(findings: &[validate::Finding]) {
         if !f.path.is_empty() {
             println!("         at {}", f.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn query_documents_require_a_slice_and_are_a_registry_kind() {
+        assert_eq!(kind_path("query-documents"), Some("query-documents"));
+        assert_eq!(
+            run(&["query-documents".into(), "run".into(), "report".into()]).await,
+            2
+        );
     }
 }

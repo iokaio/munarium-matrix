@@ -30,7 +30,13 @@ class MatrixRunnerTests(unittest.TestCase):
                 "& (Join-Path $PSScriptRoot 'fixture.ps1')\nexit $LASTEXITCODE\n",
                 encoding="utf-8",
             )
-            result = subprocess.run([PWSH, "-NoProfile", "-File", str(caller)], capture_output=True, text=True, timeout=45)
+            result = subprocess.run(
+                [PWSH, "-NoProfile", "-File", str(caller)],
+                capture_output=True,
+                text=True,
+                timeout=45,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             return json.loads((root / "receipt.json").read_text())
 
@@ -54,6 +60,28 @@ function Invoke-ValidationCommand { throw 'image unavailable' }
 Add-ValidationStep 'image' { Assert-MatrixValidationImage 'fixture@sha256:missing' }
 """, 3)
         self.assertEqual(receipt["steps"][0]["reason"], "missing_image")
+
+    def test_postgres_preflight_inspects_the_exact_digest(self):
+        image = "fictional/image:tag@sha256:" + "b" * 64
+        for status, output, exit_code, reason in [
+            (0, "sha256:" + "a" * 64, 0, "completed"),
+            (1, "", 3, "missing_image"),
+            (0, "not-an-image-id", 1, "malformed_output"),
+        ]:
+            with self.subTest(status=status, output=output):
+                receipt = self.run_fixture(f"""
+function Invoke-ValidationCommand {{
+    param($Executable, $Arguments, [switch]$Capture, $AcceptExitCodes)
+    if ($Executable -ne 'docker' -or $Arguments[0] -ne 'image' -or
+        $Arguments[1] -ne 'inspect' -or $Arguments[2] -ne '{image}' -or
+        $Arguments[3] -ne '--format' -or $Arguments[4] -ne '{{{{.Id}}}}' -or
+        -not $Capture -or 1 -notin $AcceptExitCodes) {{ throw 'wrong image check' }}
+    $script:Validation.Current.commands += @{{exit_code={status}}}
+    if ('{output}') {{ return '{output}' }}
+}}
+Add-ValidationStep 'image' {{ Assert-MatrixLocalImage '{image}' }}
+""", exit_code)
+                self.assertEqual(receipt["steps"][0]["reason"], reason)
 
     def test_missing_selected_environment_is_incomplete_not_passed(self):
         receipt = self.run_fixture("""
@@ -109,6 +137,14 @@ function Invoke-ValidationCommand {{
 Add-ValidationStep 'image' {{ Assert-MatrixValidationImage '{image}' }}
 """, exit_code)
                 self.assertEqual(receipt["steps"][0]["reason"], reason)
+    def test_pinned_index_digest_is_checked_against_repository_digests(self):
+        self.run_fixture("""
+Add-ValidationStep 'digest' {
+    $image = 'pgvector/pgvector:pg16@sha256:fixture'
+    if (-not (Test-MatrixPinnedImage $image @('pgvector/pgvector@sha256:fixture'))) { throw 'index digest rejected' }
+    if (Test-MatrixPinnedImage $image @('pgvector/pgvector@sha256:other')) { throw 'wrong digest accepted' }
+}
+""", 0)
 
     @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable for prerequisite resolution")
     def test_registered_steps_keep_arguments_and_shared_database(self):
@@ -121,6 +157,12 @@ function Invoke-ValidationCommand {
 function Invoke-MatrixTests {
     param($Arguments)
     if ($Arguments -contains '--ignored') {
+        if ($Arguments -contains 'query_document') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost query-document database' }
+            $script:Validation.Current['fixture_filter'] = 'query_document'
+            $script:Validation.Current['fixture_arguments'] = @($Arguments)
+            return
+        }
         if ($Arguments -contains 'class_connections_use_their_own_postgres_principals') {
             if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
             $script:Validation.Current['fixture_filter'] = 'class_connections_use_their_own_postgres_principals'
@@ -134,6 +176,12 @@ function Invoke-MatrixTests {
             return
         }
         if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost shared state' }
+        $queryFilter = $Arguments | Where-Object { $_ -eq 'changed_fingerprint_reverifies_and_failed_result_blocks_execution' }
+        if ($queryFilter) {
+            $script:Validation.Current['fixture_filter'] = $queryFilter
+            $script:Validation.Current['fixture_arguments'] = @($Arguments)
+            return
+        }
         $script:Validation.Current['fixture_filter'] = $Arguments[3]
     }
 }
@@ -157,12 +205,16 @@ Add-MatrixValidationTiers $true $false $false $false $false
         filters = [s["fixture_filter"] for s in receipt["steps"] if "fixture_filter" in s]
         self.assertEqual(filters, [
             "scenarios::postgres::", "scenarios::cdc::",
-            "class_connections_use_their_own_postgres_principals", "document_sync",
-            "document_sources::confluence_oauth::",
+            "query_document", "class_connections_use_their_own_postgres_principals", "document_sync",
+            "document_sources::confluence_oauth::", "changed_fingerprint_reverifies_and_failed_result_blocks_execution",
         ])
         self.assertEqual(steps["matrix.confluence-oauth"]["fixture_arguments"], [
             "test", "-p", "munarium-matrix-server", "--lib",
             "document_sources::confluence_oauth::", "--", "--ignored", "--test-threads=1",
+        ])
+        self.assertEqual(steps["matrix.query-reverification"]["fixture_arguments"], [
+            "test", "-p", "munarium-matrix-server", "--lib",
+            "changed_fingerprint_reverifies_and_failed_result_blocks_execution", "--", "--ignored",
         ])
 
 

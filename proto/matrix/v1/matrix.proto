@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Munarium Matrix — the gRPC data plane.
 //
-// ONE service, ONE server-streaming RPC. Registry, journal, reports and ops
-// stay REST; this plane exists for the call that benefits from streaming —
+// Query execution and query-document control share this gRPC plane. Most
+// registry, journal, reports and ops remain REST. Execute benefits from streaming —
 // an execute whose progress is worth watching and whose cancellation should
 // reach the source — and for a deployment posture in which gRPC is the
 // first-class transport (owner's decision, 2026-08-29: gRPC is a core
 // philosophy for Ioka; the §5.1 latency trigger no longer gates it).
 //
-// THIS FILE IS NOT A SECOND CONTRACT. `contract/*.schema.json` remains
-// the one normative definition, vendored into the server. Every message here
-// mirrors a contract type field for field, with the same names; open JSON
+// THIS FILE IS NOT A SECOND CROSS-REPOSITORY CONTRACT. `contract/*.schema.json`
+// remains normative for Server evidence. Execute messages mirror those types;
+// query-document control messages describe Matrix's own API. Open JSON
 // values ride as `google.protobuf.Value`, and the evidence manifest — whose
 // schema is the normative one — rides as a `google.protobuf.Struct` rather
 // than a hand-maintained mirror of its sixty fields. The drift check is a
@@ -23,8 +23,8 @@ package matrix.v1;
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 
-// The query plane. Served only by a role that serves the query plane
-// (`all` or `query`); a control or sync container refuses at the service.
+// Execute is served by `all` or `query`; query-document control is served by
+// `all` or `control`. Other roles do not mount this service.
 service MatrixQuery {
   // Execute a verified query contract. The stream carries progress stages,
   // then exactly one terminal event: the evidence block, or a typed refusal.
@@ -38,6 +38,26 @@ service MatrixQuery {
   // Cancellation is native: dropping the stream aborts the execution task,
   // and a budget unit reserved for it is reclaimed by the sweep.
   rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
+  rpc RunQueryDocument(RunQueryDocumentRequest) returns (RunQueryDocumentResponse);
+  rpc ListQueryDocumentSlices(ListQueryDocumentSlicesRequest) returns (ListQueryDocumentSlicesResponse);
+}
+
+message RunQueryDocumentRequest { string name = 1; string slice = 2; }
+message RunQueryDocumentResponse {
+  oneof outcome { string job_id = 1; Refusal refusal = 2; }
+}
+message ListQueryDocumentSlicesRequest { string name = 1; }
+message QueryDocumentSlice {
+  string slice = 1;
+  optional string job_id = 2;
+  string state = 3;
+  optional Refusal refusal = 4;
+  optional string path = 5;
+  bool published = 6;
+}
+message QueryDocumentSlices { repeated QueryDocumentSlice slices = 1; }
+message ListQueryDocumentSlicesResponse {
+  oneof outcome { QueryDocumentSlices result = 1; Refusal refusal = 2; }
 }
 
 message ExecuteRequest {

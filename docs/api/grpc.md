@@ -1,12 +1,13 @@
 # The gRPC data plane — `matrix.v1`
 
-One service, one RPC, on its own port. Everything else — registry, journal,
-reports, ops — is REST ([rest.md](rest.md)).
+The `MatrixQuery` service exposes streaming query execution and two
+query-document control operations on its own port. Other registry, journal,
+reports and ops routes use REST ([rest.md](rest.md)).
 
 | | |
 |---|---|
 | Port | **50151** (`MUNARIUM_MATRIX_GRPC_ADDR`; `disabled` turns it off) |
-| Roles | served by `all` and `query`; `control` and `sync` answer `UNIMPLEMENTED` |
+| Roles | `Execute`: `all` and `query`; query-document control: `all` and `control`. `sync` and `reconcile` do not mount the listener. |
 | Transport | h2c from the container; TLS is the ingress's job — an `http2`-capable ingress or Gateway in front of the container terminates it |
 | Auth | `authorization: Bearer <token>` metadata, the same static or capability token REST takes |
 | Extras | `grpc.health.v1.Health` and server reflection on the same listener — and health's descriptor is registered WITH reflection, without which the `Health/Check` line below answers "target server does not expose service" against a server that is serving it (found on a real cluster, 2026-08-30) |
@@ -53,12 +54,21 @@ conformance tier asserts exactly that.
 
 ## One contract
 
-`matrix.proto` mirrors `contract/*.schema.json` field for field. Open
+Execute's contract messages mirror `contract/*.schema.json` field for field. Open
 JSON values are `google.protobuf.Value`; the evidence manifest is a
 `google.protobuf.Struct`, because its JSON schema is the normative one and a
 hand-maintained proto mirror of it would be a second contract. The drift check
 is a test that round-trips every committed contract example through the
-messages and back.
+messages and back. The query-document control messages are Matrix API types;
+they do not change the vendored Matrix–Server evidence contract.
+
+## Query-document control
+
+`RunQueryDocument` takes `name` and a `slice` in `YYYY-MM-DD` form. It returns
+a queued `job_id` or a typed refusal. `ListQueryDocumentSlices` takes `name`
+and returns each declared slice's latest job state, refusal, path and publication
+flag, or a typed refusal. Both call the same control operations as REST. The
+run requires a write token; listing requires an authenticated token.
 
 ## Trying it
 
@@ -78,5 +88,4 @@ names a **metric view** in the same field and carries the `semantic` block
 (`provider`, `measures`, `dimensions`, `filters`). The stream is identical —
 progress stages, then one block or one refusal — and so is the evidence: a
 `[evidence/<id>#<row>]` citation into a metric-view result resolves like any
-other. There is no second service and no second RPC; a metric view is a
-different way of choosing the statement, not a different plane.
+other. A metric view is a different way of choosing the statement for Execute.

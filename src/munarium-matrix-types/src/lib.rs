@@ -18,7 +18,7 @@ pub mod validate;
 
 pub use assets::{
     ClaimMappingDoc, DataSourceDoc, DataViewDoc, Metadata, MetricViewDoc, QueryContractDoc,
-    API_VERSION,
+    QueryDocumentDoc, API_VERSION,
 };
 pub use contract::{
     ArtifactKind, EvidenceBlock, EvidenceManifest, ObservationBatch, QueryIntent, TypedValueDto,
@@ -35,6 +35,7 @@ pub enum Asset {
     DataSource(Box<DataSourceDoc>),
     DocumentSource(Box<DocumentSourceDoc>),
     QueryContract(Box<QueryContractDoc>),
+    QueryDocument(Box<QueryDocumentDoc>),
     ClaimMapping(Box<ClaimMappingDoc>),
     MetricView(Box<MetricViewDoc>),
     DataView(Box<DataViewDoc>),
@@ -46,6 +47,7 @@ impl Asset {
             Asset::DataSource(_) => "DataSource",
             Asset::DocumentSource(_) => "DocumentSource",
             Asset::QueryContract(_) => "QueryContract",
+            Asset::QueryDocument(_) => "QueryDocument",
             Asset::ClaimMapping(_) => "ClaimMapping",
             Asset::MetricView(_) => "MetricView",
             Asset::DataView(_) => "DataView",
@@ -57,6 +59,7 @@ impl Asset {
             Asset::DataSource(d) => &d.metadata,
             Asset::DocumentSource(d) => &d.metadata,
             Asset::QueryContract(d) => &d.metadata,
+            Asset::QueryDocument(d) => &d.metadata,
             Asset::ClaimMapping(d) => &d.metadata,
             Asset::MetricView(d) => &d.metadata,
             Asset::DataView(d) => &d.metadata,
@@ -72,6 +75,7 @@ impl Asset {
             Asset::DataSource(d) => validate::validate_data_source(d),
             Asset::DocumentSource(d) => validate::validate_document_source(d),
             Asset::QueryContract(d) => validate::validate_query_contract(d),
+            Asset::QueryDocument(d) => validate::validate_query_document(d),
             Asset::ClaimMapping(d) => validate::validate_claim_mapping(d),
             Asset::MetricView(d) => validate::validate_metric_view(d),
             Asset::DataView(d) => validate::validate_data_view(d),
@@ -85,7 +89,7 @@ pub enum ParseError {
     Yaml(#[from] serde_saphyr::Error),
     #[error("missing `kind`")]
     NoKind,
-    #[error("unknown kind '{0}' (expected DataSource, DocumentSource, QueryContract, ClaimMapping, MetricView or DataView)")]
+    #[error("unknown kind '{0}' (expected DataSource, DocumentSource, QueryContract, QueryDocument, ClaimMapping, MetricView or DataView)")]
     UnknownKind(String),
     #[error("DocumentSource did not parse")]
     DocumentSource,
@@ -130,6 +134,9 @@ pub fn parse_asset(yaml: &str) -> Result<Asset, ParseError> {
             from_yaml(yaml).map_err(|_| ParseError::DocumentSource)?,
         ))),
         "QueryContract" => Ok(Asset::QueryContract(Box::new(
+            from_yaml(yaml).map_err(typed)?,
+        ))),
+        "QueryDocument" => Ok(Asset::QueryDocument(Box::new(
             from_yaml(yaml).map_err(typed)?,
         ))),
         "ClaimMapping" => Ok(Asset::ClaimMapping(Box::new(
@@ -230,6 +237,37 @@ spec:
 "#;
 
     #[test]
+    fn contract_history_is_optional_and_dialect_neutral() {
+        let yaml = CONTRACT.replace(
+            "  source: crm\n",
+            "  source: crm\n  history: { preservesHistory: true, effectiveTimeField: effective_at }\n",
+        );
+        let Asset::QueryContract(contract) = parse_asset(&yaml).unwrap() else {
+            panic!("expected query contract")
+        };
+        let history = contract.spec.history.unwrap();
+        assert!(history.preserves_history);
+        assert_eq!(
+            history.effective_time_field.as_deref(),
+            Some("effective_at")
+        );
+        let bad = yaml.replace("preservesHistory", "preserveHistory");
+        assert!(parse_asset(&bad).is_err());
+        let native = CONTRACT.replace(
+            "  source: crm\n",
+            "  source: crm\n  history: { preservesHistory: true }\n",
+        );
+        let Asset::QueryContract(contract) = parse_asset(&native).unwrap() else {
+            panic!("expected query contract")
+        };
+        assert_eq!(contract.spec.history.unwrap().effective_time_field, None);
+        let Asset::QueryContract(contract) = parse_asset(CONTRACT).unwrap() else {
+            panic!("expected query contract")
+        };
+        assert!(contract.spec.history.is_none());
+    }
+
+    #[test]
     fn the_three_kinds_parse_and_validate() {
         for (yaml, kind) in [
             (DATASOURCE, "DataSource"),
@@ -266,6 +304,40 @@ spec:
                 "{name}: {findings:?}"
             );
         }
+    }
+
+    #[test]
+    fn dynamodb_contract_validation_checks_the_reviewed_statement() {
+        let Asset::QueryContract(mut doc) = parse_asset(CONTRACT).unwrap() else {
+            panic!("query contract fixture");
+        };
+        let statement = doc.spec.statement_by_dialect.remove("postgres").unwrap();
+        doc.spec
+            .statement_by_dialect
+            .insert("dynamodb-partiql".into(), statement);
+        doc.spec
+            .statement_by_dialect
+            .get_mut("dynamodb-partiql")
+            .unwrap()
+            .inline = Some("SELECT region FROM opportunities WHERE region = :as_of".into());
+        let findings = validate::validate_query_contract(&doc);
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.code == "contract.statement-not-compilable"),
+            "{findings:?}"
+        );
+        doc.spec.policy.denied_columns.push("region".into());
+        let findings = validate::validate_query_contract(&doc);
+        assert!(findings
+            .iter()
+            .any(|f| f.code == "contract.statement-not-compilable"));
+        doc.spec.policy.denied_columns.clear();
+        doc.spec.reads.tables.clear();
+        let findings = validate::validate_query_contract(&doc);
+        assert!(findings
+            .iter()
+            .any(|f| f.code == "contract.statement-not-compilable"));
     }
 
     #[test]

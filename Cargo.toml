@@ -6,6 +6,7 @@ members = [
     "src/munarium-matrix-core",
     "src/munarium-matrix-adapter",
     "src/munarium-matrix-docsource",
+    "src/munarium-matrix-docsource-folder",
     "src/munarium-matrix-docsource-objstore",
     "src/munarium-matrix-docsource-box",
     "src/munarium-matrix-docsource-confluence",
@@ -29,7 +30,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.5.1"
+version = "1.5.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/iokaio/munarium-matrix"
@@ -43,6 +44,7 @@ munarium-matrix-types = { path = "src/munarium-matrix-types" }
 munarium-matrix-core = { path = "src/munarium-matrix-core" }
 munarium-matrix-adapter = { path = "src/munarium-matrix-adapter" }
 munarium-matrix-docsource = { path = "src/munarium-matrix-docsource" }
+munarium-matrix-docsource-folder = { path = "src/munarium-matrix-docsource-folder" }
 munarium-matrix-docsource-objstore = { path = "src/munarium-matrix-docsource-objstore" }
 munarium-matrix-docsource-box = { path = "src/munarium-matrix-docsource-box" }
 munarium-matrix-docsource-confluence = { path = "src/munarium-matrix-docsource-confluence" }

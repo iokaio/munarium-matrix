@@ -27,6 +27,8 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+munarium-matrix-docsource-folder = { workspace = true }
+tempfile = "3"
 munarium-matrix-adapter-landing = { workspace = true }
 sqlx = { workspace = true }
 # The live tier seeds a memory version and a document-derived claim through the

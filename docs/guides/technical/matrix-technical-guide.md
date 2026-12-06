@@ -57,6 +57,9 @@ This guide uses four evidence labels deliberately:
 | **Compose-tested** | Black-box scenarios exercise real local services over the network. |
 | **Live-proven** | A recorded, reviewable cycle exercised the actual managed provider or a deployed Matrix. |
 
+For dated, multi-section contract results, see the [query-document guide](../query-documents.md)
+for the publication boundary, history declaration and current qualification.
+
 ## 1. Executive technical evaluation
 
 ### 1.1 What Matrix is
@@ -348,6 +351,10 @@ text.
 | Databricks, Snowflake, BigQuery, Cube, dbt | — | — | Not in this repository — Munarium Matrix Enterprise; a core build refuses them by name with `adapter_not_available` | Registered through `adapters::AdapterRegistry`. |
 | SQL Server | Snapshot, watermark | SQL | Compose 7/7 | No CDC; certificate mode must be chosen deliberately. |
 | MySQL | Snapshot, watermark | SQL | Compose 7/7 | No binlog CDC; cancellation capability is false. |
+| [DynamoDB](../../adapters/dynamodb.md#mode-b-queries) | Snapshot and watermark Scan | PartiQL with a partition key or declared, budgeted scan | DynamoDB Local and mock Server | No point-in-time query isolation; live AWS and real Server remain unqualified. |
+
+The [DynamoDB query-document guide](../dynamodb-query-documents.md) documents
+the local Server search exercise and the outstanding shared-feature integration.
 
 The full evidence and cycle record is maintained in
 [`build-matrix.md`](../../adapters/build-matrix.md). Treat that file, not the
@@ -426,6 +433,11 @@ that is not sealed must be replayable.*
   column list and row filter.
 
 ### 6.2 The durable sequence
+
+Binary document sources use a separate document-sync worker. The
+[folder connector](../../adapters/local-folder.md) reads version-pinned bytes
+from a confined mount and records document provenance and skips in Matrix. It
+does not seal the record-source count and coverage described below.
 
 The sync worker in
 [`sync.rs`](../../../src/munarium-matrix-workers/src/sync.rs) performs these

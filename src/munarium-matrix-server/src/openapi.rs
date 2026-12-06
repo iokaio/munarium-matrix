@@ -40,6 +40,8 @@ fn schemas() -> serde_json::Value {
         AssetListResponse,
         JobAccepted,
         DocumentSourceItemStatus,
+        DocumentSkipStatus,
+        DocumentSkipPage,
         PendingDocumentDenial,
         PendingDocumentDenials,
         JournalEntry,
@@ -117,6 +119,16 @@ pub fn document() -> serde_json::Value {
             "responses": { "200": { "description": "document upload status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DocumentSourceItemStatus" } } } }, "403": { "description": "management role required" }, "404": { "description": "document upload not found" } }
           }
         },
+        "/v1/document-sources/{name}/skips": {
+          "get": { "summary": "List current document-source skips (mgmt)",
+            "parameters": [
+              { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "after", "in": "query", "required": false, "schema": { "type": "string" } },
+              { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } }
+            ],
+            "responses": { "200": { "description": "a page of skipped source items", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DocumentSkipPage" } } } }, "403": { "description": "management role required" } }
+          }
+        },
         "/v1/document-sources/{name}/reset-pass": {
           "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
           "post": { "summary": "Reset an active document enumeration pass (mgmt)", "responses": { "200": { "description": "asset reference and whether an active pass was reset" }, "403": { "description": "management role required" }, "404": { "description": "document source not found" } } }
@@ -144,6 +156,13 @@ pub fn document() -> serde_json::Value {
           "post": { "summary": "Apply a QueryContract", "responses": { "200": { "description": "applied" } } }
         },
         "/v1/contracts/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/query-documents": {
+          "get": { "summary": "List query documents", "responses": { "200": { "description": "assets" } } },
+          "post": { "summary": "Apply a QueryDocument", "responses": { "200": { "description": "applied" } } }
+        },
+        "/v1/query-documents/{name}": { "get": { "summary": "The applied query-document YAML", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/query-documents/{name}/runs": { "post": { "summary": "Enqueue a query-document slice", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["slice"], "properties": { "slice": { "type": "string", "format": "date" } }, "additionalProperties": false } } } }, "responses": { "200": { "description": "queued job id" }, "400": { "description": "invalid slice or history declaration" } } } },
+        "/v1/query-documents/{name}/slices": { "get": { "summary": "List declared slice and publication statuses", "responses": { "200": { "description": "slice statuses" } } } },
         "/v1/metricviews": {
           "get": { "summary": "List metric-view overlays", "responses": { "200": { "description": "assets" } } },
           "post": { "summary": "Apply a MetricView", "responses": { "200": { "description": "applied" } } }

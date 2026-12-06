@@ -108,7 +108,7 @@ pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> 
         "list concrete media types, such as application/pdf",
     );
     require(
-        !spec.egress.allow_hosts.is_empty()
+        (spec.connector == DocumentConnector::Folder || !spec.egress.allow_hosts.is_empty())
             && spec.egress.allow_hosts.iter().all(|host| {
                 looks_like_a_hostname(host)
                     || host
@@ -206,7 +206,30 @@ pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> 
             ));
         }
     }
+    if spec.connector == DocumentConnector::Folder {
+        require_folder_settings(doc, &mut findings);
+    }
     findings
+}
+
+fn require_folder_settings(doc: &crate::DocumentSourceDoc, findings: &mut Vec<Finding>) {
+    let settings = &doc.spec.connection.settings;
+    let valid = settings.len() == 1
+        && settings.get("path").is_some_and(|path| {
+            !path.is_empty()
+                && path.len() <= 1024
+                && !path.contains(['\\', '\0', ':'])
+                && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        })
+        && doc.spec.connection.credential_refs.is_empty()
+        && doc.spec.scope.path_prefix.is_none();
+    if !valid {
+        findings.push(Finding::new(
+            "document-source.folder",
+            "spec.connection",
+            "folder needs one relative path, no source credentials and no pathPrefix",
+        ));
+    }
 }
 
 /// A validation finding. `code` is the stable identity; the message is for a
@@ -455,11 +478,11 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
             }
         }
         AuthorizationStrategy::SourceNative => {
-            if !spec.authorization.classes.is_empty() {
+            if spec.authorization.classes.len() > 1 {
                 f.push(Finding::new(
                     "authorization.classes-ignored",
                     "spec.authorization.classes",
-                    "strategy source_native does not use declared classes",
+                    "strategy source_native uses only the first declared class",
                 ));
             }
         }
@@ -722,6 +745,107 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
 // QueryContract
 // ---------------------------------------------------------------------------
 
+/// Validate a query-document declaration without connecting to its sources.
+/// Contract existence, parameter types and source classes are checked again
+/// against the pinned contracts and sources before execution.
+pub fn validate_query_document(doc: &QueryDocumentDoc) -> Vec<Finding> {
+    use chrono::Datelike;
+    use std::collections::BTreeSet;
+
+    fn segment(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 128
+            && value != "."
+            && value != ".."
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+    let mut findings = check_envelope(&doc.api_version, &doc.kind, "QueryDocument", &doc.metadata);
+    let mut check = |condition: bool, path: &str, message: &str| {
+        if !condition {
+            findings.push(Finding::new("query-document.invalid", path, message));
+        }
+    };
+    let spec = &doc.spec;
+    check(
+        segment(&doc.metadata.name),
+        "metadata.name",
+        "use a safe path segment of at most 128 ASCII characters",
+    );
+    check(spec.output_prefix.len() <= 900 && spec.output_prefix.split('/').all(segment) && spec.output_prefix.split('/').next() != Some("evidence") && spec.output_prefix.len() + doc.metadata.name.len() + 16 <= 1024, "spec.outputPrefix", "use a non-reserved relative path with safe segments and a total output path of at most 1024 bytes");
+    let class = &spec.authorization_class;
+    let mut compartments = BTreeSet::new();
+    check(
+        class.access_level >= 0
+            && class.compartments.len() <= 64
+            && class.compartments.iter().all(|c| {
+                !c.trim().is_empty()
+                    && c.len() <= 128
+                    && !c.chars().any(char::is_control)
+                    && compartments.insert(c)
+            }),
+        "spec.authorizationClass",
+        "declare a nonnegative access level and at most 64 distinct, nonempty compartments",
+    );
+    let mut dates = BTreeSet::new();
+    check(
+        (1..=366).contains(&spec.slices.dates.len())
+            && spec
+                .slices
+                .dates
+                .iter()
+                .all(|date| (1..=9999).contains(&date.year()) && dates.insert(date)),
+        "spec.slices.dates",
+        "declare 1 to 366 distinct dates",
+    );
+    check(
+        (1..=16).contains(&spec.sections.len()),
+        "spec.sections",
+        "declare 1 to 16 sections",
+    );
+    let mut names = BTreeSet::new();
+    for section in &spec.sections {
+        check(
+            segment(&section.name) && names.insert(&section.name),
+            "spec.sections.name",
+            "use distinct safe section names",
+        );
+        let pinned = section
+            .contract
+            .split_once('@')
+            .is_some_and(|(name, version)| {
+                segment(name)
+                    && version
+                        .parse::<i32>()
+                        .is_ok_and(|v| v > 0 && version == v.to_string())
+            });
+        check(
+            pinned,
+            "spec.sections.contract",
+            "pin each contract as name@version with a positive version",
+        );
+        check(
+            segment(&section.source_class),
+            "spec.sections.sourceClass",
+            "name an explicitly declared source class",
+        );
+        check(
+            section.parameters.len() <= 64
+                && section.parameters.iter().all(|(name, binding)| {
+                    segment(name)
+                        && match binding {
+                            QueryDocumentBinding::Slice(v) => v.slice,
+                            QueryDocumentBinding::Literal(_) => true,
+                        }
+                }),
+            "spec.sections.parameters",
+            "use at most 64 named typed literals or { slice: true } bindings",
+        );
+    }
+    findings
+}
+
 /// The declared result, as a core [`ResultSchema`] — the bridge between the
 /// asset grammar and the kernel that hashes things.
 /// The allowlist a contract's statement is compiled against.
@@ -784,6 +908,48 @@ pub fn compile_scope_for_dialect(
         &spec.parameters.keys().cloned().collect::<Vec<_>>(),
     )
     .deny(&spec.policy.denied_columns)
+}
+
+/// Compile a reviewed contract using the same rules at apply and execution.
+/// DynamoDB verifies the actual partition key against DescribeTable in the
+/// adapter, where the configured source and its key are available.
+pub fn compile_contract_statement(
+    spec: &QueryContractSpec,
+    statement: &str,
+    dialect: &str,
+) -> Result<munarium_matrix_core::CompiledStatement, munarium_matrix_core::Refusal> {
+    if dialect != "dynamodb-partiql" {
+        return munarium_matrix_core::compile(
+            statement,
+            dialect,
+            &compile_scope_for_dialect(spec, dialect),
+        );
+    }
+    if spec.reads.tables.len() != 1 {
+        return Err(munarium_matrix_core::Refusal::not_covered(
+            "DynamoDB PartiQL contracts must declare exactly one table in reads.tables",
+        ));
+    }
+    let mut columns = spec
+        .reads
+        .columns
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    columns.extend(spec.result.columns.keys().cloned());
+    let denied = spec.policy.denied_columns.iter().cloned().collect();
+    let parameters = spec.parameters.keys().cloned().collect();
+    let scope = munarium_matrix_core::partiql::Scope {
+        table: &spec.reads.tables[0],
+        attributes: &columns,
+        denied: &denied,
+        parameters: &parameters,
+        partition_key: "",
+        // Validation cannot identify a source's key. The adapter verifies it
+        // before I/O, allowing an unbounded query only with the annotation.
+        allow_scan: true,
+    };
+    munarium_matrix_core::partiql::compile(statement, &scope)
 }
 
 pub fn contract_schema(spec: &QueryContractSpec) -> ResultSchema {
@@ -855,11 +1021,7 @@ pub fn validate_query_contract(doc: &QueryContractDoc) -> Vec<Finding> {
         let Some(sql) = st.inline.as_deref() else {
             continue;
         };
-        if let Err(e) = munarium_matrix_core::compile::compile(
-            sql,
-            dialect,
-            &compile_scope_for_dialect(spec, dialect),
-        ) {
+        if let Err(e) = compile_contract_statement(spec, sql, dialect) {
             f.push(Finding::new(
                 "contract.statement-not-compilable",
                 &format!("spec.statementByDialect.{dialect}"),

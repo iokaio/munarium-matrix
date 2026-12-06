@@ -473,6 +473,24 @@ async fn open_adapter_for_class(
             crate::config::resolve_secret,
         )?));
     }
+    if source.spec.adapter == AdapterKind::Dynamodb {
+        if let Some(reference) = class.credential_ref.as_deref() {
+            require_dynamodb_tenant(&state.config.auth)?;
+            let config = DynamoConfig::from_data_source_for_class(source, &class.name, reference)?;
+            let secret = crate::config::resolve_secret(reference).map_err(|_| {
+                Refusal::invalid(
+                    "credential_unresolved",
+                    "DynamoDB class credential could not be resolved",
+                )
+            })?;
+            return Ok(Box::new(DynamoAdapter::new_for_class(
+                config,
+                &class.name,
+                reference,
+                &secret,
+            )?));
+        }
+    }
     let connection_source = source_for_class(source, class)?;
     open_adapter(state, &connection_source).await
 }
@@ -724,6 +742,112 @@ mod tests {
             require_unclassified_source(&source).unwrap_err().code,
             "policy_delegation_unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn dynamodb_runtime_resolves_each_declared_class_and_fails_closed() {
+        use crate::config::{Config, Role};
+        use munarium_matrix_adapter::{BoundParameters, EffectiveIdentity, Limits};
+        use munarium_matrix_types::assets::{AuthorizationClassSpec, AuthorizationStrategy};
+        use munarium_matrix_workers::ResolvedClass;
+
+        let config = Config {
+            role: Role::All,
+            http_addr: "127.0.0.1:0".into(),
+            ops_addr: "127.0.0.1:0".into(),
+            grpc_addr: None,
+            database_url: None,
+            db_max_conns: 2,
+            auth: AuthMode::Disabled,
+            server_url: None,
+            server_token_ref: None,
+            target_server_version: "1.5.1".into(),
+            max_concurrency: 2,
+            egress_default_deny: true,
+            log_format_json: false,
+            instance_id: "fixture".into(),
+            file_root: None,
+            promotion_min_identity_precision: 0.95,
+            promotion_min_value_conformance: 0.99,
+            admin_enabled: false,
+            boot_secret: "fixture".into(),
+        };
+        let state = AppState::new(
+            config,
+            munarium_matrix_store::MatrixStore::disconnected_for_tests(),
+        );
+        let Asset::DataSource(mut source) = munarium_matrix_types::parse_asset(include_str!(
+            "../../../fixtures/dynamodb-query-document/source.yaml"
+        ))
+        .unwrap() else {
+            panic!("fixture must be a DataSource")
+        };
+        source.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+        let classes = [
+            ("a", "MATRIX_DYNAMO_RUNTIME_CLASS_A"),
+            ("b", "MATRIX_DYNAMO_RUNTIME_CLASS_B"),
+            ("missing", "MATRIX_DYNAMO_RUNTIME_CLASS_MISSING"),
+        ];
+        source.spec.authorization.classes = classes
+            .iter()
+            .map(|(name, key)| AuthorizationClassSpec {
+                name: (*name).into(),
+                access_level: 0,
+                compartments: vec![],
+                credential_ref: Some(format!("env:{key}")),
+            })
+            .collect();
+        for (name, key) in &classes[..2] {
+            std::env::set_var(
+                key,
+                format!(
+                    r#"{{"accessKeyId":"Fixture{name}","secretAccessKey":"fixture-secret-{name}"}}"#
+                ),
+            );
+        }
+        let class = |index: usize| ResolvedClass {
+            name: classes[index].0.into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: Some(format!("env:{}", classes[index].1)),
+        };
+        let a = class(0);
+        let b = class(1);
+        let a_client = open_adapter_for_class(&state, &source, &a).await.unwrap();
+        let b_client = open_adapter_for_class(&state, &source, &b).await.unwrap();
+        let identity_b = EffectiveIdentity {
+            class: Some(b.name.clone()),
+            credential_ref: b.credential_ref.clone(),
+            principal: "fixture".into(),
+        };
+        let error = a_client
+            .execute_with_schema(
+                "",
+                &BoundParameters::default(),
+                &identity_b,
+                Limits {
+                    max_rows: 1,
+                    max_bytes: 1,
+                    timeout_ms: 1,
+                },
+                &munarium_matrix_core::ResultSchema {
+                    columns: vec![],
+                    row_id_rule: munarium_matrix_core::RowIdRule::Keys,
+                    order_by: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "policy_delegation_unavailable");
+        drop(b_client);
+        let missing = match open_adapter_for_class(&state, &source, &class(2)).await {
+            Ok(_) => panic!("missing credential must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(missing.code, "credential_unresolved");
+        for (_, key) in &classes[..2] {
+            std::env::remove_var(key);
+        }
     }
 
     #[tokio::test]
