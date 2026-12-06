@@ -66,8 +66,10 @@ spec:
 `preservesHistory` asserts that the data and the reviewed statement together
 can reconstruct the state for the requested slice, including updates and
 deletions. `effectiveTimeField` identifies the date or timestamp attribute or
-column used by a versioned-record or event-item design. It is optional for an
-engine-native historical read that does not use such a field. This declaration
+column used by a versioned-record or event-item design. A past slice requires
+the field in `reads.columns` and a direct, top-level comparison to a slice-bound
+Date parameter in every reviewed dialect statement. Engine-native historical
+reads without such a field are not supported by this check. This declaration
 is an operator assertion, not proof that retention, version selection or the
 statement is correct. A field name alone cannot establish historical coverage;
 for example, filtering current records by `updated_at` cannot recover deleted
@@ -75,7 +77,8 @@ or overwritten records. The normal contract review and adapter limits still
 apply.
 
 Without `history.preservesHistory: true`, a section may only capture the
-current UTC run date; a past backfill is refused.
+current UTC run date, and every declared Date parameter must bind to that slice;
+a past backfill is refused.
 Every section must satisfy that rule independently. A truncated section is
 refused; the document is not published with incomplete results presented as
 complete.
