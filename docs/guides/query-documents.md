@@ -81,11 +81,15 @@ inline reviewed statement with a direct comparison. Map each table name as it
 appears in the statement to its effective-time field, and declare every table
 and field in `reads.tables` and `reads.columns`. Every table reference must have its own direct bound,
 qualified by that reference's alias, in the top-level `WHERE` or that table's
-`JOIN ON`. Quoted and unquoted identifiers are checked consistently and require
-exact identifier case. Unquoted names that the SQL tokenizer treats as keywords
-are refused in filters except `id`, `value`, and `stage`; quote other names.
-The PartiQL compiler accepts bare reviewed names and quotes table and attribute
-names in its compiled statement; both forms pass the history guard.
+`JOIN ON`. Reviewed and compiled identifiers require exact case and follow the
+same quoting rule: double quotes are accepted for PostgreSQL and DynamoDB
+PartiQL, and backticks for MySQL. Other quoted forms are refused. In particular,
+double quotes are refused for MySQL and Cosmos, where they can denote strings;
+SQL Server and Cosmos historical statements use bare identifiers. Unquoted
+names that the SQL tokenizer treats as keywords are refused in filters except
+`id`, `value`, and `stage`. The PartiQL compiler accepts bare reviewed names and
+quotes table and attribute names in its compiled statement; both forms pass
+the history guard.
 Self-joins need a bound for each alias. Outer and cross joins are refused for
 past slices; comma joins are supported.
 Nested SELECTs, derived tables, common table expressions and subqueries are also

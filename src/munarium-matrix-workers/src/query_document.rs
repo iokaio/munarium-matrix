@@ -127,11 +127,12 @@ pub fn prepare_section(
             || contract
                 .spec
                 .statement_by_dialect
-                .values()
-                .any(|statement| {
+                .iter()
+                .any(|(dialect, statement)| {
                     !statement.inline.as_ref().is_some_and(|sql| {
                         munarium_matrix_core::query_document::history_sources_compare_to_slice(
                             sql,
+                            dialect,
                             &history.effective_time_fields,
                             &slice_parameters,
                         )
@@ -230,6 +231,7 @@ pub fn check_compiled_history(
     if slice_names.is_empty()
         || !munarium_matrix_core::query_document::compiled_history_sources_compare_to_slice(
             &compiled.sql,
+            dialect,
             &history.effective_time_fields,
             &slice_names,
             &compiled.parameter_order,

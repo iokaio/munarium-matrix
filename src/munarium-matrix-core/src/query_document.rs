@@ -11,15 +11,17 @@ pub const QUERY_DOCUMENT_RENDER_VERSION: &str = "query-documents@2";
 /// Check a reviewed statement against every declared source field.
 pub fn history_sources_compare_to_slice(
     statement: &str,
+    dialect: &str,
     fields: &BTreeMap<String, String>,
     names: &[String],
 ) -> bool {
-    history_predicate(statement, fields, names)
+    history_predicate(statement, dialect, fields, names)
 }
 
 /// Apply the same source-scoped guard to the executable statement.
 pub fn compiled_history_sources_compare_to_slice(
     statement: &str,
+    dialect: &str,
     fields: &BTreeMap<String, String>,
     names: &[String],
     parameter_order: &[String],
@@ -53,10 +55,15 @@ pub fn compiled_history_sources_compare_to_slice(
         };
         normalized.push(format!(":{name}"));
     }
-    history_predicate(&normalized.join(" "), fields, names)
+    history_predicate(&normalized.join(" "), dialect, fields, names)
 }
 
-fn history_predicate(statement: &str, fields: &BTreeMap<String, String>, names: &[String]) -> bool {
+fn history_predicate(
+    statement: &str,
+    dialect: &str,
+    fields: &BTreeMap<String, String>,
+    names: &[String],
+) -> bool {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::tokenizer::{Token, Tokenizer};
     let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
@@ -66,6 +73,19 @@ fn history_predicate(statement: &str, fields: &BTreeMap<String, String>, names: 
         .into_iter()
         .filter(|t| !matches!(t, Token::Whitespace(_)))
         .collect();
+    // A delimiter is an identifier only in dialects where its meaning is fixed.
+    // In particular, MySQL and Cosmos may treat double quotes as string values.
+    if tokens.iter().any(|token| match token {
+        Token::Word(word) => match word.quote_style {
+            None => false,
+            Some('"') => !matches!(dialect, "postgres" | "postgresql" | "dynamodb-partiql"),
+            Some('`') => dialect != "mysql",
+            Some(_) => true,
+        },
+        _ => false,
+    }) {
+        return false;
+    }
     let kw = |t: &Token, n: &str| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(n));
     let word = |t: &Token| match t {
         Token::Word(w) => Some(w.value.clone()),
@@ -674,6 +694,44 @@ pub fn render_query_document(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn quoted_history_identifiers_follow_the_dialect() {
+        use super::*;
+        let fields = BTreeMap::from([("t".into(), "e".into())]);
+        let names = vec!["p".to_string()];
+        let double = "SELECT e FROM t WHERE \"e\" <= :p";
+        for dialect in ["postgres", "dynamodb-partiql"] {
+            assert!(history_sources_compare_to_slice(
+                double, dialect, &fields, &names
+            ));
+            assert!(compiled_history_sources_compare_to_slice(
+                double, dialect, &fields, &names, &names
+            ));
+        }
+        for dialect in ["mysql", "cosmos", "sqlserver"] {
+            assert!(!history_sources_compare_to_slice(
+                double, dialect, &fields, &names
+            ));
+            assert!(!compiled_history_sources_compare_to_slice(
+                double, dialect, &fields, &names, &names
+            ));
+        }
+        let mysql = "SELECT e FROM t WHERE `e` <= :p";
+        assert!(history_sources_compare_to_slice(
+            mysql, "mysql", &fields, &names
+        ));
+        assert!(!history_sources_compare_to_slice(
+            mysql, "postgres", &fields, &names
+        ));
+        assert!(compiled_history_sources_compare_to_slice(
+            "SELECT \"e\" FROM \"t\" WHERE \"e\" <= ?",
+            "dynamodb-partiql",
+            &fields,
+            &names,
+            &names
+        ));
+    }
+
+    #[test]
     fn historical_filters_accept_only_the_reviewed_grammar() {
         use super::*;
         let names = vec!["p".to_string()];
@@ -709,27 +767,31 @@ mod tests {
         ];
         for sql in accepted {
             assert!(
-                history_sources_compare_to_slice(sql, &fields, &names),
+                history_sources_compare_to_slice(sql, "postgres", &fields, &names),
                 "{sql}"
             );
             assert!(
-                compiled_history_sources_compare_to_slice(sql, &fields, &names, &names),
+                compiled_history_sources_compare_to_slice(sql, "postgres", &fields, &names, &names),
                 "{sql}"
             );
         }
         for sql in rejected {
             assert!(
-                !history_sources_compare_to_slice(sql, &fields, &names),
+                !history_sources_compare_to_slice(sql, "postgres", &fields, &names),
                 "{sql}"
             );
             assert!(
-                !compiled_history_sources_compare_to_slice(sql, &fields, &names, &names),
+                !compiled_history_sources_compare_to_slice(
+                    sql, "postgres", &fields, &names, &names
+                ),
                 "{sql}"
             );
             for marker in ["$1", "?", "@p"] {
                 let compiled = sql.replace(":p", marker);
                 assert!(
-                    !compiled_history_sources_compare_to_slice(&compiled, &fields, &names, &order),
+                    !compiled_history_sources_compare_to_slice(
+                        &compiled, "postgres", &fields, &names, &order
+                    ),
                     "{compiled}"
                 );
             }
@@ -757,12 +819,14 @@ mod tests {
                 let compiled =
                     format!("SELECT value FROM records WHERE effective_at {operator} {marker}");
                 assert_eq!(
-                    history_sources_compare_to_slice(&raw, &fields, &names),
+                    history_sources_compare_to_slice(&raw, dialect, &fields, &names),
                     allowed,
                     "{dialect} {raw}"
                 );
                 assert_eq!(
-                    compiled_history_sources_compare_to_slice(&compiled, &fields, &names, &names),
+                    compiled_history_sources_compare_to_slice(
+                        &compiled, dialect, &fields, &names, &names
+                    ),
                     allowed,
                     "{dialect} {compiled}"
                 );
@@ -779,12 +843,14 @@ mod tests {
                 let compiled =
                     format!("SELECT value FROM records r WHERE {marker} {operator} r.effective_at");
                 assert_eq!(
-                    history_sources_compare_to_slice(&raw, &fields, &names),
+                    history_sources_compare_to_slice(&raw, dialect, &fields, &names),
                     allowed,
                     "{dialect} {raw}"
                 );
                 assert_eq!(
-                    compiled_history_sources_compare_to_slice(&compiled, &fields, &names, &names),
+                    compiled_history_sources_compare_to_slice(
+                        &compiled, dialect, &fields, &names, &names
+                    ),
                     allowed,
                     "{dialect} {compiled}"
                 );
@@ -796,13 +862,15 @@ mod tests {
             ] {
                 let raw = format!("SELECT value FROM records WHERE effective_at <= :as_of{suffix}");
                 assert!(
-                    !history_sources_compare_to_slice(&raw, &fields, &names),
+                    !history_sources_compare_to_slice(&raw, dialect, &fields, &names),
                     "{dialect} {raw}"
                 );
                 let sql =
                     format!("SELECT value FROM records WHERE effective_at <= {marker}{suffix}");
                 assert!(
-                    !compiled_history_sources_compare_to_slice(&sql, &fields, &names, &names),
+                    !compiled_history_sources_compare_to_slice(
+                        &sql, dialect, &fields, &names, &names
+                    ),
                     "{dialect} {sql}"
                 );
             }
@@ -838,26 +906,29 @@ mod tests {
         ];
         for sql in good {
             assert!(
-                history_sources_compare_to_slice(sql, &fields, &names),
+                history_sources_compare_to_slice(sql, "postgres", &fields, &names),
                 "{sql}"
             );
             assert!(
-                compiled_history_sources_compare_to_slice(sql, &fields, &names, &names),
+                compiled_history_sources_compare_to_slice(sql, "postgres", &fields, &names, &names),
                 "{sql}"
             );
         }
         for sql in bad {
             assert!(
-                !history_sources_compare_to_slice(sql, &fields, &names),
+                !history_sources_compare_to_slice(sql, "postgres", &fields, &names),
                 "{sql}"
             );
             assert!(
-                !compiled_history_sources_compare_to_slice(sql, &fields, &names, &names),
+                !compiled_history_sources_compare_to_slice(
+                    sql, "postgres", &fields, &names, &names
+                ),
                 "{sql}"
             );
         }
         assert!(!history_sources_compare_to_slice(
             good[0],
+            "postgres",
             &BTreeMap::new(),
             &names
         ));
@@ -867,11 +938,15 @@ mod tests {
                 format!("SELECT t.v FROM t JOIN other o ON t.id = o.id WHERE t.e <= {marker}");
             let order = vec!["as_of".into(), "as_of".into()];
             assert!(
-                compiled_history_sources_compare_to_slice(&bounded, &fields, &names, &order),
+                compiled_history_sources_compare_to_slice(
+                    &bounded, "postgres", &fields, &names, &order
+                ),
                 "{bounded}"
             );
             assert!(
-                !compiled_history_sources_compare_to_slice(&unbounded, &fields, &names, &order),
+                !compiled_history_sources_compare_to_slice(
+                    &unbounded, "postgres", &fields, &names, &order
+                ),
                 "{unbounded}"
             );
         }
@@ -881,12 +956,14 @@ mod tests {
     fn compiler_quoted_history_field_is_recognized() {
         assert!(compiled_history_sources_compare_to_slice(
             "SELECT \"region\" FROM \"events\" WHERE \"effective_on\" <= ?",
+            "postgres",
             &BTreeMap::from([("events".into(), "effective_on".into())]),
             &["as_of".into()],
             &["as_of".into()],
         ));
         assert!(!compiled_history_sources_compare_to_slice(
             "SELECT 'effective_on' FROM events WHERE region = ?",
+            "postgres",
             &BTreeMap::from([("events".into(), "effective_on".into())]),
             &["as_of".into()],
             &["as_of".into()],
@@ -895,12 +972,14 @@ mod tests {
         let order = ["other".into(), "as_of".into()];
         assert!(!compiled_history_sources_compare_to_slice(
             "SELECT effective_on FROM events WHERE effective_on <= $1 AND other = $2",
+            "postgres",
             &BTreeMap::from([("events".into(), "effective_on".into())]),
             &names,
             &order,
         ));
         assert!(!compiled_history_sources_compare_to_slice(
             "SELECT effective_on FROM events WHERE effective_on <= ? AND other = ?",
+            "postgres",
             &BTreeMap::from([("events".into(), "effective_on".into())]),
             &names,
             &order,
