@@ -478,19 +478,23 @@ async fn schema_aware_queries_refuse_partial_or_ambiguous_results() {
 }
 
 #[tokio::test]
-async fn schema_aware_queries_require_a_partition_and_session_token() {
+async fn cross_partition_queries_read_every_page_and_require_session_tokens() {
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
     let schema = ResultSchema {
         columns: vec![Column::new("id", "id", ColumnType::String).key()],
         row_id_rule: RowIdRule::Keys,
         order_by: vec![],
     };
-    let unpartitioned = Fixture::open(vec![]).await;
+    let unpartitioned = Fixture::open(vec![
+        Reply::page(&[r#"{"id":"a"}"#], Some(PAGE_TOKEN)),
+        Reply::page(&[r#"{"id":"b"}"#], None),
+    ])
+    .await;
     let adapter = CosmosAdapter::from_source(&source(&unpartitioned.origin, false), |_| {
         Ok::<_, ()>(fictional_key())
     })
     .unwrap();
-    let refusal = adapter
+    let result = adapter
         .execute_with_schema(
             "SELECT c.id FROM orders c",
             &BoundParameters::default(),
@@ -499,9 +503,15 @@ async fn schema_aware_queries_require_a_partition_and_session_token() {
             &schema,
         )
         .await
-        .unwrap_err();
-    assert_eq!(refusal.code, "not_covered");
-    unpartitioned.requests();
+        .unwrap();
+    assert_eq!(result.result.rows.len(), 2);
+    let requests = unpartitioned.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].header("x-ms-documentdb-query-enablecrosspartition"),
+        Some("true")
+    );
+    assert_eq!(requests[1].header("x-ms-continuation"), Some(PAGE_TOKEN));
 
     let fixture = Fixture::open(vec![Reply::page(&[r#"{"id":"a"}"#], None)]).await;
     fixture.state.omit_session.store(true, Ordering::Relaxed);
