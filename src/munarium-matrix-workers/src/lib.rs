@@ -20,6 +20,7 @@ pub mod evidence;
 pub mod genie;
 pub mod observe;
 pub mod query;
+pub mod query_document;
 pub mod reconcile;
 pub mod rollback;
 pub mod semantic;

@@ -36,6 +36,7 @@ pub mod metrics;
 pub mod openapi;
 pub mod ops;
 pub mod proposals;
+pub mod query_documents;
 pub mod rest;
 pub mod roles;
 pub mod runtime;

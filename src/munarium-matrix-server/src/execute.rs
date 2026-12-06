@@ -78,7 +78,7 @@ pub async fn execute_intent_timed(
     intent: &QueryIntent,
     request_id: Option<String>,
     via: &'static str,
-    mut progress: impl FnMut(&'static str),
+    progress: impl FnMut(&'static str),
 ) -> Result<(EvidenceBlock, ExecuteReport), Refusal> {
     // The intent carries its own tenant in the authorization snapshot. It must
     // match the token's, or a caller could seal evidence into someone else's
@@ -96,13 +96,68 @@ pub async fn execute_intent_timed(
         return execute_metric_intent(state, caller, name, intent, request_id, via, progress).await;
     }
 
+    execute_structured_intent(state, caller, name, intent, request_id, via, None, progress)
+        .await
+        .map(|(traced, report)| (traced.block, report))
+}
+
+/// Execute under a specifically named, explicitly declared source class.
+/// Query-document jobs use the same budget, journaling and sealing path as
+/// interactive Mode B calls while retaining the sealed typed result.
+pub async fn execute_document_section(
+    state: &std::sync::Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    intent: &QueryIntent,
+    source_class: &str,
+    document_class: &munarium_matrix_types::assets::QueryDocumentClass,
+) -> Result<munarium_matrix_workers::query::Traced, Refusal> {
+    if intent.authorization.tenant != caller.tenant || intent.kind != IntentKind::StructuredQuery {
+        return Err(Refusal::policy_denied(
+            "query-document section has an invalid tenant or intent kind",
+        ));
+    }
+    execute_structured_intent(
+        state,
+        caller,
+        name,
+        intent,
+        None,
+        "query-document",
+        Some((source_class, document_class)),
+        |_| {},
+    )
+    .await
+    .map(|(traced, _)| traced)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_structured_intent(
+    state: &std::sync::Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    intent: &QueryIntent,
+    request_id: Option<String>,
+    via: &'static str,
+    document_class: Option<(&str, &munarium_matrix_types::assets::QueryDocumentClass)>,
+    mut progress: impl FnMut(&'static str),
+) -> Result<(munarium_matrix_workers::query::Traced, ExecuteReport), Refusal> {
     progress("loading");
     let contract = crate::runtime::load_contract(state, &caller.tenant, name).await?;
     progress("wiring");
     let wiring = crate::runtime::wire(state, &caller.tenant, &contract.spec.source).await?;
 
-    let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
-    let class = class_for_intent(&classes, &intent.authorization)?;
+    let class = if let Some((name, document)) = document_class {
+        munarium_matrix_workers::query_document::select_source_class(
+            &wiring.source.spec.authorization,
+            name,
+            document,
+            &intent.authorization,
+        )?
+    } else {
+        let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
+        class_for_intent(&classes, &intent.authorization)?.clone()
+    };
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
 
@@ -235,7 +290,7 @@ pub async fn execute_intent_timed(
             source_ms: t.timings.source_ms,
             seal_ms: t.timings.seal_ms,
         };
-        (t.block, report)
+        (t, report)
     })
 }
 
