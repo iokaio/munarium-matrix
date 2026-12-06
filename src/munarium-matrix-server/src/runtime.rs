@@ -782,6 +782,8 @@ mod tests {
         .unwrap() else {
             panic!("fixture must be a DataSource")
         };
+        source.spec.connection.remove("emulatorEndpoint");
+        source.spec.egress.allow_hosts = vec!["dynamodb.us-east-1.amazonaws.com".into()];
         source.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
         let classes = [
             ("a", "MATRIX_DYNAMO_RUNTIME_CLASS_A"),
