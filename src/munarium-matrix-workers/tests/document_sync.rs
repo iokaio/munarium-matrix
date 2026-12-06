@@ -582,6 +582,27 @@ spec:
     drop(page);
     assert_eq!(server.document_count(), 2);
 
+    // A cloud client can temporarily expose a download under a partial name.
+    // Its prior published path must not be inferred deleted by this scan.
+    std::fs::rename(folder.join("b.txt"), folder.join("b.txt.part")).unwrap();
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert!(page.item("b.txt").await.unwrap().unwrap().present);
+    drop(page);
+    let skips = store.list_document_skips(&key, "", 10).await.unwrap();
+    assert!(skips
+        .iter()
+        .any(|skip| skip.item_id == "b.txt.part" && skip.reason == "temporary"));
+    assert!(!store
+        .list_document_denials(&key.tenant, "", 100)
+        .await
+        .unwrap()
+        .iter()
+        .any(|event| event.item_id == "b.txt"));
+    std::fs::rename(folder.join("b.txt.part"), folder.join("b.txt")).unwrap();
+
     std::fs::remove_file(folder.join("a.txt")).unwrap();
     run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
         .await

@@ -41,6 +41,8 @@ struct Position {
     fingerprint: String,
     pass: String,
     offset: usize,
+    #[serde(default)]
+    incomplete: bool,
 }
 
 struct PageData {
@@ -97,6 +99,13 @@ fn selected_for_scan(path: &str, include: &[String], exclude: &[String]) -> Resu
         }
     }
     Ok(false)
+}
+
+fn partial_download(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".partial", ".part", ".crdownload", ".tmp"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
 }
 
 impl FolderDocumentSource {
@@ -161,6 +170,7 @@ impl FolderDocumentSource {
                         fingerprint: fingerprint.clone(),
                         pass: uuid::Uuid::new_v4().to_string(),
                         offset: 0,
+                        incomplete: false,
                     },
                     Some(pos.pass),
                 ),
@@ -170,6 +180,7 @@ impl FolderDocumentSource {
                         fingerprint: fingerprint.clone(),
                         pass: uuid::Uuid::new_v4().to_string(),
                         offset: 0,
+                        incomplete: false,
                     },
                     None,
                 ),
@@ -183,6 +194,7 @@ impl FolderDocumentSource {
             let mut provenance = BTreeMap::new();
             let mut retire = Vec::new();
             let mut offset = position.offset;
+            let mut incomplete = position.incomplete;
             while offset < entries.len() && changes.len() + skipped.len() < limits.max_items {
                 let entry = &entries[offset];
                 offset += 1;
@@ -197,6 +209,9 @@ impl FolderDocumentSource {
                     } else {
                         reason
                     };
+                    if reason == DocError::Temporary && partial_download(&entry.path) {
+                        incomplete = true;
+                    }
                     retire.push(skipped.len());
                     skipped.push(DocSkip {
                         id: Some(entry.path.clone()),
@@ -248,6 +263,7 @@ impl FolderDocumentSource {
                 Some(Cursor::try_new(
                     serde_json::to_string(&Position {
                         offset,
+                        incomplete,
                         ..position.clone()
                     })
                     .map_err(|_| DocError::Invalid)?,
@@ -268,7 +284,7 @@ impl FolderDocumentSource {
                             id: position.pass,
                             scope,
                             first,
-                            complete: !more,
+                            complete: !more && !incomplete,
                             seen: vec![],
                         }),
                     },
@@ -495,5 +511,25 @@ spec:
         assert!(data.listing.listing.page.changes.is_empty());
         assert_eq!(data.listing.listing.page.skipped[0].reason, DocError::Empty);
         assert!(data.listing.listing.enumeration.unwrap().complete);
+    }
+
+    #[tokio::test]
+    async fn a_selected_partial_download_prevents_a_deletion_sweep() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("report.txt.part"), b"downloading").unwrap();
+        let mut doc = asset();
+        doc.spec.scope.include = vec!["**/*.txt".into()];
+        let source = FolderDocumentSource::from_asset(&doc, base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 4,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let page = source.scan(None, limits).await.unwrap().listing.listing;
+        assert_eq!(page.page.skipped[0].reason, DocError::Temporary);
+        assert!(!page.page.more);
+        assert!(!page.enumeration.unwrap().complete);
     }
 }
