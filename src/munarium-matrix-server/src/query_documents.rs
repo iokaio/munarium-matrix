@@ -5,6 +5,7 @@ use crate::state::{AppState, Caller};
 use munarium_matrix_core::Refusal;
 use munarium_matrix_types::assets::QueryDocumentDoc;
 use munarium_matrix_types::contract::EvidenceBlock;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// The contract and its sealed result are kept together for rendering. A
@@ -100,4 +101,273 @@ pub async fn execute_slice(
         });
     }
     Ok(executed)
+}
+
+/// Whether the publication created the document or reused its first capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationOutcome {
+    pub path: String,
+    pub already_published: bool,
+}
+
+/// Execute, stage the original bytes durably, then upload under a row lock.
+/// A changed result is refused and a same-result replay never rewrites bytes.
+pub async fn publish_slice(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    document: &QueryDocumentDoc,
+    slice: chrono::NaiveDate,
+) -> Result<PublicationOutcome, Refusal> {
+    let server = crate::runtime::open_server_client(state)?;
+    let executed = execute_slice(state, caller, document, slice).await?;
+    let proposed = render_staged(document, &caller.tenant, slice, &executed)?;
+    publish_staged(
+        &state.store,
+        server.as_ref(),
+        &proposed,
+        &document.metadata.name,
+    )
+    .await
+}
+
+async fn publish_staged(
+    store: &munarium_matrix_store::MatrixStore,
+    server: &dyn munarium_matrix_server_client::ServerClient,
+    proposed: &munarium_matrix_store::query_documents::StagedQueryDocument,
+    name: &str,
+) -> Result<PublicationOutcome, Refusal> {
+    let lock = store.reserve_query_document(proposed).await.map_err(|e| match e {
+        munarium_matrix_store::StoreError::Conflict(_) => Refusal::invalid("query_document_slice_changed", "this slice path already has a different reserved result; choose a new document name"),
+        other => Refusal::source_unavailable(format!("query-document publication store: {other}")),
+    })?;
+    let path = lock.document.path.clone();
+    if lock.document.published {
+        return Ok(PublicationOutcome {
+            path,
+            already_published: true,
+        });
+    }
+    let metadata: Vec<(String, String)> = serde_json::from_value(lock.document.metadata.clone())
+        .map_err(|_| Refusal::source_unavailable("stored query-document metadata is invalid"))?;
+    let upload = munarium_matrix_server_client::UploadDocument {
+        path: path.clone(),
+        bytes: lock.document.body.clone(),
+        media_type: "text/markdown".into(),
+        metadata,
+    };
+    let outcome = server
+        .bulk_upload(&format!("query-document-{name}"), &[upload])
+        .await
+        .map_err(|e| e.to_refusal())?;
+    if outcome.failed != 0 || outcome.stored.checked_add(outcome.skipped_existing) != Some(1) {
+        return Err(Refusal::partial_result(
+            "query-document upload did not confirm exactly one document",
+        ));
+    }
+    lock.mark_published().await.map_err(|e| {
+        Refusal::source_unavailable(format!("query-document publication store: {e}"))
+    })?;
+    Ok(PublicationOutcome {
+        path,
+        already_published: false,
+    })
+}
+
+fn render_staged(
+    document: &QueryDocumentDoc,
+    tenant: &str,
+    slice: chrono::NaiveDate,
+    executed: &[ExecutedSection],
+) -> Result<munarium_matrix_store::query_documents::StagedQueryDocument, Refusal> {
+    use munarium_matrix_core::query_document::{render_query_document, QueryDocumentSection};
+    let mut details = Vec::with_capacity(executed.len());
+    for section in executed {
+        let EvidenceBlock::CompleteTable {
+            evidence_id,
+            manifest,
+            derivations,
+            ..
+        } = &section.traced.block
+        else {
+            return Err(Refusal::seal_failed(
+                "expected table evidence for query-document section",
+            ));
+        };
+        let parameters = section
+            .intent
+            .parameters
+            .iter()
+            .map(|(name, value)| serde_json::to_string(value).map(|value| (name.clone(), value)))
+            .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
+            .map_err(|_| {
+                Refusal::invalid("asset_invalid", "cannot encode query-document parameters")
+            })?;
+        let snapshot = serde_json::to_string(&manifest.snapshot_vector)
+            .map_err(|_| Refusal::seal_failed("cannot encode snapshot vector"))?;
+        details.push((parameters, snapshot, evidence_id, manifest, derivations));
+    }
+    let sections: Vec<_> = executed
+        .iter()
+        .zip(&details)
+        .map(
+            |(section, (parameters, snapshot, evidence_id, manifest, derivations))| {
+                QueryDocumentSection {
+                    title: &section.name,
+                    description: section.contract.spec.description.as_deref().unwrap_or(""),
+                    parameters,
+                    result: &section.traced.result,
+                    complete: !manifest.completeness.truncated
+                        && manifest.completeness.rows_excluded.unwrap_or(0) == 0,
+                    derivations,
+                    evidence_id,
+                    snapshot,
+                    captured_at: manifest.execution.ended_at,
+                }
+            },
+        )
+        .collect();
+    let rendered = render_query_document(
+        &document.spec.output_prefix,
+        &document.metadata.name,
+        slice,
+        &sections,
+    )
+    .map_err(|e| {
+        Refusal::invalid(
+            "asset_invalid",
+            format!("query-document rendering refused: {e}"),
+        )
+    })?;
+    // Exclude evidence IDs, execution times and snapshots: a repeated logical
+    // answer reuses the first capture, including its original evidence.
+    let identity: Vec<_> = executed.iter().map(|section| serde_json::json!({
+        "name": section.name,
+        "contract": section.contract.metadata.asset_ref(),
+        "parameters": section.intent.parameters,
+        "logical_result_hash": munarium_matrix_core::logical_result_hash(&section.traced.result),
+    })).collect();
+    let document_ref = document.metadata.asset_ref();
+    let fingerprint_input = serde_json::to_vec(&(document_ref.as_str(), slice, &identity))
+        .map_err(|_| Refusal::invalid("asset_invalid", "cannot encode query-document identity"))?;
+    let fingerprint = format!("sha256:{}", hex::encode(Sha256::digest(fingerprint_input)));
+    let metadata = serde_json::json!([
+        ["doctype", "query-document"],
+        ["document", document_ref.as_str()],
+        [
+            "render_version",
+            munarium_matrix_core::query_document::QUERY_DOCUMENT_RENDER_VERSION
+        ]
+    ]);
+    Ok(
+        munarium_matrix_store::query_documents::StagedQueryDocument {
+            tenant: tenant.into(),
+            path: rendered.path,
+            document_ref,
+            slice,
+            fingerprint,
+            body: rendered.body.into_bytes(),
+            metadata,
+            published: false,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use munarium_matrix_store::query_documents::StagedQueryDocument;
+
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+    async fn reservations_replay_original_bytes_and_refuse_changed_results() {
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL")
+            .expect("set a disposable test database URL");
+        let store = munarium_matrix_store::MatrixStore::connect(&url, 4)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let tenant = format!("query-doc-test-{}", uuid::Uuid::new_v4());
+        let server = munarium_matrix_server_client::MockServer::new();
+        let mut staged = StagedQueryDocument {
+            tenant: tenant.clone(),
+            path: "reports/test/2026-09-30.md".into(),
+            document_ref: "test@1".into(),
+            slice: chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap(),
+            fingerprint: "sha256:first".into(),
+            body: b"original evidence and timestamp".to_vec(),
+            metadata: serde_json::json!([["class", "sales"]]),
+            published: false,
+        };
+        *server.fail_next.lock().unwrap() = Some(
+            munarium_matrix_server_client::ServerError::Transport("fixture failure".into()),
+        );
+        assert!(publish_staged(&store, &server, &staged, "test")
+            .await
+            .is_err());
+        let first = store
+            .lock_query_document(&tenant, &staged.path)
+            .await
+            .unwrap();
+        assert!(!first.document.published);
+        assert_eq!(first.document.body, staged.body);
+        drop(first);
+        // Server accepted the original bytes, but Matrix did not record the
+        // response. A retry must send those same bytes and complete the row.
+        munarium_matrix_server_client::ServerClient::bulk_upload(
+            &server,
+            "test",
+            &[munarium_matrix_server_client::UploadDocument {
+                path: staged.path.clone(),
+                bytes: staged.body.clone(),
+                media_type: "text/markdown".into(),
+                metadata: vec![("class".into(), "sales".into())],
+            }],
+        )
+        .await
+        .unwrap();
+        staged.body = b"a different capture timestamp".to_vec();
+        let (a, b) = tokio::join!(
+            publish_staged(&store, &server, &staged, "test"),
+            publish_staged(&store, &server, &staged, "test")
+        );
+        let outcomes = [a.unwrap().already_published, b.unwrap().already_published];
+        assert!(outcomes.contains(&true) && outcomes.contains(&false));
+        let persisted = store
+            .lock_query_document(&tenant, &staged.path)
+            .await
+            .unwrap();
+        assert!(persisted.document.published);
+        assert_eq!(persisted.document.body, b"original evidence and timestamp");
+        drop(persisted);
+        let mut other_tenant = staged.clone();
+        other_tenant.tenant = format!("{tenant}-other");
+        assert_eq!(
+            publish_staged(&store, &server, &other_tenant, "test")
+                .await
+                .unwrap_err()
+                .code,
+            "query_document_slice_changed"
+        );
+        staged.fingerprint = "sha256:changed".into();
+        assert_eq!(
+            publish_staged(&store, &server, &staged, "test")
+                .await
+                .unwrap_err()
+                .code,
+            "query_document_slice_changed"
+        );
+        staged.path = "reports/test/2026-10-31.md".into();
+        staged.slice = chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        assert!(
+            !publish_staged(&store, &server, &staged, "test")
+                .await
+                .unwrap()
+                .already_published
+        );
+        sqlx::query("DELETE FROM matrix.query_document_publications WHERE tenant_id = $1")
+            .bind(&tenant)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
 }

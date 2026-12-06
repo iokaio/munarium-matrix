@@ -95,6 +95,7 @@ listed here.
 | `result_not_identifiable` | invalid | The result declares neither key columns nor a total ordering, so it cannot be sealed at all. |
 | `query_document_history_required` | invalid | A past query-document slice requires a contract that declares preserved history. Use a reviewed historical contract or capture the current date. |
 | `query_document_future_slice` | invalid | A query-document slice is in the future. Run it on or after the slice date. |
+| `query_document_slice_changed` | invalid | A slice path is already reserved for a different result. Preserve it and choose a new document name for a revised capture. |
 
 ### Semantic views
 

@@ -91,6 +91,13 @@ before one exists. The design must also recover safely when a worker stops
 between Server upload and recording completion; a manifest diff by itself does
 not provide an atomic create-only operation.
 
+Server bulk ingest permits replacement at an existing path. The Matrix
+reservation can coordinate only workers sharing its store; it cannot stop an
+independent Server writer or a second Matrix store. Reserve the output prefix
+for one Matrix deployment and its query documents. Protect it from other
+writers in Server. If that isolation cannot be established, immutable
+publication cannot be guaranteed by this design.
+
 The existing queue runs submitted work but does not establish a recurring
 calendar schedule. An operator scheduler or cron can submit slices until a
 recurring scheduler is implemented. The cross-repository evidence and bulk
