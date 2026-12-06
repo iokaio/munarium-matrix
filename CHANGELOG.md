@@ -1,5 +1,11 @@
 # Munarium Matrix — release notes
 
+## 1.5.2 — maintenance release (unreleased)
+
+### Fixed
+
+- Verified queries now run under the authorization class's own credential.
+
 ## 1.5.1 — maintenance release (unreleased)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed
