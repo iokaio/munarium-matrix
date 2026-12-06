@@ -5,8 +5,8 @@
 - Add DynamoDB PartiQL query contracts with key-bounded reads and explicitly
   declared, budgeted scans. DynamoDB Local covers
   typed paginated reads and verified questions sealed through a mock Server.
-  A combined integration preview also exercised query-document search with a
-  local Server; integration on this branch and live AWS qualification remain pending. See
+  The query-document fixture exercises search with a local Server; live AWS
+  qualification remains pending. See
   [DynamoDB Mode B](docs/adapters/dynamodb.md#mode-b-queries).
 
 - Add dated [query documents](docs/guides/query-documents.md) with ordered

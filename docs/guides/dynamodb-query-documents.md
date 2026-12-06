@@ -16,11 +16,8 @@ flowchart LR
     G --> H[Search and evidence rows]
 ```
 
-The DynamoDB adapter and the shared query-document feature must both be
-integrated for this workflow. The [local fixture](../../fixtures/dynamodb-query-document/README.md)
-has been run against a combined integration preview and a local Server 1.5.2
-image. The shared feature is not yet integrated into this branch; do not treat
-the example as runnable from this branch alone.
+The [local fixture](../../fixtures/dynamodb-query-document/README.md) has been
+run with the integrated query-document feature and a local Server 1.5.2 image.
 
 ## From Docker Desktop to search
 
