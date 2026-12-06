@@ -168,6 +168,9 @@ jobs:
       - name: unit tests
         run: cargo test --workspace --all-features
 
+      - name: Rust query-document client example
+        run: cargo test -p munarium-matrix-client --example query_document
+
       - name: conformance (offline + postgres tiers)
         env:
           MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix

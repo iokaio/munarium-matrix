@@ -121,6 +121,13 @@ PostgreSQL, and checks indexed search and all four evidence IDs. It can also
 start Lens, enroll a semantic index and verify applied embedding and reranking.
 Both variants have run locally.
 
+The client examples show declaration, run and status handling in
+[Python](../../clients/python/examples/query_document.py),
+[.NET](../../clients/dotnet/examples/QueryDocumentExample.cs),
+[Java](../../clients/java/examples/QueryDocumentExample.java), and
+[Rust](../../src/munarium-matrix-client/examples/query_document.rs). A queued
+job must still be checked for publication or a refusal.
+
 ## Refusals and troubleshooting
 
 | Result | Action |
