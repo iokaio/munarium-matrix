@@ -60,15 +60,18 @@ historical-read capability independently of the adapter:
 spec:
   history:
     preservesHistory: true
-    effectiveTimeField: effective_at
+    effectiveTimeFields: { events: effective_at }
 ```
 
 `preservesHistory` asserts that the data and the reviewed statement together
 can reconstruct the state for the requested slice, including updates and
-deletions. `effectiveTimeField` identifies the date or timestamp attribute or
-column used by a versioned-record or event-item design. A past slice requires
-the field in `reads.columns` and a direct, top-level comparison to a slice-bound
-Date parameter in every reviewed dialect statement. Engine-native historical
+deletions. `effectiveTimeFields` maps each source table to the date or timestamp
+attribute or column used by a versioned-record or event-item design. A past slice
+requires each field in `reads.columns` and a direct, top-level comparison to a
+slice-bound Date parameter for each source alias in every reviewed statement.
+Both reviewed and compiled filters must match
+the allowlisted grammar in the [query-document guide](query-documents.md#historical-slices).
+Engine-native historical
 reads without such a field are not supported by this check. This declaration
 is an operator assertion, not proof that retention, version selection or the
 statement is correct. A field name alone cannot establish historical coverage;

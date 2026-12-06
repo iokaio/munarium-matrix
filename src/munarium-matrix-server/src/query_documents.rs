@@ -636,7 +636,7 @@ mod tests {
             include_str!("../../../fixtures/query-documents/events-contract.yaml")
                 .replace("query-document-events", "query-document-current-events")
                 .replace(
-                    "  history: { preservesHistory: true, effectiveTimeField: effective_on }\n",
+                    "  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: effective_on } }\n",
                     "",
                 );
         let current_only = munarium_matrix_types::parse_asset(&current_only_yaml).unwrap();
@@ -705,13 +705,13 @@ mod tests {
             ),
             (
                 "query-document-projected-field",
-                "  history: { preservesHistory: true, effectiveTimeField: amount }\n",
+                "  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: amount } }\n",
             ),
         ] {
             let yaml = include_str!("../../../fixtures/query-documents/events-contract.yaml")
                 .replace("query-document-events", name)
                 .replace(
-                    "  history: { preservesHistory: true, effectiveTimeField: effective_on }\n",
+                    "  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: effective_on } }\n",
                     history,
                 );
             let asset = munarium_matrix_types::parse_asset(&yaml).unwrap();

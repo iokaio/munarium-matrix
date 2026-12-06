@@ -4,7 +4,7 @@ metadata: { name: query-document-events, version: 1 }
 spec:
   source: query-document-source
   description: Fictional event amounts without account attributes.
-  history: { preservesHistory: true, effectiveTimeField: effective_on }
+  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: effective_on } }
   parameters:
     account_id: { type: int64, required: true }
     as_of: { type: date, required: true }

@@ -62,24 +62,34 @@ and execution limits. Runtime input never supplies a statement.
 ## Historical slices
 
 A contract may declare `spec.history.preservesHistory: true` and
-`spec.history.effectiveTimeField`, the effective-time column or attribute used
-by a versioned record or event item. `effectiveTimeField` defaults to absent;
-past slices require it to appear in `reads.columns` and in a direct comparison
-to a slice-bound Date parameter in each reviewed dialect statement, using an
-unquoted field identifier. The comparison must be a top-level `AND` conjunct,
+`spec.history.effectiveTimeFields`, a map from source table to the effective-time
+column or attribute used by a versioned record or event item. The map defaults
+to empty; past slices require each field in `reads.columns` and in a direct comparison
+to a slice-bound Date parameter in each reviewed dialect statement. The
+comparison must be a top-level `AND` conjunct,
 without parentheses around it, and bound the field at or before the slice:
 `field <= :slice`, `field < :slice`, `field = :slice`, `:slice >= field`,
-`:slice > field`, or `:slice = field`. The check refuses historical filters containing
-`OR` or `NOT`, multiple `WHERE` clauses, set operations, file-backed statements, and more complex comparisons; use an
-inline reviewed statement with a direct comparison. For a query over more than
-one table, use `history.effectiveTimeFields` instead: map each table name as it
-appears in the statement to its effective-time field, and declare every field
-in `reads.columns`. Every table reference must have its own direct bound,
+`:slice > field`, or `:slice = field`. Historical `WHERE` and inner `JOIN ON`
+expressions accept only comparisons between identifiers, literals and
+parameters, `AND`, parentheses, `IS NULL`, `IS NOT NULL`, and `IN` with a
+literal list. Literals are unsigned numbers, single-quoted strings, booleans
+or `NULL`; parentheses may be nested at most 64 levels. The expressions do not
+accept scalar functions, `BETWEEN`, `CASE`, `OR`,
+other uses of `NOT`, or nested paths. `HAVING`, multiple `WHERE` clauses, set operations
+and file-backed statements are refused; use an
+inline reviewed statement with a direct comparison. Map each table name as it
+appears in the statement to its effective-time field, and declare every table
+and field in `reads.tables` and `reads.columns`. Every table reference must have its own direct bound,
 qualified by that reference's alias, in the top-level `WHERE` or that table's
-`JOIN ON`. The guard requires exact identifier case even for unquoted names.
-Self-joins need a bound for each alias. Outer joins are refused for past slices.
+`JOIN ON`. Quoted and unquoted identifiers are checked consistently and require
+exact identifier case. Unquoted names that the SQL tokenizer treats as keywords
+are refused in filters except `id`, `value`, and `stage`; quote other names.
+The PartiQL compiler accepts bare reviewed names and quotes table and attribute
+names in its compiled statement; both forms pass the history guard.
+Self-joins need a bound for each alias. Outer and cross joins are refused for
+past slices; comma joins are supported.
 Nested SELECTs, derived tables, common table expressions and subqueries are also
-refused. Single-table contracts can continue to use `effectiveTimeField`.
+refused. Single-table contracts declare a map with one entry.
 For example:
 
 ```yaml

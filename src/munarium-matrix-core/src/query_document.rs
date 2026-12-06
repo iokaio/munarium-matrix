@@ -8,44 +8,18 @@ use std::fmt::Write;
 
 pub const QUERY_DOCUMENT_RENDER_VERSION: &str = "query-documents@2";
 
-/// Verify the predicate in the compiler's executable statement, mapping its
-/// positional placeholders back to the declared parameter names.
-pub fn compiled_history_predicate(
-    statement: &str,
-    field: &str,
-    names: &[String],
-    parameter_order: &[String],
-) -> bool {
-    compiled_history_sources_compare_to_slice(
-        statement,
-        field,
-        &BTreeMap::new(),
-        names,
-        parameter_order,
-    )
-}
-
-/// Conservatively recognize a direct effective-time comparison in a reviewed
-/// statement. The ordinary dialect compiler must still accept the statement
-/// before it can execute. Strings and comments never count as identifiers.
-pub fn history_field_compares_to_slice(statement: &str, field: &str, names: &[String]) -> bool {
-    history_predicate(statement, field, &BTreeMap::new(), names, false)
-}
-
 /// Check a reviewed statement against every declared source field.
 pub fn history_sources_compare_to_slice(
     statement: &str,
-    field: &str,
     fields: &BTreeMap<String, String>,
     names: &[String],
 ) -> bool {
-    history_predicate(statement, field, fields, names, false)
+    history_predicate(statement, fields, names)
 }
 
 /// Apply the same source-scoped guard to the executable statement.
 pub fn compiled_history_sources_compare_to_slice(
     statement: &str,
-    field: &str,
     fields: &BTreeMap<String, String>,
     names: &[String],
     parameter_order: &[String],
@@ -79,16 +53,10 @@ pub fn compiled_history_sources_compare_to_slice(
         };
         normalized.push(format!(":{name}"));
     }
-    history_predicate(&normalized.join(" "), field, fields, names, true)
+    history_predicate(&normalized.join(" "), fields, names)
 }
 
-fn history_predicate(
-    statement: &str,
-    field: &str,
-    fields: &BTreeMap<String, String>,
-    names: &[String],
-    compiled: bool,
-) -> bool {
+fn history_predicate(statement: &str, fields: &BTreeMap<String, String>, names: &[String]) -> bool {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::tokenizer::{Token, Tokenizer};
     let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
@@ -100,7 +68,7 @@ fn history_predicate(
         .collect();
     let kw = |t: &Token, n: &str| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(n));
     let word = |t: &Token| match t {
-        Token::Word(w) if compiled || w.quote_style.is_none() => Some(w.value.clone()),
+        Token::Word(w) => Some(w.value.clone()),
         _ => None,
     };
     // A single flat SELECT scope is required. Do not infer the scope of nested queries.
@@ -113,13 +81,22 @@ fn history_predicate(
                 "except",
                 "with",
                 "or",
-                "not",
+                "between",
+                "case",
+                "having",
                 "left",
                 "right",
                 "full",
+                "cross",
             ]
             .iter()
             .any(|n| kw(t, n))
+        })
+        || tokens.iter().enumerate().any(|(i, token)| {
+            kw(token, "not")
+                && !(i > 0
+                    && kw(&tokens[i - 1], "is")
+                    && tokens.get(i + 1).is_some_and(|t| kw(t, "null")))
         })
     {
         return false;
@@ -249,7 +226,15 @@ fn history_predicate(
             i += 1;
         }
     }
-    if tables.is_empty() || (tables.len() > 1 && fields.is_empty()) {
+    if tables.is_empty() || fields.is_empty() {
+        return false;
+    }
+    if !history_filter_allowed(&tokens[where_start + 1..where_end])
+        || tables
+            .iter()
+            .filter_map(|(_, _, on)| *on)
+            .any(|(start, end)| !history_filter_allowed(&tokens[start..end]))
+    {
         return false;
     }
     let param_len = |ts: &[Token]| -> usize {
@@ -326,11 +311,7 @@ fn history_predicate(
         false
     };
     for (table, alias, on) in &tables {
-        let Some(effective) = (if fields.is_empty() {
-            Some(field)
-        } else {
-            fields.get(table).map(String::as_str)
-        }) else {
+        let Some(effective) = fields.get(table).map(String::as_str) else {
             return false;
         };
         let qualified = tables.len() > 1;
@@ -346,6 +327,152 @@ fn history_predicate(
         }
     }
     true
+}
+
+/// The historical filter language is deliberately smaller than Mode B SQL.
+/// Parse every token so that an AND inside another construct is never a bound.
+fn history_filter_allowed(tokens: &[sqlparser::tokenizer::Token]) -> bool {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Token;
+    struct Filter<'a> {
+        tokens: &'a [Token],
+        at: usize,
+        depth: usize,
+    }
+    impl Filter<'_> {
+        fn keyword(&self, word: &str) -> bool {
+            matches!(self.tokens.get(self.at), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+        }
+        fn identifier(&mut self) -> bool {
+            match self.tokens.get(self.at) {
+                Some(Token::Word(w))
+                    if w.quote_style.is_some()
+                        || matches!(
+                            w.keyword,
+                            Keyword::NoKeyword | Keyword::ID | Keyword::VALUE | Keyword::STAGE
+                        ) =>
+                {
+                    self.at += 1;
+                    true
+                }
+                _ => false,
+            }
+        }
+        fn literal(&mut self) -> bool {
+            if matches!(
+                self.tokens.get(self.at),
+                Some(Token::Number(_, _) | Token::SingleQuotedString(_))
+            ) || self.keyword("true")
+                || self.keyword("false")
+                || self.keyword("null")
+            {
+                self.at += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn operand(&mut self) -> bool {
+            if self.literal() {
+                return true;
+            }
+            if matches!(self.tokens.get(self.at), Some(Token::Colon | Token::AtSign)) {
+                self.at += 1;
+                return self.identifier();
+            }
+            if matches!(self.tokens.get(self.at), Some(Token::Placeholder(_))) {
+                self.at += 1;
+                return true;
+            }
+            if !self.identifier() {
+                return false;
+            }
+            if matches!(self.tokens.get(self.at), Some(Token::Period)) {
+                self.at += 1;
+                if !self.identifier() {
+                    return false;
+                }
+            }
+            true
+        }
+        fn predicate(&mut self) -> bool {
+            if matches!(self.tokens.get(self.at), Some(Token::LParen)) {
+                if self.depth >= 64 {
+                    return false;
+                }
+                self.at += 1;
+                self.depth += 1;
+                let parsed = self.expression();
+                self.depth -= 1;
+                if !parsed || !matches!(self.tokens.get(self.at), Some(Token::RParen)) {
+                    return false;
+                }
+                self.at += 1;
+                return true;
+            }
+            if !self.operand() {
+                return false;
+            }
+            if self.keyword("is") {
+                self.at += 1;
+                if self.keyword("not") {
+                    self.at += 1;
+                }
+                if !self.keyword("null") {
+                    return false;
+                }
+                self.at += 1;
+                return true;
+            }
+            if self.keyword("in") {
+                self.at += 1;
+                if !matches!(self.tokens.get(self.at), Some(Token::LParen)) {
+                    return false;
+                }
+                self.at += 1;
+                if !self.literal() {
+                    return false;
+                }
+                while matches!(self.tokens.get(self.at), Some(Token::Comma)) {
+                    self.at += 1;
+                    if !self.literal() {
+                        return false;
+                    }
+                }
+                if !matches!(self.tokens.get(self.at), Some(Token::RParen)) {
+                    return false;
+                }
+                self.at += 1;
+                return true;
+            }
+            if !matches!(
+                self.tokens.get(self.at),
+                Some(Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq)
+            ) {
+                return false;
+            }
+            self.at += 1;
+            self.operand()
+        }
+        fn expression(&mut self) -> bool {
+            if !self.predicate() {
+                return false;
+            }
+            while self.keyword("and") {
+                self.at += 1;
+                if !self.predicate() {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+    let mut filter = Filter {
+        tokens,
+        at: 0,
+        depth: 0,
+    };
+    filter.expression() && filter.at == tokens.len()
 }
 
 /// One section's result and provenance. The caller must supply the evidence ID
@@ -547,8 +674,71 @@ pub fn render_query_document(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn historical_filters_accept_only_the_reviewed_grammar() {
+        use super::*;
+        let names = vec!["p".to_string()];
+        let order = vec!["p".to_string(); 8];
+        let fields = BTreeMap::from([
+            ("t".into(), "e".into()),
+            ("u".into(), "e".into()),
+            ("v".into(), "e".into()),
+            ("s.t".into(), "e".into()),
+        ]);
+        let accepted = [
+            "SELECT a.e FROM t a JOIN t b ON a.id = b.id AND b.e <= :p WHERE a.e <= :p",
+            "SELECT a.e FROM t a, u b, v c WHERE a.e <= :p AND b.e <= :p AND c.e <= :p",
+            "SELECT a.e FROM s.t a WHERE a.e <= :p AND a.left_x IS NOT NULL AND a.id IN (1, 2)",
+            "SELECT a.e FROM \"t\" a WHERE a.\"e\" <= :p",
+        ];
+        let rejected = [
+            "SELECT e FROM t WHERE flag BETWEEN false AND e <= :p",
+            "SELECT e FROM t WHERE CASE WHEN z THEN true AND e <= :p AND true ELSE true END",
+            "SELECT a.e FROM t a JOIN t b ON a.id = b.id AND flag BETWEEN false AND b.e <= :p WHERE a.e <= :p",
+            "SELECT a.e FROM t a JOIN t b ON CASE WHEN z THEN true AND b.e <= :p AND true ELSE true END WHERE a.e <= :p",
+            "SELECT a.e FROM t a JOIN t b ON a.id = b.id WHERE a.e <= :p",
+            "SELECT a.e FROM t a JOIN t b ON a.id = b.id OR b.e <= :p WHERE a.e <= :p AND b.e <= :p",
+            "SELECT a.e FROM t a JOIN LATERAL u b ON a.id = b.id WHERE a.e <= :p AND b.e <= :p",
+            "SELECT a.e FROM t a CROSS APPLY u b WHERE a.e <= :p AND b.e <= :p",
+            "SELECT a.e FROM t a, u b, v c WHERE a.e <= :p AND b.e <= :p",
+            "SELECT a.e FROM s.t a WHERE a.E <= :p",
+            "SELECT c.e FROM t c JOIN x IN c.items WHERE c.e <= :p",
+            "SELECT c.e FROM t c WHERE c.e <= :p AND EXISTS (SELECT x FROM u)",
+            "SELECT e FROM t WHERE e <= :p AND parent.child.attr = 1",
+            "SELECT e FROM t WHERE e <= :p AND x + 1 = 2",
+            "SELECT e FROM t WHERE e <= :p GROUP BY e HAVING count(e) > 1",
+        ];
+        for sql in accepted {
+            assert!(
+                history_sources_compare_to_slice(sql, &fields, &names),
+                "{sql}"
+            );
+            assert!(
+                compiled_history_sources_compare_to_slice(sql, &fields, &names, &names),
+                "{sql}"
+            );
+        }
+        for sql in rejected {
+            assert!(
+                !history_sources_compare_to_slice(sql, &fields, &names),
+                "{sql}"
+            );
+            assert!(
+                !compiled_history_sources_compare_to_slice(sql, &fields, &names, &names),
+                "{sql}"
+            );
+            for marker in ["$1", "?", "@p"] {
+                let compiled = sql.replace(":p", marker);
+                assert!(
+                    !compiled_history_sources_compare_to_slice(&compiled, &fields, &names, &order),
+                    "{compiled}"
+                );
+            }
+        }
+    }
+    #[test]
     fn history_predicates_enforce_direction_for_all_placeholder_styles() {
         let names = vec!["as_of".to_string()];
+        let fields = BTreeMap::from([("records".into(), "effective_at".into())]);
         for (dialect, marker) in [
             ("postgres", "$1"),
             ("mysql", "$1"),
@@ -567,12 +757,12 @@ mod tests {
                 let compiled =
                     format!("SELECT value FROM records WHERE effective_at {operator} {marker}");
                 assert_eq!(
-                    super::history_field_compares_to_slice(&raw, "effective_at", &names),
+                    history_sources_compare_to_slice(&raw, &fields, &names),
                     allowed,
                     "{dialect} {raw}"
                 );
                 assert_eq!(
-                    super::compiled_history_predicate(&compiled, "effective_at", &names, &names),
+                    compiled_history_sources_compare_to_slice(&compiled, &fields, &names, &names),
                     allowed,
                     "{dialect} {compiled}"
                 );
@@ -589,12 +779,12 @@ mod tests {
                 let compiled =
                     format!("SELECT value FROM records r WHERE {marker} {operator} r.effective_at");
                 assert_eq!(
-                    super::history_field_compares_to_slice(&raw, "effective_at", &names),
+                    history_sources_compare_to_slice(&raw, &fields, &names),
                     allowed,
                     "{dialect} {raw}"
                 );
                 assert_eq!(
-                    super::compiled_history_predicate(&compiled, "effective_at", &names, &names),
+                    compiled_history_sources_compare_to_slice(&compiled, &fields, &names, &names),
                     allowed,
                     "{dialect} {compiled}"
                 );
@@ -606,13 +796,13 @@ mod tests {
             ] {
                 let raw = format!("SELECT value FROM records WHERE effective_at <= :as_of{suffix}");
                 assert!(
-                    !super::history_field_compares_to_slice(&raw, "effective_at", &names),
+                    !history_sources_compare_to_slice(&raw, &fields, &names),
                     "{dialect} {raw}"
                 );
                 let sql =
                     format!("SELECT value FROM records WHERE effective_at <= {marker}{suffix}");
                 assert!(
-                    !super::compiled_history_predicate(&sql, "effective_at", &names, &names),
+                    !compiled_history_sources_compare_to_slice(&sql, &fields, &names, &names),
                     "{dialect} {sql}"
                 );
             }
@@ -648,27 +838,26 @@ mod tests {
         ];
         for sql in good {
             assert!(
-                history_sources_compare_to_slice(sql, "e", &fields, &names),
+                history_sources_compare_to_slice(sql, &fields, &names),
                 "{sql}"
             );
             assert!(
-                compiled_history_sources_compare_to_slice(sql, "e", &fields, &names, &names),
+                compiled_history_sources_compare_to_slice(sql, &fields, &names, &names),
                 "{sql}"
             );
         }
         for sql in bad {
             assert!(
-                !history_sources_compare_to_slice(sql, "e", &fields, &names),
+                !history_sources_compare_to_slice(sql, &fields, &names),
                 "{sql}"
             );
             assert!(
-                !compiled_history_sources_compare_to_slice(sql, "e", &fields, &names, &names),
+                !compiled_history_sources_compare_to_slice(sql, &fields, &names, &names),
                 "{sql}"
             );
         }
         assert!(!history_sources_compare_to_slice(
             good[0],
-            "e",
             &BTreeMap::new(),
             &names
         ));
@@ -678,13 +867,11 @@ mod tests {
                 format!("SELECT t.v FROM t JOIN other o ON t.id = o.id WHERE t.e <= {marker}");
             let order = vec!["as_of".into(), "as_of".into()];
             assert!(
-                compiled_history_sources_compare_to_slice(&bounded, "e", &fields, &names, &order),
+                compiled_history_sources_compare_to_slice(&bounded, &fields, &names, &order),
                 "{bounded}"
             );
             assert!(
-                !compiled_history_sources_compare_to_slice(
-                    &unbounded, "e", &fields, &names, &order
-                ),
+                !compiled_history_sources_compare_to_slice(&unbounded, &fields, &names, &order),
                 "{unbounded}"
             );
         }
@@ -692,29 +879,29 @@ mod tests {
 
     #[test]
     fn compiler_quoted_history_field_is_recognized() {
-        assert!(super::compiled_history_predicate(
+        assert!(compiled_history_sources_compare_to_slice(
             "SELECT \"region\" FROM \"events\" WHERE \"effective_on\" <= ?",
-            "effective_on",
+            &BTreeMap::from([("events".into(), "effective_on".into())]),
             &["as_of".into()],
             &["as_of".into()],
         ));
-        assert!(!super::compiled_history_predicate(
+        assert!(!compiled_history_sources_compare_to_slice(
             "SELECT 'effective_on' FROM events WHERE region = ?",
-            "effective_on",
+            &BTreeMap::from([("events".into(), "effective_on".into())]),
             &["as_of".into()],
             &["as_of".into()],
         ));
         let names = ["as_of".into()];
         let order = ["other".into(), "as_of".into()];
-        assert!(!super::compiled_history_predicate(
+        assert!(!compiled_history_sources_compare_to_slice(
             "SELECT effective_on FROM events WHERE effective_on <= $1 AND other = $2",
-            "effective_on",
+            &BTreeMap::from([("events".into(), "effective_on".into())]),
             &names,
             &order,
         ));
-        assert!(!super::compiled_history_predicate(
+        assert!(!compiled_history_sources_compare_to_slice(
             "SELECT effective_on FROM events WHERE effective_on <= ? AND other = ?",
-            "effective_on",
+            &BTreeMap::from([("events".into(), "effective_on".into())]),
             &names,
             &order,
         ));
