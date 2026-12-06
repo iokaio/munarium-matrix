@@ -573,7 +573,8 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     }
 
     // A GROUP BY response cannot be assumed complete merely because the REST
-    // gateway omitted a continuation. Observe the pinned emulator separately;
+    // gateway omitted a continuation even when the request declared that
+    // continuations were expected. Observe the pinned emulator separately;
     // the adapter continues to refuse grouped queries until completeness is
     // established for the supported gateway path.
     let grouped = client.post(docs_url)
@@ -581,6 +582,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .header("x-ms-documentdb-isquery", "true")
         .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
         .header("x-ms-max-item-count", "1")
+        .header("x-ms-documentdb-query-iscontinuationexpected", "true")
         .header("content-type", "application/query+json")
         .json(&json!({"query":"SELECT c.units, COUNT(1) AS n FROM orders c WHERE c.region = @region GROUP BY c.units","parameters":[{"name":"@region","value":"west"}]}))
         .send().await.unwrap();
