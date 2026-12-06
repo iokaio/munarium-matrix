@@ -31,6 +31,9 @@ The [document connector matrix](document-sources.md#connector-coverage) lists
 change detection, ACL coverage, registration and validation for all nine
 connectors.
 
+The [DynamoDB query-document guide](../guides/dynamodb-query-documents.md)
+describes the separately run Server search fixture and its integration status.
+
 **What an Enterprise adapter must satisfy** is a specification, not an
 inventory of runs: exact decimals survive the wire at their declared scale; a
 named parameter binds rather than being interpolated into the statement text;

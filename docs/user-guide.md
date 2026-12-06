@@ -27,7 +27,8 @@ one fail-closed rule, named for the finding it produces.
 
 For a DynamoDB query, start with the [PartiQL configuration and local
 fixture](adapters/dynamodb.md#mode-b-queries). The fixture verifies and seals
-to a mock Server; it does not test Server search indexing.
+to a mock Server. The [DynamoDB query-document guide](guides/dynamodb-query-documents.md)
+describes the separate Server search walkthrough and its integration requirement.
 
 A `DataSource` names a **reference** to a credential, never a value:
 `credentialRef: matrix-crm` resolves at call time from
