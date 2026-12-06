@@ -208,7 +208,13 @@ pub async fn execute_traced(
 
     // --- 4. Execute.
     let executed = adapter
-        .execute(&compiled.sql, &statement_bound, ctx.identity, limits)
+        .execute_with_schema(
+            &compiled.sql,
+            &statement_bound,
+            ctx.identity,
+            limits,
+            &declared,
+        )
         .await?;
     let source_ms = (executed.ended_at - executed.started_at)
         .num_milliseconds()
@@ -596,6 +602,108 @@ pub struct VerifiedQuestionOutcome {
 mod tests {
     use super::*;
     use munarium_matrix_core::{AuthorizationClass, RefusalClass};
+
+    struct SchemaAdapter(std::sync::Mutex<Option<munarium_matrix_core::ResultSchema>>);
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for SchemaAdapter {
+        fn kind(&self) -> &'static str {
+            "schema-test"
+        }
+        fn adapter_version(&self) -> &'static str {
+            "test"
+        }
+        fn capabilities(&self) -> munarium_matrix_adapter::Capabilities {
+            let mut c = munarium_matrix_adapter::Capabilities::minimal("sealed_result");
+            c.query_contracts = true;
+            c
+        }
+        async fn probe(
+            &self,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ProbeResult> {
+            unimplemented!()
+        }
+        async fn introspect(
+            &self,
+        ) -> munarium_matrix_adapter::Result<(
+            munarium_matrix_adapter::RolePosture,
+            munarium_matrix_adapter::SchemaFingerprint,
+        )> {
+            unimplemented!()
+        }
+        async fn read_batch(
+            &self,
+            _: &str,
+            _: &[String],
+            _: &munarium_matrix_core::checkpoint::Checkpoint,
+            _: munarium_matrix_adapter::ReadMode<'_>,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::RecordBatch> {
+            unimplemented!()
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: &BoundParameters,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+            panic!("schema-aware path expected")
+        }
+        async fn execute_with_schema(
+            &self,
+            _: &str,
+            _: &BoundParameters,
+            _: &EffectiveIdentity,
+            _: Limits,
+            schema: &munarium_matrix_core::ResultSchema,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+            *self.0.lock().unwrap() = Some(schema.clone());
+            Err(Refusal::not_covered("captured schema"))
+        }
+    }
+
+    #[tokio::test]
+    async fn execution_passes_the_declared_contract_schema_to_the_adapter() {
+        let adapter = SchemaAdapter(std::sync::Mutex::new(None));
+        let c = contract();
+        let domains = BTreeMap::new();
+        let identity = EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "reader".into(),
+        };
+        let ctx = ExecuteContext {
+            source_id: "crm",
+            source_version: 1,
+            dialect: "postgres",
+            pinned_domains: &domains,
+            identity: &identity,
+            authorization_class: AuthorizationClass::default(),
+            source_limits: Limits {
+                max_rows: 100,
+                max_bytes: 1 << 20,
+                timeout_ms: 1000,
+            },
+        };
+        let error = execute(
+            &adapter,
+            &munarium_matrix_server_client::MockServer::new(),
+            &c,
+            &intent(as_of("2026-06-30")),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "captured schema");
+        let schema = adapter.0.lock().unwrap().clone().unwrap();
+        assert_eq!(schema, contract_schema(&c.spec));
+        assert_eq!(schema.order_by, vec!["region"]);
+        assert!(schema.columns[0].key);
+        assert_eq!(schema.columns[1].scale, Some(2));
+        assert_eq!(schema.columns[1].unit.as_deref(), Some("USD"));
+    }
 
     /// The COMMITTED fixture, not a copy of it.
     ///
