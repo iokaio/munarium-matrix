@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Strict, flat PartiQL SELECT subset for DynamoDB.
+//!
+//! The compiler accepts only a single table, an explicit projection, and
+//! equality predicates joined by AND. Values are always bound parameters.
+//! It is not wired into the query worker until the adapter can enforce the
+//! same table, key and execution limits on every page.
+
+use crate::{CompiledStatement, Refusal, Result};
+use std::collections::BTreeSet;
+
+/// The exact, case-sensitive source names authorized for a statement.
+pub struct Scope<'a> {
+    pub table: &'a str,
+    pub attributes: &'a BTreeSet<String>,
+    pub denied: &'a BTreeSet<String>,
+    pub parameters: &'a BTreeSet<String>,
+    pub partition_key: &'a str,
+    pub allow_scan: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Token {
+    Word(String),
+    Parameter(String),
+    Comma,
+    Equal,
+}
+
+fn invalid(message: &str) -> Refusal {
+    Refusal::not_covered(message)
+}
+
+fn tokens(input: &str) -> Result<Vec<Token>> {
+    let mut chars = input.chars().peekable();
+    let mut out = Vec::new();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_ascii_whitespace() => {}
+            ',' => out.push(Token::Comma),
+            '=' => out.push(Token::Equal),
+            ':' => {
+                let mut name = String::new();
+                while chars
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    name.push(chars.next().expect("peeked"));
+                }
+                if name.is_empty()
+                    || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                {
+                    return Err(invalid("invalid PartiQL parameter"));
+                }
+                out.push(Token::Parameter(name));
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let mut name = String::from(c);
+                while chars
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    name.push(chars.next().expect("peeked"));
+                }
+                out.push(Token::Word(name));
+            }
+            _ => return Err(invalid("unsupported character in PartiQL statement")),
+        }
+    }
+    Ok(out)
+}
+
+/// Compile the supported subset to positional PartiQL placeholders.
+pub fn compile(statement: &str, scope: &Scope<'_>) -> Result<CompiledStatement> {
+    let tokens = tokens(statement)?;
+    let mut position = 0;
+    fn keyword(tokens: &[Token], position: &mut usize, expected: &str) -> Result<()> {
+        match tokens.get(*position) {
+            Some(Token::Word(word)) if word.eq_ignore_ascii_case(expected) => {
+                *position += 1;
+                Ok(())
+            }
+            _ => Err(invalid("unexpected PartiQL syntax")),
+        }
+    }
+    fn word(tokens: &[Token], position: &mut usize) -> Result<String> {
+        match tokens.get(*position) {
+            Some(Token::Word(word)) => {
+                *position += 1;
+                Ok(word.clone())
+            }
+            _ => Err(invalid("expected a simple PartiQL identifier")),
+        }
+    }
+    fn attribute(name: &str, scope: &Scope<'_>) -> Result<()> {
+        if scope.denied.contains(name) {
+            return Err(Refusal::policy_denied(format!(
+                "attribute '{name}' is denied"
+            )));
+        }
+        if !scope.attributes.contains(name) {
+            return Err(invalid("PartiQL references an undeclared attribute"));
+        }
+        Ok(())
+    }
+
+    keyword(&tokens, &mut position, "SELECT")?;
+    let mut projection = Vec::new();
+    loop {
+        let name = word(&tokens, &mut position)?;
+        attribute(&name, scope)?;
+        if projection.contains(&name) {
+            return Err(invalid("PartiQL projection repeats an attribute"));
+        }
+        projection.push(name);
+        if tokens.get(position) != Some(&Token::Comma) {
+            break;
+        }
+        position += 1;
+    }
+    keyword(&tokens, &mut position, "FROM")?;
+    let table = word(&tokens, &mut position)?;
+    if table != scope.table {
+        return Err(invalid("PartiQL table is outside the declared scope"));
+    }
+    let mut order = Vec::new();
+    let mut filters = Vec::new();
+    let mut key_bounded = false;
+    if position < tokens.len() {
+        keyword(&tokens, &mut position, "WHERE")?;
+        loop {
+            let name = word(&tokens, &mut position)?;
+            attribute(&name, scope)?;
+            if tokens.get(position) != Some(&Token::Equal) {
+                return Err(invalid("only equality predicates are supported"));
+            }
+            position += 1;
+            let Some(Token::Parameter(parameter)) = tokens.get(position) else {
+                return Err(invalid("PartiQL predicates require bound parameters"));
+            };
+            if !scope.parameters.contains(parameter) {
+                return Err(invalid("PartiQL parameter is not declared"));
+            }
+            position += 1;
+            key_bounded |= name == scope.partition_key;
+            order.push(parameter.clone());
+            filters.push(format!("\"{name}\" = ?"));
+            if position == tokens.len() {
+                break;
+            }
+            keyword(&tokens, &mut position, "AND")?;
+        }
+    }
+    if !key_bounded && !scope.allow_scan {
+        return Err(invalid("PartiQL scan is not declared"));
+    }
+    let projection = projection
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>();
+    let mut sql = format!("SELECT {} FROM \"{table}\"", projection.join(", "));
+    if !filters.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&filters.join(" AND "));
+    }
+    let plan = format!("{sql}\n{}", order.join("\n"));
+    let plan_hash = crate::canon::hash_hex(plan.as_bytes());
+    Ok(CompiledStatement {
+        sql,
+        parameter_order: order,
+        plan_hash,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_a_bounded_query_and_binds_every_occurrence() {
+        let attributes = ["customer".into(), "balance".into()].into_iter().collect();
+        let denied = BTreeSet::new();
+        let parameters = ["id".into()].into_iter().collect();
+        let scope = Scope {
+            table: "Accounts",
+            attributes: &attributes,
+            denied: &denied,
+            parameters: &parameters,
+            partition_key: "customer",
+            allow_scan: false,
+        };
+        let compiled = compile(
+            "SELECT customer, balance FROM Accounts WHERE customer = :id AND customer = :id",
+            &scope,
+        )
+        .unwrap();
+        assert_eq!(compiled.sql, "SELECT \"customer\", \"balance\" FROM \"Accounts\" WHERE \"customer\" = ? AND \"customer\" = ?");
+        assert_eq!(compiled.parameter_order, ["id", "id"]);
+    }
+
+    #[test]
+    fn refuses_undeclared_reads_scans_writes_and_injection() {
+        let attributes = ["customer".into(), "balance".into(), "secret".into()]
+            .into_iter()
+            .collect();
+        let denied = ["secret".into()].into_iter().collect();
+        let parameters = ["id".into()].into_iter().collect();
+        let scope = Scope {
+            table: "Accounts",
+            attributes: &attributes,
+            denied: &denied,
+            parameters: &parameters,
+            partition_key: "customer",
+            allow_scan: false,
+        };
+        for sql in [
+            "SELECT * FROM Accounts WHERE customer = :id",
+            "SELECT secret FROM Accounts WHERE customer = :id",
+            "SELECT balance FROM Accounts WHERE secret = :id",
+            "SELECT balance FROM Accounts WHERE missing = :id",
+            "SELECT balance FROM Accounts",
+            "SELECT balance FROM Accounts WHERE balance = :id",
+            "DELETE FROM Accounts WHERE customer = :id",
+            "SELECT balance FROM Accounts WHERE customer = :id; DELETE FROM Accounts",
+            "SELECT balance FROM Accounts WHERE customer = :id OR secret = :id",
+            "SELECT balance FROM Accounts WHERE customer = :unknown",
+            "SELECT balance FROM accounts WHERE customer = :id",
+        ] {
+            assert!(compile(sql, &scope).is_err(), "{sql}");
+        }
+        let scan_scope = Scope {
+            allow_scan: true,
+            ..scope
+        };
+        assert!(compile("SELECT balance FROM Accounts", &scan_scope).is_ok());
+    }
+}
