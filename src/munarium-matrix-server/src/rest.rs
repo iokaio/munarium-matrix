@@ -709,18 +709,18 @@ async fn verify_semantic_view(
 
     let doc = crate::runtime::load_semantic_view(&state, &caller.tenant, &name, Some(kind)).await?;
     let view = doc.as_view();
-    let wiring = crate::runtime::wire(&state, &caller.tenant, view.source()).await?;
-
-    let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
+    let source = crate::runtime::load_data_source(&state, &caller.tenant, view.source()).await?;
+    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     let class = classes
         .iter()
         .max_by_key(|c| c.access_level)
         .ok_or_else(|| {
             Refusal::policy_delegation_unavailable(format!(
                 "source '{}' resolved no authorization class",
-                wiring.source.metadata.name
+                source.metadata.name
             ))
         })?;
+    let wiring = crate::runtime::wire_for_class(&state, source, class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = std::collections::BTreeMap::new();
 
@@ -833,9 +833,9 @@ pub(crate) async fn op_verify_contract(
     via: &str,
 ) -> ApiResult<VerifyResponse> {
     let contract = crate::runtime::load_contract(state, &caller.tenant, name).await?;
-    let wiring = crate::runtime::wire(state, &caller.tenant, &contract.spec.source).await?;
-
-    let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
+    let source =
+        crate::runtime::load_data_source(state, &caller.tenant, &contract.spec.source).await?;
+    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     // Verification runs as the source's OWN most-privileged class: it is an
     // operator action about whether the contract still computes what it said,
     // not a customer read.
@@ -845,9 +845,10 @@ pub(crate) async fn op_verify_contract(
         .ok_or_else(|| {
             Refusal::policy_delegation_unavailable(format!(
                 "source '{}' resolved no authorization class",
-                wiring.source.metadata.name
+                source.metadata.name
             ))
         })?;
+    let wiring = crate::runtime::wire_for_class(state, source, class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
 
@@ -1188,7 +1189,9 @@ async fn planner_ask(
         }
     };
 
-    let wiring = crate::runtime::wire(&state, &caller.tenant, &name).await?;
+    let source = crate::runtime::load_data_source(&state, &caller.tenant, &name).await?;
+    crate::runtime::require_unclassified_source(&source)?;
+    let wiring = crate::runtime::wire_source(&state, source).await?;
     // The spec comes from the APPLIED asset, never from the request: a caller
     // naming its own space or its own allowlist would be choosing what it is
     // allowed to do.

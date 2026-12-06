@@ -7,6 +7,10 @@
   publication reservations. Add Matrix control APIs and client helpers.
 - Bind query parameters in the order the statement uses them.
 
+### Fixed
+
+- Verified queries now run under the authorization class's own credential.
+
 ## 1.5.1 — maintenance release (unreleased)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed
