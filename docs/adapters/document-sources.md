@@ -26,17 +26,18 @@ must declare no deletion detection.
 | `azblob` | [Azure Blob Storage](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Yes | Azure Blob HTTP fake, foundation conformance and Azurite | To be validated |
 | `s3` | [Amazon S3](document-object-stores.md) | Full prefix enumeration | None | No | ETag (`If-Match`) | No | Yes | S3 HTTP fake, foundation conformance and MinIO | To be validated |
 | `gcs` | [Google Cloud Storage](document-object-stores.md) | Full prefix enumeration | None | No | Object generation | No | Yes | GCS HTTP fake, foundation conformance and fake-gcs-server fetch and listing refusal | To be validated |
+| `folder` | [Local or mounted folder](local-folder.md) | Full enumeration | None | No | SHA-256 content check | No | Yes | PostgreSQL worker and read-only Docker example against a local Server | Cloud-sync mounts not yet qualified |
 
 ## Registration in 1.5
 
 [`DocumentConnectorRegistry::builtins()`](../../src/munarium-matrix-server/src/document_sources.rs)
-registers `dropbox`, `confluence`, `azblob`, `s3` and `gcs`.
+registers `dropbox`, `confluence`, `azblob`, `s3`, `gcs` and `folder`.
 
 `box`, `gdrive`, `sharepoint` and `onedrive` ship as libraries. The stock
 service returns `adapter_not_available` for their syncs. Registration awaits
 live validation with dedicated test tenants.
 
-Core accepts the asset grammar for all nine connectors. Each connector's
+Core accepts the asset grammar for all ten connectors. Each connector's
 documentation specifies vendor calls, permission scopes and tested coverage.
 
 ## Connector test requirements

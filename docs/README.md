@@ -17,6 +17,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [adapters/cosmos.md](adapters/cosmos.md) | Configure Azure Cosmos DB for NoSQL materialization, partition scope, and watermark coverage. |
 | [adapters/dynamodb.md](adapters/dynamodb.md) | DynamoDB table projection, scan checkpoints, credential setup, and local qualification. |
 | [adapters/document-object-stores.md](adapters/document-object-stores.md) | Document connector setup and coverage for Azure Blob Storage, Amazon S3 and Google Cloud Storage. |
+| [Local folder document source](adapters/local-folder.md) | Mount a read-only folder, sync documents and retrieve the fictional example. |
 | [adapters/box.md](adapters/box.md) | Set up the Box document source and assess download qualification, coverage and ACL lag. |
 | [adapters/msgraph.md](adapters/msgraph.md) | SharePoint Online and OneDrive document coverage, authentication, version pinning and ACL limits. |
 | [adapters/document-sources.md](adapters/document-sources.md) | Configure binary document sync, class-specific ingest and operator denials. |
