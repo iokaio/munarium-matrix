@@ -5,6 +5,22 @@ use sha2::{Digest, Sha256};
 
 use crate::{ClientError, Result};
 
+/// Default per-file limit used by the other Matrix client builders.
+pub const DEFAULT_FOLDER_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Formats recognized by the folder connector; Server must also support them.
+pub const DEFAULT_FOLDER_MEDIA_TYPES: &[&str] = &[
+    "text/plain",
+    "text/markdown",
+    "text/html",
+    "text/csv",
+    "application/json",
+    "application/x-ndjson",
+    "application/yaml",
+    "application/xml",
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+];
+
 /// Ingest target bound to a Server-configured authorization class.
 /// Server owns the class's access level, compartments and tenant.
 #[derive(Debug, Clone)]
@@ -55,9 +71,36 @@ pub fn scope_id(name: &str, path: &str, source_class: &str) -> Result<String> {
 }
 
 impl FolderSource {
+    /// Create an asset with the same defaults as the other Matrix clients.
+    pub fn new(
+        name: impl Into<String>,
+        version: u32,
+        path: impl Into<String>,
+        source_class: impl Into<String>,
+        target: FolderTarget,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            version,
+            path: path.into(),
+            source_class: source_class.into(),
+            target,
+            max_bytes: DEFAULT_FOLDER_MAX_BYTES,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            media_types: DEFAULT_FOLDER_MEDIA_TYPES
+                .iter()
+                .map(|media| (*media).to_owned())
+                .collect(),
+        }
+    }
+
     /// Return JSON accepted by Matrix's YAML asset endpoint.
     pub fn to_json(&self) -> Result<String> {
-        if self.version == 0 || !(1..=64 * 1024 * 1024).contains(&self.max_bytes) {
+        if self.version == 0
+            || !(1..=munarium_matrix_types::document_sources::MAX_DOCUMENT_BYTES)
+                .contains(&self.max_bytes)
+        {
             return Err(ClientError::Malformed(
                 "folder version or maximum size is out of range".into(),
             ));
@@ -111,5 +154,23 @@ mod tests {
         };
         let parsed = munarium_matrix_types::parse_asset(&source.to_json().unwrap()).unwrap();
         assert!(parsed.validate().is_empty(), "{:?}", parsed.validate());
+    }
+
+    #[test]
+    fn defaults_and_size_limits_match_the_service() {
+        let target = FolderTarget {
+            label: "fictional".into(),
+            path_prefix: "uploads/readers".into(),
+            principal: "loader".into(),
+            credential_ref: "env:INGEST".into(),
+        };
+        let mut source = FolderSource::new("docs", 1, "files", "readers", target);
+        assert_eq!(source.max_bytes, 8 * 1024 * 1024);
+        assert_eq!(source.media_types.len(), 10);
+        assert!(source.to_json().is_ok());
+        source.max_bytes = 0;
+        assert!(source.to_json().is_err());
+        source.max_bytes = munarium_matrix_types::document_sources::MAX_DOCUMENT_BYTES + 1;
+        assert!(source.to_json().is_err());
     }
 }
