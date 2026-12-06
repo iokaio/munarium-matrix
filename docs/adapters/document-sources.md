@@ -330,7 +330,7 @@ Confirm the Server denial before running `mxctl document-denials acknowledge
 <id>` with the Matrix management credential. If a legacy event lacks a Server
 path, verify it had no upload before acknowledging it. Server denial can make
 a collection unavailable until it is rebuilt without the denied source. Consult the
-[Server source-retention runbook](https://github.com/iokaio/munarium/blob/main/server/docs/ops/source-retention.md).
+[Server source-retention runbook](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/ops/source-retention.md).
 
 Denial lag includes the connector's detection interval, Matrix sync, operator
 action and any Server cutover needed for the affected collection. Matrix never
@@ -343,14 +343,14 @@ reconcile retirement or grant changes independently.
 Checked 3 December 2026.
 
 - Bulk session manifest, chunks, completion status and ingestion authorization
-  [Server REST reference](https://github.com/iokaio/munarium/blob/main/server/docs/api/rest.md).
+  [Server REST reference](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/api/rest.md).
 - `Complete` checks each declared path and hash and returns the session status
   and cumulative `stored` and `skipped_existing` counts.
   [Server v1.4.0 implementation](https://github.com/iokaio/munarium/blob/25012c22087fbaa8ce29ddd68d2880d6e9499b1c/server/src/munarium-server/src/ingest_api.rs#L816-L894).
 - Path-and-hash replay, runbook matchers and clearance
-  [Server file ingest guide](https://github.com/iokaio/munarium/blob/main/clients/docs/guides/ingest-v2.md).
+  [Server file ingest guide](https://github.com/iokaio/munarium/blob/v1.5.1/clients/docs/guides/ingest-v2.md).
 - Source denial, path rules and application with a management credential
-  [Server source-retention runbook](https://github.com/iokaio/munarium/blob/main/server/docs/ops/source-retention.md).
+  [Server source-retention runbook](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/ops/source-retention.md).
 - Conditional requests and Retry-After
   [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after),
   [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html#section-4).

@@ -33,6 +33,32 @@ customer source.
 
 For image publication and signature verification, see the [image release guide](docs/ops/image-release.md). Matrix client packages publish through `iokaio/munarium-clients-publish`.
 
+## Why Matrix
+
+Munarium Server answers from governed collections. Matrix is how the systems you
+already run get there as **citable, reproducible evidence** rather than live,
+ad hoc reads:
+
+- **Materialized documents.** A record becomes a deterministic Markdown document
+  and a file becomes a version-pinned upload, both ingested by Server with a
+  sealed count and coverage record.
+- **Point in time through Server.** Matrix updates documents in place; Server's
+  immutable index versions, effective-dated publications, ledger `as_of_seq`
+  reads and sealed evidence keep the history.
+- **Governed and read-only.** Classes carry access level and compartments, a
+  source that cannot be classified is refused, and Matrix never writes to a source.
+
+## Use cases
+
+Policy and handbook corpora, incident knowledge, contract and obligation
+tracking, audit evidence packs, engineering docs and runbooks, support
+knowledge, project status snapshots, onboarding packs, due-diligence data rooms,
+and cross-system change logs. Each is written up with its sources, output and
+limits in [Getting the most from Munarium Server with Matrix](docs/guides/maximizing-munarium.md),
+with a step-by-step how-to, five diagrams and a section on what not to
+materialize. Cases that need Box, Google Drive, SharePoint, OneDrive or an
+Enterprise adapter are marked not available.
+
 ## New in 1.5
 
 - Mode A materialization from [Azure Cosmos DB for NoSQL](docs/adapters/cosmos.md)
@@ -64,7 +90,7 @@ dependency; they meet only at the versioned wire contract in [contract/](contrac
 
 Matrix is versioned and released here. This release aligns with Munarium Server
 1.5.1 (see
-[Server versions and verification](https://github.com/iokaio/munarium/blob/main/server/CONTAINER.md#versions-and-verification)).
+[Server versions and verification](https://github.com/iokaio/munarium/blob/v1.5.1/server/CONTAINER.md#versions-and-verification)).
 
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
 Server's `iokaio/munarium` image contains Server and `mmctl`; it does not contain
@@ -229,7 +255,7 @@ means every selected requirement passed; 1 means failure; 3 means required
 coverage was unavailable or the source changed. `-ReceiptPath` selects the output;
 otherwise it is under `scratch/validation/<run-id>/receipt.json`.
 Ignored and early-return scenarios never establish stateful coverage. The shared
-[receipt contract](https://github.com/iokaio/munarium/blob/main/server/docs/guides/validation.md#outcomes-and-receipts)
+[receipt contract](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/guides/validation.md#outcomes-and-receipts)
 applies to Matrix too; `tools/validation.ps1` is this repository's copy of that
 runner.
 

@@ -1,5 +1,18 @@
 # Munarium Matrix — release notes
 
+## Unreleased
+
+Documentation only. There is no version bump, API change or release.
+
+- Add [Getting the most from Munarium Server with Matrix](docs/guides/maximizing-munarium.md):
+  why materialized point-in-time documents, ten use cases, a source-to-answer
+  how-to, Lens retrieval, choosing what to materialize, limitations, and five
+  Mermaid diagrams.
+- Add "Why Matrix" and "Use cases" to the README and link the guide from the
+  documentation index.
+- Pin the Server links in the document-source and README pages to `v1.5.1`, and
+  refresh the Lens and upgrade-target notes.
+
 ## 1.5.1 — maintenance release (unreleased)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed

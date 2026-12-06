@@ -13,6 +13,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | Document | What it answers |
 |---|---|
 | [user-guide.md](user-guide.md) | Author a DataSource, a QueryContract and a ClaimMapping; apply them; read a refusal. |
+| [guides/maximizing-munarium.md](guides/maximizing-munarium.md) | **Getting the most from Munarium Server:** why materialized point-in-time documents, ten use cases, a source-to-answer how-to, Lens retrieval, what to materialize, and honest limits. |
 | [adapters/build-matrix.md](adapters/build-matrix.md) | **What each adapter can actually do, and what it refuses** — mode A/B support, replay level, the run behind each row, and which adapters are in this repository. |
 | [adapters/cosmos.md](adapters/cosmos.md) | Configure Azure Cosmos DB for NoSQL materialization, partition scope, and watermark coverage. |
 | [adapters/dynamodb.md](adapters/dynamodb.md) | DynamoDB table projection, scan checkpoints, credential setup, and local qualification. |
