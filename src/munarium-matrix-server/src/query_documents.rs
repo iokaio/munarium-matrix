@@ -34,6 +34,7 @@ pub(crate) async fn enqueue_slice(
     caller: &Caller,
     name: &str,
     slice: chrono::NaiveDate,
+    via: &'static str,
 ) -> Result<munarium_matrix_types::dto::JobAccepted, Refusal> {
     caller
         .require_rw()
@@ -69,7 +70,7 @@ pub(crate) async fn enqueue_slice(
             &caller.tenant,
             munarium_matrix_store::journal::JournalRecord::new("enqueue_query_document", "ok")
                 .asset(document.metadata.asset_ref())
-                .via("api"),
+                .via(via),
         )
         .await
     {
@@ -96,7 +97,7 @@ pub(crate) async fn enqueue_http(
         return Err(Refusal::invalid("asset_invalid", "slice must use YYYY-MM-DD").into());
     }
     Ok(axum::Json(
-        enqueue_slice(&state, &caller, &name, slice).await?,
+        enqueue_slice(&state, &caller, &name, slice, "api").await?,
     ))
 }
 

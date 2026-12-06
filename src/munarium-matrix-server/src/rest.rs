@@ -2041,15 +2041,28 @@ mod tests {
                 "{role:?} must not schedule work"
             );
             let resp = router(state_with_role(role))
-                .oneshot(axum::http::Request::post("/v1/query-documents/report/runs")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"slice":"2026-10-31"}"#)).unwrap())
-                .await.unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{role:?} must not schedule query documents");
+                .oneshot(
+                    axum::http::Request::post("/v1/query-documents/report/runs")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"slice":"2026-10-31"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "{role:?} must not schedule query documents"
+            );
         }
         let resp = router(state_with_role(Role::Control))
-            .oneshot(axum::http::Request::get("/v1/query-documents/report/runs").body(axum::body::Body::empty()).unwrap())
-            .await.unwrap();
+            .oneshot(
+                axum::http::Request::get("/v1/query-documents/report/runs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 

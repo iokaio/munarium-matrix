@@ -13,10 +13,11 @@ image:
 roles:
   - name: control
     replicas: 1
+    # Query-document control RPCs live on the control role.
+    grpc: true
   - name: query
     replicas: 2
-    # The gRPC data plane (matrix.v1.MatrixQuery/Execute) is served only by a
-    # role that serves the query plane; the Service below exposes it there.
+    # Execute remains on the query role.
     grpc: true
   - name: sync
     replicas: 1

@@ -23,6 +23,20 @@ pub enum ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+fn query_document_name(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || name.len() > 140
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        || name == "."
+        || name == ".."
+    {
+        return Err(ClientError::Malformed("invalid query-document name".into()));
+    }
+    Ok(name)
+}
+
 /// Is this failure "there is no metric view by that name", so a data view is
 /// worth trying?
 ///
@@ -213,6 +227,37 @@ impl MatrixClient {
         Self::send(self.req(
             reqwest::Method::POST,
             &format!("/v1/document-sources/{source}/sync"),
+        ))
+        .await
+    }
+
+    /// Apply a typed query-document asset through the normal asset registry.
+    pub async fn apply_query_document(
+        &self,
+        document: &munarium_matrix_types::QueryDocumentDoc,
+    ) -> Result<ApplyResponse> {
+        let yaml_compatible_json =
+            serde_json::to_string(document).map_err(|e| ClientError::Malformed(e.to_string()))?;
+        self.apply(&yaml_compatible_json).await
+    }
+
+    pub async fn run_query_document(&self, name: &str, slice: &str) -> Result<JobAccepted> {
+        let name = query_document_name(name)?;
+        Self::send(
+            self.req(
+                reqwest::Method::POST,
+                &format!("/v1/query-documents/{name}/runs"),
+            )
+            .json(&serde_json::json!({"slice": slice})),
+        )
+        .await
+    }
+
+    pub async fn query_document_slices(&self, name: &str) -> Result<QueryDocumentSlices> {
+        let name = query_document_name(name)?;
+        Self::send(self.req(
+            reqwest::Method::GET,
+            &format!("/v1/query-documents/{name}/slices"),
         ))
         .await
     }
@@ -424,6 +469,7 @@ impl MatrixClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetRoute {
     Contracts,
+    QueryDocuments,
     MetricViews,
     DataViews,
     DataSources,
@@ -434,6 +480,7 @@ impl AssetRoute {
     pub fn segment(self) -> &'static str {
         match self {
             AssetRoute::Contracts => "contracts",
+            AssetRoute::QueryDocuments => "query-documents",
             AssetRoute::MetricViews => "metricviews",
             AssetRoute::DataViews => "dataviews",
             AssetRoute::DataSources => "datasources",
@@ -445,6 +492,88 @@ impl AssetRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn query_document_helpers_use_control_routes_and_decode_status() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for response in [
+                r#"{"asset_ref":"pipeline@1","kind":"QueryDocument","unchanged":false,"findings":[]}"#,
+                r#"{"accepted":1,"jobs":["sjb-fixture"],"detail":"queued"}"#,
+                r#"{"slices":[{"slice":"2026-09-30","job_id":"sjb-fixture","state":"done","refusal":null,"path":"reports/pipeline/2026-09-30.md","published":true}]}"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    data.extend_from_slice(&buffer[..read]);
+                    if let Some(header_end) = data.windows(4).position(|v| v == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&data[..header_end]);
+                        let length = header
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= header_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8(data).unwrap());
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
+            }
+            requests
+        });
+        let client = MatrixClient::new(&format!("http://{addr}"), None);
+        let asset = munarium_matrix_types::parse_asset(include_str!(
+            "../../../fixtures/assets/valid/query-document.yaml"
+        ))
+        .unwrap();
+        let munarium_matrix_types::Asset::QueryDocument(document) = asset else {
+            panic!("expected document")
+        };
+        assert_eq!(
+            client.apply_query_document(&document).await.unwrap().kind,
+            "QueryDocument"
+        );
+        assert_eq!(
+            client
+                .run_query_document("pipeline", "2026-09-30")
+                .await
+                .unwrap()
+                .jobs,
+            ["sjb-fixture"]
+        );
+        assert!(
+            client
+                .query_document_slices("pipeline")
+                .await
+                .unwrap()
+                .slices[0]
+                .published
+        );
+        assert!(client
+            .run_query_document("../wrong", "2026-09-30")
+            .await
+            .is_err());
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST /v1/assets "));
+        assert!(requests[0].contains("\"kind\":\"QueryDocument\""));
+        assert!(requests[1].starts_with("POST /v1/query-documents/pipeline/runs "));
+        assert!(requests[1].contains("2026-09-30"));
+        assert!(requests[2].starts_with("GET /v1/query-documents/pipeline/slices "));
+    }
 
     /// Every `/v1` route the server mounts is reachable from this client.
     ///
@@ -505,6 +634,7 @@ mod tests {
         // The segments the server mounts. A typo here is a 404 at run time,
         // which is why they are an enum and why this test exists.
         assert_eq!(AssetRoute::Contracts.segment(), "contracts");
+        assert_eq!(AssetRoute::QueryDocuments.segment(), "query-documents");
         assert_eq!(AssetRoute::MetricViews.segment(), "metricviews");
         assert_eq!(AssetRoute::DataViews.segment(), "dataviews");
         assert_eq!(AssetRoute::DataSources.segment(), "datasources");
