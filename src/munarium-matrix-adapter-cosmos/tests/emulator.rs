@@ -267,6 +267,76 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         index: [("region".into(), 0)].into_iter().collect(),
     };
     let statement = "SELECT c.id, c.units FROM orders c WHERE c.region = @region";
+    // The emulator does not enforce RBAC. The protocol fake separately checks
+    // each class's signature; this exercises both bound clients end to end.
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use munarium_matrix_adapter::EffectiveIdentity;
+        use munarium_matrix_types::assets::{AuthorizationClassSpec, AuthorizationStrategy};
+        let mut declaration = source(origin, true);
+        declaration.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+        declaration.spec.authorization.max_authorization_classes = 2;
+        declaration.spec.authorization.classes =
+            [("alpha", "fixture:alpha"), ("beta", "fixture:beta")]
+                .into_iter()
+                .map(|(name, reference)| AuthorizationClassSpec {
+                    name: name.into(),
+                    access_level: 0,
+                    compartments: vec![],
+                    credential_ref: Some(reference.into()),
+                })
+                .collect();
+        let alpha =
+            CosmosAdapter::from_source_for_class(&declaration, "alpha", "fixture:alpha", |_| {
+                Ok::<_, ()>(fictional_key())
+            })
+            .unwrap();
+        let beta =
+            CosmosAdapter::from_source_for_class(&declaration, "beta", "fixture:beta", |_| {
+                Ok::<_, ()>(STANDARD.encode([9; 32]))
+            })
+            .unwrap();
+        let identity_for = |name: &str, reference: &str| EffectiveIdentity {
+            class: Some(name.into()),
+            credential_ref: Some(reference.into()),
+            principal: name.into(),
+        };
+        let a = alpha
+            .execute_with_schema(
+                statement,
+                &parameters,
+                &identity_for("alpha", "fixture:alpha"),
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap();
+        let b = beta
+            .execute_with_schema(
+                statement,
+                &parameters,
+                &identity_for("beta", "fixture:beta"),
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            logical_result_hash(&a.result),
+            logical_result_hash(&b.result)
+        );
+        let mismatch = alpha
+            .execute_with_schema(
+                statement,
+                &parameters,
+                &identity_for("beta", "fixture:beta"),
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.code, "policy_delegation_unavailable");
+    }
     let first = adapter
         .execute_with_schema(
             statement,
