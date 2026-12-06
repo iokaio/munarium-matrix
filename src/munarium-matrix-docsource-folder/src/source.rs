@@ -704,6 +704,41 @@ spec:
         assert!(!result.enumeration.unwrap().complete);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_name_and_symlink_are_skipped_without_a_deletion_sweep() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("good.txt"), b"valid").unwrap();
+        let invalid_name = std::ffi::OsString::from_vec(b"invalid-\xff.txt".to_vec());
+        std::fs::write(folder.join(invalid_name), b"invalid name").unwrap();
+        symlink("good.txt", folder.join("link.txt")).unwrap();
+
+        let source = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 8,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let data = source.scan(None, limits).await.unwrap();
+        let listing = data.listing.listing;
+        assert_eq!(listing.page.changes.len(), 1);
+        assert_eq!(listing.page.skipped.len(), 2);
+        assert!(listing
+            .page
+            .skipped
+            .iter()
+            .any(|skip| skip.reason == DocError::Invalid));
+        assert!(listing.page.skipped.iter().any(|skip| {
+            skip.id.as_deref() == Some("link.txt") && skip.reason == DocError::OutOfScope
+        }));
+        assert!(data.retire.is_empty());
+        assert!(!listing.enumeration.unwrap().complete);
+    }
+
     #[tokio::test]
     async fn a_selected_partial_download_prevents_a_deletion_sweep() {
         let base = tempfile::tempdir().unwrap();
