@@ -1,12 +1,11 @@
 # Upgrade Matrix from 1.0 to 1.5
 
-This page describes the 1.0 to 1.5.0 upgrade. Matrix 1.5.0 targets Munarium
-Server 1.5.0; the unreleased 1.5.1 default target is Server 1.5.1, so use
-`1.5.1` where the steps below say `1.5.0` for the lockstep target when you
-deploy 1.5.1. Build the Matrix service and
-`mxctl` from this checkout or build the container for your registry. The Helm
-chart is `0.3.0` with app version `1.5.0`. The 1.5.0 Python, .NET and Java
-clients support the operations they expose on Matrix 1.0 and 1.5.
+This page describes the 1.0 to 1.5 upgrade. For Matrix 1.5.1, replace `1.5.0`
+with `1.5.1` in the steps below; Matrix 1.5.1 targets Server 1.5.1 by default.
+Build the Matrix service and `mxctl` from this checkout or build the container
+for your registry. The 1.5.1 Helm chart is `0.3.1` with app version `1.5.1`
+(`0.3.0` is for 1.5.0). The 1.5.1 Python, .NET and Java clients support the
+operations they expose on Matrix 1.0 and 1.5.
 
 ## Before restarting Matrix
 

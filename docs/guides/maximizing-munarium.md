@@ -28,7 +28,7 @@ Server table ([architecture](../architecture.md)). It does three jobs:
 
 | Mode | What Matrix does | Output | Guide |
 |---|---|---|---|
-| **A, materialize** | Reads rows from a source and renders each record as a Markdown document. Separately, a `DocumentSource` syncs binary files from a file store. | Documents uploaded to Server through bulk ingest, plus a sealed count and coverage record | [Mode A](mode-a-materialize.md), [document sources](../adapters/document-sources.md) |
+| **A, materialize** | Reads rows from a source and renders each record as a Markdown document. Separately, a `DocumentSource` syncs binary files from a file store. | Documents uploaded through bulk ingest; record sync seals count and coverage evidence, while document sync reports journal counters | [Mode A](mode-a-materialize.md), [document sources](../adapters/document-sources.md) |
 | **B, query** | Runs a pre-declared, parameter-bound `QueryContract`, `DataView` or `MetricView` and seals the exact typed result. | Sealed evidence in Server, cited by an evidence id | [Mode B](mode-b-query.md) |
 | **C, reconcile** | Compares source values with document-derived claims through a `ClaimMapping`. In shadow it files findings only. | Findings, and after a human promotion decision, claims. Rollback is supersession | [Mode C](mode-c-reconcile.md) |
 
@@ -100,7 +100,7 @@ question. Materialization gives Server a **stable, named input** instead.
 | **Citations** | An answer names its source paths, content hashes, index version and ledger watermark. Matrix evidence is cited by an evidence id | Server [architecture](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/architecture.md), [evidence manifest schema](../../contract/README.md) |
 | **Audit** | Every Matrix operation is journaled with redacted parameters. Server keeps an immutable per-user interaction audit and audits evidence access (uid, kind, outcome, never content) | [REST audit](../api/rest.md#audit--mgmt), Server [security posture](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/security-posture.md) |
 | **Stable answers while sources change** | Server serves the active, immutable index version. A changed source does not alter an answer until a new index version is built and activated | Server [architecture](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/architecture.md) (index versions, section 5.3) |
-| **"What did we know on date X?"** | Three Server mechanisms, each with its own scope. See [point in time](#what-point-in-time-means-end-to-end) | Server [REST reference](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/api/rest.md#point-in-time-reads) |
+| **"What did we know on date X?"** | Four Server layers, each with its own scope. See [point in time](#what-point-in-time-means-end-to-end) | Server [REST reference](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/api/rest.md#point-in-time-reads) |
 | **Honest incompleteness** | A result that cannot name its rows cannot be sealed. A partial read is a typed refusal and the checkpoint does not advance. Excluded records are reported, never folded into totals | [errors](../errors.md), [Mode A](mode-a-materialize.md) |
 
 Materialization is not free. It adds a sync to run, storage in Server and a lag
@@ -126,14 +126,17 @@ worth it, and when a sealed Mode B query is the better tool.
    ([Server: loading corpora](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/guides/loading-corpora.md)).
    **Matrix does not create Server collections.** You bind a collection to the
    Matrix path prefix on the Server side.
-4. **Seal.** After the upload, Matrix seals a count and coverage record as
-   evidence (`POST /v1/evidence`) and only then advances its checkpoint. The
-   run reports `records_read`, `records_rendered`, `records_excluded`,
-   `documents_uploaded` and `documents_skipped`.
+4. **Record coverage.** After a nonempty record upload, Matrix seals a count
+   and coverage record as evidence (`POST /v1/evidence`) before advancing its
+   checkpoint. Record runs report `records_read`, `records_rendered`,
+   `records_excluded`, `documents_uploaded` and `documents_skipped`. Document
+   sync reports its counters in the journal; it does not seal a count.
 5. **Index.** Server stores each file under `sources/<tenant>/<filename>`.
    The same path with the same bytes is an idempotent replay. The same path
-   with new bytes is an in-place update and a rebuild is owed. Server builds a
-   new immutable index version and activates it by a pointer flip.
+   with new bytes is an in-place update and a rebuild is owed. An operator or
+   builder requests a build with
+   `POST /v1/indexes/{shape_ref}/build` and activates the resulting version with
+   `POST /v1/collections/{id}/activate-index`, using Server `rw` credentials.
 6. **Identity and provenance.** A document-source upload path is
    `<pathPrefix>/<digest of tenant, asset and item id>/<generation>/<source path>`.
    The item id and source path travel with the upload and Matrix keeps
@@ -141,7 +144,7 @@ worth it, and when a sealed Mode B query is the better tool.
    `GET /v1/document-sources/{name}/status` ([REST](../api/rest.md)). Server
    claims written by Mode C carry an `origin` block naming the connector.
 
-**Sequence.** A source change is detected by a sync run, rendered, uploaded only where bytes differ, sealed as evidence, indexed into a new Server index version and then cited in an answer.
+**Sequence.** A record sync renders and uploads changed bytes, seals coverage, and an operator builds and activates a Server index before an answer cites it.
 
 ```mermaid
 sequenceDiagram
@@ -151,6 +154,7 @@ sequenceDiagram
   participant V as Server ingest
   participant E as Server evidence
   participant I as Server index
+  participant O as Operator or builder
   participant A as Client or agent
   S->>M: row changed since the checkpoint
   M->>M: drift check, read, render to Markdown
@@ -160,7 +164,8 @@ sequenceDiagram
   V->>I: same path, new bytes: update owed
   M->>E: POST /v1/evidence count and coverage
   M->>M: advance checkpoint last
-  I->>I: build index version, activate
+  O->>I: POST /v1/indexes/{shape_ref}/build
+  O->>I: POST /v1/collections/{id}/activate-index
   A->>I: question
   I-->>A: answer with source paths, hashes, index_version
 ```
@@ -185,10 +190,11 @@ Matrix's contribution to each layer:
   its manifest). Database sources record the engine's snapshot marker, or
   refuse when they cannot pin one. Each document carries `snapshot_marker`
   when one exists, and sealed evidence carries `snapshot_vector`.
-- **Revision.** A changed record gets the same path and new bytes. A deleted
-  record, when the source can see deletes (CDC or CDF), becomes a tombstone
-  document at the same path with `deleted=true`. A watermark read cannot see
-  deletes ([Mode A](mode-a-materialize.md)).
+- **Revision.** A changed record gets the same path and new bytes. PostgreSQL
+  CDC turns an observed delete into a tombstone document at that path, with
+  `deleted=true` metadata. MySQL, SQL Server, Cosmos, DynamoDB and landing do
+  not detect deletes. Databricks CDF is Enterprise only. See the
+  [adapter matrix](../adapters/build-matrix.md) and [Mode A](mode-a-materialize.md).
 - **Re-materialization.** Run the sync again. Unchanged documents are skipped,
   and `skipped_existing` plus `stored` must equal the document count.
   If the checkpoint falls behind the source, resnapshot per the
@@ -204,10 +210,10 @@ flowchart LR
   subgraph T1["Jan 1 - sync 1"]
     S1["Docs created<br/>Orchid 12.50, Linden 27.05<br/>index version 1"]
   end
-  subgraph T2["Feb 1 - sync 2"]
-    S2["Linden updated in place to 28.10<br/>Willow added<br/>index version 2"]
+  subgraph T2["Mar 1 - sync 2"]
+    S2["Linden updated in place to 28.10<br/>Willow added, effective_on 2026-03-01<br/>index version 2"]
   end
-  subgraph T3["Mar 1 - correction"]
+  subgraph T3["Mar 2 - correction"]
     S3["Mode C promoted claim superseded<br/>by a correction, ledger seq grows<br/>history stays"]
   end
   S1 --> S2 --> S3
@@ -220,7 +226,8 @@ flowchart LR
 The values in the first two snapshots come from the fictional fixture in
 [fixtures/clearview/landing/](../../fixtures/clearview/landing/): `public-v1`
 holds two allotments and `public-v2` changes one amount and adds one. The
-March correction is purely illustrative.
+subsequent correction is purely illustrative. Willow's `effective_on` is
+`2026-03-01`.
 
 ## Governance: tenants, access levels, compartments, audit
 
@@ -335,12 +342,15 @@ DynamoDB is still pending (see the [support matrix](../adapters/build-matrix.md)
   bounded parameters and verified questions.
 - **Matrix produces.** Sealed evidence: the typed rows, `logical_result_hash`,
   `artifact_hash`, `snapshot_vector`, coverage and the authorization class, plus
-  a count seal for any Mode A collection.
+  a count seal for a nonempty Mode A record sync.
 - **Server uses it.** Stores the evidence under retention and legal hold. A
   resolving session must hold the artifact's class.
 - **You gain.** An answer that cites an evidence id can be re-derived, and
   `logical_result_hash` shows whether a re-run gives the same answer. Evidence
-  is immutable. Matrix refuses to seal a result that cannot name its rows.
+  is immutable while retained. Retention or deletion can expire its bytes, so
+  a citation may resolve as `evidence-expired`, subject to legal hold
+  ([Server errors](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/api/errors.md#problem-evidence-expired)).
+  Matrix refuses to seal a result that cannot name its rows.
 
 ### 5. Engineering docs, ADRs and runbooks
 
@@ -444,37 +454,44 @@ Docker with Compose. Detail lives in the linked guides.
 
 ### 1. Install and run Matrix
 
-```powershell
-docker compose up -d --build  # REST :8180, gRPC :50151, ops :9190
-$env:MUNARIUM_MATRIX_TOKEN = 'mxdev'
-cargo run -p munarium-matrix-cli -- version
-```
-
-These are development credentials. To pair with a Server, set the peer image
-and URL, then start the `server` profile
-([README quickstart](../../README.md#quickstart)):
+Create a local Compose override that mounts the fictional `public-v1` export
+read-only and sets the root inside the Matrix container. From the repository
+root, in PowerShell:
 
 ```powershell
-$env:MUNARIUM_SERVER_IMAGE = '<your-server-image>:1.5.1'
+@'
+services:
+  munarium-matrix:
+    volumes:
+      - ./fixtures/clearview/landing/public-v1:/exports:ro
+    environment:
+      MUNARIUM_MATRIX_FILE_ROOT: /exports
+'@ | Set-Content -Encoding utf8 compose.landing.local.yaml
+$env:MUNARIUM_SERVER_IMAGE = 'iokaio/munarium:1.5.1'
 $env:MUNARIUM_MATRIX_COMPOSE_SERVER_URL = 'http://munarium-server:8080'
-docker compose --profile server up -d --build
+docker compose -f docker-compose.yml -f compose.landing.local.yaml --profile server up -d --build
+$env:MUNARIUM_MATRIX_TOKEN = 'mxdev' # Matrix rw, tenant-default; development only
+cargo run -p munarium-matrix-cli -- version
+Invoke-RestMethod http://127.0.0.1:8180/version
 ```
 
-`mxctl version` reports `server_compatibility`. Anything but `exact` means an
-evidence id minted by Matrix may not resolve in Server. See
+The paired Server is required for sync: without its URL, the worker refuses
+with `source_unavailable`. Compose supplies a development Server token for
+`tenant-default`; replace these credentials for real deployments. See the
+[README quickstart](../../README.md#quickstart). The `/version` response reports
+`server_compatibility`; without a Server URL `unknown` is expected. Values
+other than `exact` mean compatibility is not established. See
 [the user guide](../user-guide.md) and [upgrade notes](../ops/upgrade-1.5.md).
 
 ### 2. Configure a source
 
-Author a `DataSource` (records) or `DocumentSource` (files) with its
-authorization classes. The landing asset
-[datasource.landing.yaml](../../fixtures/assets/valid/datasource.landing.yaml)
-and the clearview [public source](../../fixtures/clearview/landing/public.source.yaml)
-are complete examples. Validate, then apply:
+Use the ClearView [public source](../../fixtures/clearview/landing/public.source.yaml),
+whose name is `allotments-public`. Validate locally, then apply with Matrix
+`rw`; listing accepts any authenticated Matrix role:
 
 ```powershell
-cargo run -p munarium-matrix-cli -- validate -f fixtures/assets/valid/datasource.landing.yaml
-cargo run -p munarium-matrix-cli -- apply -f fixtures/assets/valid/datasource.landing.yaml
+cargo run -p munarium-matrix-cli -- validate -f fixtures/clearview/landing/public.source.yaml
+cargo run -p munarium-matrix-cli -- apply -f fixtures/clearview/landing/public.source.yaml
 cargo run -p munarium-matrix-cli -- list datasources
 ```
 
@@ -488,22 +505,26 @@ and, per connector, [Dropbox](../adapters/dropbox.md),
 ### 3. Prepare Server to receive it
 
 Matrix uploads. Server must have a collection whose runbook `filenamePrefix`
-matches the Matrix path (`<source>/<entity>/` for records, or the class
-`pathPrefix` for document sources), and the ingest credential must reach only
-that collection. See
+matches the Matrix path (`allotments-public/allotments/` for this record source,
+or the class `pathPrefix` for document sources). Limit the ingest credential
+to its intended collection. Use Server `rw` to configure the collection and
+runbook, with the required user identity header. See
 [Server: loading corpora](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/guides/loading-corpora.md)
 and [collection vocabularies](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/guides/collection-vocabularies.md).
-Matrix reads its Server token from `MUNARIUM_MATRIX_SERVER_TOKEN_REF`.
+Record sync reads its Server token from `MUNARIUM_MATRIX_SERVER_TOKEN_REF`;
+document-source classes use their configured ingest credentials.
 
 ### 4. Materialize
 
 ```powershell
 cargo run -p munarium-matrix-cli -- sync allotments-public        # records, Mode A
-cargo run -p munarium-matrix-cli -- sync-documents <document-source-name>
 ```
 
-`sync` queues one job per authorization class. Watch `/admin/runs` or
-`mxctl journal`. A source with a `sync.schedule` cron runs on that schedule.
+`sync` needs Matrix `rw` and queues one job per authorization class. Watch
+`/admin/runs` or `mxctl journal` with Matrix `mgmt` (the Compose token is
+`mxmgmt`; switch `MUNARIUM_MATRIX_TOKEN` back to `mxdev` for `rw` operations).
+For a separately configured document asset, `mxctl sync-documents <name>` also
+needs `rw`. A source with a `sync.schedule` cron runs on that schedule.
 A `schema_drift` refusal stops the run unless the asset opts in with
 `onDrift: compat:<decision-id>`. For the landing export, point
 `MUNARIUM_MATRIX_FILE_ROOT` at the export directory
@@ -514,32 +535,43 @@ A `schema_drift` refusal stops the run unless the asset opts in with
 Check each of the following, using the
 [Server REST reference](https://github.com/iokaio/munarium/blob/v1.5.1/server/docs/api/rest.md):
 
-- **Collection.** The collection exists, its source count matches the run's
-  `documents_uploaded` plus `documents_skipped`, and Server built and activated
-  a new index version.
+- **Collection.** Check the collection and source count against the run's
+  uploaded and skipped documents. With Server `rw`, request
+  `POST /v1/indexes/{shape_ref}/build`, then
+  `POST /v1/collections/{id}/activate-index` with the resulting version and
+  expected active version. Check the activation response; the Server REST
+  reference describes the required body and any serving-binding prerequisites.
 - **Provenance.** For a document source,
   `GET /v1/document-sources/{name}/status?itemId=<encoded-id>` returns the
-  Server path and provenance. For a Matrix record, the document's metadata
-  carries `entity`, `class` and `snapshot_marker`.
-- **Evidence.** The sealed count's evidence id resolves in Server and shows the
-  coverage. For Mode B, run `mxctl verify <contract>`: exit 3 means a verified
+  Server path and provenance; this endpoint needs Matrix `mgmt`. For a Matrix
+  record, the document's metadata carries `entity`, `class` and `snapshot_marker`.
+- **Evidence.** A record sync's sealed count evidence id resolves in Server and
+  shows coverage when read with a Server credential authorized for its class.
+  Document sync instead reports journal counters. For Mode B,
+  run `mxctl verify <contract>` with Matrix `rw`: exit 3 means a verified
   question failed.
-- **Point in time.** Query the collection with `effective_on` for a publication
-  date, or read ledger facts with `?as_of_seq=N`. Confirm the answer cites
-  `index_version`.
+- **Point in time.** With a Server read credential authorized for the collection
+  and its tenant and user, query with `effective_on` for a publication date,
+  or read ledger facts with `?as_of_seq=N`. Confirm the answer cites `index_version`.
 
 ### 6. Re-run, reconcile and correct
 
 - **Re-run.** `mxctl sync <source>` again. Unchanged documents are skipped and
   changed ones update in place.
-- **Source cannot see deletes.** Use a change-feed mode (CDC or CDF) for
-  tombstones. See [Mode A](mode-a-materialize.md).
+- **Source cannot see deletes.** PostgreSQL CDC detects deletes; MySQL, SQL
+  Server, Cosmos, DynamoDB and landing do not. Databricks CDF is Enterprise
+  only. See the [adapter matrix](../adapters/build-matrix.md) and
+  [Mode A](mode-a-materialize.md).
 - **Checkpoint gap.** Follow the [resnapshot runbook](../ops/runbooks.md).
   Do not hand-edit a checkpoint.
-- **Apply denials.** `mxctl document-denials list`, deny the path in Server,
-  then `mxctl document-denials acknowledge <id>`.
-- **Reconcile.** `mxctl reconcile <mapping>`. Shadow files findings and leaves
-  canon unchanged. Then, after a decision, `mxctl mappings promote <name>
+- **Apply denials.** With Matrix `mgmt`, run `mxctl document-denials list`, deny
+  the path in Server with the required Server management credential, then run
+  `mxctl document-denials acknowledge <id>`. `mxctl reset-document-pass <name>`
+  and the document status endpoint also need Matrix `mgmt`.
+- **Reconcile.** With Matrix `rw`, run `mxctl reconcile <mapping>`. Shadow
+  files findings and leaves canon unchanged. Apply a new mapping version with `mode: authoritative` and
+  at least one `authority:` scope (see the [fixture](../../fixtures/clearview/mode-c-authoritative-mapping.yaml)),
+  then, after a decision, `mxctl mappings promote <name>
   --decision <id>` and, if needed, `mxctl mappings rollback <name> --decision <id>`.
 
 **Reconciliation.** A mapping starts in shadow, only a recorded decision that passes both gates lets it write, and a rollback appends corrections that supersede earlier claims rather than deleting anything.
@@ -548,10 +580,12 @@ Check each of the following, using the
 stateDiagram-v2
   [*] --> Shadow: apply mapping, mode shadow
   Shadow --> Shadow: reconcile pass files findings, canon unchanged
-  Shadow --> Authoritative: promote with decision id, gates pass at decision time
-  Shadow --> Shadow: promote refused, a gate is below its minimum
+  Shadow --> Scoped: apply authoritative mapping with authority scope
+  Scoped --> Authoritative: promote with decision id, gates pass at decision time
+  Scoped --> Scoped: promote refused if a gate is below its minimum
+  Shadow --> Shadow: promote refused while mapping is shadow
   Authoritative --> Authoritative: reconcile pass proposes claims
-  Authoritative --> Shadow: demote with decision id, writes stop on next poll
+  Authoritative --> Scoped: demote with decision id, writes stop on next poll
   Authoritative --> Authoritative: rollback with decision id appends corrections, history kept
 ```
 

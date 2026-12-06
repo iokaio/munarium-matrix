@@ -40,8 +40,8 @@ already run get there as **citable, reproducible evidence** rather than live,
 ad hoc reads:
 
 - **Materialized documents.** A record becomes a deterministic Markdown document
-  and a file becomes a version-pinned upload, both ingested by Server with a
-  sealed count and coverage record.
+  and a file becomes a version-pinned upload. Server ingests both; record sync
+  seals count and coverage evidence, while document sync reports journal counters.
 - **Point in time through Server.** Matrix updates documents in place; Server's
   immutable index versions, effective-dated publications, ledger `as_of_seq`
   reads and sealed evidence keep the history.
