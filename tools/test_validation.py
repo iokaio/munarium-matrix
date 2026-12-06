@@ -137,6 +137,7 @@ function Invoke-ValidationCommand {{
 Add-ValidationStep 'image' {{ Assert-MatrixValidationImage '{image}' }}
 """, exit_code)
                 self.assertEqual(receipt["steps"][0]["reason"], reason)
+
     def test_pinned_index_digest_is_checked_against_repository_digests(self):
         self.run_fixture("""
 Add-ValidationStep 'digest' {

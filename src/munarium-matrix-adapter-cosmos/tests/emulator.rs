@@ -505,7 +505,7 @@ spec:
     );
     assert_eq!(
         second_manifest.snapshot_vector[0].isolation.as_deref(),
-        Some("session consistency; no snapshot isolation")
+        Some("session requested; session token carried across pages only; no cross-request read-your-writes; no snapshot isolation")
     );
     assert_ne!(
         munarium_matrix_core::logical_result_hash(&first.result),

@@ -1,5 +1,4 @@
-# Compiler example: Cosmos Mode B execution is not enabled yet. The derivation
-# totals sealed cells; it does not provide a historical snapshot.
+# The derivation totals sealed cells; it does not provide a historical snapshot.
 apiVersion: munarium.ioka.io/v1
 kind: QueryContract
 metadata:
