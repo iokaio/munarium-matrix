@@ -206,7 +206,7 @@ const NO_FIXTURE: &[(&str, &str)] = &[
     ),
     (
         "authorization.classes-ignored",
-        "advisory: classes declared under source_native are inert, not invalid",
+        "advisory: source_native uses the first class and ignores additional classes",
     ),
     (
         "mapping.authority-inert",

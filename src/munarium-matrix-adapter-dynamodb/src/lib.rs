@@ -81,10 +81,15 @@ impl DynamoConfig {
         }
         if spec.credential_ref.is_some()
             || spec.authorization.strategy != AuthorizationStrategy::SourceNative
-            || !spec.authorization.classes.is_empty()
+            || spec.authorization.classes.len() > 1
+            || spec
+                .authorization
+                .classes
+                .iter()
+                .any(|class| class.credential_ref.is_some())
         {
             return Err(Refusal::policy_delegation_unavailable(
-                "DynamoDB uses one ambient AWS identity and one collection without per-class credentials",
+                "DynamoDB uses one ambient AWS identity and at most one class without a class credential",
             ));
         }
         let sync = spec.sync.as_ref().ok_or_else(|| {

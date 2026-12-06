@@ -478,11 +478,11 @@ pub fn validate_data_source(doc: &DataSourceDoc) -> Vec<Finding> {
             }
         }
         AuthorizationStrategy::SourceNative => {
-            if !spec.authorization.classes.is_empty() {
+            if spec.authorization.classes.len() > 1 {
                 f.push(Finding::new(
                     "authorization.classes-ignored",
                     "spec.authorization.classes",
-                    "strategy source_native does not use declared classes",
+                    "strategy source_native uses only the first declared class",
                 ));
             }
         }
