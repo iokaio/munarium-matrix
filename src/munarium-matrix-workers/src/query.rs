@@ -591,6 +591,36 @@ pub async fn verify(
     out
 }
 
+/// Run verified questions against one stable observed source schema.
+/// A schema change during the run invalidates the verification outcome.
+pub async fn verify_with_fingerprint(
+    adapter: &dyn SourceAdapter,
+    server: &dyn ServerClient,
+    contract: &QueryContractDoc,
+    tenant: &str,
+    ctx: &ExecuteContext<'_>,
+) -> Result<(Vec<VerifiedQuestionOutcome>, String), Refusal> {
+    let (posture, before) = adapter.introspect().await?;
+    if !posture.ok() {
+        return Err(Refusal::policy_denied(
+            "source posture does not satisfy its requirements",
+        ));
+    }
+    let outcomes = verify(adapter, server, contract, tenant, ctx).await;
+    let (posture, after) = adapter.introspect().await?;
+    if !posture.ok() {
+        return Err(Refusal::policy_denied(
+            "source posture changed during verification",
+        ));
+    }
+    if before.fingerprint != after.fingerprint {
+        return Err(Refusal::schema_drift(
+            "source schema changed during contract verification",
+        ));
+    }
+    Ok((outcomes, before.fingerprint))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedQuestionOutcome {
     pub question: String,
@@ -607,6 +637,105 @@ mod tests {
     use munarium_matrix_core::{AuthorizationClass, RefusalClass};
 
     struct SchemaAdapter(std::sync::Mutex<Option<munarium_matrix_core::ResultSchema>>);
+
+    struct FingerprintAdapter(std::sync::Mutex<std::collections::VecDeque<&'static str>>);
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for FingerprintAdapter {
+        fn kind(&self) -> &'static str {
+            "fingerprint-test"
+        }
+        fn adapter_version(&self) -> &'static str {
+            "test"
+        }
+        fn capabilities(&self) -> munarium_matrix_adapter::Capabilities {
+            munarium_matrix_adapter::Capabilities::minimal("sealed_result")
+        }
+        async fn probe(
+            &self,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ProbeResult> {
+            unreachable!()
+        }
+        async fn introspect(
+            &self,
+        ) -> munarium_matrix_adapter::Result<(
+            munarium_matrix_adapter::RolePosture,
+            munarium_matrix_adapter::SchemaFingerprint,
+        )> {
+            let fingerprint = self.0.lock().unwrap().pop_front().unwrap();
+            Ok((
+                munarium_matrix_adapter::RolePosture {
+                    principal: "test".into(),
+                    checks: vec![],
+                },
+                munarium_matrix_adapter::SchemaFingerprint {
+                    fingerprint: fingerprint.into(),
+                    tables: vec![],
+                },
+            ))
+        }
+        async fn read_batch(
+            &self,
+            _: &str,
+            _: &[String],
+            _: &munarium_matrix_core::checkpoint::Checkpoint,
+            _: munarium_matrix_adapter::ReadMode<'_>,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::RecordBatch> {
+            unreachable!()
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: &BoundParameters,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_requires_a_stable_source_fingerprint() {
+        let mut contract = contract();
+        contract.spec.verified_questions.clear();
+        let domains = BTreeMap::new();
+        let identity = EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "reader".into(),
+        };
+        let ctx = ExecuteContext {
+            source_id: "crm",
+            source_version: 1,
+            dialect: "postgres",
+            pinned_domains: &domains,
+            identity: &identity,
+            authorization_class: AuthorizationClass::default(),
+            source_limits: Limits {
+                max_rows: 10,
+                max_bytes: 1024,
+                timeout_ms: 1000,
+            },
+        };
+        let server = munarium_matrix_server_client::MockServer::new();
+        let stable = FingerprintAdapter(std::sync::Mutex::new(["a", "a"].into()));
+        let (outcomes, fingerprint) =
+            verify_with_fingerprint(&stable, &server, &contract, "tenant", &ctx)
+                .await
+                .unwrap();
+        assert!(outcomes.is_empty());
+        assert_eq!(fingerprint, "a");
+        let changing = FingerprintAdapter(std::sync::Mutex::new(["a", "b"].into()));
+        assert_eq!(
+            verify_with_fingerprint(&changing, &server, &contract, "tenant", &ctx)
+                .await
+                .unwrap_err()
+                .code,
+            "schema_drift"
+        );
+    }
 
     #[async_trait::async_trait]
     impl SourceAdapter for SchemaAdapter {

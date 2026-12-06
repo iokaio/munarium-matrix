@@ -77,9 +77,12 @@ column you cannot return is also a column you cannot filter on.
 mxctl verify open-pipeline-by-region     # exit 3 if any question failed
 ```
 
-They run on apply, and again whenever the source's schema fingerprint moves. A
-failure means the contract **no longer means what it claimed when it was
-reviewed** — which is a different and more serious thing than a broken query.
+Verification reads the source fingerprint before and after the questions. If it
+changes during the run, Matrix refuses the verification; otherwise the response
+includes the observed fingerprint. Run verification again after a source schema
+change. Automatic re-verification on fingerprint changes is not yet implemented
+for query contracts. A failed question means the contract's declared expectation
+did not hold for that run.
 
 `verify` answers 200 with per-question outcomes even when questions fail: a
 failed question is a result, not a transport error. The exit code is what lets

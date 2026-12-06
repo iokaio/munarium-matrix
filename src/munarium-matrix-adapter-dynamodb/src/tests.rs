@@ -330,7 +330,7 @@ async fn partiql_execution_refuses_statements_outside_the_configured_scope() {
 async fn verified_partiql_question_runs_through_worker_and_seals_evidence() {
     use munarium_matrix_core::AuthorizationClass;
     use munarium_matrix_server_client::MockServer;
-    use munarium_matrix_workers::{verify, ExecuteContext};
+    use munarium_matrix_workers::{verify_with_fingerprint, ExecuteContext};
 
     let yaml = r#"
 apiVersion: munarium.ioka.io/v1
@@ -392,7 +392,11 @@ spec:
             timeout_ms: 10_000,
         },
     };
-    let results = verify(&adapter, &server, &contract, "fixture-tenant", &ctx).await;
+    let (results, fingerprint) =
+        verify_with_fingerprint(&adapter, &server, &contract, "fixture-tenant", &ctx)
+            .await
+            .unwrap();
+    assert_eq!(fingerprint, adapter.fingerprint.fingerprint);
     assert_eq!(results.len(), 1);
     assert!(results[0].ok, "{:?}", results[0].failures);
     assert_eq!(results[0].rows, Some(1));
