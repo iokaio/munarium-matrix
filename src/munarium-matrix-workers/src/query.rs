@@ -16,7 +16,9 @@
 //!   rather than handing back numbers nobody can later check.
 
 use crate::evidence::{seal, SealContext};
-use munarium_matrix_adapter::{bind_parameters, EffectiveIdentity, Limits, SourceAdapter};
+use munarium_matrix_adapter::{
+    bind_parameters, BoundParameters, EffectiveIdentity, Limits, SourceAdapter,
+};
 use munarium_matrix_core::{compile, Refusal};
 use munarium_matrix_server_client::ServerClient;
 use munarium_matrix_types::assets::QueryContractDoc;
@@ -90,6 +92,22 @@ fn statement_for(contract: &QueryContractDoc, dialect: &str) -> Result<String, R
             format!("contract declares an empty statement for '{dialect}'"),
         )),
     }
+}
+
+/// Arrange values in the order assigned to placeholders by the compiler.
+fn statement_parameters(
+    bound: &BoundParameters,
+    order: &[String],
+) -> Result<BoundParameters, Refusal> {
+    let mut result = BoundParameters::default();
+    for name in order {
+        let value = bound.get(name).ok_or_else(|| {
+            Refusal::not_covered(format!("statement parameter '{name}' was not supplied"))
+        })?;
+        result.index.insert(name.clone(), result.positional.len());
+        result.positional.push(value.clone());
+    }
+    Ok(result)
 }
 
 /// The effective ceiling: the smallest of every limit in play. A contract can
@@ -167,6 +185,7 @@ pub async fn execute_traced(
 
     let statement = statement_for(contract, ctx.dialect)?;
     let compiled = compile(&statement, ctx.dialect, &scope)?;
+    let statement_bound = statement_parameters(&bound, &compiled.parameter_order)?;
 
     // --- 3. Deadline. Checked before the call, and passed to the source so it
     // can cancel its own statement rather than being abandoned.
@@ -189,7 +208,7 @@ pub async fn execute_traced(
 
     // --- 4. Execute.
     let executed = adapter
-        .execute(&compiled.sql, &bound, ctx.identity, limits)
+        .execute(&compiled.sql, &statement_bound, ctx.identity, limits)
         .await?;
     let source_ms = (executed.ended_at - executed.started_at)
         .num_milliseconds()
@@ -741,6 +760,23 @@ mod tests {
         assert_eq!(compiled.parameter_order, vec!["as_of".to_string()]);
         assert!(compiled.sql.contains("$1"));
         assert!(!compiled.sql.contains("2026-06-30"));
+    }
+
+    #[test]
+    fn statement_bindings_follow_placeholder_order_and_refuse_missing_values() {
+        use munarium_matrix_core::Value;
+
+        let bound = BoundParameters {
+            positional: vec![Value::Int64(10), Value::Int64(20), Value::Int64(30)],
+            index: [("a".into(), 0), ("b".into(), 1), ("unused".into(), 2)]
+                .into_iter()
+                .collect(),
+        };
+        let ordered = statement_parameters(&bound, &["b".into(), "a".into()]).unwrap();
+        assert_eq!(ordered.positional, vec![Value::Int64(20), Value::Int64(10)]);
+        assert_eq!(ordered.get("a"), Some(&Value::Int64(10)));
+        assert_eq!(ordered.get("b"), Some(&Value::Int64(20)));
+        assert!(statement_parameters(&bound, &["missing".into()]).is_err());
     }
 
     #[test]
