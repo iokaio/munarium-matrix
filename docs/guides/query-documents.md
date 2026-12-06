@@ -114,9 +114,11 @@ logical result hash. An authorized reader can retrieve sealed rows from Server's
 citations and evidence row citations refer to different objects.
 
 The checked-in PostgreSQL integration test exercises two slices, changed input,
-two sections, sealed evidence and bulk upload against a Server test double.
-A complete empty-Docker-to-search walkthrough with a real Server and its index
-has not yet been validated in this branch.
+two sections, sealed evidence and bulk upload against a Server test double. A
+separate local run with Server 1.5.2 built and activated an index, searched both
+paths and resolved all four section evidence IDs. The [fixture instructions](../../fixtures/query-documents/README.md)
+show the Server calls. A complete empty-Docker setup script and a Lens search
+have not yet been validated.
 
 ## Refusals and troubleshooting
 
@@ -142,5 +144,6 @@ Only explicit dates are supported. There is no `latest` mirror, shared atomic
 snapshot across sections, automatic history verification, or recurring
 scheduler. Source and contract limits still apply. Server collection access
 and exclusive-prefix protection are operator responsibilities; metadata alone
-is not an access control. PostgreSQL coverage with a test double is not a real
-Server indexing, Lens search, or managed-database qualification.
+is not an access control. The real-Server check used local PostgreSQL and a
+locally built Server image; it is not a Lens search or managed-database
+qualification.

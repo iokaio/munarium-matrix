@@ -28,8 +28,9 @@ silently substitutes a different adapter: it refuses, by name.
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
 Query documents use each section’s Mode B contract path. Their PostgreSQL
-worker test covers joined tables and two slices against a Server test double;
-real Server indexing and other adapters have not been qualified for this feature.
+worker test covers joined tables and two slices against a Server test double.
+A separate local Server 1.5.2 run indexed and searched both paths; other
+adapters and Lens have not been qualified for this feature.
 See the [query-document guide](../guides/query-documents.md).
 
 The [document connector matrix](document-sources.md#connector-coverage) lists

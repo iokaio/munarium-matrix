@@ -8,9 +8,10 @@ reader cannot select `private_note`.
 
 The PostgreSQL integration test runs these source and SQL files with unique
 fixture IDs and dates relative to the test's UTC run date. It seals evidence
-and uploads both dated documents to a Server **test double**. It does not test
-Server indexing or search. From the repository root, run the complete T0
-PostgreSQL tier with Docker Desktop running:
+and uploads both dated documents to a Server **test double**. A separate local
+run against Server 1.5.2 built and activated an index and retrieved both paths;
+that manual run is not an automated test. From the repository root, run the
+complete T0 PostgreSQL tier with Docker Desktop running:
 
 ```powershell
 ./test.ps1 -Postgres
@@ -56,6 +57,37 @@ Expected paths are
 sections with their own evidence IDs. The first includes 10 but not 20; the
 second includes both. Neither exposes `private_note`. Evidence IDs, hashes,
 snapshots and capture times are supplied by each run and are not fixed fixture
-values. Configure a Server collection for the exclusive prefix and build and
-activate its index before searching; see the [query-document guide](../../docs/guides/query-documents.md).
-A real-Server, empty-Docker-to-search walkthrough has not yet been validated.
+values. The [shape](shape.yaml) and [runbook](runbook.yaml) bind a level-zero Server
+collection to this fixture's exclusive prefix. With both documents uploaded,
+set `$serverUrl` to the test Server URL and `$serverToken` to its fixture `rw`
+token. In PowerShell, from the repository root:
+
+```powershell
+$headers = @{ Authorization = "Bearer $serverToken"; 'X-Munarium-Uid' = 'fixture-operator' }
+Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/shapes" -Headers $headers -ContentType 'text/yaml' -InFile fixtures/query-documents/shape.yaml
+Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/runbooks" -Headers $headers -ContentType 'text/yaml' -InFile fixtures/query-documents/runbook.yaml
+$run = Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/runbooks/query-document-fixture/runs" -Headers $headers
+$status = Invoke-RestMethod -Uri "$serverUrl/v1/runs/$($run.run_id)" -Headers $headers
+$status.steps
+# Review the verification result; on this disposable fixture approve cutover.
+$step = $status.steps | Where-Object { $_.state -eq 'awaiting_approval' } | Select-Object -First 1
+Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/runs/$($run.run_id)/steps/$($step.ordinal)/approve" -Headers $headers
+$search = @{ query = 'fictional event amounts'; top_k = 20; filter = @{ collections = @('query-document-fixture') } } | ConvertTo-Json -Depth 5
+$hits = Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/search" -Headers $headers -ContentType 'application/json' -Body $search
+$hits.hits | Select-Object source_path, text
+```
+
+The run's `resolveSources` step should report two sources; `buildIndex`,
+`verify` and approved `cutover` should complete. Search should include both
+paths. Each section's `Evidence: ev-...` identifies its sealed result. For each
+ID visible in a hit, inspect its rows using the same headers:
+
+```powershell
+Invoke-RestMethod -Uri "$serverUrl/v1/evidence/$evidenceId/rows" -Headers $headers
+```
+
+The observed local Server 1.5.2 run returned both paths and resolved four
+section evidence IDs: one row in each first-slice section and two rows in each
+second-slice section. It used a locally built Server image, a host-built Matrix
+and disposable PostgreSQL. It did not run Lens. A complete empty-Docker setup
+script has not yet been validated; see the [query-document guide](../../docs/guides/query-documents.md).
