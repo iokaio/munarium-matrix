@@ -39,6 +39,7 @@ from ._client import (
     VerifyOutcome,
     Version,
 )
+from ._folder import FOLDER_MEDIA_TYPES, FolderSource, FolderTarget, folder_scope_id
 from ._query_documents import (
     LiteralBinding,
     QueryDocument,
@@ -49,8 +50,11 @@ from ._query_documents import (
 )
 
 __all__ = [
+    "FOLDER_MEDIA_TYPES",
     "ApplyOutcome",
     "AsyncMatrixClient",
+    "FolderSource",
+    "FolderTarget",
     "JobAccepted",
     "LiteralBinding",
     "MatrixClient",
@@ -67,6 +71,7 @@ __all__ = [
     "VerifiedQuestion",
     "VerifyOutcome",
     "Version",
+    "folder_scope_id",
 ]
 
 __version__ = "1.5.2"
