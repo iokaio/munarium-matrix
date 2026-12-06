@@ -28,14 +28,15 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [api/rest.md](api/rest.md) | The REST surface, beside the generated [openapi.json](api/openapi.json). |
 | [guides/mode-a-materialize.md](guides/mode-a-materialize.md) | Mode A: render source rows into a governed collection, and why a watermark cannot see a delete. |
 | [guides/mode-b-query.md](guides/mode-b-query.md) | Mode B: contracts, metric views and native data views — one execution path, and what makes a result sealable. |
-| [Query-document coordination design](guides/query-document-design.md) | Proposed declaration and history names for query-document and NoSQL work; not yet implemented. |
+| [Query documents](guides/query-documents.md) | Declare dated, multi-section documents, run slices, inspect evidence and understand publication limits. |
+| [Query-document coordination design](guides/query-document-design.md) | Declaration and history names shared with the NoSQL work. |
 | [guides/mode-c-reconcile.md](guides/mode-c-reconcile.md) | Mode C: shadow first, the two promotion gates, and why rollback is supersession. |
 | [Image release](ops/image-release.md) | Rehearse, publish and verify Matrix container images. |
 | [ops/runbooks.md](ops/runbooks.md) | Resnapshot, retention and legal holds, the circuit breaker — each with the reasoning that decides whether to act. |
 | [Upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) | Migrations, pool sizing, Server lockstep, Confluence key rotation and operational changes. |
 | [guides/admin-ui.md](guides/admin-ui.md) | **The operator console** (`/admin`): every page, the configure loop, and why exporting a bundle is the default path. |
 | [security/admin-ui.md](security/admin-ui.md) | The console's threat model, its header set, and — stated plainly — what it does **not** defend against. |
-| [api/grpc.md](api/grpc.md) | The gRPC data plane: one server-streaming `Execute`, and why a refusal rides the stream as a message. |
+| [api/grpc.md](api/grpc.md) | The gRPC query stream and query-document control operations. |
 | [api/mcp.md](api/mcp.md) | The MCP toolset: pre-declared tools from the assets, no free SQL, an evidence id on every answer. |
 | [api/planner.md](api/planner.md) | Conversational planners (Genie): it proposes, Matrix decides — and why `genie_plan_unpinned` is a label rather than a failure. |
 | [Helm chart](../deploy/helm/munarium-matrix/README.md) | Deploy the roles beside Munarium Server and configure lockstep, credential references and egress. |

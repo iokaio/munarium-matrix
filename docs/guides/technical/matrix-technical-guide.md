@@ -57,6 +57,9 @@ This guide uses four evidence labels deliberately:
 | **Compose-tested** | Black-box scenarios exercise real local services over the network. |
 | **Live-proven** | A recorded, reviewable cycle exercised the actual managed provider or a deployed Matrix. |
 
+For dated, multi-section contract results, see the [query-document guide](../query-documents.md)
+for the publication boundary, history declaration and current qualification.
+
 ## 1. Executive technical evaluation
 
 ### 1.1 What Matrix is

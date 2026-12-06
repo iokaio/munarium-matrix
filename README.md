@@ -35,6 +35,9 @@ For image publication and signature verification, see the [image release guide](
 
 ## New in 1.5
 
+- [Query documents](docs/guides/query-documents.md) render dated, multi-section
+  contract results with per-section sealed evidence for Server indexing.
+
 - Mode A materialization from [Azure Cosmos DB for NoSQL](docs/adapters/cosmos.md)
   and [DynamoDB](docs/adapters/dynamodb.md), plus [filesystem landing qualification](docs/guides/mode-a-materialize.md#materializing-a-filesystem-export).
 - [Document sync and operator denials](docs/adapters/document-sources.md), with

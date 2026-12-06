@@ -1,5 +1,12 @@
 # Munarium Matrix — release notes
 
+## 1.5.2 — unreleased
+
+- Add dated [query documents](docs/guides/query-documents.md) with ordered
+  contract sections, sealed evidence, history declarations and immutable
+  publication reservations. Add Matrix control APIs and client helpers.
+- Bind query parameters in the order the statement uses them.
+
 ## 1.5.1 — maintenance release (unreleased)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed

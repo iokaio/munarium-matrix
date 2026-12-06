@@ -8,6 +8,10 @@ Nobody writes SQL at question time. That is the whole design: a model never
 composes a statement, and the surface a caller reaches has no field that
 becomes one.
 
+A [query document](query-documents.md) runs one or more reviewed contracts for
+a declared date and publishes their separately sealed results as a dated
+Markdown document.
+
 ## Three shapes, one execution path
 
 | Asset | What it is | When |

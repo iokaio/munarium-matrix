@@ -14,6 +14,7 @@ vocabulary; it never widens the contract.
 |---|---|---|
 | `DataSource` | Adapter kind, connection metadata, `credentialRef`, egress allowlist, the role posture the source principal must have, limits, sync policy | below |
 | `DocumentSource` | Document connector, credential references, egress, verified scope, byte limit and Server ingest targets by class | [document sources](adapters/document-sources.md) |
+| `QueryDocument` | Ordered contract sections, bindings, dates, output prefix and authorization class | [query documents](guides/query-documents.md) |
 | `QueryContract` | One reviewed SQL statement per dialect, typed parameters, the tables and columns it may read, the result schema, verified questions | [mode B](guides/mode-b-query.md) |
 | `DataView` / `MetricView` | Closed lists of measures and dimensions over a native aggregate or a provider's semantic layer | [mode B](guides/mode-b-query.md) |
 | `ClaimMapping` | Row identity, properties, aliases, temporal meaning, shadow or authoritative mode, authority scopes | [mode C](guides/mode-c-reconcile.md) |

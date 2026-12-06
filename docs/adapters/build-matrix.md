@@ -27,6 +27,11 @@ silently substitutes a different adapter: it refuses, by name.
 | **[Document sources](document-sources.md)** | Version-pinned binary sync when a connector is registered | — | Resume by cursor and Server path plus content hash | Foundation transport fakes and opt-in PostgreSQL worker tests. See local and live validation by connector. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
+Query documents use each section’s Mode B contract path. Their PostgreSQL
+worker test covers joined tables and two slices against a Server test double;
+real Server indexing and other adapters have not been qualified for this feature.
+See the [query-document guide](../guides/query-documents.md).
+
 The [document connector matrix](document-sources.md#connector-coverage) lists
 change detection, ACL coverage, registration and validation for all nine
 connectors.
