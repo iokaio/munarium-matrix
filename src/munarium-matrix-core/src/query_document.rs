@@ -22,7 +22,7 @@ pub fn compiled_history_field_is_referenced(statement: &str, field: &str) -> boo
         if matches!(token, Token::Whitespace(_)) {
             continue;
         }
-        if matches!(&token, Token::Word(word) if word.quote_style.is_none() && word.value == field)
+        if matches!(&token, Token::Word(word) if word.value == field)
             && !matches!(previous, Some(Token::Colon | Token::AtSign))
         {
             return true;
@@ -341,6 +341,17 @@ pub fn render_query_document(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compiler_quoted_history_field_is_recognized() {
+        assert!(super::compiled_history_field_is_referenced(
+            "SELECT \"region\" FROM \"events\" WHERE \"effective_on\" <= ?",
+            "effective_on",
+        ));
+        assert!(!super::compiled_history_field_is_referenced(
+            "SELECT 'effective_on' FROM events WHERE region = ?",
+            "effective_on",
+        ));
+    }
     use super::*;
     use crate::{AuthorizationClass, Column, ColumnType, ResultSchema, Row, Value};
 

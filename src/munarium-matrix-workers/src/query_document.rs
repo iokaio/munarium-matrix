@@ -460,7 +460,7 @@ mod tests {
             ("sqlserver", ":as_of"),
             ("databricks", ":as_of"),
             ("dynamodb-partiql", ":as_of"),
-            ("cosmos", "@as_of"),
+            ("cosmos", ":as_of"),
         ] {
             let statement = contract
                 .spec
