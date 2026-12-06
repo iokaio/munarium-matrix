@@ -111,6 +111,9 @@ pub async fn run_document_sync(
         if !tx.bind_scope(&spec.scope.id).await.map_err(store_refusal)? {
             return Err(DocError::OutOfScope.to_refusal());
         }
+        if source.kind() == "folder" {
+            tx.use_pending_cursor();
+        }
         let cursor = tx
             .cursor()
             .map(Cursor::try_new)

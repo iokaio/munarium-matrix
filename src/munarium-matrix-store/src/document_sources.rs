@@ -74,6 +74,8 @@ pub struct DocumentPage {
     tx: Transaction<'static, Postgres>,
     key: DocumentSourceKey,
     cursor: Option<String>,
+    pending_cursor: Option<String>,
+    use_pending_cursor: bool,
     scope_id: Option<String>,
     enumeration_id: Option<String>,
     enumeration_epoch: i64,
@@ -125,7 +127,7 @@ impl MatrixStore {
     pub async fn reset_document_pass(&self, key: &DocumentSourceKey) -> Result<bool> {
         let affected = sqlx::query(
             "UPDATE matrix.document_source_cursors
-             SET cursor = NULL, enumeration_id = NULL, updated_at = now()
+             SET cursor = NULL, pending_cursor = NULL, enumeration_id = NULL, updated_at = now()
              WHERE tenant_id = $1 AND asset_ref = $2 AND enumeration_id IS NOT NULL",
         )
         .bind(&key.tenant)
@@ -177,8 +179,8 @@ impl MatrixStore {
         .bind(&key.asset_ref)
         .execute(&mut *tx)
         .await?;
-        let (cursor, scope_id, enumeration_id, enumeration_epoch) = sqlx::query_as(
-            "SELECT cursor, scope_id, enumeration_id, enumeration_epoch
+        let (cursor, pending_cursor, scope_id, enumeration_id, enumeration_epoch) = sqlx::query_as(
+            "SELECT cursor, pending_cursor, scope_id, enumeration_id, enumeration_epoch
              FROM matrix.document_source_cursors
              WHERE tenant_id = $1 AND asset_ref = $2 FOR UPDATE",
         )
@@ -190,6 +192,8 @@ impl MatrixStore {
             tx,
             key: key.clone(),
             cursor,
+            pending_cursor,
+            use_pending_cursor: false,
             scope_id,
             enumeration_id,
             enumeration_epoch,
@@ -407,7 +411,17 @@ impl DocumentPage {
     }
 
     pub fn cursor(&self) -> Option<&str> {
-        self.cursor.as_deref()
+        if self.use_pending_cursor {
+            self.pending_cursor.as_deref().or(self.cursor.as_deref())
+        } else {
+            self.cursor.as_deref()
+        }
+    }
+
+    /// Resume a folder traversal from a pending position while leaving its
+    /// committed checkpoint unchanged until the traversal completes.
+    pub fn use_pending_cursor(&mut self) {
+        self.use_pending_cursor = true;
     }
 
     /// Adopt pre-scope rows for this immutable asset version once. A later
@@ -596,6 +610,7 @@ impl DocumentPage {
 
         insert_denials(&mut self.tx, &self.key, denials).await?;
         let mut outcome = DocumentPageCommit::default();
+        let complete = enumeration.as_ref().is_some_and(|pass| pass.complete);
         if let Some(pass) = enumeration {
             if pass.complete {
                 // Keep already-published positive changes, but roll back
@@ -641,7 +656,12 @@ impl DocumentPage {
         }
         sqlx::query(
             "UPDATE matrix.document_source_cursors
-             SET cursor = $3, items = items + $4, bytes = bytes + $5,
+             SET cursor = CASE WHEN $10 AND NOT $11 THEN cursor ELSE $3 END,
+                 pending_cursor = CASE
+                   WHEN NOT $10 THEN pending_cursor
+                   WHEN $11 OR $12 THEN NULL
+                   ELSE $3 END,
+                 items = items + $4, bytes = bytes + $5,
                  skips = (SELECT COALESCE(jsonb_object_agg(key, n), '{}') FROM (
                     SELECT key, sum(value::bigint) AS n
                     FROM (SELECT * FROM jsonb_each_text(skips)
@@ -660,6 +680,9 @@ impl DocumentPage {
         .bind(meter.latest_modified_at)
         .bind(&self.enumeration_id)
         .bind(self.enumeration_epoch)
+        .bind(self.use_pending_cursor)
+        .bind(complete)
+        .bind(self.close_incomplete)
         .execute(&mut *self.tx)
         .await?;
         self.tx.commit().await?;
