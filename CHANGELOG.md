@@ -7,6 +7,10 @@
   query-document, real Server and live AWS qualification remain pending. See
   [DynamoDB Mode B](docs/adapters/dynamodb.md#mode-b-queries).
 
+### Fixed
+
+- Bind query parameters in the order the statement uses them.
+
 ## 1.5.1 — maintenance release (unreleased)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed
