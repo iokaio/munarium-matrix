@@ -114,6 +114,13 @@ other PartiQL constructs are refused. Results must use the source projection's
 declared names and types in the contract's column order. Compute totals with
 Matrix derivations over the sealed cells.
 
+The fictional [customer balance contract](../../fixtures/assets/valid/contract.dynamodb-customer-balance.yaml)
+shows a date parameter and a `total_balance` derivation. Its verified question
+uses the data seeded by the DynamoDB Local adapter test. A date predicate on
+current items alone does not reconstruct deleted or overwritten items; use it
+for a capture-now slice unless the source and reviewed contract preserve the
+history needed for a backfill.
+
 The adapter sends positional parameters separately from the statement. It
 requests one evaluated item per page, because `ExecuteStatement` does not
 report the number evaluated. The effective row limit therefore bounds page

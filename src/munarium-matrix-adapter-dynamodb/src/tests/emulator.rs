@@ -221,15 +221,17 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
     assert!(created, "DynamoDB Local did not create the table");
     for (version, amount) in [(1, 100), (2, 200)] {
         assert!(transport::seed_local(&endpoint, "DynamoDB_20120810.PutItem", json!({
-            "TableName":"Inventory", "Item":{"id":{"S":"customer-1"}, "version":{"N":version.to_string()}, "amount":{"N":amount.to_string()}}
+            "TableName":"Inventory", "Item":{"id":{"S":"customer-1"}, "version":{"N":version.to_string()}, "amount":{"N":amount.to_string()}, "effective_at":{"S":"2026-01-15"}}
         })).await);
     }
     let mut config = config();
+    config.source_id = "inventory".into();
     config.key = vec!["id".into(), "version".into()];
     config.projection = vec![
         attr("id", AttributeKind::S, ColumnType::String),
         attr("version", AttributeKind::N, ColumnType::Int64),
         attr("amount", AttributeKind::N, ColumnType::Int64),
+        attr("effective_at", AttributeKind::S, ColumnType::String),
     ];
     let adapter =
         DynamoAdapter::with_transport(config, Transport::local(&endpoint, &egress()).unwrap())
@@ -244,8 +246,11 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         order_by: vec![],
     };
     let params = BoundParameters {
-        positional: vec![Value::String("customer-1".into()), Value::Int64(2)],
-        index: [("customer".into(), 0), ("through".into(), 1)]
+        positional: vec![
+            Value::String("customer-1".into()),
+            Value::Date(chrono::NaiveDate::from_ymd_opt(2026, 1, 31).unwrap()),
+        ],
+        index: [("customer".into(), 0), ("as_of".into(), 1)]
             .into_iter()
             .collect(),
     };
@@ -254,7 +259,7 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         timeout_ms: 30_000,
         ..limits()
     };
-    let sql = "SELECT \"id\", \"version\", \"amount\" FROM \"Inventory\" WHERE \"id\" = ? AND \"version\" <= ?";
+    let sql = "SELECT \"id\", \"version\", \"amount\" FROM \"Inventory\" WHERE \"id\" = ? AND \"effective_at\" <= ?";
     let first = adapter
         .execute_with_schema(sql, &params, &identity(), query_limits, &schema)
         .await
@@ -266,32 +271,8 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         .as_deref()
         .unwrap()
         .contains("no snapshot isolation"));
-    let yaml = r#"
-apiVersion: munarium.ioka.io/v1
-kind: QueryContract
-metadata: { name: customer-balances, version: 1 }
-spec:
-  source: fictional
-  parameters:
-    customer: { type: string, required: true }
-    through: { type: int64, required: true }
-  statementByDialect:
-    dynamodb-partiql:
-      inline: 'SELECT id, version, amount FROM Inventory WHERE id = :customer AND version <= :through'
-  reads:
-    tables: [Inventory]
-    columns: [id, version, amount]
-  result:
-    columns:
-      id: { type: string, key: true }
-      version: { type: int64, key: true }
-      amount: { type: int64 }
-    columnOrder: [id, version, amount]
-  verifiedQuestions:
-    - question: customer balances
-      parameters: { customer: customer-1, through: 2 }
-      expect: { rows: 2 }
-"#;
+    let yaml =
+        include_str!("../../../../fixtures/assets/valid/contract.dynamodb-customer-balance.yaml");
     let munarium_matrix_types::Asset::QueryContract(contract) =
         munarium_matrix_types::parse_asset(yaml).unwrap()
     else {
@@ -301,7 +282,7 @@ spec:
     let domains = std::collections::BTreeMap::new();
     let principal = identity();
     let context = munarium_matrix_workers::ExecuteContext {
-        source_id: "fictional",
+        source_id: "inventory",
         source_version: 1,
         dialect: "dynamodb-partiql",
         pinned_domains: &domains,
@@ -338,7 +319,7 @@ spec:
         .unwrap_err();
     assert_eq!(limited.code, "budget_exceeded");
     assert!(transport::seed_local(&endpoint, "DynamoDB_20120810.PutItem", json!({
-        "TableName":"Inventory", "Item":{"id":{"S":"customer-1"}, "version":{"N":"2"}, "amount":{"N":"250"}}
+        "TableName":"Inventory", "Item":{"id":{"S":"customer-1"}, "version":{"N":"2"}, "amount":{"N":"250"}, "effective_at":{"S":"2026-01-15"}}
     })).await);
     let second = adapter
         .execute_with_schema(sql, &params, &identity(), query_limits, &schema)
