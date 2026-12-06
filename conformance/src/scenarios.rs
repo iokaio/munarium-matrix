@@ -3663,9 +3663,21 @@ mod mysql {
             .positional
             .push(munarium_matrix_core::Value::String("EMEA".into()));
         params.index.insert("region".into(), 0);
+        let scope = munarium_matrix_core::compile::CompileScope::new(
+            &["crm.opportunities".into()],
+            &["region".into()],
+            &["region".into()],
+        );
+        let compiled = munarium_matrix_core::compile(
+            "SELECT COUNT(*) AS n FROM crm.opportunities WHERE region = :region",
+            "mysql",
+            &scope,
+        )
+        .expect("the MySQL contract compiles");
+        assert_eq!(compiled.parameter_order, ["region"]);
         let out = a
             .execute(
-                "SELECT COUNT(*) AS n FROM `crm`.`opportunities` WHERE `region` = $1",
+                &compiled.sql,
                 &params,
                 &identity(),
                 limits(),
@@ -3925,9 +3937,21 @@ mod sqlserver {
             .positional
             .push(munarium_matrix_core::Value::String("EMEA".into()));
         params.index.insert("region".into(), 0);
+        let scope = munarium_matrix_core::compile::CompileScope::new(
+            &["dbo.opportunities".into()],
+            &["region".into()],
+            &["region".into()],
+        );
+        let compiled = munarium_matrix_core::compile(
+            "SELECT COUNT(*) AS n FROM dbo.opportunities WHERE region = :region",
+            "sqlserver",
+            &scope,
+        )
+        .expect("the SQL Server contract compiles");
+        assert_eq!(compiled.parameter_order, ["region"]);
         let out = a
             .execute(
-                "SELECT COUNT(*) AS n FROM [dbo].[opportunities] WHERE [region] = $1",
+                &compiled.sql,
                 &params,
                 &identity(),
                 limits(),
