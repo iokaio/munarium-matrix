@@ -151,6 +151,22 @@ mod tests {
     }
 
     #[test]
+    fn source_native_retains_the_explicit_classification() {
+        let spec = AuthorizationSpec {
+            strategy: AuthorizationStrategy::SourceNative,
+            classes: vec![class("sales", 2, None)],
+            max_authorization_classes: 16,
+        };
+        let classes = resolve_classes(&spec).unwrap();
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].name, "sales");
+        assert_eq!(classes[0].access_level, 2);
+        assert_eq!(classes[0].compartments, ["sales"]);
+        assert!(classes[0].credential_ref.is_none());
+        assert!(!classes[0].as_core().dominated_by(2, &[]));
+    }
+
+    #[test]
     fn per_class_principals_needs_classes_and_principals() {
         let empty = AuthorizationSpec {
             strategy: AuthorizationStrategy::PerClassPrincipals,

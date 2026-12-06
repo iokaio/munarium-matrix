@@ -510,6 +510,22 @@ async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_ident
     assert!(
         matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
     );
+    doc.spec.authorization.classes[0].credential_ref = None;
+    assert!(DynamoConfig::from_data_source(&doc).is_ok());
+    assert!(!validate_data_source(&doc)
+        .iter()
+        .any(|finding| finding.code == "authorization.classes-ignored"));
+    doc.spec.authorization.classes.push(AuthorizationClassSpec {
+        name: "another".into(),
+        compartments: vec![],
+        access_level: 1,
+        credential_ref: None,
+    });
+    assert!(
+        matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
+    );
+    doc.spec.authorization.classes.pop();
+    doc.spec.authorization.classes[0].credential_ref = Some("env:FICTIONAL_AWS".into());
     doc.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
     assert!(
         matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
