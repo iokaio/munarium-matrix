@@ -25,11 +25,18 @@ function Invoke-MatrixTests {
     Write-Host "Matrix: $passed passed; $ignored ignored (not executed)."
 }
 
+function Assert-MatrixValidationImage([string]$image) {
+    # Inspect the exact digest reference. Docker Desktop's image list can show
+    # a platform manifest digest instead of the pinned multi-platform digest.
+    try { $imageId = (Invoke-ValidationCommand docker @('image','inspect',$image,'--format','{{.Id}}') -Capture) -join '' }
+    catch { throw 'missing_image' }
+    if ($imageId -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
+}
+
 function Start-MatrixValidationPostgres {
     $image = 'pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b'
     Invoke-ValidationCommand docker @('info','--format','{{.ServerVersion}}')
-    $images = @(Invoke-ValidationCommand docker @('image','ls','--digests','--format','{{.Repository}}@{{.Digest}}','--filter','reference=pgvector/pgvector') -Capture)
-    if (($image -replace ':pg16@','@') -notin $images) { throw 'missing_image' }
+    Assert-MatrixValidationImage $image
     # Copy only tracked public fixture SQL; never mount a local untracked addition.
     $fixture = Join-Path $script:Validation.Directory 'matrix-sql'
     [void][IO.Directory]::CreateDirectory($fixture)

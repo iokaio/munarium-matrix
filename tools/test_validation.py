@@ -34,6 +34,27 @@ class MatrixRunnerTests(unittest.TestCase):
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             return json.loads((root / "receipt.json").read_text())
 
+    def test_postgres_image_check_inspects_the_exact_digest(self):
+        receipt = self.run_fixture("""
+function Invoke-ValidationCommand {
+    param($Executable, $Arguments, [switch]$Capture)
+    if ($Executable -ne 'docker' -or $Arguments[0] -ne 'image' -or
+        $Arguments[1] -ne 'inspect' -or $Arguments[2] -ne 'fixture@sha256:requested') {
+        throw 'wrong image lookup'
+    }
+    return ('sha256:' + ('a' * 64))
+}
+Add-ValidationStep 'image' { Assert-MatrixValidationImage 'fixture@sha256:requested' }
+""", 0)
+        self.assertEqual(receipt["steps"][0]["outcome"], "passed")
+
+    def test_missing_postgres_image_remains_incomplete(self):
+        receipt = self.run_fixture("""
+function Invoke-ValidationCommand { throw 'image unavailable' }
+Add-ValidationStep 'image' { Assert-MatrixValidationImage 'fixture@sha256:missing' }
+""", 3)
+        self.assertEqual(receipt["steps"][0]["reason"], "missing_image")
+
     def test_missing_selected_environment_is_incomplete_not_passed(self):
         receipt = self.run_fixture("""
 Add-ValidationStep 'required' {
