@@ -26,7 +26,7 @@ The [runnable capture fixture](../../fixtures/cosmos-query/README.md) uses the p
 
 ### Class credential isolation
 
-The planned query path constructs a separate Cosmos client for each resolved authorization-class credential. Each execution selects the client for the class chosen by the worker; an absent, unresolved or mismatched class credential is refused before a source request. A source-wide client must not be used as a fallback. This isolation is not implemented yet, and Mode B remains disabled until it and the shared worker interface are integrated and tested. The existing source identity continues to govern Mode A reads.
+The planned query path constructs a separate Cosmos client and authorization state for each resolved authorization-class credential. Each execution selects the entry for the class and credential chosen by the worker, and uses it for both container metadata and query pages. An absent, unresolved or mismatched class credential is refused before a source request; a source-wide client must not be used as a fallback. Verification will cover two classes with distinct clients and an unresolved class that cannot issue a request. This isolation is not implemented yet, and Mode B remains disabled until it and the shared worker interface are integrated and tested. The existing source identity continues to govern Mode A reads.
 
 This source configuration reads one logical partition with the system watermark.
 
