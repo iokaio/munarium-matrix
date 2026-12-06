@@ -8,7 +8,9 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use munarium_matrix_types::dto::{DocumentSourceItemStatus, PendingDocumentDenial};
+use munarium_matrix_types::dto::{
+    DocumentSkipStatus, DocumentSourceItemStatus, PendingDocumentDenial,
+};
 use sqlx::{Acquire, Postgres, QueryBuilder, Transaction};
 
 use crate::{new_id, MatrixStore, Result, StoreError};
@@ -56,15 +58,6 @@ pub struct DocumentDenial {
     pub server_path: Option<String>,
 }
 
-/// A source item that was observed but could not be ingested.
-#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocumentSkipStatus {
-    pub item_id: String,
-    pub reason: String,
-    pub observed_at: DateTime<Utc>,
-}
-
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentMeter {
@@ -106,7 +99,7 @@ impl MatrixStore {
         after: &str,
         limit: i64,
     ) -> Result<Vec<DocumentSkipStatus>> {
-        Ok(sqlx::query_as(
+        let rows: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
             "SELECT item_id, reason, observed_at FROM matrix.document_source_skips
              WHERE tenant_id = $1 AND asset_ref = $2 AND item_id > $3
              ORDER BY item_id LIMIT $4",
@@ -116,7 +109,15 @@ impl MatrixStore {
         .bind(after)
         .bind(limit)
         .fetch_all(self.pool())
-        .await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(item_id, reason, observed_at)| DocumentSkipStatus {
+                item_id,
+                reason,
+                observed_at,
+            })
+            .collect())
     }
 
     /// Abandon an active traversal without discarding item state or visit marks.

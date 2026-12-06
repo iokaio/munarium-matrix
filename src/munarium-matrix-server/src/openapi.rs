@@ -40,6 +40,8 @@ fn schemas() -> serde_json::Value {
         AssetListResponse,
         JobAccepted,
         DocumentSourceItemStatus,
+        DocumentSkipStatus,
+        DocumentSkipPage,
         PendingDocumentDenial,
         PendingDocumentDenials,
         JournalEntry,
@@ -115,6 +117,16 @@ pub fn document() -> serde_json::Value {
               { "name": "itemId", "in": "query", "required": true, "schema": { "type": "string" } }
             ],
             "responses": { "200": { "description": "document upload status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DocumentSourceItemStatus" } } } }, "403": { "description": "management role required" }, "404": { "description": "document upload not found" } }
+          }
+        },
+        "/v1/document-sources/{name}/skips": {
+          "get": { "summary": "List current document-source skips (mgmt)",
+            "parameters": [
+              { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "after", "in": "query", "required": false, "schema": { "type": "string" } },
+              { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } }
+            ],
+            "responses": { "200": { "description": "a page of skipped source items", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DocumentSkipPage" } } } }, "403": { "description": "management role required" } }
           }
         },
         "/v1/document-sources/{name}/reset-pass": {
