@@ -160,6 +160,19 @@ mod tests {
     use super::*;
     use munarium_matrix_types::Asset;
 
+    #[test]
+    fn joined_query_document_fixtures_validate() {
+        for yaml in [
+            include_str!("../../../fixtures/query-documents/joined-contract.yaml"),
+            include_str!("../../../fixtures/query-documents/events-contract.yaml"),
+            include_str!("../../../fixtures/query-documents/document.yaml"),
+        ] {
+            let asset = munarium_matrix_types::parse_asset(yaml).unwrap();
+            let findings = asset.validate();
+            assert!(munarium_matrix_types::is_valid(&findings), "{findings:?}");
+        }
+    }
+
     fn inputs() -> (QueryDocumentDoc, QueryContractDoc) {
         let yaml = include_str!("../../../fixtures/assets/valid/query-document.yaml")
             .replace("open-opportunities@1", "open-pipeline-by-region@3")

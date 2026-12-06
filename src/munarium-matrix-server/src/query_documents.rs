@@ -434,6 +434,240 @@ mod tests {
     use super::*;
     use munarium_matrix_store::query_documents::StagedQueryDocument;
 
+    #[derive(Default)]
+    struct EvidenceAndIngest {
+        evidence: Vec<String>,
+        uploads: Vec<(String, String)>,
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the disposable T0 PostgreSQL fixture"]
+    async fn joined_query_documents_publish_separate_slices() {
+        use crate::config::{AuthMode, Config, Role};
+        use axum::{extract::State, routing::post, Json, Router};
+        use munarium_matrix_types::Asset;
+
+        let store_url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL")
+            .expect("set a disposable T0 database URL");
+        let tail = store_url.split_once('@').expect("fixture database URL").1;
+        let reader_url = format!("postgres://matrix_reader:matrix-reader-dev@{tail}");
+        let admin_url = format!("postgres://matrix:matrix-dev@{tail}");
+        let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
+        let store = munarium_matrix_store::MatrixStore::connect(&store_url, 4)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let account = (uuid::Uuid::new_v4().as_u128() % 100_000_000_000u128) as i64 + 1;
+        let today = chrono::Utc::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        sqlx::query(
+            "INSERT INTO crm.query_document_accounts (account_id, region) VALUES ($1, 'west')",
+        )
+        .bind(account)
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO crm.query_document_events (event_id, account_id, effective_on, amount, private_note) VALUES ($1,$1,$2,10,'hidden-fixture')").bind(account).bind(yesterday).execute(&admin).await.unwrap();
+
+        let fake = Arc::new(std::sync::Mutex::new(EvidenceAndIngest::default()));
+        let router = Router::new()
+            .route(
+                "/v1/evidence",
+                post(
+                    |State(fake): State<Arc<std::sync::Mutex<EvidenceAndIngest>>>,
+                     Json(request): Json<serde_json::Value>| async move {
+                        assert!(request["manifest"]["logical_result_hash"].is_string());
+                        let mut fake = fake.lock().unwrap();
+                        let id = format!("ev-fixture-{}", fake.evidence.len() + 1);
+                        fake.evidence.push(id.clone());
+                        Json(serde_json::json!({"evidence_id": id}))
+                    },
+                ),
+            )
+            .route(
+                "/v1/ingest/bulk",
+                post(|Json(request): Json<serde_json::Value>| async move {
+                    let path = request["files"][0]["filename"].as_str().unwrap();
+                    Json(serde_json::json!({"bulk_id":"fixture", "needed":[path]}))
+                }),
+            )
+            .route(
+                "/v1/ingest/bulk/fixture/chunk",
+                post(
+                    |State(fake): State<Arc<std::sync::Mutex<EvidenceAndIngest>>>,
+                     Json(request): Json<serde_json::Value>| async move {
+                        let path = request["files"][0]["filename"].as_str().unwrap().to_owned();
+                        let bytes = request["files"][0]["content_base64"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        fake.lock().unwrap().uploads.push((path, bytes));
+                        Json(serde_json::json!({"stored":1,"skipped_existing":0,"failed":0}))
+                    },
+                ),
+            )
+            .route(
+                "/v1/ingest/bulk/fixture/complete",
+                post(|| async {
+                    Json(serde_json::json!({"status":"completed","stored":1,"skipped_existing":0}))
+                }),
+            )
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let fake_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        std::env::set_var("MATRIX_QUERY_DOCUMENT_TEST_READER", &reader_url);
+        let source_yaml = serde_json::json!({
+            "apiVersion":"munarium.ioka.io/v1", "kind":"DataSource", "metadata":{"name":"query-document-source","version":1},
+            "spec":{"adapter":"postgres", "connection":{"host":"127.0.0.1","schema":"crm"},
+                "credentialRef":"env:MATRIX_QUERY_DOCUMENT_TEST_READER", "egress":{"allowHosts":["127.0.0.1"]},
+                "authorization":{"strategy":"source_native","classes":[{"name":"readers","accessLevel":0,"compartments":[]}]}}
+        }).to_string();
+        let document_yaml = include_str!("../../../fixtures/query-documents/document.yaml")
+            .replace(
+                "fictional-pipeline",
+                &format!("fictional-pipeline-{account}"),
+            )
+            .replace("2026-09-30", &yesterday.to_string())
+            .replace("2026-10-31", &today.to_string())
+            .replace("value: \"1\"", &format!("value: \"{account}\""));
+        let tenant = format!("query-doc-e2e-{account}");
+        let assets = [
+            source_yaml.as_str(),
+            include_str!("../../../fixtures/query-documents/joined-contract.yaml"),
+            include_str!("../../../fixtures/query-documents/events-contract.yaml"),
+            document_yaml.as_str(),
+        ];
+        for yaml in assets {
+            let asset = munarium_matrix_types::parse_asset(yaml).unwrap();
+            let findings = asset.validate();
+            assert!(munarium_matrix_types::is_valid(&findings), "{findings:?}");
+            store.apply_asset(&tenant, &asset, yaml).await.unwrap();
+        }
+        let Asset::QueryDocument(document) =
+            munarium_matrix_types::parse_asset(&document_yaml).unwrap()
+        else {
+            panic!("query document")
+        };
+        let config = Config {
+            role: Role::All,
+            http_addr: "127.0.0.1:0".into(),
+            ops_addr: "127.0.0.1:0".into(),
+            grpc_addr: None,
+            database_url: None,
+            db_max_conns: 4,
+            auth: AuthMode::Disabled,
+            server_url: Some(server_url),
+            server_token_ref: None,
+            target_server_version: "1.5.1".into(),
+            max_concurrency: 4,
+            egress_default_deny: true,
+            log_format_json: false,
+            instance_id: "fixture".into(),
+            file_root: None,
+            promotion_min_identity_precision: 0.95,
+            promotion_min_value_conformance: 0.99,
+            admin_enabled: false,
+            boot_secret: "fixture".into(),
+        };
+        let state = AppState::new(config, store.clone());
+        let caller = Caller {
+            tenant: tenant.clone(),
+            role: "rw".into(),
+            disabled_mode: false,
+        };
+        let first = publish_slice(&state, &caller, &document, yesterday)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO crm.query_document_events (event_id, account_id, effective_on, amount, private_note) VALUES ($1,$2,$3,20,'hidden-fixture')")
+            .bind(account + 1).bind(account).bind(today).execute(&admin).await.unwrap();
+        let second = publish_slice(&state, &caller, &document, today)
+            .await
+            .unwrap();
+        assert_ne!(first.path, second.path);
+        let first_row = store
+            .lock_query_document(&tenant, &first.path)
+            .await
+            .unwrap();
+        let first_body = String::from_utf8(first_row.document.body.clone()).unwrap();
+        assert!(first_row.document.published);
+        assert!(first_body.contains("ev-fixture-1") && first_body.contains("ev-fixture-2"));
+        assert!(
+            first_body.contains("| 10 |")
+                && !first_body.contains("| 20 |")
+                && !first_body.contains("hidden-fixture")
+        );
+        drop(first_row);
+        let second_row = store
+            .lock_query_document(&tenant, &second.path)
+            .await
+            .unwrap();
+        let second_body = String::from_utf8(second_row.document.body.clone()).unwrap();
+        assert!(second_body.contains("ev-fixture-3") && second_body.contains("ev-fixture-4"));
+        assert!(
+            second_body.contains("| 10 |")
+                && second_body.contains("| 20 |")
+                && !second_body.contains("hidden-fixture")
+        );
+        drop(second_row);
+        assert!(
+            publish_slice(&state, &caller, &document, yesterday)
+                .await
+                .unwrap()
+                .already_published
+        );
+        sqlx::query("INSERT INTO crm.query_document_events (event_id, account_id, effective_on, amount, private_note) VALUES ($1,$2,$3,30,'hidden-fixture')")
+            .bind(account + 2).bind(account).bind(today).execute(&admin).await.unwrap();
+        assert_eq!(
+            publish_slice(&state, &caller, &document, today)
+                .await
+                .unwrap_err()
+                .code,
+            "query_document_slice_changed"
+        );
+        {
+            let fake_data = fake.lock().unwrap();
+            assert_eq!(fake_data.uploads.len(), 2);
+            assert_eq!(fake_data.evidence.len(), 8);
+            assert_eq!(fake_data.uploads[0].0, first.path);
+            assert_eq!(
+                fake_data.uploads[0].1,
+                munarium_matrix_core::Value::Bytes(first_body.into_bytes())
+                    .canonical_text()
+                    .unwrap()
+            );
+            assert_eq!(fake_data.uploads[1].0, second.path);
+            assert_eq!(
+                fake_data.uploads[1].1,
+                munarium_matrix_core::Value::Bytes(second_body.into_bytes())
+                    .canonical_text()
+                    .unwrap()
+            );
+        }
+        sqlx::query("DELETE FROM matrix.query_document_publications WHERE tenant_id = $1")
+            .bind(&tenant)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM matrix.assets WHERE tenant_id = $1")
+            .bind(&tenant)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM crm.query_document_events WHERE account_id = $1")
+            .bind(account)
+            .execute(&admin)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM crm.query_document_accounts WHERE account_id = $1")
+            .bind(account)
+            .execute(&admin)
+            .await
+            .unwrap();
+        std::env::remove_var("MATRIX_QUERY_DOCUMENT_TEST_READER");
+        fake_task.abort();
+    }
+
     #[tokio::test]
     #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
     async fn reservations_replay_original_bytes_and_refuse_changed_results() {
