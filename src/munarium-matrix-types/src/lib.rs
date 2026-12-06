@@ -248,7 +248,7 @@ spec:
     fn cosmos_reads_only_declared_source_properties() {
         let cosmos = CONTRACT.replace(
             "postgres: { inline: \"SELECT region, SUM(amount) AS pipeline_amount FROM opportunities GROUP BY region\" }",
-            "cosmos: { inline: \"SELECT c.region, SUM(c.amount) AS pipeline_amount FROM opportunities c GROUP BY c.region\" }",
+            "cosmos: { inline: \"SELECT c.region, SUM(c.amount) AS pipeline_amount FROM opportunities c WHERE c.region = 'west' GROUP BY c.region\" }",
         );
         let valid = parse_asset(&cosmos).unwrap();
         let findings = valid.validate();
