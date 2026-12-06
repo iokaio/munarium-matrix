@@ -195,6 +195,8 @@ try {
         python clients/python/examples/query_document.py
         Check-Native 'Python client example'
         $null = Await-Slice '2026-09-30' 'fictional-pipeline-python'
+        python -m pytest clients/python/tests -q -rs
+        Check-Native 'Python client tests'
         cargo run -p munarium-matrix-client --example query_document
         Check-Native 'Rust client example'
         $null = Await-Slice '2026-09-30' 'fictional-pipeline-rust'
@@ -204,8 +206,8 @@ try {
             $env:UseSharedCompilation = 'false'
             dotnet build -nodeReuse:false -p:UseSharedCompilation=false
             Check-Native '.NET client build'
-            dotnet test tests/Ioka.Munarium.Matrix.Client.Tests --no-build --filter FullyQualifiedName~LiveVersionAndRegistryRoundTrip -nodeReuse:false -p:UseSharedCompilation=false
-            Check-Native '.NET client example'
+            dotnet test tests/Ioka.Munarium.Matrix.Client.Tests --no-build -nodeReuse:false -p:UseSharedCompilation=false
+            Check-Native '.NET client tests'
         } finally {
             dotnet build-server shutdown
             Pop-Location
@@ -213,8 +215,8 @@ try {
         $null = Await-Slice '2026-09-30' 'fictional-pipeline-dotnet'
         Push-Location 'clients/java'
         try {
-            .\gradlew.bat test --tests '*LiveMatrixTest.liveVersionAndRegistryRoundTrip' --no-daemon --max-workers=2 --rerun-tasks --console=plain
-            Check-Native 'Java client example'
+            .\gradlew.bat test --no-daemon --max-workers=2 --rerun-tasks --console=plain
+            Check-Native 'Java client tests'
         } finally { Pop-Location }
         $null = Await-Slice '2026-09-30' 'fictional-pipeline-java'
         Write-Host 'All four client examples published their requested slice'
