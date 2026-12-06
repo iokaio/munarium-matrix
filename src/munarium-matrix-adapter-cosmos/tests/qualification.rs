@@ -478,6 +478,60 @@ async fn schema_aware_queries_refuse_partial_or_ambiguous_results() {
 }
 
 #[tokio::test]
+async fn query_deadlines_byte_limits_and_repeated_continuations_refuse() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    for (replies, max_bytes, timeout_ms, code) in [
+        (
+            vec![Reply::throttled("4000")],
+            16_384,
+            1000,
+            "deadline_exceeded",
+        ),
+        (
+            vec![Reply::page(&[r#"{"id":"a"}"#], None)],
+            1,
+            8_000,
+            "result_too_large",
+        ),
+        (
+            vec![
+                Reply::page(&[], Some(PAGE_TOKEN)),
+                Reply::page(&[], Some(PAGE_TOKEN)),
+            ],
+            16_384,
+            8_000,
+            "partial_result",
+        ),
+    ] {
+        let fixture = Fixture::open(replies).await;
+        let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
+            Ok::<_, ()>(fictional_key())
+        })
+        .unwrap();
+        let mut budget = limits();
+        budget.max_bytes = max_bytes;
+        budget.timeout_ms = timeout_ms;
+        let error = adapter
+            .execute_with_schema(
+                "SELECT c.id FROM orders c",
+                &BoundParameters::default(),
+                &identity(),
+                budget,
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        fixture.requests();
+    }
+}
+
+#[tokio::test]
 async fn aggregate_queries_check_the_actual_partition_definition() {
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
     let fixture = Fixture::open(vec![]).await;
