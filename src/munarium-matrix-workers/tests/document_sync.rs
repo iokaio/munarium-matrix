@@ -415,7 +415,7 @@ async fn folder_skips_are_visible_and_removed_only_after_a_completed_scan() {
     );
 
     let mut complete = full(&[(
-        "retry",
+        "next",
         scan(
             "final",
             &scope,
@@ -442,6 +442,78 @@ async fn folder_skips_are_visible_and_removed_only_after_a_completed_scan() {
         .await
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn folder_scan_keeps_its_committed_cursor_until_a_complete_pass() {
+    use munarium_matrix_types::document_sources::DocumentConnector;
+    let store = store().await;
+    let key = key();
+    let mut spec = spec().spec;
+    spec.connector = DocumentConnector::Folder;
+    spec.source_class = Some("readers".into());
+    spec.acl_mapping.clear();
+    let scope = spec.scope.id.clone();
+    let pages = [
+        (
+            "",
+            scan(
+                "pass",
+                &scope,
+                true,
+                false,
+                page(vec![], "inflight", true),
+                &[],
+            ),
+        ),
+        (
+            "inflight",
+            scan(
+                "pass",
+                &scope,
+                false,
+                true,
+                page(vec![], "committed", false),
+                &[],
+            ),
+        ),
+    ];
+    let mut source = full(&pages).interrupted_at("inflight");
+    source.kind = "folder";
+    source.acl_support = AclSupport::None;
+    let server = MockServer::new();
+    let clients = client(&server);
+    assert!(run_document_sync(
+        &store,
+        &key,
+        &source,
+        &spec,
+        &clients,
+        &AtomicBool::new(false)
+    )
+    .await
+    .is_err());
+    let positions: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT cursor, pending_cursor FROM matrix.document_source_cursors WHERE tenant_id = $1 AND asset_ref = $2",
+    ).bind(&key.tenant).bind(&key.asset_ref).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(positions, (None, Some("inflight".into())));
+
+    source.unavailable_at = None;
+    run_document_sync(
+        &store,
+        &key,
+        &source,
+        &spec,
+        &clients,
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    let positions: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT cursor, pending_cursor FROM matrix.document_source_cursors WHERE tenant_id = $1 AND asset_ref = $2",
+    ).bind(&key.tenant).bind(&key.asset_ref).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(positions, (Some("committed".into()), None));
 }
 
 #[tokio::test]
