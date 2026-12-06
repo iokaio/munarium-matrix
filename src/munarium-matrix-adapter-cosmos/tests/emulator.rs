@@ -281,6 +281,26 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         munarium_matrix_core::logical_result_hash(&first.result),
         munarium_matrix_core::logical_result_hash(&second.result)
     );
+    let ordered = adapter
+        .execute_with_schema(
+            "SELECT c.id, c.units FROM orders c WHERE c.region = @region ORDER BY c.units",
+            &parameters,
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    let units: Vec<_> = ordered
+        .result
+        .rows
+        .iter()
+        .map(|row| &row.cells[1])
+        .collect();
+    assert!(units
+        .windows(2)
+        .all(|pair| matches!(pair, [Cell::Int64(a), Cell::Int64(b)] if a <= b)));
+    assert_eq!(units.len(), 3);
     let mut tight = limits();
     tight.max_rows = 1;
     let error = adapter
@@ -292,6 +312,23 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     let cross =
         CosmosAdapter::from_source(&source(origin, false), |_| Ok::<_, ()>(fictional_key()))
             .unwrap();
+    let ordered_by_predicate = cross
+        .execute_with_schema(
+            "SELECT c.id, c.units FROM orders c WHERE c.region = @region ORDER BY c.units",
+            &parameters,
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    let predicate_units: Vec<_> = ordered_by_predicate
+        .result
+        .rows
+        .iter()
+        .map(|row| &row.cells[1])
+        .collect();
+    assert_eq!(predicate_units, units);
     let cross_schema = ResultSchema {
         columns: vec![
             Column::new("id", "id", ColumnType::String).key(),
