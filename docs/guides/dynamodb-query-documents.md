@@ -55,9 +55,10 @@ the example as runnable from this branch alone.
 The script builds Matrix, starts disposable PostgreSQL, Server and DynamoDB
 Local containers, seeds fictional rows, submits the assets, captures two
 documents for the current UTC day and changes an item between them. It builds
-and approves a Server index, searches it, verifies the returned cells and
-resolves the evidence rows. It removes its containers and network and stops its
-hidden Matrix process. If UTC crosses midnight during capture, run it again.
+and approves a Server index, searches it, verifies the returned cells and the
+derived totals of `300` and `350`, and resolves the evidence rows. It removes
+its containers and network and stops its hidden Matrix process. If UTC crosses
+midnight during capture, run it again.
 
 ## Declarations and limits
 
