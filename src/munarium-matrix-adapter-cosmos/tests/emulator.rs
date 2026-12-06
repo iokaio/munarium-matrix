@@ -519,6 +519,26 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .sum();
     assert_eq!(total, 15);
     assert!(!continuation);
+    let aggregates = client.post(docs_url)
+        .header("x-ms-version", "2018-12-31")
+        .header("x-ms-documentdb-isquery", "true")
+        .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
+        .header("content-type", "application/query+json")
+        .json(&json!({"query":"SELECT COUNT(c.units) AS n, SUM(c.units) AS total, MIN(c.units) AS lowest, MAX(c.units) AS highest, AVG(c.units) AS average FROM orders c WHERE c.region = @region","parameters":[{"name":"@region","value":"west"}]}))
+        .send().await.unwrap();
+    assert_eq!(aggregates.status(), StatusCode::OK);
+    assert!(!aggregates
+        .headers()
+        .get("x-ms-continuation")
+        .is_some_and(|v| !v.is_empty()));
+    let aggregate_body: Value = aggregates.json().await.unwrap();
+    let aggregate_rows = aggregate_body["Documents"].as_array().unwrap();
+    assert_eq!(aggregate_rows.len(), 1);
+    assert_eq!(aggregate_rows[0]["n"], 15);
+    assert_eq!(aggregate_rows[0]["total"], 1283);
+    assert_eq!(aggregate_rows[0]["lowest"], 5);
+    assert_eq!(aggregate_rows[0]["highest"], 111);
+    assert!((aggregate_rows[0]["average"].as_f64().unwrap() - 1283.0 / 15.0).abs() < 1e-10);
     let grouped_schema = ResultSchema {
         columns: vec![
             Column::new("units", "units", ColumnType::Int64).key(),
