@@ -267,6 +267,12 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "offline",
     },
     ScenarioInfo {
+        name: "dynamodb.verified_partiql_question_runs_through_worker_and_seals_evidence",
+        guarantee: "G3",
+        phase: "3",
+        tier: "dynamodb-fake",
+    },
+    ScenarioInfo {
         name: "dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key",
         guarantee: "G1",
         phase: "2",

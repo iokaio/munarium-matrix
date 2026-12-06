@@ -325,12 +325,13 @@ on amd64 and `sha256:446231fef0b932e294c58f308f83ba8a582eb87837c3d4a45b25a7994c6
 on arm64. Local qualification covers protocol behavior.
 
 The [conformance registry](../../conformance/SCENARIOS.md) includes DynamoDB's
-sealed replay declaration (G2) and refusals for unverified statements and per-class
-credentials (G7). The `dynamodb-fake` tier runs in the adapter crate and
+sealed replay declaration (G2), a verified query sealed through the worker (G3),
+and refusals for unverified statements and per-class credentials (G7). The
+`dynamodb-fake` tier runs in the adapter crate and
 exercises stable record identity (G1), paginated row coverage (G4), and exact
 typed cells used in Matrix derivations (G5). Run it with
 `cargo test -p munarium-matrix-adapter-dynamodb` or `cargo test --workspace`.
-The conformance crate verifies the three fake scenario registrations against
+The conformance crate verifies the four fake scenario registrations against
 the adapter's test functions. The existing renderer and sealing suites cover
 the shared parts of those guarantees.
 

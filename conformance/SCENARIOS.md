@@ -31,6 +31,7 @@ is a claim with no test.
 | `evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim` | G1 | 4 | offline |
 | `verification.query_contract_records_are_scoped_and_append_only` | G3 | 3 | postgres |
 | `dynamodb.scan_declares_sealed_replay_without_a_source_snapshot` | G2 | 2 | offline |
+| `dynamodb.verified_partiql_question_runs_through_worker_and_seals_evidence` | G3 | 3 | dynamodb-fake |
 | `dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key` | G1 | 2 | dynamodb-fake |
 | `dynamodb.service_data_limit_can_end_a_page_before_the_requested_limit` | G4 | 2 | dynamodb-fake |
 | `dynamodb.fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name` | G5 | 2 | dynamodb-fake |
@@ -117,7 +118,7 @@ is a claim with no test.
 
 - **G1**: 15 scenario(s)
 - **G2**: 4 scenario(s)
-- **G3**: 6 scenario(s)
+- **G3**: 7 scenario(s)
 - **G4**: 18 scenario(s)
 - **G5**: 4 scenario(s)
 - **G6**: 20 scenario(s)
@@ -127,7 +128,7 @@ is a claim with no test.
 
 | Tier | Scenarios | Run against a real thing? |
 |---|---|---|
-| `dynamodb-fake` | 3 | local AWS protocol fake — adapter and workspace tests, $0 |
+| `dynamodb-fake` | 4 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
 | `http` | 7 | yes — compose, $0 |
 | `mysql` | 7 | yes — compose, $0, behind a profile and a variable |
