@@ -64,6 +64,20 @@ The Lens variant was run locally with the CPU image. The unauthenticated Lens
 setting is confined to this disposable network; use authenticated, protected
 transport for service deployments.
 
+To exercise the Python, Rust, .NET and Java client examples against the same
+fixture, add `-ClientExamples`. Install the Python client dependencies,
+.NET SDK 10 and JDK 21 or later first; the Rust toolchain is already needed by
+the base example. The script builds the .NET client with node reuse and shared
+compilation disabled and shuts down its build servers. It waits for each
+example's requested slice to publish. A successful run prints:
+
+```text
+All four client examples published their requested slice
+```
+
+Both the client-only and combined `-ClientExamples -LensImage` variants ran
+locally with Server 1.5.2. The Lens search checks run before the client examples.
+
 ## Manual commands
 
 For a manual capture, use a fresh disposable T0 PostgreSQL database initialized

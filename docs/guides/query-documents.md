@@ -119,7 +119,8 @@ two sections, sealed evidence and bulk upload against a Server test double. The
 Windows Docker Desktop script that builds Matrix, starts Server 1.5.2 and
 PostgreSQL, and checks indexed search and all four evidence IDs. It can also
 start Lens, enroll a semantic index and verify applied embedding and reranking.
-Both variants have run locally.
+Both variants have run locally. Its optional client-example run has also
+published a slice through each client against a real Matrix and Server.
 
 The client examples show declaration, run and status handling in
 [Python](../../clients/python/examples/query_document.py),

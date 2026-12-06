@@ -2,7 +2,8 @@
 # Run from a fresh disposable stack; no existing Docker resources are modified.
 param(
     [Parameter(Mandatory = $true)][string]$ServerImage,
-    [string]$LensImage = ""
+    [string]$LensImage = "",
+    [switch]$ClientExamples
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -35,12 +36,12 @@ function Sql-File([string]$path) {
     Get-Content -Raw -LiteralPath $path | docker exec -i $dbName psql -U matrix -d matrix -v ON_ERROR_STOP=1 -q
     Check-Native 'Fixture SQL'
 }
-function Await-Slice([string]$date) {
+function Await-Slice([string]$date, [string]$name = 'fictional-pipeline') {
     for ($attempt = 0; $attempt -lt 60; $attempt++) {
-        $result = Invoke-RestMethod -Uri "$matrixUrl/v1/query-documents/fictional-pipeline/slices" -Headers $matrixHeaders
+        $result = Invoke-RestMethod -Uri "$matrixUrl/v1/query-documents/$name/slices" -Headers $matrixHeaders
         $slice = $result.slices | Where-Object { $_.slice -eq $date }
         if ($slice.state -eq 'failed') { throw "Slice $date refused: $($slice.refusal.code)" }
-        if ($slice.published) { return $slice }
+        if ($slice.published -and $slice.state -eq 'done') { return $slice }
         Start-Sleep -Seconds 1
     }
     throw "Slice $date did not publish"
@@ -183,6 +184,41 @@ try {
         Write-Host "Indexed $($expected[0]); two evidence records each have $($expected[1]) row(s)"
     }
     if (@($allEvidence | Sort-Object -Unique).Count -ne 4) { throw 'Evidence IDs must be distinct across sections and slices' }
+    if ($ClientExamples) {
+        Write-Host 'Running client examples against the fixture'
+        $env:MUNARIUM_MATRIX_URL = $matrixUrl
+        $env:MUNARIUM_MATRIX_TOKEN = 'fixture-matrix'
+        $env:MUNARIUM_MATRIX_TEST_URL = $matrixUrl
+        $env:MUNARIUM_MATRIX_TEST_TOKEN = 'fixture-matrix'
+        $env:MUNARIUM_MATRIX_QUERY_DOCUMENT_FIXTURE = '1'
+        $env:PYTHONPATH = Join-Path $root 'clients/python/src'
+        python clients/python/examples/query_document.py
+        Check-Native 'Python client example'
+        $null = Await-Slice '2026-09-30' 'fictional-pipeline-python'
+        cargo run -p munarium-matrix-client --example query_document
+        Check-Native 'Rust client example'
+        $null = Await-Slice '2026-09-30' 'fictional-pipeline-rust'
+        Push-Location 'clients/dotnet'
+        try {
+            $env:MSBUILDDISABLENODEREUSE = '1'
+            $env:UseSharedCompilation = 'false'
+            dotnet build -nodeReuse:false -p:UseSharedCompilation=false
+            Check-Native '.NET client build'
+            dotnet test tests/Ioka.Munarium.Matrix.Client.Tests --no-build --filter FullyQualifiedName~LiveVersionAndRegistryRoundTrip -nodeReuse:false -p:UseSharedCompilation=false
+            Check-Native '.NET client example'
+        } finally {
+            dotnet build-server shutdown
+            Pop-Location
+        }
+        $null = Await-Slice '2026-09-30' 'fictional-pipeline-dotnet'
+        Push-Location 'clients/java'
+        try {
+            .\gradlew.bat test --tests '*LiveMatrixTest.liveVersionAndRegistryRoundTrip' --no-daemon --max-workers=2 --rerun-tasks --console=plain
+            Check-Native 'Java client example'
+        } finally { Pop-Location }
+        $null = Await-Slice '2026-09-30' 'fictional-pipeline-java'
+        Write-Host 'All four client examples published their requested slice'
+    }
 } finally {
     if ($matrixProcess -and -not $matrixProcess.HasExited) { Stop-Process -Id $matrixProcess.Id }
     if ($serverCreated) { docker rm -f $serverName | Out-Null }

@@ -8,7 +8,10 @@ use munarium_matrix_types::{Asset, QueryDocumentDoc};
 fn declaration() -> Result<QueryDocumentDoc, Box<dyn std::error::Error>> {
     let yaml = include_str!("../../../fixtures/query-documents/document.yaml");
     match munarium_matrix_types::parse_asset(yaml)? {
-        Asset::QueryDocument(document) => Ok(*document),
+        Asset::QueryDocument(mut document) => {
+            document.metadata.name = "fictional-pipeline-rust".into();
+            Ok(*document)
+        }
         _ => Err("fixture is not a query document".into()),
     }
 }
