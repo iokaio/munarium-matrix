@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod metadata;
+pub mod partiql_pagination;
 mod scan;
 mod transport;
 mod value;
