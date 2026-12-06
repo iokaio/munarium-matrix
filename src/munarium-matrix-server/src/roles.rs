@@ -650,9 +650,10 @@ mod tests {
     async fn each_role_spawns_only_the_loops_it_owns() {
         // The loop count IS the role contract: a query container that spawned a
         // sync loop would quietly compete for jobs it was never scaled for.
-        assert_eq!(spawn(state_with_role(Role::Sync)).len(), 1);
+        // Sync owns both the job consumer and the folder-poll scheduler.
+        assert_eq!(spawn(state_with_role(Role::Sync)).len(), 2);
         assert_eq!(spawn(state_with_role(Role::Reconcile)).len(), 1);
-        assert_eq!(spawn(state_with_role(Role::All)).len(), 2);
+        assert_eq!(spawn(state_with_role(Role::All)).len(), 3);
         assert_eq!(
             spawn(state_with_role(Role::Control)).len(),
             0,
@@ -676,7 +677,7 @@ mod tests {
         state.draining.store(true, Ordering::Relaxed);
 
         let handles = spawn(state);
-        assert_eq!(handles.len(), 2);
+        assert_eq!(handles.len(), 3);
         let stopped = tokio::time::timeout(Duration::from_secs(2), async {
             for h in handles {
                 h.await.expect("a role loop must not panic on the way out");
