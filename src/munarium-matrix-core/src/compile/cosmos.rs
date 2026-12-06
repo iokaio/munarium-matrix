@@ -171,7 +171,7 @@ fn compile_for_source(
 /// Recheck a compiled statement against the adapter's configured container
 /// and projection before sending it to the Cosmos gateway. Values are not
 /// passed here, and the `@` placeholders are only names. Returns whether the
-/// query groups rows, which requires special gateway completeness handling.
+/// query groups or aggregates rows, which requires gateway completeness handling.
 pub fn validate_bound(
     sql: &str,
     container: &str,
@@ -312,6 +312,7 @@ fn pins_key(expr: &Expr, binding: &str, key: &str) -> bool {
                             | Value::Number(_, _)
                             | Value::SingleQuotedString(_)
                             | Value::Boolean(_)
+                            | Value::Null
                     )
                 )
             };
@@ -585,8 +586,13 @@ mod tests {
             |sql: &str| validate_bound_partition(sql, "orders", &columns, &names, &keys, false);
         let prefix = "SELECT SUM(c.amount) AS total FROM orders c WHERE ";
         assert!(check(&format!("{prefix}c.tenant = @tenant AND c.region = 'west'")).unwrap());
+        assert!(check(&format!("{prefix}(@tenant = c.tenant) AND NULL = c.region")).unwrap());
         assert!(check(&format!("{prefix}c.tenant = @tenant")).is_err());
         assert!(check(&format!("{prefix}c.tenant = @tenant OR c.region = 'west'")).is_err());
+        assert!(check(&format!(
+            "{prefix}c.tenant = @tenant AND (c.region = 'west' OR c.region = 'east')"
+        ))
+        .is_err());
         assert!(check(&format!(
             "{prefix}c.tenant = @tenant AND c.region = c.tenant"
         ))
