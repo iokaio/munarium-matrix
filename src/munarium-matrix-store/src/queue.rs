@@ -38,7 +38,69 @@ impl MatrixStore {
     }
 
     pub async fn enqueue_document_sync(&self, tenant: &str, asset_ref: &str) -> Result<String> {
-        self.enqueue_sync_job(tenant, asset_ref, "", true).await
+        let mut tx = self.pool().begin().await?;
+        let scheduled: Option<(String,)> = sqlx::query_as(
+            "SELECT source_name FROM matrix.folder_poll_schedules
+              WHERE tenant_id = $1 AND source_name || '@' || asset_version::text = $2
+              FOR UPDATE",
+        )
+        .bind(tenant)
+        .bind(asset_ref)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if scheduled.is_some() {
+            let pending: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM matrix.sync_jobs WHERE tenant_id = $1 AND source_name = $2
+                   AND is_document AND state IN ('queued', 'running') ORDER BY created_at LIMIT 1",
+            )
+            .bind(tenant)
+            .bind(asset_ref)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((id,)) = pending {
+                tx.commit().await?;
+                return Ok(id);
+            }
+        }
+        let id = new_id("sjb");
+        sqlx::query("INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, is_document) VALUES ($1,$2,$3,'',true)")
+            .bind(&id).bind(tenant).bind(asset_ref).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Queue one due folder poll, without duplicating active work across replicas.
+    pub async fn enqueue_due_folder_poll(&self, interval_seconds: i64) -> Result<bool> {
+        let mut tx = self.pool().begin().await?;
+        let due: Option<(String, String, i32)> = sqlx::query_as(
+            "SELECT tenant_id, source_name, asset_version FROM matrix.folder_poll_schedules
+              WHERE next_poll_at <= now() ORDER BY next_poll_at
+              LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((tenant, name, version)) = due else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        sqlx::query("UPDATE matrix.folder_poll_schedules SET next_poll_at = now() + make_interval(secs => $3) WHERE tenant_id = $1 AND source_name = $2")
+            .bind(&tenant).bind(&name).bind(interval_seconds.max(1) as f64).execute(&mut *tx).await?;
+        let asset_ref = format!("{name}@{version}");
+        let pending: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM matrix.sync_jobs WHERE tenant_id = $1 AND source_name = $2
+             AND is_document AND state IN ('queued', 'running') LIMIT 1",
+        )
+        .bind(&tenant)
+        .bind(&asset_ref)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if pending.is_none() {
+            let id = new_id("sjb");
+            sqlx::query("INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, is_document) VALUES ($1,$2,$3,'',true)")
+                .bind(id).bind(&tenant).bind(&asset_ref).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn enqueue_sync_job(

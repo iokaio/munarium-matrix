@@ -44,6 +44,8 @@ const IDLE_POLL: Duration = Duration::from_secs(2);
 /// database that is down, say. Longer than the idle poll so a broken store does
 /// not become a hot loop against itself.
 const ERROR_BACKOFF: Duration = Duration::from_secs(10);
+/// A folder is re-enumerated at most once per minute while the service runs.
+const FOLDER_POLL_SECONDS: i64 = 60;
 
 /// Spawn the loops this role calls for.
 pub fn spawn(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
@@ -54,6 +56,8 @@ pub fn spawn(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
         tracing::info!(worker = "sync", "role loop starting");
         let s = state.clone();
         handles.push(tokio::spawn(async move { sync_loop(s).await }));
+        let s = state.clone();
+        handles.push(tokio::spawn(async move { folder_poll_loop(s).await }));
     }
     if role.runs_reconcile() {
         tracing::info!(worker = "reconcile", "role loop starting");
@@ -64,6 +68,26 @@ pub fn spawn(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
     // caller holding the other end of the deadline. Queueing it would add
     // latency to something already on the turn path.
     handles
+}
+
+async fn folder_poll_loop(state: Arc<AppState>) {
+    loop {
+        if draining(&state) {
+            return;
+        }
+        match state
+            .store
+            .enqueue_due_folder_poll(FOLDER_POLL_SECONDS)
+            .await
+        {
+            Ok(true) => continue,
+            Ok(false) => tokio::time::sleep(IDLE_POLL).await,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not schedule folder polling");
+                tokio::time::sleep(ERROR_BACKOFF).await;
+            }
+        }
+    }
 }
 
 fn worker_id(state: &AppState, kind: &str) -> String {

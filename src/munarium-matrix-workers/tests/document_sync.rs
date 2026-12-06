@@ -272,6 +272,89 @@ async fn store() -> MatrixStore {
     store
 }
 
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn folder_polls_are_durable_and_do_not_duplicate_pending_jobs() {
+    let store = store().await;
+    let tenant = new_id("folder-poll-test");
+    let yaml = ASSET
+        .replace("connector: box", "connector: folder")
+        .replace(
+            "settings: {baseUrl: \"https://example.com\"}",
+            "settings: {path: documents}",
+        )
+        .replace("allowHosts: [example.com]", "allowHosts: []")
+        .replace(", pathPrefix: manuals", "")
+        .replace(
+            "aclMapping: { \"group:reader-group\": readers }",
+            "sourceClass: readers",
+        );
+    let asset = parse_asset(&yaml).unwrap();
+    assert!(asset.validate().is_empty(), "{:?}", asset.validate());
+    store.apply_asset(&tenant, &asset, &yaml).await.unwrap();
+    assert!(store.enqueue_due_folder_poll(60).await.unwrap());
+    let first = store
+        .enqueue_document_sync(&tenant, "manuals@1")
+        .await
+        .unwrap();
+    let second = store
+        .enqueue_document_sync(&tenant, "manuals@1")
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM matrix.sync_jobs WHERE tenant_id = $1 AND is_document",
+    )
+    .bind(&tenant)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    store.finish_sync_job(&first, "done", None).await.unwrap();
+    sqlx::query(
+        "UPDATE matrix.folder_poll_schedules SET next_poll_at = now() WHERE tenant_id = $1",
+    )
+    .bind(&tenant)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(store.enqueue_due_folder_poll(60).await.unwrap());
+    let next = store
+        .enqueue_document_sync(&tenant, "manuals@1")
+        .await
+        .unwrap();
+    assert_ne!(first, next);
+    let next_yaml = yaml.replace("name: manuals, version: 1", "name: manuals, version: 2");
+    let next_asset = parse_asset(&next_yaml).unwrap();
+    store
+        .apply_asset(&tenant, &next_asset, &next_yaml)
+        .await
+        .unwrap();
+    let (version,): (i32,) = sqlx::query_as("SELECT asset_version FROM matrix.folder_poll_schedules WHERE tenant_id = $1 AND source_name = 'manuals'")
+        .bind(&tenant).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(version, 2);
+    let newer_yaml = ASSET.replace("name: manuals, version: 1", "name: manuals, version: 5");
+    store
+        .apply_asset(&tenant, &parse_asset(&newer_yaml).unwrap(), &newer_yaml)
+        .await
+        .unwrap();
+    let old_yaml = yaml.replace("name: manuals, version: 1", "name: manuals, version: 4");
+    store
+        .apply_asset(&tenant, &parse_asset(&old_yaml).unwrap(), &old_yaml)
+        .await
+        .unwrap();
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM matrix.folder_poll_schedules WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        count, 0,
+        "an older folder asset must not resurrect a schedule"
+    );
+}
+
 fn spec() -> Box<munarium_matrix_types::DocumentSourceDoc> {
     let parsed = parse_asset(ASSET).unwrap();
     assert!(parsed.validate().is_empty(), "{:?}", parsed.validate());
