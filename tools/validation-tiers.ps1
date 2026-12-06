@@ -25,11 +25,19 @@ function Invoke-MatrixTests {
     Write-Host "Matrix: $passed passed; $ignored ignored (not executed)."
 }
 
+function Test-MatrixPinnedImage {
+    param([string]$Image, [string[]]$RepoDigests)
+    return (($Image -replace ':pg16@','@') -in $RepoDigests)
+}
+
 function Start-MatrixValidationPostgres {
     $image = 'pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b'
     Invoke-ValidationCommand docker @('info','--format','{{.ServerVersion}}')
-    $images = @(Invoke-ValidationCommand docker @('image','ls','--digests','--format','{{.Repository}}@{{.Digest}}','--filter','reference=pgvector/pgvector') -Capture)
-    if (($image -replace ':pg16@','@') -notin $images) { throw 'missing_image' }
+    # Docker Desktop can list the selected platform digest while RepoDigests
+    # retains the pinned index digest. Inspect the exact reference rather than
+    # mistaking a locally available multi-platform image for a missing one.
+    $images = @(Invoke-ValidationCommand docker @('image','inspect',$image,'--format','{{range .RepoDigests}}{{println .}}{{end}}') -Capture -AcceptExitCodes @(0,1))
+    if (-not (Test-MatrixPinnedImage $image $images)) { throw 'missing_image' }
     # Copy only tracked public fixture SQL; never mount a local untracked addition.
     $fixture = Join-Path $script:Validation.Directory 'matrix-sql'
     [void][IO.Directory]::CreateDirectory($fixture)
