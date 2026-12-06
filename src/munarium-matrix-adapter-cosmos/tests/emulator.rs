@@ -243,7 +243,16 @@ async fn official_emulator_snapshot_and_watermark() {
 }
 
 async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
-    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule, Value as Cell};
+    use munarium_matrix_core::{
+        artifact_hash, logical_result_hash, AuthorizationClass, Column, ColumnType, ResultSchema,
+        RowIdRule, Value as Cell,
+    };
+    use munarium_matrix_server_client::MockServer;
+    use munarium_matrix_types::{
+        contract::{EvidenceBlock, QueryIntent},
+        Asset,
+    };
+    use munarium_matrix_workers::{execute_with_result, ExecuteContext};
     let adapter =
         CosmosAdapter::from_source(&source(origin, true), |_| Ok::<_, ()>(fictional_key()))
             .unwrap();
@@ -265,6 +274,72 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .await
         .unwrap();
     assert_eq!(first.result.rows.len(), 2);
+    let worker_adapter = support::query_adapter::QueryTestAdapter(
+        CosmosAdapter::from_source(&source(origin, true), |_| Ok::<_, ()>(fictional_key()))
+            .unwrap(),
+    );
+    let asset = munarium_matrix_types::parse_asset(
+        r#"
+apiVersion: munarium.ioka.io/v1
+kind: QueryContract
+metadata: {name: cosmos-capture, version: 1}
+spec:
+  source: fictional-cosmos
+  parameters:
+    region: {type: string, required: true}
+  statementByDialect:
+    cosmos: {inline: "SELECT c.id, c.units FROM orders c WHERE c.region = :region"}
+  reads: {tables: [orders], columns: [id, units, region]}
+  result:
+    columns:
+      id: {type: string, key: true}
+      units: {type: int64}
+    columnOrder: [id, units]
+"#,
+    )
+    .unwrap();
+    let Asset::QueryContract(contract) = asset else {
+        panic!("expected query contract")
+    };
+    let intent: QueryIntent = serde_json::from_value(json!({
+        "kind":"structured_query", "contract":"cosmos-capture@1",
+        "parameters":{"region":{"type":"string","value":"west"}},
+        "authorization":{"tenant":"fixture","access_level":0,"compartments":[]},
+        "limits":{"max_rows":10,"max_bytes":16384}
+    }))
+    .unwrap();
+    let domains = std::collections::BTreeMap::new();
+    let query_identity = identity();
+    let ctx = ExecuteContext {
+        source_id: "fictional-cosmos",
+        source_version: 1,
+        dialect: "cosmos",
+        pinned_domains: &domains,
+        identity: &query_identity,
+        authorization_class: AuthorizationClass::default(),
+        source_limits: limits(),
+    };
+    let server = MockServer::new();
+    let (first_block, first_sealed) =
+        execute_with_result(&worker_adapter, &server, &contract, &intent, &ctx)
+            .await
+            .unwrap();
+    let EvidenceBlock::CompleteTable {
+        evidence_id,
+        manifest: first_manifest,
+        ..
+    } = first_block
+    else {
+        panic!("expected sealed table")
+    };
+    assert_eq!(
+        first_manifest.logical_result_hash,
+        logical_result_hash(&first_sealed)
+    );
+    assert_eq!(
+        first_manifest.artifact_hash,
+        artifact_hash(&server.evidence_bytes(&evidence_id).unwrap())
+    );
     insert_fixture(
         client,
         docs_url,
@@ -277,6 +352,35 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .await
         .unwrap();
     assert_eq!(second.result.rows.len(), 3);
+    let (second_block, second_sealed) =
+        execute_with_result(&worker_adapter, &server, &contract, &intent, &ctx)
+            .await
+            .unwrap();
+    let EvidenceBlock::CompleteTable {
+        evidence_id: second_evidence_id,
+        manifest: second_manifest,
+        ..
+    } = second_block
+    else {
+        panic!("expected sealed table")
+    };
+    assert_eq!(
+        second_manifest.logical_result_hash,
+        logical_result_hash(&second_sealed)
+    );
+    assert_eq!(
+        second_manifest.artifact_hash,
+        artifact_hash(&server.evidence_bytes(&second_evidence_id).unwrap())
+    );
+    assert!(!second_manifest.completeness.truncated);
+    assert_ne!(
+        first_manifest.logical_result_hash,
+        second_manifest.logical_result_hash
+    );
+    assert_eq!(
+        second_manifest.snapshot_vector[0].isolation.as_deref(),
+        Some("session consistency; no snapshot isolation")
+    );
     assert_ne!(
         munarium_matrix_core::logical_result_hash(&first.result),
         munarium_matrix_core::logical_result_hash(&second.result)

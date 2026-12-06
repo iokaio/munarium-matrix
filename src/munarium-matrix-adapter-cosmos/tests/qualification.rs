@@ -16,6 +16,7 @@ use munarium_matrix_adapter_cosmos::CosmosAdapter;
 use munarium_matrix_core::checkpoint::{DeleteSemantics, SyncMode};
 use munarium_matrix_types::assets::{AuthorizationStrategy, SnapshotSpec};
 use serde_json::{json, Value};
+use support::query_adapter::QueryTestAdapter;
 use support::{fictional_key, identity, limits, source, start, CONTAINER, DATABASE};
 
 const ROW_HIGH: &str = r#"{"p0":"z","p1":"west","p2":200,"p3":9007199254740993,"p4":0.1234567890123456789012345678,"p5":null}"#;
@@ -165,74 +166,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-// The production adapter keeps query contracts disabled until history and
-// grouped-query handling are ready. This wrapper exercises the real worker
-// and sealer without advertising that unfinished capability.
-struct QueryTestAdapter(CosmosAdapter);
-
-#[async_trait::async_trait]
-impl SourceAdapter for QueryTestAdapter {
-    fn kind(&self) -> &'static str {
-        self.0.kind()
-    }
-    fn adapter_version(&self) -> &'static str {
-        self.0.adapter_version()
-    }
-    fn capabilities(&self) -> munarium_matrix_adapter::Capabilities {
-        let mut capabilities = self.0.capabilities();
-        capabilities.query_contracts = true;
-        capabilities.dialect = Some("cosmos".into());
-        capabilities
-    }
-    async fn probe(&self) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ProbeResult> {
-        self.0.probe().await
-    }
-    async fn introspect(
-        &self,
-    ) -> munarium_matrix_adapter::Result<(
-        munarium_matrix_adapter::RolePosture,
-        munarium_matrix_adapter::SchemaFingerprint,
-    )> {
-        self.0.introspect().await
-    }
-    async fn read_batch(
-        &self,
-        entity: &str,
-        projection: &[String],
-        checkpoint: &munarium_matrix_core::checkpoint::Checkpoint,
-        read: ReadMode<'_>,
-        identity: &munarium_matrix_adapter::EffectiveIdentity,
-        limits: munarium_matrix_adapter::Limits,
-    ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::RecordBatch> {
-        self.0
-            .read_batch(entity, projection, checkpoint, read, identity, limits)
-            .await
-    }
-    async fn execute(
-        &self,
-        statement: &str,
-        parameters: &BoundParameters,
-        identity: &munarium_matrix_adapter::EffectiveIdentity,
-        limits: munarium_matrix_adapter::Limits,
-    ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
-        self.0
-            .execute(statement, parameters, identity, limits)
-            .await
-    }
-    async fn execute_with_schema(
-        &self,
-        statement: &str,
-        parameters: &BoundParameters,
-        identity: &munarium_matrix_adapter::EffectiveIdentity,
-        limits: munarium_matrix_adapter::Limits,
-        schema: &munarium_matrix_core::ResultSchema,
-    ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
-        self.0
-            .execute_with_schema(statement, parameters, identity, limits, schema)
-            .await
     }
 }
 
