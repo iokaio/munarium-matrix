@@ -411,6 +411,34 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     );
     assert_eq!(large_groups, 126); // 125 buckets and the undefined bucket.
     assert!(!large_continuation);
+
+    // More than the adapter's 1,000-item request cap forces continuation.
+    for index in 0..1001 {
+        let region = if index % 2 == 0 { "east" } else { "west" };
+        insert_fixture(
+            client,
+            docs_url,
+            region,
+            &json!({"id":format!("page-{index}"),"region":region,"units":index + 2000}),
+        )
+        .await;
+    }
+    let mut page_budget = limits();
+    page_budget.max_rows = 1100;
+    page_budget.max_bytes = 1024 * 1024;
+    page_budget.timeout_ms = 30_000;
+    let paged = cross
+        .execute_with_schema(
+            "SELECT c.id, c.region, c.units FROM orders c WHERE c.units >= 2000",
+            &BoundParameters::default(),
+            &identity(),
+            page_budget,
+            &cross_schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(paged.result.rows.len(), 1001);
+    assert!(!paged.result.truncated);
 }
 
 async fn insert_fixture(client: &Client, docs_url: &str, partition: &str, document: &Value) {
