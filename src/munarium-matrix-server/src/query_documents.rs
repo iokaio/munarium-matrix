@@ -602,6 +602,77 @@ mod tests {
         );
         assert!(fake.lock().unwrap().evidence.is_empty());
 
+        // Invalid bindings and historical fields are refused before the first
+        // section can seal evidence or upload any document.
+        let mut literal = uncovered.clone();
+        literal.spec.sections[1].parameters.insert(
+            "as_of".into(),
+            serde_json::from_value(serde_json::json!({"type":"date", "value":"2020-01-01"}))
+                .unwrap(),
+        );
+        assert_eq!(
+            publish_slice(&state, &caller, &literal, today)
+                .await
+                .unwrap_err()
+                .code,
+            "query_document_history_required"
+        );
+        let mut unbound = uncovered.clone();
+        unbound.spec.sections[1].parameters.remove("as_of");
+        assert_eq!(
+            publish_slice(&state, &caller, &unbound, today)
+                .await
+                .unwrap_err()
+                .code,
+            "query_document_history_required"
+        );
+        let mut historical_unbound = document.clone();
+        historical_unbound.spec.sections[1]
+            .parameters
+            .remove("as_of");
+        assert_eq!(
+            publish_slice(&state, &caller, &historical_unbound, yesterday)
+                .await
+                .unwrap_err()
+                .code,
+            "query_document_history_required"
+        );
+        for (name, history) in [
+            (
+                "query-document-no-field",
+                "  history: { preservesHistory: true }\n",
+            ),
+            (
+                "query-document-projected-field",
+                "  history: { preservesHistory: true, effectiveTimeField: amount }\n",
+            ),
+        ] {
+            let yaml = include_str!("../../../fixtures/query-documents/events-contract.yaml")
+                .replace("query-document-events", name)
+                .replace(
+                    "  history: { preservesHistory: true, effectiveTimeField: effective_on }\n",
+                    history,
+                );
+            let asset = munarium_matrix_types::parse_asset(&yaml).unwrap();
+            assert!(munarium_matrix_types::is_valid(&asset.validate()));
+            store.apply_asset(&tenant, &asset, &yaml).await.unwrap();
+            let mut invalid = document.clone();
+            invalid.spec.sections[1].contract = format!("{name}@1");
+            assert_eq!(
+                publish_slice(&state, &caller, &invalid, yesterday)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "query_document_history_required",
+                "{name}"
+            );
+        }
+        {
+            let fake = fake.lock().unwrap();
+            assert!(fake.evidence.is_empty());
+            assert!(fake.uploads.is_empty());
+        }
+
         let first = publish_slice(&state, &caller, &document, yesterday)
             .await
             .unwrap();
