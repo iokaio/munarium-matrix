@@ -568,6 +568,39 @@ mod tests {
             role: "rw".into(),
             disabled_mode: false,
         };
+        // A historical document is refused before any section executes if
+        // even one pinned contract lacks the required history declaration.
+        let current_only_yaml =
+            include_str!("../../../fixtures/query-documents/events-contract.yaml")
+                .replace("query-document-events", "query-document-current-events")
+                .replace(
+                    "  history: { preservesHistory: true, effectiveTimeField: effective_on }\n",
+                    "",
+                );
+        let current_only = munarium_matrix_types::parse_asset(&current_only_yaml).unwrap();
+        assert!(munarium_matrix_types::is_valid(&current_only.validate()));
+        store
+            .apply_asset(&tenant, &current_only, &current_only_yaml)
+            .await
+            .unwrap();
+        let uncovered_yaml = document_yaml
+            .replace("fictional-pipeline", "fictional-uncovered")
+            .replace("query-document-events@1", "query-document-current-events@1");
+        let Asset::QueryDocument(uncovered) =
+            munarium_matrix_types::parse_asset(&uncovered_yaml).unwrap()
+        else {
+            panic!("query document")
+        };
+        assert_eq!(
+            execute_slice(&state, &caller, &uncovered, yesterday)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "query_document_history_required"
+        );
+        assert!(fake.lock().unwrap().evidence.is_empty());
+
         let first = publish_slice(&state, &caller, &document, yesterday)
             .await
             .unwrap();
