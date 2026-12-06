@@ -104,6 +104,16 @@ function Invoke-MatrixTests {
             $script:Validation.Current['fixture_filter'] = 'class_connections_use_their_own_postgres_principals'
             return
         }
+        if ($Arguments -contains 'class_state_backfills_once_and_keeps_checkpoints_separate') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
+            $script:Validation.Current['fixture_filter'] = 'class_state_backfills_once_and_keeps_checkpoints_separate'
+            return
+        }
+        if ($Arguments -contains 'two_classes_use_their_own_rows_and_evidence') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
+            $script:Validation.Current['fixture_filter'] = 'two_classes_use_their_own_rows_and_evidence'
+            return
+        }
         if ($Arguments -contains 'query_document') {
             if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost query-document database' }
             $script:Validation.Current['fixture_filter'] = 'query_document'
@@ -141,7 +151,9 @@ Add-MatrixValidationTiers $true $false $false $false $false
         filters = [s["fixture_filter"] for s in receipt["steps"] if "fixture_filter" in s]
         self.assertEqual(filters, [
             "scenarios::postgres::", "scenarios::cdc::",
-            "class_connections_use_their_own_postgres_principals", "query_document", "document_sync",
+            "class_connections_use_their_own_postgres_principals",
+            "class_state_backfills_once_and_keeps_checkpoints_separate",
+            "two_classes_use_their_own_rows_and_evidence", "query_document", "document_sync",
             "document_sources::confluence_oauth::",
         ])
         self.assertEqual(steps["matrix.confluence-oauth"]["fixture_arguments"], [

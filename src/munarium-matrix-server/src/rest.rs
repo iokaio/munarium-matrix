@@ -1116,9 +1116,7 @@ pub(crate) async fn op_enqueue_sync(
         ))
     })?;
 
-    // One job per authorization class: a collection carries exactly one class,
-    // so a multi-class source needs one run each. Fanning out here rather than
-    // inside the worker keeps each job independently retryable.
+    crate::roles::require_single_sync_destination(&source.spec.authorization)?;
     let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     let mut jobs = Vec::new();
     for class in &classes {
@@ -1331,8 +1329,19 @@ pub(crate) async fn op_enqueue_mapping(
 ) -> ApiResult<JobAccepted> {
     // Parse it now: a mapping that does not load is an operator error worth
     // reporting at submit time.
-    crate::runtime::load_asset(state, &caller.tenant, "ClaimMapping", name).await?;
-    let job = state.store.enqueue_mapping(&caller.tenant, name).await?;
+    let mapping = load_mapping(state, &caller.tenant, name).await?;
+    let source =
+        crate::runtime::load_data_source(state, &caller.tenant, &mapping.spec.source).await?;
+    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
+    let mut jobs = Vec::with_capacity(classes.len());
+    for class in &classes {
+        jobs.push(
+            state
+                .store
+                .enqueue_mapping(&caller.tenant, name, &class.name)
+                .await?,
+        );
+    }
     journal_outcome(
         state,
         caller,
@@ -1340,13 +1349,13 @@ pub(crate) async fn op_enqueue_mapping(
             .asset(name)
             .request(request_id)
             .via(via)
-            .rows(1),
+            .rows(jobs.len()),
     )
     .await;
     Ok(JobAccepted {
-        accepted: 1,
-        jobs: vec![job],
-        detail: format!("queued a reconcile pass for mapping '{name}'"),
+        accepted: jobs.len(),
+        jobs,
+        detail: format!("queued reconcile passes for mapping '{name}'"),
     })
 }
 
@@ -1702,7 +1711,7 @@ async fn rollback_mapping(
     }
     let mapping = load_mapping(&state, &caller.tenant, &name).await?;
     let mapping_ref = mapping.metadata.asset_ref();
-    let wiring = crate::runtime::wire(&state, &caller.tenant, &mapping.spec.source).await?;
+    let server = crate::runtime::open_server_client(&state)?;
     let rows = state
         .store
         .proposals_for_mapping(&caller.tenant, &mapping_ref)
@@ -1714,10 +1723,10 @@ async fn rollback_mapping(
         .collect();
     let ledger = crate::proposals::StoreLedger { state: &state };
     let out = munarium_matrix_workers::rollback(
-        wiring.server.as_ref(),
+        server.as_ref(),
         &munarium_matrix_workers::RollbackRequest {
             tenant: &caller.tenant,
-            source_id: &wiring.source.metadata.name,
+            source_id: &mapping.spec.source,
             mapping_ref: &mapping_ref,
             decision_id: &req.decision_id,
             proposals: &records,

@@ -812,6 +812,27 @@ pub async fn reconcile_with(
     batch_bytes: &[u8],
     opts: &ReconcileOptions<'_>,
 ) -> Result<ReconcileOutcome, Refusal> {
+    reconcile_with_class(
+        server,
+        mapping,
+        version_id,
+        batch,
+        batch_bytes,
+        opts,
+        &munarium_matrix_core::AuthorizationClass::default(),
+    )
+    .await
+}
+
+pub async fn reconcile_with_class(
+    server: &dyn ServerClient,
+    mapping: &ClaimMappingDoc,
+    version_id: &str,
+    batch: &ObservationBatch,
+    batch_bytes: &[u8],
+    opts: &ReconcileOptions<'_>,
+    authorization_class: &munarium_matrix_core::AuthorizationClass,
+) -> Result<ReconcileOutcome, Refusal> {
     // Pin the read. Every comparison in this run sees the same ledger state,
     // so a claim accepted mid-run cannot make two observations disagree about
     // what canon said.
@@ -835,10 +856,8 @@ pub async fn reconcile_with(
     // the canonical CSV of the rendered result is — and the parameter stays
     // only because callers pass the connector's own encoding for the journal.
     let _ = batch_bytes;
-    let batch_result = crate::evidence::observation_batch_result(
-        batch,
-        munarium_matrix_core::AuthorizationClass::default(),
-    );
+    let batch_result =
+        crate::evidence::observation_batch_result(batch, authorization_class.clone());
     let seal_ctx = crate::evidence::SealContext {
         tenant: opts.tenant.to_string(),
         kind: ArtifactKind::Observations,
@@ -1264,6 +1283,39 @@ spec:
             sealed_evidence_id: None,
             observations,
         }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_seals_the_selected_authorization_class() {
+        let server = MockServer::new();
+        let batch = batch(vec![]);
+        let class = munarium_matrix_core::AuthorizationClass {
+            name: Some("restricted".into()),
+            access_level: 2,
+            compartments: vec![],
+        };
+        let out = reconcile_with_class(
+            &server,
+            &mapping("shadow"),
+            "memv-1",
+            &batch,
+            b"",
+            &ReconcileOptions {
+                tenant: "acme",
+                promoted: false,
+                source_id: "captable",
+                proposals: None,
+                source_complete: false,
+            },
+            &class,
+        )
+        .await
+        .unwrap();
+        let manifest = server
+            .get_evidence(out.batch_evidence_id.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(manifest.authorization_class, class);
     }
 
     #[tokio::test]

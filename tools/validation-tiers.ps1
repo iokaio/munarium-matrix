@@ -137,6 +137,16 @@ function Add-MatrixValidationTiers {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','class_connections_use_their_own_postgres_principals','--','--ignored')
                 }
             } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.class-state' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','class_state_backfills_once_and_keeps_checkpoints_separate','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.class-execution' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','two_classes_use_their_own_rows_and_evidence','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
             Add-ValidationStep 'matrix.query-document-publication' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','query_document','--','--ignored')

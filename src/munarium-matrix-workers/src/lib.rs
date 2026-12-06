@@ -35,8 +35,8 @@ pub use query::{
     VerifiedQuestionOutcome,
 };
 pub use reconcile::{
-    compare, reconcile, reconcile_with, ProposalLedger, ProposalRecord, ReconcileOptions,
-    ReconcileOutcome, Verdict,
+    compare, reconcile, reconcile_with, reconcile_with_class, ProposalLedger, ProposalRecord,
+    ReconcileOptions, ReconcileOutcome, Verdict,
 };
 pub use rollback::{rollback, rollback_key, RollbackOutcome, RollbackRequest};
 pub use semantic::{

@@ -38,16 +38,19 @@ before making the export available to Matrix.
 ## Running it
 
 ```
-mxctl sync <source>        # enqueues one job per authorization class
+mxctl sync <source>        # enqueues the source's sync job
 ```
 
 It **enqueues**. A sync takes minutes and must survive the caller hanging up,
 so the call returns job ids and the work happens on the `sync` role. Watch it
 on `/admin/runs` or `GET /v1/journal`.
 
-One job per authorization class is not an optimisation: **a collection carries
-exactly one class**, so a multi-class source needs one run each, and fanning
-out at submit time keeps each independently retryable.
+Each collection carries one authorization class. This release cannot verify
+distinct Server destinations for the classes of one source, so it refuses
+multi-class Mode A sync with `sync_destination_not_isolated`. Give each class
+its own destination, or split the source into separately configured sources.
+Single-class sync is unchanged. Class-specific record paths are not supported
+in this release; existing record paths and collection bindings remain in use.
 
 ## Which mode, and why it matters
 

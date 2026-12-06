@@ -935,7 +935,7 @@ mod postgres {
         let mut job = None;
         for _ in 0..5 {
             let enqueued = store
-                .enqueue_mapping(&t, "captable-holdings")
+                .enqueue_mapping(&t, "captable-holdings", "source-native")
                 .await
                 .unwrap();
             match store.claim_mapping_job("worker-a", 300).await.unwrap() {

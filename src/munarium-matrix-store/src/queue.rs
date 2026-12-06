@@ -162,18 +162,22 @@ impl MatrixStore {
         tenant: &str,
         source: &str,
         entity: &str,
+        version: &str,
+        class: &str,
         mode: &str,
     ) -> Result<String> {
         let id = new_id("srn");
         sqlx::query(
-            "INSERT INTO matrix.sync_runs (id, tenant_id, source_name, entity, state, mode)
-             VALUES ($1,$2,$3,$4,'running',$5)",
+            "INSERT INTO matrix.sync_runs (id, tenant_id, source_name, entity, state, mode, source_version, class_name)
+             VALUES ($1,$2,$3,$4,'running',$5,$6,$7)",
         )
         .bind(&id)
         .bind(tenant)
         .bind(source)
         .bind(entity)
         .bind(mode)
+        .bind(version)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(id)
@@ -238,16 +242,18 @@ impl MatrixStore {
         source: &str,
         entity: &str,
         version: &str,
+        class: &str,
     ) -> Result<Option<Checkpoint>> {
         let row: Option<CheckpointRow> = sqlx::query_as(
             "SELECT watermark, tie_break, event_position, schema_fingerprint
-                   FROM matrix.sync_checkpoints
-                  WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4",
+                   FROM matrix.class_sync_checkpoints
+                  WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4 AND class_name = $5",
         )
         .bind(tenant)
         .bind(source)
         .bind(entity)
         .bind(version)
+        .bind(class)
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(
@@ -263,13 +269,13 @@ impl MatrixStore {
         ))
     }
 
-    pub async fn save_checkpoint(&self, tenant: &str, cp: &Checkpoint) -> Result<()> {
+    pub async fn save_checkpoint(&self, tenant: &str, class: &str, cp: &Checkpoint) -> Result<()> {
         sqlx::query(
-            "INSERT INTO matrix.sync_checkpoints
+            "INSERT INTO matrix.class_sync_checkpoints
                (tenant_id, source_name, entity, version, watermark, tie_break, event_position,
-                schema_fingerprint)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-             ON CONFLICT (tenant_id, source_name, entity, version)
+                schema_fingerprint, class_name)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             ON CONFLICT (tenant_id, source_name, entity, version, class_name)
              DO UPDATE SET watermark = EXCLUDED.watermark,
                            tie_break = EXCLUDED.tie_break,
                            event_position = EXCLUDED.event_position,
@@ -284,6 +290,7 @@ impl MatrixStore {
         .bind(&cp.tie_break)
         .bind(&cp.event_position)
         .bind(&cp.schema_fingerprint)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -297,15 +304,17 @@ impl MatrixStore {
         source: &str,
         entity: &str,
         version: &str,
+        class: &str,
     ) -> Result<()> {
         sqlx::query(
-            "DELETE FROM matrix.sync_checkpoints
-              WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4",
+            "DELETE FROM matrix.class_sync_checkpoints
+              WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4 AND class_name = $5",
         )
         .bind(tenant)
         .bind(source)
         .bind(entity)
         .bind(version)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -361,14 +370,20 @@ impl MatrixStore {
 
     // ---- mapping ------------------------------------------------------------
 
-    pub async fn enqueue_mapping(&self, tenant: &str, mapping: &str) -> Result<String> {
+    pub async fn enqueue_mapping(
+        &self,
+        tenant: &str,
+        mapping: &str,
+        class: &str,
+    ) -> Result<String> {
         let id = new_id("mjb");
         sqlx::query(
-            "INSERT INTO matrix.mapping_jobs (id, tenant_id, mapping_name) VALUES ($1,$2,$3)",
+            "INSERT INTO matrix.mapping_jobs (id, tenant_id, mapping_name, class_name) VALUES ($1,$2,$3,$4)",
         )
         .bind(&id)
         .bind(tenant)
         .bind(mapping)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(id)
@@ -388,7 +403,7 @@ impl MatrixStore {
         worker: &str,
         lease_secs: i64,
     ) -> Result<Option<ClaimedJob>> {
-        let row: Option<(String, String, String, i32)> = sqlx::query_as(
+        let row: Option<(String, String, String, String, i32)> = sqlx::query_as(
             "UPDATE matrix.mapping_jobs SET state = 'running', claimed_by = $1, claimed_at = now(),
                                            attempts = attempts + 1, updated_at = now()
               WHERE id = (
@@ -400,21 +415,23 @@ impl MatrixStore {
                      ORDER BY scheduled_at
                      FOR UPDATE SKIP LOCKED
                      LIMIT 1)
-             RETURNING id, tenant_id, mapping_name, attempts",
+             RETURNING id, tenant_id, mapping_name, COALESCE(class_name, ''), attempts",
         )
         .bind(worker)
         .bind(lease_secs as f64)
         .fetch_optional(self.pool())
         .await?;
-        Ok(row.map(|(id, tenant_id, target, attempts)| ClaimedJob {
-            id,
-            tenant_id,
-            target,
-            entity: String::new(),
-            attempts,
-            is_document: false,
-            is_query_document: false,
-        }))
+        Ok(
+            row.map(|(id, tenant_id, target, entity, attempts)| ClaimedJob {
+                id,
+                tenant_id,
+                target,
+                entity,
+                attempts,
+                is_document: false,
+                is_query_document: false,
+            }),
+        )
     }
 
     pub async fn finish_mapping_job(
@@ -434,15 +451,21 @@ impl MatrixStore {
         Ok(())
     }
 
-    pub async fn start_mapping_run(&self, tenant: &str, mapping: &str) -> Result<String> {
+    pub async fn start_mapping_run(
+        &self,
+        tenant: &str,
+        mapping: &str,
+        class: &str,
+    ) -> Result<String> {
         let id = new_id("mrn");
         sqlx::query(
-            "INSERT INTO matrix.mapping_runs (id, tenant_id, mapping_name, state)
-             VALUES ($1,$2,$3,'running')",
+            "INSERT INTO matrix.mapping_runs (id, tenant_id, mapping_name, state, class_name)
+             VALUES ($1,$2,$3,'running',$4)",
         )
         .bind(&id)
         .bind(tenant)
         .bind(mapping)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(id)

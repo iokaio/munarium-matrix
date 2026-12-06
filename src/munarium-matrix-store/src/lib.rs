@@ -149,6 +149,7 @@ impl MatrixStore {
                 .await?;
         }
         sqlx::migrate!("./migrations").run(&self.pool).await?;
+        self.backfill_class_state().await?;
         Ok(())
     }
 

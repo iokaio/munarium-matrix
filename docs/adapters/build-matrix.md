@@ -33,6 +33,23 @@ A separate local Server 1.5.2 and Lens CPU 1.5.2 run indexed and searched
 both paths. Other adapters have not been qualified for this feature.
 See the [query-document guide](../guides/query-documents.md).
 
+Class-specific credentials open a separate connection for PostgreSQL, MySQL and
+SQL Server. PostgreSQL CDC requires source-native credentials; it refuses a
+class-specific credential. Landing, Cosmos DB, DynamoDB and registered Enterprise
+adapters currently refuse class-specific credential binding. Probe and
+introspection describe the DataSource principal. Mode A refuses multi-class
+sources because this release cannot verify distinct destinations; see the
+[Mode A guide](../guides/mode-a-materialize.md).
+
+Sync checkpoints and schema fingerprints are stored per source version and
+authorization class. On upgrade, Matrix copies a legacy checkpoint when its
+source version declares one class whose credential matches the former source
+principal. It copies a legacy fingerprint only when the source has one stored
+version. State whose class or version cannot be established remains in the
+legacy tables; the class starts with no checkpoint or fingerprint. Legacy
+reconcile jobs without an identifiable class are refused and can be submitted
+again after checking the source declaration.
+
 The [document connector matrix](document-sources.md#connector-coverage) lists
 change detection, ACL coverage, registration and validation for all nine
 connectors.

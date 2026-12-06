@@ -100,12 +100,8 @@ fn identity_for(class: &munarium_matrix_workers::ResolvedClass) -> EffectiveIden
 
 /// Pick the class this job runs as.
 ///
-/// A multi-class source syncs once per class, because one collection carries
-/// exactly one authorization class — that is what makes a citation resolvable
-/// by clearance instead of by filtering after the fact. The job's `entity`
-/// field carries the class name when the scheduler fanned out; an empty or
-/// unmatched value runs the first class, which is the only class when the
-/// source is source-native.
+/// The job's `entity` field carries the class name selected when the job was
+/// enqueued. Each run uses exactly that class.
 fn class_for<'a>(
     classes: &'a [munarium_matrix_workers::ResolvedClass],
     job: &ClaimedJob,
@@ -113,13 +109,45 @@ fn class_for<'a>(
     classes
         .iter()
         .find(|c| c.name == job.entity)
-        .or_else(|| classes.first())
         .ok_or_else(|| {
             Refusal::policy_delegation_unavailable(format!(
-                "source '{}' resolved no authorization class",
-                job.target
+                "source '{}' has no authorization class named '{}'",
+                job.target, job.entity
             ))
         })
+}
+
+pub(crate) fn require_single_sync_destination(
+    authorization: &munarium_matrix_types::assets::AuthorizationSpec,
+) -> Result<(), Refusal> {
+    if authorization.classes.len() > 1 {
+        return Err(Refusal::new(
+            munarium_matrix_core::RefusalClass::Denied,
+            "sync_destination_not_isolated",
+            "Matrix cannot verify distinct destinations for these classes; give each class its own destination, or split the source",
+        ));
+    }
+    Ok(())
+}
+
+fn require_class_sync_supported(
+    source: &DataSourceDoc,
+    class: &munarium_matrix_workers::ResolvedClass,
+) -> Result<(), Refusal> {
+    if source.spec.adapter == munarium_matrix_types::assets::AdapterKind::Postgres
+        && source
+            .spec
+            .sync
+            .as_ref()
+            .is_some_and(|sync| sync.mode == munarium_matrix_core::checkpoint::SyncMode::Cdc)
+        && class.credential_ref.is_some()
+    {
+        return Err(Refusal::invalid(
+            "cdc_class_credentials_not_supported",
+            "PostgreSQL CDC does not support class-specific credentials",
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -185,8 +213,10 @@ async fn sync_loop(state: Arc<AppState>) {
 async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Refusal> {
     let tenant = &job.tenant_id;
     let source = runtime::load_data_source(state, tenant, &job.target).await?;
+    require_single_sync_destination(&source.spec.authorization)?;
     let classes = resolve_classes(&source.spec.authorization)?;
     let class = class_for(&classes, job)?;
+    require_class_sync_supported(&source, class)?;
     let wiring = runtime::wire_for_class(state, source, class).await?;
     let source: &DataSourceDoc = &wiring.source;
 
@@ -205,6 +235,7 @@ async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Ref
             &job.target,
             entity,
             &source.metadata.version.to_string(),
+            &class.name,
         )
         .await
         .map_err(|e| Refusal::source_unavailable(format!("checkpoint read failed: {e}")))?
@@ -214,13 +245,26 @@ async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Ref
 
     let known_fingerprint = state
         .store
-        .known_fingerprint(tenant, &job.target, entity)
+        .known_fingerprint(
+            tenant,
+            &job.target,
+            entity,
+            &source.metadata.version.to_string(),
+            &class.name,
+        )
         .await
         .map_err(|e| Refusal::source_unavailable(format!("fingerprint read failed: {e}")))?;
 
     let run_id = state
         .store
-        .start_sync_run(tenant, &job.target, entity, sync.mode.as_str())
+        .start_sync_run(
+            tenant,
+            &job.target,
+            entity,
+            &source.metadata.version.to_string(),
+            &class.name,
+            sync.mode.as_str(),
+        )
         .await
         .map_err(|e| Refusal::source_unavailable(format!("could not open a run row: {e}")))?;
 
@@ -310,7 +354,15 @@ async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Ref
                 );
                 let _ = state
                     .store
-                    .record_fingerprint(tenant, &job.target, entity, &fp.fingerprint, &columns)
+                    .record_fingerprint(
+                        tenant,
+                        &job.target,
+                        entity,
+                        &source.metadata.version.to_string(),
+                        &class.name,
+                        &fp.fingerprint,
+                        &columns,
+                    )
                     .await;
             }
         }
@@ -331,7 +383,7 @@ async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Ref
     if let Some(next) = &outcome.next_checkpoint {
         state
             .store
-            .save_checkpoint(tenant, next)
+            .save_checkpoint(tenant, &class.name, next)
             .await
             .map_err(|e| Refusal::source_unavailable(format!("checkpoint save failed: {e}")))?;
     }
@@ -426,11 +478,20 @@ async fn run_one_reconcile(state: &Arc<AppState>, job: &ClaimedJob) -> Result<()
 
     let run_id = state
         .store
-        .start_mapping_run(tenant, &job.target)
+        .start_mapping_run(tenant, &job.target, &class.name)
         .await
         .map_err(|e| Refusal::source_unavailable(format!("could not open a run row: {e}")))?;
 
-    let result = reconcile_pass(state, &wiring, &mapping, &identity, tenant, &run_id).await;
+    let result = reconcile_pass(
+        state,
+        &wiring,
+        &mapping,
+        &identity,
+        &class.as_core(),
+        tenant,
+        &run_id,
+    )
+    .await;
 
     match &result {
         Ok(o) => {
@@ -478,6 +539,7 @@ async fn reconcile_pass(
     wiring: &runtime::Wiring,
     mapping: &munarium_matrix_types::ClaimMappingDoc,
     identity: &EffectiveIdentity,
+    authorization_class: &munarium_matrix_core::AuthorizationClass,
     tenant: &str,
     run_id: &str,
 ) -> Result<munarium_matrix_workers::ReconcileOutcome, Refusal> {
@@ -489,6 +551,9 @@ async fn reconcile_pass(
             &source.metadata.name,
             &mapping.spec.entity.table,
             &source.metadata.version.to_string(),
+            identity.class.as_deref().ok_or_else(|| {
+                Refusal::policy_delegation_unavailable("reconcile requires an authorization class")
+            })?,
         )
         .await
         .map_err(|e| Refusal::source_unavailable(format!("checkpoint read failed: {e}")))?
@@ -573,7 +638,7 @@ async fn reconcile_pass(
         );
     }
     let ledger = crate::proposals::StoreLedger { state };
-    munarium_matrix_workers::reconcile_with(
+    munarium_matrix_workers::reconcile_with_class(
         wiring.server.as_ref(),
         mapping,
         version_id,
@@ -586,6 +651,7 @@ async fn reconcile_pass(
             proposals: Some(&ledger),
             source_complete: stats.complete,
         },
+        authorization_class,
     )
     .await
 }
@@ -602,10 +668,212 @@ fn job_lease_secs() -> i64 {
 }
 
 #[cfg(test)]
+mod class_integration;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{AuthMode, Config, Role};
     use munarium_matrix_store::MatrixStore;
+
+    #[test]
+    fn job_requires_an_exact_class_name() {
+        let class = munarium_matrix_workers::ResolvedClass {
+            name: "one".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: None,
+        };
+        let mut job = ClaimedJob {
+            id: "job".into(),
+            tenant_id: "tenant".into(),
+            target: "source".into(),
+            entity: "one".into(),
+            attempts: 1,
+            is_document: false,
+            is_query_document: false,
+        };
+        assert_eq!(
+            class_for(std::slice::from_ref(&class), &job).unwrap().name,
+            "one"
+        );
+        job.entity = "other".into();
+        assert_eq!(
+            class_for(&[class], &job).unwrap_err().code,
+            "policy_delegation_unavailable"
+        );
+    }
+
+    #[test]
+    fn sync_requires_one_class_when_destinations_cannot_be_verified() {
+        use munarium_matrix_types::assets::{
+            AuthorizationClassSpec, AuthorizationSpec, AuthorizationStrategy,
+        };
+        let class = AuthorizationClassSpec {
+            name: "one".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: None,
+        };
+        let mut authorization = AuthorizationSpec {
+            strategy: AuthorizationStrategy::PerClassPrincipals,
+            classes: vec![class.clone()],
+            max_authorization_classes: 16,
+        };
+        assert!(require_single_sync_destination(&authorization).is_ok());
+        authorization.classes.push(class);
+        let error = require_single_sync_destination(&authorization).unwrap_err();
+        assert_eq!(error.code, "sync_destination_not_isolated");
+        assert_eq!(error.class, munarium_matrix_core::RefusalClass::Denied);
+        assert!(error
+            .message
+            .contains("give each class its own destination"));
+        assert!(error.message.contains("split the source"));
+        authorization.strategy = AuthorizationStrategy::SourceNative;
+        assert_eq!(
+            require_single_sync_destination(&authorization)
+                .unwrap_err()
+                .code,
+            "sync_destination_not_isolated"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a disposable PostgreSQL fixture"]
+    async fn class_state_backfills_once_and_keeps_checkpoints_separate() {
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL").unwrap();
+        let store = MatrixStore::connect(&url, 4).await.unwrap();
+        store.migrate().await.unwrap();
+        let tenant = format!("class-state-{}", uuid::Uuid::new_v4().simple());
+        let yaml = "apiVersion: munarium.ioka.io/v1\nkind: DataSource\nmetadata: { name: fixture, version: 1 }\nspec:\n  adapter: postgres\n  connection: { host: fixture }\n  credentialRef: env:FIXTURE\n  authorization: { strategy: source_native }\n";
+        let asset = munarium_matrix_types::parse_asset(yaml).unwrap();
+        store.apply_asset(&tenant, &asset, yaml).await.unwrap();
+        let multi_yaml = "apiVersion: munarium.ioka.io/v1\nkind: DataSource\nmetadata: { name: multi, version: 1 }\nspec:\n  adapter: postgres\n  connection: { host: fixture }\n  credentialRef: env:FIXTURE\n  authorization:\n    strategy: per_class_principals\n    classes:\n      - { name: one, accessLevel: 0, credentialRef: 'env:ONE' }\n      - { name: two, accessLevel: 1, credentialRef: 'env:TWO' }\n";
+        let multi = munarium_matrix_types::parse_asset(multi_yaml).unwrap();
+        store
+            .apply_asset(&tenant, &multi, multi_yaml)
+            .await
+            .unwrap();
+        let mapping_yaml = "apiVersion: munarium.ioka.io/v1\nkind: ClaimMapping\nmetadata: { name: fixture-mapping, version: 1 }\nspec:\n  source: fixture\n  entity: { table: records, key: [id], subjectTemplate: 'item.{id}' }\n  properties: { name: { column: name, type: string } }\n  temporal: { validTime: { column: effective_on } }\n";
+        let mapping = munarium_matrix_types::parse_asset(mapping_yaml).unwrap();
+        store
+            .apply_asset(&tenant, &mapping, mapping_yaml)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO matrix.mapping_jobs (id, tenant_id, mapping_name) VALUES ($1,$2,'fixture-mapping')")
+            .bind(format!("legacy-job-{tenant}")).bind(&tenant).execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO matrix.mapping_runs (id, tenant_id, mapping_name, state) VALUES ($1,$2,'fixture-mapping','ok')")
+            .bind(format!("legacy-mapping-{tenant}")).bind(&tenant).execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO matrix.sync_checkpoints (tenant_id, source_name, entity, version, watermark) VALUES ($1,'fixture','records','1','10')")
+            .bind(&tenant).execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO matrix.sync_checkpoints (tenant_id, source_name, entity, version, watermark) VALUES ($1,'multi','records','1','99')")
+            .bind(&tenant).execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO matrix.schema_fingerprints (tenant_id, source_name, entity, fingerprint, columns_json) VALUES ($1,'fixture','records','fp','[]')")
+            .bind(&tenant).execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO matrix.sync_runs (id, tenant_id, source_name, entity, state, mode) VALUES ($1,$2,'fixture','records','ok','snapshot')")
+            .bind(format!("legacy-{tenant}")).bind(&tenant).execute(store.pool()).await.unwrap();
+        store.migrate().await.unwrap();
+        assert!(store
+            .load_checkpoint(&tenant, "multi", "records", "1", "one")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .load_checkpoint(&tenant, "multi", "records", "1", "two")
+            .await
+            .unwrap()
+            .is_none());
+        let first = store
+            .load_checkpoint(&tenant, "fixture", "records", "1", "source-native")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.watermark.as_deref(), Some("10"));
+        assert_eq!(
+            store
+                .known_fingerprint(&tenant, "fixture", "records", "1", "source-native")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("fp")
+        );
+        let run_class: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT class_name, source_version FROM matrix.sync_runs WHERE tenant_id=$1",
+        )
+        .bind(&tenant)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(run_class, (Some("source-native".into()), Some("1".into())));
+        for table in ["mapping_jobs", "mapping_runs"] {
+            let class: Option<String> = sqlx::query_scalar(&format!(
+                "SELECT class_name FROM matrix.{table} WHERE tenant_id=$1"
+            ))
+            .bind(&tenant)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(class.as_deref(), Some("source-native"));
+        }
+        assert!(store
+            .load_checkpoint(&tenant, "fixture", "records", "1", "other")
+            .await
+            .unwrap()
+            .is_none());
+        let mut second = first.clone();
+        second.watermark = Some("20".into());
+        store
+            .save_checkpoint(&tenant, "other", &second)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load_checkpoint(&tenant, "fixture", "records", "1", "source-native")
+                .await
+                .unwrap()
+                .unwrap()
+                .watermark
+                .as_deref(),
+            Some("10")
+        );
+        store
+            .drop_checkpoint(&tenant, "fixture", "records", "1", "source-native")
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        assert!(store
+            .load_checkpoint(&tenant, "fixture", "records", "1", "source-native")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .load_checkpoint(&tenant, "fixture", "records", "1", "other")
+                .await
+                .unwrap()
+                .unwrap()
+                .watermark
+                .as_deref(),
+            Some("20")
+        );
+        for table in [
+            "class_sync_checkpoints",
+            "class_schema_fingerprints",
+            "class_state_backfilled",
+            "sync_checkpoints",
+            "sync_runs",
+            "mapping_jobs",
+            "mapping_runs",
+            "schema_fingerprints",
+            "assets",
+        ] {
+            sqlx::query(&format!("DELETE FROM matrix.{table} WHERE tenant_id = $1"))
+                .bind(&tenant)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+    }
 
     fn state_with_role(role: Role) -> Arc<AppState> {
         let config = Config {
