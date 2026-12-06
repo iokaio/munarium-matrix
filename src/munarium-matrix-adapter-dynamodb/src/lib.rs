@@ -404,6 +404,8 @@ impl SourceAdapter for DynamoAdapter {
         Capabilities {
             sync_modes: vec![SyncMode::Snapshot, SyncMode::Watermark],
             policy_strategies: vec![],
+            query_contracts: true,
+            dialect: Some("dynamodb-partiql".into()),
             ..Capabilities::minimal("sealed_result")
         }
     }

@@ -44,8 +44,11 @@ mod offline {
     }
 
     #[tokio::test]
-    async fn dynamodb_refuses_mode_b_and_per_class_credentials() {
+    async fn dynamodb_refuses_unverified_statements_and_per_class_credentials() {
         let adapter = dynamodb_snapshot_fixture();
+        let caps = adapter.capabilities();
+        assert!(caps.query_contracts);
+        assert_eq!(caps.dialect.as_deref(), Some("dynamodb-partiql"));
         let identity = EffectiveIdentity {
             principal: "fictional-role".into(),
             class: None,
@@ -66,6 +69,22 @@ mod offline {
             .await
             .unwrap_err();
         assert_eq!(error.code, "not_covered");
+        let schema = ResultSchema {
+            columns: vec![Column::new("item", "item", ColumnType::String).key()],
+            row_id_rule: RowIdRule::Keys,
+            order_by: vec![],
+        };
+        let error = adapter
+            .execute_with_schema(
+                "SELECT \"item\" FROM \"Inventory\" WHERE \"item\" = ?",
+                &BoundParameters::default(),
+                &identity,
+                limits,
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "policy_delegation_unavailable");
         let error = adapter
             .read_batch(
                 "Inventory",

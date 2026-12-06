@@ -23,7 +23,7 @@ silently substitutes a different adapter: it refuses, by name.
 | **mysql** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `mysql` tier |
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
 | [**cosmos**](cosmos.md) | snapshot + watermark, deletion detection unavailable | `not_covered` — declared projections only | `sealed_result` | Axum fake and Linux vNext emulator (AMD64). Live service testing pending. |
-| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | `not_covered` | `sealed_result` | Axum protocol tests and DynamoDB Local 3.3.2 on amd64. Live service and worker coverage testing pending. |
+| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | bounded PartiQL SELECT; no scans | `sealed_result` | Axum protocol tests and DynamoDB Local on amd64, including paginated Mode B adapter reads. Live service and Mode B worker qualification pending. |
 | **[Document sources](document-sources.md)** | Version-pinned binary sync when a connector is registered | — | Resume by cursor and Server path plus content hash | Foundation transport fakes and opt-in PostgreSQL worker tests. See local and live validation by connector. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 

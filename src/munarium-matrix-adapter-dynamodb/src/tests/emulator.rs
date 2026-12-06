@@ -244,15 +244,17 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         order_by: vec![],
     };
     let params = BoundParameters {
-        positional: vec![Value::String("customer-1".into())],
-        index: [("customer".into(), 0)].into_iter().collect(),
+        positional: vec![Value::String("customer-1".into()), Value::Int64(2)],
+        index: [("customer".into(), 0), ("through".into(), 1)]
+            .into_iter()
+            .collect(),
     };
     let query_limits = Limits {
         max_rows: 10,
         timeout_ms: 30_000,
         ..limits()
     };
-    let sql = "SELECT \"id\", \"version\", \"amount\" FROM \"Inventory\" WHERE \"id\" = ?";
+    let sql = "SELECT \"id\", \"version\", \"amount\" FROM \"Inventory\" WHERE \"id\" = ? AND \"version\" <= ?";
     let first = adapter
         .execute_with_schema(sql, &params, &identity(), query_limits, &schema)
         .await

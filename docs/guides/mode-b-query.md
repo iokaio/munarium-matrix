@@ -8,6 +8,8 @@ Nobody writes SQL at question time. That is the whole design: a model never
 composes a statement, and the surface a caller reaches has no field that
 becomes one.
 
+For DynamoDB, see the supported [PartiQL subset and limits](../adapters/dynamodb.md#mode-b-queries).
+
 ## Three shapes, one execution path
 
 | Asset | What it is | When |

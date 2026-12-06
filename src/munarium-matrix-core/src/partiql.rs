@@ -2,9 +2,9 @@
 //! Strict, flat PartiQL SELECT subset for DynamoDB.
 //!
 //! The compiler accepts only a single table, an explicit projection, and
-//! equality predicates joined by AND. Values are always bound parameters.
-//! It is not wired into the query worker until the adapter can enforce the
-//! same table, key and execution limits on every page.
+//! comparisons joined by AND. Values are always bound parameters.
+//! The adapter independently checks the configured table and partition key
+//! before executing the compiled statement.
 
 use crate::{CompiledStatement, Refusal, Result};
 use std::collections::BTreeSet;
@@ -24,7 +24,7 @@ enum Token {
     Word(String),
     Parameter(String),
     Comma,
-    Equal,
+    Compare(String),
 }
 
 fn invalid(message: &str) -> Refusal {
@@ -38,7 +38,14 @@ fn tokens(input: &str) -> Result<Vec<Token>> {
         match c {
             c if c.is_ascii_whitespace() => {}
             ',' => out.push(Token::Comma),
-            '=' => out.push(Token::Equal),
+            '=' => out.push(Token::Compare("=".into())),
+            '<' | '>' => {
+                let mut op = String::from(c);
+                if chars.peek() == Some(&'=') {
+                    op.push(chars.next().expect("peeked"));
+                }
+                out.push(Token::Compare(op));
+            }
             ':' => {
                 let mut name = String::new();
                 while chars
@@ -131,9 +138,9 @@ pub fn compile(statement: &str, scope: &Scope<'_>) -> Result<CompiledStatement> 
         loop {
             let name = word(&tokens, &mut position)?;
             attribute(&name, scope)?;
-            if tokens.get(position) != Some(&Token::Equal) {
-                return Err(invalid("only equality predicates are supported"));
-            }
+            let Some(Token::Compare(operator)) = tokens.get(position) else {
+                return Err(invalid("only comparison predicates are supported"));
+            };
             position += 1;
             let Some(Token::Parameter(parameter)) = tokens.get(position) else {
                 return Err(invalid("PartiQL predicates require bound parameters"));
@@ -142,9 +149,9 @@ pub fn compile(statement: &str, scope: &Scope<'_>) -> Result<CompiledStatement> 
                 return Err(invalid("PartiQL parameter is not declared"));
             }
             position += 1;
-            key_bounded |= name == scope.partition_key;
+            key_bounded |= name == scope.partition_key && operator == "=";
             order.push(parameter.clone());
-            filters.push(format!("\"{name}\" = ?"));
+            filters.push(format!("\"{name}\" {operator} ?"));
             if position == tokens.len() {
                 break;
             }
@@ -196,6 +203,12 @@ mod tests {
         .unwrap();
         assert_eq!(compiled.sql, "SELECT \"customer\", \"balance\" FROM \"Accounts\" WHERE \"customer\" = ? AND \"customer\" = ?");
         assert_eq!(compiled.parameter_order, ["id", "id"]);
+        let bounded = compile(
+            "SELECT customer, balance FROM Accounts WHERE customer = :id AND balance <= :id",
+            &scope,
+        )
+        .unwrap();
+        assert!(bounded.sql.contains("\"balance\" <= ?"));
     }
 
     #[test]
@@ -220,6 +233,7 @@ mod tests {
             "SELECT balance FROM Accounts WHERE missing = :id",
             "SELECT balance FROM Accounts",
             "SELECT balance FROM Accounts WHERE balance = :id",
+            "SELECT balance FROM Accounts WHERE customer >= :id",
             "DELETE FROM Accounts WHERE customer = :id",
             "SELECT balance FROM Accounts WHERE customer = :id; DELETE FROM Accounts",
             "SELECT balance FROM Accounts WHERE customer = :id OR secret = :id",
