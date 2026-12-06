@@ -320,6 +320,37 @@ impl MatrixStore {
             }
         }
 
+        if let Asset::DocumentSource(source) = asset {
+            if source.spec.connector == DocumentConnector::Folder {
+                sqlx::query(
+                    "INSERT INTO matrix.folder_poll_schedules (tenant_id, source_name, asset_version)
+                     SELECT $1, $2, $3 WHERE NOT EXISTS (
+                         SELECT 1 FROM matrix.assets
+                          WHERE tenant_id = $1 AND kind = 'DocumentSource'
+                            AND name = $2 AND version > $3
+                     )
+                     ON CONFLICT (tenant_id, source_name) DO UPDATE
+                        SET asset_version = EXCLUDED.asset_version, next_poll_at = now()
+                      WHERE matrix.folder_poll_schedules.asset_version < EXCLUDED.asset_version",
+                )
+                .bind(tenant)
+                .bind(&meta.name)
+                .bind(meta.version as i32)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "DELETE FROM matrix.folder_poll_schedules
+                      WHERE tenant_id = $1 AND source_name = $2 AND asset_version <= $3",
+                )
+                .bind(tenant)
+                .bind(&meta.name)
+                .bind(meta.version as i32)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
         tx.commit().await?;
 
         Ok(ApplyOutcome {

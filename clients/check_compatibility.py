@@ -22,9 +22,9 @@ called `munarium-matrix-client` while the pyproject declared `munarium-matrix`,
 and a Maven Central release from a build file whose own first comment said it
 was never published to a registry. Both passed.
 
-The record's `target_matrix` must also be the Matrix this checkout builds (the
+The record's `target_matrix` must be the Matrix this checkout builds (the
 workspace version in ../Cargo.toml), `supported_matrix` must lead with its
-minor, and the clients' target constants must name it.
+minor, and each client version and target constant must match it.
 
 Derived from iokaio/munarium's clients/check_compatibility.py, which covered the
 Server and Matrix clients together until the Matrix clients moved here.
@@ -165,6 +165,9 @@ def matrix_target_problems(record: dict) -> list[str]:
             bad.append(f"{lang}: a Matrix client speaks to Matrix and declares no Server range")
         if not ranges or ranges[0] != minor:
             bad.append(f"{lang}: supported_matrix must lead with the target minor {minor}")
+        version = entry.get("version", "")
+        if version != target:
+            bad.append(f"{lang}: client version must equal the target Matrix version {target}")
     for lang, (path, pattern) in TARGET_CONSTANTS.items():
         source = ROOT / path
         found = re.findall(pattern, source.read_text(encoding="utf-8")) if source.is_file() else []

@@ -502,7 +502,11 @@ impl DocumentSyncPage {
                 || skip.id.as_deref().is_none_or(str::is_empty)
                 || !matches!(
                     skip.reason,
-                    DocError::Invalid | DocError::UnsupportedMedia | DocError::TooLarge
+                    DocError::Invalid
+                        | DocError::UnsupportedMedia
+                        | DocError::TooLarge
+                        | DocError::Empty
+                        | DocError::Temporary
                 )
             {
                 return Err(DocError::Invalid);
@@ -664,6 +668,10 @@ pub enum DocError {
     OutOfScope,
     #[error("document media type is unsupported")]
     UnsupportedMedia,
+    #[error("document is empty")]
+    Empty,
+    #[error("document is a temporary or partial file")]
+    Temporary,
     #[error("the listed document version could not be pinned")]
     VersionChanged,
 }
@@ -688,6 +696,8 @@ impl DocError {
             Self::TooLarge => "too_large",
             Self::OutOfScope => "out_of_scope",
             Self::UnsupportedMedia => "unsupported_media",
+            Self::Empty => "empty",
+            Self::Temporary => "temporary",
             Self::VersionChanged => "version_changed",
         }
     }
@@ -705,7 +715,7 @@ impl DocError {
             Self::Unavailable => Refusal::source_unavailable(message),
             Self::Invalid => Refusal::invalid("invalid_asset", message),
             Self::TooLarge => Refusal::result_too_large(message),
-            Self::UnsupportedMedia => Refusal::not_covered(message),
+            Self::UnsupportedMedia | Self::Empty | Self::Temporary => Refusal::not_covered(message),
             Self::VersionChanged => Refusal::source_stale(message),
         }
     }

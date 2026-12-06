@@ -2,6 +2,17 @@
 
 ## 1.5.2 — maintenance release (unreleased)
 
+### Added
+
+- Add the [folder document source](docs/adapters/local-folder.md) for local and
+  mounted documents, with confined reads, content-hash versions, polling,
+  skip diagnostics and operator-reviewed deletion denials. A fictional
+  [Docker example](fixtures/local-folder/README.md) demonstrates sync and
+  Server retrieval. Cloud-synced files must be available offline.
+- Add folder asset helpers and document operations to the Matrix clients.
+  The service, image and client packages move to 1.5.2. The Server consumer
+  contract remains unchanged.
+
 ### Fixed
 
 - Mode B queries, DataView and MetricView reads, sync and reconcile use the authorization class's own credential.

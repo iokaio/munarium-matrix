@@ -42,10 +42,14 @@ from ._client import (
     VerifyOutcome,
     Version,
 )
+from ._folder import FOLDER_MEDIA_TYPES, FolderSource, FolderTarget, folder_scope_id
 
 __all__ = [
+    "FOLDER_MEDIA_TYPES",
     "ApplyOutcome",
     "AsyncMatrixClient",
+    "FolderSource",
+    "FolderTarget",
     "JobAccepted",
     "MatrixClient",
     "MatrixError",
@@ -56,6 +60,7 @@ __all__ = [
     "VerifiedQuestion",
     "VerifyOutcome",
     "Version",
+    "folder_scope_id",
 ]
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"

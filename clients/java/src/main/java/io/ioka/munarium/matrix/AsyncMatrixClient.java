@@ -119,6 +119,30 @@ public final class AsyncMatrixClient implements AutoCloseable {
         return async(() -> delegate.sync(source));
     }
 
+    public CompletableFuture<JobAccepted> syncDocuments(String source) {
+        return async(() -> delegate.syncDocuments(source));
+    }
+
+    public CompletableFuture<JsonNode> documentStatus(String source, String itemId) {
+        return async(() -> delegate.documentStatus(source, itemId));
+    }
+
+    public CompletableFuture<JsonNode> documentSkips(String source, String after, int limit) {
+        return async(() -> delegate.documentSkips(source, after, limit));
+    }
+
+    public CompletableFuture<JsonNode> documentDenials(String after, int limit) {
+        return async(() -> delegate.documentDenials(after, limit));
+    }
+
+    public CompletableFuture<JsonNode> acknowledgeDocumentDenial(String id) {
+        return async(() -> delegate.acknowledgeDocumentDenial(id));
+    }
+
+    public CompletableFuture<JsonNode> resetDocumentPass(String source) {
+        return async(() -> delegate.resetDocumentPass(source));
+    }
+
     // -- contracts and views --------------------------------------------------
 
     public CompletableFuture<VerifyOutcome> verify(String contract) {

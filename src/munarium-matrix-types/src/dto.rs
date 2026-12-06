@@ -395,6 +395,21 @@ pub struct PendingDocumentDenials {
     pub next: Option<String>,
 }
 
+/// A currently skipped item observed during document-source enumeration.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSkipStatus {
+    pub item_id: String,
+    pub reason: String,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DocumentSkipPage {
+    pub items: Vec<DocumentSkipStatus>,
+    pub next: Option<String>,
+}
+
 /// Matrix's last committed publication of a document-source item.
 #[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]

@@ -8,7 +8,9 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use munarium_matrix_types::dto::{DocumentSourceItemStatus, PendingDocumentDenial};
+use munarium_matrix_types::dto::{
+    DocumentSkipStatus, DocumentSourceItemStatus, PendingDocumentDenial,
+};
 use sqlx::{Acquire, Postgres, QueryBuilder, Transaction};
 
 use crate::{new_id, MatrixStore, Result, StoreError};
@@ -72,6 +74,8 @@ pub struct DocumentPage {
     tx: Transaction<'static, Postgres>,
     key: DocumentSourceKey,
     cursor: Option<String>,
+    pending_cursor: Option<String>,
+    use_pending_cursor: bool,
     scope_id: Option<String>,
     enumeration_id: Option<String>,
     enumeration_epoch: i64,
@@ -90,12 +94,40 @@ pub struct DocumentPageCommit {
 }
 
 impl MatrixStore {
+    /// List a page of current skip diagnostics within one source and tenant.
+    pub async fn list_document_skips(
+        &self,
+        key: &DocumentSourceKey,
+        after: &str,
+        limit: i64,
+    ) -> Result<Vec<DocumentSkipStatus>> {
+        let rows: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT item_id, reason, observed_at FROM matrix.document_source_skips
+             WHERE tenant_id = $1 AND asset_ref = $2 AND item_id > $3
+             ORDER BY item_id LIMIT $4",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(item_id, reason, observed_at)| DocumentSkipStatus {
+                item_id,
+                reason,
+                observed_at,
+            })
+            .collect())
+    }
+
     /// Abandon an active traversal without discarding item state or visit marks.
     /// The next traversal starts without a cursor and uses a fresh epoch.
     pub async fn reset_document_pass(&self, key: &DocumentSourceKey) -> Result<bool> {
         let affected = sqlx::query(
             "UPDATE matrix.document_source_cursors
-             SET cursor = NULL, enumeration_id = NULL, updated_at = now()
+             SET cursor = NULL, pending_cursor = NULL, enumeration_id = NULL, updated_at = now()
              WHERE tenant_id = $1 AND asset_ref = $2 AND enumeration_id IS NOT NULL",
         )
         .bind(&key.tenant)
@@ -147,8 +179,8 @@ impl MatrixStore {
         .bind(&key.asset_ref)
         .execute(&mut *tx)
         .await?;
-        let (cursor, scope_id, enumeration_id, enumeration_epoch) = sqlx::query_as(
-            "SELECT cursor, scope_id, enumeration_id, enumeration_epoch
+        let (cursor, pending_cursor, scope_id, enumeration_id, enumeration_epoch) = sqlx::query_as(
+            "SELECT cursor, pending_cursor, scope_id, enumeration_id, enumeration_epoch
              FROM matrix.document_source_cursors
              WHERE tenant_id = $1 AND asset_ref = $2 FOR UPDATE",
         )
@@ -160,6 +192,8 @@ impl MatrixStore {
             tx,
             key: key.clone(),
             cursor,
+            pending_cursor,
+            use_pending_cursor: false,
             scope_id,
             enumeration_id,
             enumeration_epoch,
@@ -335,6 +369,39 @@ async fn retire_superseded_document_classes(
 }
 
 impl DocumentPage {
+    /// Record a skip transactionally with the current enumeration page.
+    pub async fn record_skip(&mut self, item_id: &str, reason: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO matrix.document_source_skips
+               (tenant_id, asset_ref, item_id, reason, seen_epoch)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (tenant_id, asset_ref, item_id) DO UPDATE
+             SET reason = EXCLUDED.reason, seen_epoch = EXCLUDED.seen_epoch,
+                 observed_at = now()",
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(item_id)
+        .bind(reason)
+        .bind(self.enumeration_epoch)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// An item successfully listed for ingestion is no longer a skip.
+    pub async fn clear_skip(&mut self, item_id: &str) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM matrix.document_source_skips
+             WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = $3",
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(item_id)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
     /// Queue denials for uploads of this source under a superseded class.
     /// The worker must have opened the page with `begin_document_sync_page`.
     pub async fn retire_superseded_classes(&mut self, class: &str) -> Result<()> {
@@ -344,7 +411,17 @@ impl DocumentPage {
     }
 
     pub fn cursor(&self) -> Option<&str> {
-        self.cursor.as_deref()
+        if self.use_pending_cursor {
+            self.pending_cursor.as_deref().or(self.cursor.as_deref())
+        } else {
+            self.cursor.as_deref()
+        }
+    }
+
+    /// Resume a folder traversal from a pending position while leaving its
+    /// committed checkpoint unchanged until the traversal completes.
+    pub fn use_pending_cursor(&mut self) {
+        self.use_pending_cursor = true;
     }
 
     /// Adopt pre-scope rows for this immutable asset version once. A later
@@ -533,6 +610,7 @@ impl DocumentPage {
 
         insert_denials(&mut self.tx, &self.key, denials).await?;
         let mut outcome = DocumentPageCommit::default();
+        let complete = enumeration.as_ref().is_some_and(|pass| pass.complete);
         if let Some(pass) = enumeration {
             if pass.complete {
                 // Keep already-published positive changes, but roll back
@@ -542,6 +620,15 @@ impl DocumentPage {
                 mark_seen(&mut sweep, &self.key, self.enumeration_epoch, pass.seen).await?;
                 let deletions =
                     delete_unseen(&mut sweep, &self.key, self.enumeration_epoch, cancel).await?;
+                sqlx::query(
+                    "DELETE FROM matrix.document_source_skips
+                     WHERE tenant_id = $1 AND asset_ref = $2 AND seen_epoch <> $3",
+                )
+                .bind(&self.key.tenant)
+                .bind(&self.key.asset_ref)
+                .bind(self.enumeration_epoch)
+                .execute(&mut *sweep)
+                .await?;
                 if cancel.load(Ordering::Acquire) {
                     sweep.rollback().await?;
                     self.tx.commit().await?;
@@ -569,7 +656,12 @@ impl DocumentPage {
         }
         sqlx::query(
             "UPDATE matrix.document_source_cursors
-             SET cursor = $3, items = items + $4, bytes = bytes + $5,
+             SET cursor = CASE WHEN $10 AND NOT $11 THEN cursor ELSE $3 END,
+                 pending_cursor = CASE
+                   WHEN NOT $10 THEN pending_cursor
+                   WHEN $11 OR $12 THEN NULL
+                   ELSE $3 END,
+                 items = items + $4, bytes = bytes + $5,
                  skips = (SELECT COALESCE(jsonb_object_agg(key, n), '{}') FROM (
                     SELECT key, sum(value::bigint) AS n
                     FROM (SELECT * FROM jsonb_each_text(skips)
@@ -588,6 +680,9 @@ impl DocumentPage {
         .bind(meter.latest_modified_at)
         .bind(&self.enumeration_id)
         .bind(self.enumeration_epoch)
+        .bind(self.use_pending_cursor)
+        .bind(complete)
+        .bind(self.close_incomplete)
         .execute(&mut *self.tx)
         .await?;
         self.tx.commit().await?;

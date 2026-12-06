@@ -45,8 +45,13 @@ reconcile jobs without an identifiable class are refused and can be submitted
 again after checking the source declaration.
 
 The [document connector matrix](document-sources.md#connector-coverage) lists
-change detection, ACL coverage, registration and validation for all nine
+change detection, ACL coverage, registration and validation for all ten
 connectors.
+
+The registered [folder source](local-folder.md) reads a read-only mounted
+directory, uses content hashes for versions and requires a Server class for
+the entire source. The fictional Docker example exercises sync and retrieval
+against a local Server; cloud-synced files must be available offline.
 
 **What an Enterprise adapter must satisfy** is a specification, not an
 inventory of runs: exact decimals survive the wire at their declared scale; a

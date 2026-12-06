@@ -272,6 +272,458 @@ async fn store() -> MatrixStore {
     store
 }
 
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn document_skip_diagnostics_are_transactional_and_tenant_scoped() {
+    let store = store().await;
+    let key = DocumentSourceKey {
+        tenant: new_id("skip-test"),
+        asset_ref: "manuals@1".into(),
+    };
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert!(page.bind_scope("test-scope").await.unwrap());
+    page.start_enumeration("first".into()).unwrap();
+    page.record_skip("empty.md", "empty").await.unwrap();
+    page.commit_listing(
+        None,
+        &BTreeMap::new(),
+        &[],
+        &DocumentMeter::default(),
+        Some(DocumentEnumerationPage {
+            seen: &[],
+            complete: true,
+        }),
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    let skips = store.list_document_skips(&key, "", 10).await.unwrap();
+    assert_eq!(skips.len(), 1);
+    assert_eq!(
+        (&skips[0].item_id[..], &skips[0].reason[..]),
+        ("empty.md", "empty")
+    );
+    let other = DocumentSourceKey {
+        tenant: new_id("other-tenant"),
+        asset_ref: key.asset_ref.clone(),
+    };
+    assert!(store
+        .list_document_skips(&other, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A rolled-back page cannot expose new skips or clear old ones.
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    page.clear_skip("empty.md").await.unwrap();
+    page.record_skip("partial.pdf", "temporary").await.unwrap();
+    drop(page);
+    let skips = store.list_document_skips(&key, "", 10).await.unwrap();
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skips[0].item_id, "empty.md");
+
+    // The sweep occurs only after a complete later enumeration.
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    page.start_enumeration("second".into()).unwrap();
+    page.commit_listing(
+        None,
+        &BTreeMap::new(),
+        &[],
+        &DocumentMeter::default(),
+        Some(DocumentEnumerationPage {
+            seen: &[],
+            complete: true,
+        }),
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .list_document_skips(&key, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn folder_skips_are_visible_and_removed_only_after_a_completed_scan() {
+    use munarium_matrix_docsource::{DocError, DocSkip};
+    use munarium_matrix_types::document_sources::DocumentConnector;
+
+    let store = store().await;
+    let key = key();
+    let mut spec = spec().spec;
+    spec.connector = DocumentConnector::Folder;
+    spec.source_class = Some("readers".into());
+    spec.acl_mapping.clear();
+    let scope = spec.scope.id.clone();
+    let mut initial_page = page(vec![], "next", false);
+    initial_page.skipped.push(DocSkip {
+        id: Some("empty.md".into()),
+        reason: DocError::Empty,
+    });
+    let mut source = full(&[("", scan("initial", &scope, true, true, initial_page, &[]))]);
+    source.kind = "folder";
+    source.acl_support = AclSupport::None;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let outcome = run_document_sync(
+        &store,
+        &key,
+        &source,
+        &spec,
+        &clients,
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.meter.skips.get("empty"), Some(&1));
+    let skips = store.list_document_skips(&key, "", 10).await.unwrap();
+    assert_eq!(skips.len(), 1);
+    assert_eq!(
+        (&skips[0].item_id[..], &skips[0].reason[..]),
+        ("empty.md", "empty")
+    );
+
+    let mut incomplete = full(&[(
+        "next",
+        scan(
+            "next-pass",
+            &scope,
+            true,
+            false,
+            page(vec![], "retry", false),
+            &[],
+        ),
+    )]);
+    incomplete.kind = "folder";
+    incomplete.acl_support = AclSupport::None;
+    run_document_sync(
+        &store,
+        &key,
+        &incomplete,
+        &spec,
+        &clients,
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.list_document_skips(&key, "", 10).await.unwrap().len(),
+        1
+    );
+
+    let mut complete = full(&[(
+        "next",
+        scan(
+            "final",
+            &scope,
+            true,
+            true,
+            page(vec![], "done", false),
+            &[],
+        ),
+    )]);
+    complete.kind = "folder";
+    complete.acl_support = AclSupport::None;
+    run_document_sync(
+        &store,
+        &key,
+        &complete,
+        &spec,
+        &clients,
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .list_document_skips(&key, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn folder_scan_keeps_its_committed_cursor_until_a_complete_pass() {
+    use munarium_matrix_types::document_sources::DocumentConnector;
+    let store = store().await;
+    let key = key();
+    let mut spec = spec().spec;
+    spec.connector = DocumentConnector::Folder;
+    spec.source_class = Some("readers".into());
+    spec.acl_mapping.clear();
+    let scope = spec.scope.id.clone();
+    let pages = [
+        (
+            "",
+            scan(
+                "pass",
+                &scope,
+                true,
+                false,
+                page(vec![], "inflight", true),
+                &[],
+            ),
+        ),
+        (
+            "inflight",
+            scan(
+                "pass",
+                &scope,
+                false,
+                true,
+                page(vec![], "committed", false),
+                &[],
+            ),
+        ),
+    ];
+    let mut source = full(&pages).interrupted_at("inflight");
+    source.kind = "folder";
+    source.acl_support = AclSupport::None;
+    let server = MockServer::new();
+    let clients = client(&server);
+    assert!(run_document_sync(
+        &store,
+        &key,
+        &source,
+        &spec,
+        &clients,
+        &AtomicBool::new(false)
+    )
+    .await
+    .is_err());
+    let positions: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT cursor, pending_cursor FROM matrix.document_source_cursors WHERE tenant_id = $1 AND asset_ref = $2",
+    ).bind(&key.tenant).bind(&key.asset_ref).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(positions, (None, Some("inflight".into())));
+
+    source.unavailable_at = None;
+    run_document_sync(
+        &store,
+        &key,
+        &source,
+        &spec,
+        &clients,
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    let positions: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT cursor, pending_cursor FROM matrix.document_source_cursors WHERE tenant_id = $1 AND asset_ref = $2",
+    ).bind(&key.tenant).bind(&key.asset_ref).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(positions, (Some("committed".into()), None));
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn real_folder_source_rescans_edits_additions_and_deletions() {
+    use munarium_matrix_docsource_folder::{scope_id, FolderDocumentSource};
+
+    let store = store().await;
+    let key = key();
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("documents");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), b"Fictional first edition").unwrap();
+    std::fs::write(folder.join("empty.txt"), []).unwrap();
+    let scope = scope_id("manuals", "documents", "readers").unwrap();
+    let yaml = format!(
+        r#"
+apiVersion: munarium.ioka.io/v1
+kind: DocumentSource
+metadata: {{name: manuals, version: 1}}
+spec:
+  connector: folder
+  connection: {{settings: {{path: documents}}}}
+  egress: {{allowHosts: []}}
+  scope: {{id: "{scope}", mediaTypes: [text/plain]}}
+  maxBytes: 1024
+  serverTargets:
+    readers: {{label: manuals, pathPrefix: uploads/readers, principal: loader, credentialRef: env:MANUAL_INGEST}}
+  sourceClass: readers
+  unmapped: skip
+"#
+    );
+    let asset = parse_asset(&yaml).unwrap();
+    assert!(asset.validate().is_empty(), "{:?}", asset.validate());
+    store.apply_asset(&key.tenant, &asset, &yaml).await.unwrap();
+    let Asset::DocumentSource(doc) = asset else {
+        panic!("document source expected")
+    };
+    let source = FolderDocumentSource::from_asset(&doc, directory.path().to_owned()).unwrap();
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    let first = page.item("a.txt").await.unwrap().unwrap();
+    assert!(first.present);
+    assert!(first.version.starts_with("sha256:"));
+    drop(page);
+    assert_eq!(
+        store.list_document_skips(&key, "", 10).await.unwrap()[0].reason,
+        "empty"
+    );
+    assert_eq!(server.document_count(), 1);
+
+    std::fs::write(folder.join("a.txt"), b"Fictional revised edition").unwrap();
+    std::fs::write(folder.join("b.txt"), b"Fictional addition").unwrap();
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    let revised = page.item("a.txt").await.unwrap().unwrap();
+    assert_ne!(revised.version, first.version);
+    assert!(page.item("b.txt").await.unwrap().unwrap().present);
+    drop(page);
+    assert_eq!(server.document_count(), 2);
+
+    // A cloud client can temporarily expose a download under a partial name.
+    // Its prior published path must not be inferred deleted by this scan.
+    std::fs::rename(folder.join("b.txt"), folder.join("b.txt.part")).unwrap();
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert!(page.item("b.txt").await.unwrap().unwrap().present);
+    drop(page);
+    let skips = store.list_document_skips(&key, "", 10).await.unwrap();
+    assert!(skips
+        .iter()
+        .any(|skip| skip.item_id == "b.txt.part" && skip.reason == "temporary"));
+    assert!(!store
+        .list_document_denials(&key.tenant, "", 100)
+        .await
+        .unwrap()
+        .iter()
+        .any(|event| event.item_id == "b.txt"));
+    std::fs::rename(folder.join("b.txt.part"), folder.join("b.txt")).unwrap();
+
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert!(!page.item("a.txt").await.unwrap().unwrap().present);
+    drop(page);
+    let denials = store
+        .list_document_denials(&key.tenant, "", 100)
+        .await
+        .unwrap();
+    assert!(denials
+        .iter()
+        .any(|event| event.item_id == "a.txt" && event.reason == "deleted"));
+    std::fs::rename(folder.join("b.txt"), folder.join("renamed.txt")).unwrap();
+    // Reopen the connector to exercise durable state rather than process memory.
+    let reopened = FolderDocumentSource::from_asset(&doc, directory.path().to_owned()).unwrap();
+    run_document_sync(&store, &key, &reopened, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert!(!page.item("b.txt").await.unwrap().unwrap().present);
+    assert!(page.item("renamed.txt").await.unwrap().unwrap().present);
+    drop(page);
+    let denials = store
+        .list_document_denials(&key.tenant, "", 100)
+        .await
+        .unwrap();
+    assert!(denials
+        .iter()
+        .any(|event| event.item_id == "b.txt" && event.reason == "deleted"));
+    let before = server.document_count();
+    run_document_sync(&store, &key, &reopened, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(server.document_count(), before);
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn folder_polls_are_durable_and_do_not_duplicate_pending_jobs() {
+    let store = store().await;
+    let tenant = new_id("folder-poll-test");
+    let yaml = ASSET
+        .replace("connector: box", "connector: folder")
+        .replace(
+            "settings: {baseUrl: \"https://example.com\"}",
+            "settings: {path: documents}",
+        )
+        .replace("allowHosts: [example.com]", "allowHosts: []")
+        .replace(", pathPrefix: manuals", "")
+        .replace(
+            "aclMapping: { \"group:reader-group\": readers }",
+            "sourceClass: readers",
+        );
+    let asset = parse_asset(&yaml).unwrap();
+    assert!(asset.validate().is_empty(), "{:?}", asset.validate());
+    store.apply_asset(&tenant, &asset, &yaml).await.unwrap();
+    assert!(store.enqueue_due_folder_poll(60).await.unwrap());
+    let first = store
+        .enqueue_document_sync(&tenant, "manuals@1")
+        .await
+        .unwrap();
+    let second = store
+        .enqueue_document_sync(&tenant, "manuals@1")
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM matrix.sync_jobs WHERE tenant_id = $1 AND is_document",
+    )
+    .bind(&tenant)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    store.finish_sync_job(&first, "done", None).await.unwrap();
+    sqlx::query(
+        "UPDATE matrix.folder_poll_schedules SET next_poll_at = now() WHERE tenant_id = $1",
+    )
+    .bind(&tenant)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(store.enqueue_due_folder_poll(60).await.unwrap());
+    let next = store
+        .enqueue_document_sync(&tenant, "manuals@1")
+        .await
+        .unwrap();
+    assert_ne!(first, next);
+    let next_yaml = yaml.replace("name: manuals, version: 1", "name: manuals, version: 2");
+    let next_asset = parse_asset(&next_yaml).unwrap();
+    store
+        .apply_asset(&tenant, &next_asset, &next_yaml)
+        .await
+        .unwrap();
+    let (version,): (i32,) = sqlx::query_as("SELECT asset_version FROM matrix.folder_poll_schedules WHERE tenant_id = $1 AND source_name = 'manuals'")
+        .bind(&tenant).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(version, 2);
+    let newer_yaml = ASSET.replace("name: manuals, version: 1", "name: manuals, version: 5");
+    store
+        .apply_asset(&tenant, &parse_asset(&newer_yaml).unwrap(), &newer_yaml)
+        .await
+        .unwrap();
+    let old_yaml = yaml.replace("name: manuals, version: 1", "name: manuals, version: 4");
+    store
+        .apply_asset(&tenant, &parse_asset(&old_yaml).unwrap(), &old_yaml)
+        .await
+        .unwrap();
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM matrix.folder_poll_schedules WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        count, 0,
+        "an older folder asset must not resurrect a schedule"
+    );
+}
+
 fn spec() -> Box<munarium_matrix_types::DocumentSourceDoc> {
     let parsed = parse_asset(ASSET).unwrap();
     assert!(parsed.validate().is_empty(), "{:?}", parsed.validate());

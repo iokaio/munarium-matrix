@@ -32,10 +32,32 @@ its project file:
 </ItemGroup>
 ```
 
-NuGet had **1.1.1** as of 2026-09-15. The checkout is **1.5.1**, prepared for
-release with no API changes. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
+NuGet had **1.1.1** as of 2026-09-15. The checkout is **1.5.2**, prepared for
+release with folder-source helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
 ## Use
+
+For a mounted folder, construct the typed `FolderSource` and apply its JSON.
+Configure the target class's access level, compartments and tenant in Server;
+Matrix does not infer filesystem ACLs.
+
+```csharp
+var source = new FolderSource
+{
+    Name = "docs", Version = 1, Path = "documents", SourceClass = "readers",
+    Target = new FolderTarget("documents", "uploads/documents", "loader", "env:INGEST_TOKEN"),
+    Include = ["**/*.md"], Exclude = ["drafts/**"],
+};
+await rwClient.ApplyAsync(source.ToJson(), ct);
+await rwClient.SyncDocumentsAsync("docs", ct);
+// After the job completes, use a management credential:
+var item = await mgmtClient.DocumentStatusAsync("docs", "report.md", ct);
+var skips = await mgmtClient.DocumentSkipsAsync("docs", ct: ct);
+```
+
+The [folder guide](../../docs/adapters/local-folder.md) covers mounts and
+denials; [FolderTests.cs](tests/Ioka.Munarium.Matrix.Client.Tests/FolderTests.cs)
+compiles and exercises asset authoring and the document routes.
 
 ```csharp
 using Ioka.Munarium.Matrix.Client;
@@ -175,7 +197,7 @@ here as a silent field drop.
 
 ## Versioning
 
-This package targets Matrix `1.5.1` (`MatrixClient.TargetVersion`) and supports
+This package targets Matrix `1.5.2` (`MatrixClient.TargetVersion`) and supports
 the existing client operations on Matrix 1.5 and 1.0. Validating or applying
 `DocumentSource` and `DataSource` assets with `cosmos` or `dynamodb` requires
 Matrix 1.5. Dedicated document-source and denial operations require Matrix 1.5
