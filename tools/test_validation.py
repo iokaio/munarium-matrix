@@ -34,6 +34,27 @@ class MatrixRunnerTests(unittest.TestCase):
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             return json.loads((root / "receipt.json").read_text())
 
+    def test_postgres_image_check_inspects_the_exact_digest(self):
+        receipt = self.run_fixture("""
+function Invoke-ValidationCommand {
+    param($Executable, $Arguments, [switch]$Capture)
+    if ($Executable -ne 'docker' -or $Arguments[0] -ne 'image' -or
+        $Arguments[1] -ne 'inspect' -or $Arguments[2] -ne 'fixture@sha256:requested') {
+        throw 'wrong image lookup'
+    }
+    return ('sha256:' + ('a' * 64))
+}
+Add-ValidationStep 'image' { Assert-MatrixValidationImage 'fixture@sha256:requested' }
+""", 0)
+        self.assertEqual(receipt["steps"][0]["outcome"], "passed")
+
+    def test_missing_postgres_image_remains_incomplete(self):
+        receipt = self.run_fixture("""
+function Invoke-ValidationCommand { throw 'image unavailable' }
+Add-ValidationStep 'image' { Assert-MatrixValidationImage 'fixture@sha256:missing' }
+""", 3)
+        self.assertEqual(receipt["steps"][0]["reason"], "missing_image")
+
     def test_missing_selected_environment_is_incomplete_not_passed(self):
         receipt = self.run_fixture("""
 Add-ValidationStep 'required' {
@@ -77,15 +98,15 @@ Add-ValidationStep 'tests' {{ Invoke-MatrixTests @('test') }}
             with self.subTest(status=status, output=output):
                 receipt = self.run_fixture(f"""
 function Invoke-ValidationCommand {{
-    param($Executable, $Arguments, [switch]$Capture, $AcceptExitCodes)
+    param($Executable, $Arguments, [switch]$Capture)
     if ($Executable -ne 'docker' -or $Arguments[0] -ne 'image' -or
         $Arguments[1] -ne 'inspect' -or $Arguments[2] -ne '{image}' -or
         $Arguments[3] -ne '--format' -or $Arguments[4] -ne '{{{{.Id}}}}' -or
-        -not $Capture -or 1 -notin $AcceptExitCodes) {{ throw 'wrong image check' }}
-    $script:Validation.Current.commands += @{{exit_code={status}}}
+        -not $Capture) {{ throw 'wrong image check' }}
+    if ({status} -ne 0) {{ throw 'missing image' }}
     if ('{output}') {{ return '{output}' }}
 }}
-Add-ValidationStep 'image' {{ Assert-MatrixLocalImage '{image}' }}
+Add-ValidationStep 'image' {{ Assert-MatrixValidationImage '{image}' }}
 """, exit_code)
                 self.assertEqual(receipt["steps"][0]["reason"], reason)
 
@@ -100,6 +121,11 @@ function Invoke-ValidationCommand {
 function Invoke-MatrixTests {
     param($Arguments)
     if ($Arguments -contains '--ignored') {
+        if ($Arguments -contains 'class_connections_use_their_own_postgres_principals') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
+            $script:Validation.Current['fixture_filter'] = 'class_connections_use_their_own_postgres_principals'
+            return
+        }
         $documentFilter = $Arguments | Where-Object { $_ -in @('document_sync', 'document_sources::confluence_oauth::') }
         if ($documentFilter) {
             if ($env:MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost document database' }
@@ -130,7 +156,8 @@ Add-MatrixValidationTiers $true $false $false $false $false
         self.assertEqual(Path(drift_args[2]).name, "vendored-contract")
         filters = [s["fixture_filter"] for s in receipt["steps"] if "fixture_filter" in s]
         self.assertEqual(filters, [
-            "scenarios::postgres::", "scenarios::cdc::", "document_sync",
+            "scenarios::postgres::", "scenarios::cdc::",
+            "class_connections_use_their_own_postgres_principals", "document_sync",
             "document_sources::confluence_oauth::",
         ])
         self.assertEqual(steps["matrix.confluence-oauth"]["fixture_arguments"], [

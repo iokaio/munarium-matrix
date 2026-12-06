@@ -1,6 +1,6 @@
 # Munarium Matrix — release notes
 
-## 1.5.2 (unreleased)
+## 1.5.2 — maintenance release (unreleased)
 
 - Add the Cosmos SQL contract compiler and a
   [runnable emulator capture fixture](fixtures/cosmos-query/README.md). The
@@ -8,6 +8,9 @@
   cross-partition aggregation and ordering. Cosmos Mode B remains disabled while
   aggregate completeness, class-scoped credentials and shared backfill
   enforcement are completed.
+### Fixed
+
+- Verified queries now run under the authorization class's own credential.
 
 ## 1.5.1 — maintenance release (unreleased)
 
