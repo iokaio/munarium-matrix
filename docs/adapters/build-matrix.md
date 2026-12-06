@@ -27,6 +27,23 @@ silently substitutes a different adapter: it refuses, by name.
 | **[Document sources](document-sources.md)** | Version-pinned binary sync when a connector is registered | — | Resume by cursor and Server path plus content hash | Foundation transport fakes and opt-in PostgreSQL worker tests. See local and live validation by connector. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
+Class-specific credentials open a separate connection for PostgreSQL, MySQL and
+SQL Server. PostgreSQL CDC requires source-native credentials; it refuses a
+class-specific credential. Landing, Cosmos DB, DynamoDB and registered Enterprise
+adapters currently refuse class-specific credential binding. Probe and
+introspection describe the DataSource principal. Mode A refuses multi-class
+sources because this release cannot verify distinct destinations; see the
+[Mode A guide](../guides/mode-a-materialize.md).
+
+Sync checkpoints and schema fingerprints are stored per source version and
+authorization class. On upgrade, Matrix copies a legacy checkpoint when its
+source version declares one class whose credential matches the former source
+principal. It copies a legacy fingerprint only when the source has one stored
+version. State whose class or version cannot be established remains in the
+legacy tables; the class starts with no checkpoint or fingerprint. Legacy
+reconcile jobs without an identifiable class are refused and can be submitted
+again after checking the source declaration.
+
 The [document connector matrix](document-sources.md#connector-coverage) lists
 change detection, ACL coverage, registration and validation for all nine
 connectors.

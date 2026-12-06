@@ -437,15 +437,15 @@ steps per authorization class:
 3. Read a bounded batch through the declared mode and effective identity.
 4. Validate schema and stable row identity; render row records or deletion
    tombstones to deterministic paths.
-5. Bulk upload to the class-specific Server collection.
+5. Bulk upload to the configured Server destination.
 6. Seal coverage and counts, including excluded rows and truncation.
 7. Persist uploaded-document/event idempotency state and **then** advance the
    checkpoint.
 
-The class-specific collection name prevents one RLS/authorization view from
-being overwritten by another. Source-native authorization uses a declared or
-default source-native class; per-class authorization requires an explicit
-class-to-principal mapping. Classification has no permissive fallback.
+Source-native authorization uses a declared or default source-native class;
+per-class authorization requires an explicit class-to-principal mapping.
+Matrix 1.5.2 refuses multi-class Mode A sync because it cannot verify distinct
+destinations. Class-specific record paths are not supported in this release.
 
 ### 6.3 Identity, replay, and deletion
 

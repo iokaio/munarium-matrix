@@ -52,9 +52,9 @@ idempotent by `name@version`, and re-applying identical bytes answers
 
 | Route | |
 |---|---|
-| `POST /v1/datasources/{name}/probe` | Reachable, right now? A refusal is an **answer** here — `reachable: false` with a typed reason — not a 5xx. |
-| `POST /v1/datasources/{name}/introspect` | Prove the role posture and read the schema as the **effective principal** sees it. Refuses a superuser, an owner, or a role holding DML: the posture is read from the catalog, never taken on trust from the asset. |
-| `POST /v1/datasources/{name}/sync` | **Enqueue** a materialization run — one job per authorization class. A sync takes minutes and must survive the caller hanging up. |
+| `POST /v1/datasources/{name}/probe` | Check reachability using the DataSource principal. A refusal is an **answer** here — `reachable: false` with a typed reason — not a 5xx. |
+| `POST /v1/datasources/{name}/introspect` | Prove the role posture and read the schema as the DataSource principal sees it. Refuses a superuser, an owner, or a role holding DML: the posture is read from the catalog, never taken on trust from the asset. |
+| `POST /v1/datasources/{name}/sync` | **Enqueue** a materialization run for a single-class source. Multi-class sources are refused when distinct destinations cannot be verified. |
 | `POST /v1/datasources/{name}/planner/ask` | Ask a [conversational planner](planner.md). Executes nothing. |
 
 `/healthdata` reports **registration, not connectivity**. Probing every source
@@ -127,7 +127,7 @@ server-side turn with the execute it triggered.
 
 | Route | |
 |---|---|
-| `POST /v1/mappings/{name}/run` | Enqueue a pass. |
+| `POST /v1/mappings/{name}/run` | Enqueue one pass for each source authorization class. |
 | `GET /v1/mappings/{name}/promotion` | Mode, state, the two gates with their minimums, and the latest run. |
 | `GET /v1/mappings/{name}/gate-history` | The gates over time — the monitoring surface for the thresholds. |
 | `POST /v1/mappings/{name}/promote` \| `/demote` | Every gate is checked **at the moment of the decision**, against the latest completed run — not at reconcile time, where a slipping number would silently turn writes off and on. A decision id is required. |

@@ -66,7 +66,8 @@ listed here.
 | `contract_not_found` | not_covered | No asset by that name in this tenant's registry. Check `mxctl list`. |
 | `adapter_not_available` | not_covered | This build has no registered adapter or document connector for the kind named by the asset. See the [adapter support matrix](adapters/build-matrix.md) and [document connector registration](adapters/document-sources.md#registration-in-15). |
 | `policy_denied` | denied | The authorization class does not permit this read. |
-| `policy_delegation_unavailable` | denied | The source resolved no authorization class to act as. |
+| `policy_delegation_unavailable` | denied | The selected authorization class or its credential cannot be used for the operation. Check the source's class declaration and adapter support. |
+| `sync_destination_not_isolated` | denied | Matrix cannot verify separate destinations for a multi-class sync. Give each class its own destination, or split the source. |
 | `too_many_classes` | invalid | A collection carries exactly one class; this asset asked for several. |
 | `required_evidence_not_permitted` | denied | The session cannot see evidence the answer would need. |
 | `egress_denied` | denied | The host is not in the source's allowlist. Default-deny is working. |
@@ -108,6 +109,7 @@ listed here.
 | `sync_not_covered` | not_covered | The adapter cannot materialize in the mode asked for. |
 | `checkpoint_gap` | incomplete | The checkpoint is behind what the source can still replay. Resnapshot. |
 | `cdc_checkpoint_gap` | incomplete | The Delta/WAL position is no longer available. The worker resnapshots rather than report coverage it lacks. |
+| `cdc_class_credentials_not_supported` | invalid | PostgreSQL CDC does not support class-specific credentials. Use source-native authorization or another sync mode. |
 | `cdc_slot_missing` | not_covered | No replication slot. The message carries the statement that creates one — Matrix will not create it, because a slot retains WAL until something consumes it and creating one implicitly would make Matrix the author of a full disk. |
 | `cdc_slot_wrong_plugin` | invalid | The slot decodes with `test_decoding`, which **bypasses RLS and column privileges entirely**. Only `pgoutput` with a publication is accepted. |
 | `cdc_role_lacks_replication` | denied | The principal cannot read the stream. |
