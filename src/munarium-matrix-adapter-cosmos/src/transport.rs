@@ -374,7 +374,7 @@ pub(crate) struct Query {
 
 #[derive(Serialize)]
 pub(crate) struct Parameter {
-    pub(crate) name: &'static str,
+    pub(crate) name: String,
     pub(crate) value: serde_json::Value,
 }
 
@@ -553,6 +553,26 @@ async fn limited_body(mut response: Response, limit: u64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_query_parameter_stays_out_of_statement_text() {
+        let hostile = "' OR true; DELETE FROM c --";
+        let parameter_name = "customer";
+        let name = format!("@{parameter_name}");
+        let query = Query {
+            query: "SELECT c.id FROM c WHERE c.customer = @customer".into(),
+            parameters: vec![Parameter {
+                name,
+                value: hostile.into(),
+            }],
+            composite_index: None,
+        };
+        let body = serde_json::to_value(&query).unwrap();
+        assert_eq!(body["query"], query.query);
+        assert!(!body["query"].as_str().unwrap().contains(hostile));
+        assert_eq!(body["parameters"][0]["name"], "@customer");
+        assert_eq!(body["parameters"][0]["value"], hostile);
+    }
 
     #[test]
     fn identity_requests_use_the_cosmos_audience_and_federated_assertion() {

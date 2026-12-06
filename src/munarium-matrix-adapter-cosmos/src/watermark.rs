@@ -29,7 +29,10 @@ impl OrderValue {
             Self::Integer(n) => serde_json::Value::from(*n),
             Self::Text(text) => serde_json::Value::from(text.clone()),
         };
-        Parameter { name, value }
+        Parameter {
+            name: name.into(),
+            value,
+        }
     }
 }
 
