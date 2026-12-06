@@ -35,6 +35,14 @@ function Assert-MatrixLocalImage {
     if ($ids.Count -ne 1 -or $ids[0] -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
 }
 
+function Assert-MatrixValidationImage([string]$image) {
+    # Inspect the exact digest reference. Docker Desktop's image list can show
+    # a platform manifest digest instead of the pinned multi-platform digest.
+    try { $imageId = (Invoke-ValidationCommand docker @('image','inspect',$image,'--format','{{.Id}}') -Capture) -join '' }
+    catch { throw 'missing_image' }
+    if ($imageId -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
+}
+
 function Start-MatrixValidationPostgres {
     $image = 'pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b'
     Invoke-ValidationCommand docker @('info','--format','{{.ServerVersion}}')
@@ -134,6 +142,11 @@ function Add-MatrixValidationTiers {
         Add-ValidationStep 'matrix.postgres' { Invoke-MatrixPostgresTests 'scenarios::postgres::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         Add-ValidationStep 'matrix.cdc' { Invoke-MatrixPostgresTests 'scenarios::cdc::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         if ($Postgres) {
+            Add-ValidationStep 'matrix.class-connections' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','class_connections_use_their_own_postgres_principals','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
             Add-ValidationStep 'matrix.document-sync' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-workers','--test','document_sync','--','--ignored')

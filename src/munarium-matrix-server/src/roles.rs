@@ -173,7 +173,10 @@ async fn sync_loop(state: Arc<AppState>) {
 
 async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Refusal> {
     let tenant = &job.tenant_id;
-    let wiring = runtime::wire(state, tenant, &job.target).await?;
+    let source = runtime::load_data_source(state, tenant, &job.target).await?;
+    let classes = resolve_classes(&source.spec.authorization)?;
+    let class = class_for(&classes, job)?;
+    let wiring = runtime::wire_for_class(state, source, class).await?;
     let source: &DataSourceDoc = &wiring.source;
 
     let sync = source.spec.sync.as_ref().ok_or_else(|| {
@@ -183,9 +186,6 @@ async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Ref
         ))
     })?;
     let entity = &sync.entity.table;
-
-    let classes = resolve_classes(&source.spec.authorization)?;
-    let class = class_for(&classes, job)?;
 
     let checkpoint = state
         .store
@@ -407,11 +407,10 @@ async fn run_one_reconcile(state: &Arc<AppState>, job: &ClaimedJob) -> Result<()
             ))
         }
     };
-    let wiring = runtime::wire(state, tenant, &mapping.spec.source).await?;
-    let source = &wiring.source;
-
+    let source = runtime::load_data_source(state, tenant, &mapping.spec.source).await?;
     let classes = resolve_classes(&source.spec.authorization)?;
     let class = class_for(&classes, job)?;
+    let wiring = runtime::wire_for_class(state, source, class).await?;
     let identity = identity_for(class);
 
     let run_id = state
