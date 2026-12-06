@@ -499,7 +499,7 @@ impl SourceAdapter for DynamoAdapter {
         _: Limits,
     ) -> Result<ExecutedResult> {
         Err(Refusal::not_covered(
-            "DynamoDB serves Mode A through Scan. Mode B requires a separate PartiQL decision.",
+            "DynamoDB PartiQL execution requires a declared result schema",
         ))
     }
 

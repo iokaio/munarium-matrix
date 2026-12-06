@@ -632,19 +632,17 @@ async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_ident
         ["dynamodb.us-east-1.amazonaws.com"]
     );
     let adapter = DynamoAdapter::new(wiring).unwrap();
-    assert_eq!(
-        adapter
-            .execute(
-                "select *",
-                &BoundParameters::default(),
-                &identity(),
-                limits()
-            )
-            .await
-            .unwrap_err()
-            .code,
-        "not_covered"
-    );
+    let no_schema = adapter
+        .execute(
+            "select *",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_schema.code, "not_covered");
+    assert!(no_schema.message.contains("declared result schema"));
 
     doc.spec.credential_ref = Some("env:FICTIONAL_AWS".into());
     assert!(
