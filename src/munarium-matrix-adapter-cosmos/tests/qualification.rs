@@ -478,6 +478,36 @@ async fn schema_aware_queries_refuse_partial_or_ambiguous_results() {
 }
 
 #[tokio::test]
+async fn aggregate_queries_check_the_actual_partition_definition() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
+    let fixture = Fixture::open(vec![]).await;
+    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, false), |_| {
+        Ok::<_, ()>(fictional_key())
+    })
+    .unwrap();
+    let schema = ResultSchema {
+        columns: vec![Column::new("total", "total", ColumnType::Int64).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let refusal = adapter
+        .execute_with_schema(
+            "SELECT COUNT(c.units) AS total FROM orders c WHERE c.units = 1",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "not_covered");
+    assert!(refusal
+        .message
+        .contains("cross-partition aggregation is not supported"));
+    assert!(fixture.requests().is_empty());
+}
+
+#[tokio::test]
 async fn cross_partition_queries_read_every_page_and_require_session_tokens() {
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
     let schema = ResultSchema {
