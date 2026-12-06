@@ -128,6 +128,8 @@ identify every offline Windows placeholder from a Docker Desktop bind mount.
 Matrix reports detectable temporary files and empty files as skips. Filesystem
 operations have a 30-second worker budget; a timed-out operation can hold the
 shared filesystem slot until the underlying operating-system call returns.
+When a selected download has a partial-file suffix, Matrix marks the scan
+incomplete and does not infer deletions until a later scan completes.
 
 The source walks recursively and sorts entries. It limits a traversal to
 100,000 entries and 64 directory levels. A source item path longer than 256
