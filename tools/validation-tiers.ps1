@@ -33,6 +33,11 @@ function Assert-MatrixValidationImage([string]$image) {
     if ($imageId -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
 }
 
+function Test-MatrixPinnedImage {
+    param([string]$Image, [string[]]$RepoDigests)
+    return (($Image -replace ':pg16@','@') -in $RepoDigests)
+}
+
 function Start-MatrixValidationPostgres {
     $image = 'pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b'
     Invoke-ValidationCommand docker @('info','--format','{{.ServerVersion}}')

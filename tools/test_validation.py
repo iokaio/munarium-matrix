@@ -88,6 +88,15 @@ Add-ValidationStep 'tests' {{ Invoke-MatrixTests @('test') }}
         receipt = self.summary_fixture("test result: ok. 12 passed; 0 failed; 3 ignored;", 0)
         self.assertEqual(receipt["steps"][0]["test_summary"], {"passed": 12, "failed": 0, "ignored": 3})
 
+    def test_pinned_index_digest_is_checked_against_repository_digests(self):
+        self.run_fixture("""
+Add-ValidationStep 'digest' {
+    $image = 'pgvector/pgvector:pg16@sha256:fixture'
+    if (-not (Test-MatrixPinnedImage $image @('pgvector/pgvector@sha256:fixture'))) { throw 'index digest rejected' }
+    if (Test-MatrixPinnedImage $image @('pgvector/pgvector@sha256:other')) { throw 'wrong digest accepted' }
+}
+""", 0)
+
     @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable for prerequisite resolution")
     def test_registered_steps_keep_arguments_and_shared_database(self):
         receipt = self.run_fixture("""
