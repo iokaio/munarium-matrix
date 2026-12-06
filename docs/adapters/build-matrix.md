@@ -29,8 +29,8 @@ silently substitutes a different adapter: it refuses, by name.
 
 Query documents use each section’s Mode B contract path. Their PostgreSQL
 worker test covers joined tables and two slices against a Server test double.
-A separate local Server 1.5.2 run indexed and searched both paths; other
-adapters and Lens have not been qualified for this feature.
+A separate local Server 1.5.2 and Lens CPU 1.5.2 run indexed and searched
+both paths. Other adapters have not been qualified for this feature.
 See the [query-document guide](../guides/query-documents.md).
 
 The [document connector matrix](document-sources.md#connector-coverage) lists

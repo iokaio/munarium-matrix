@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run from a fresh disposable stack; no existing Docker resources are modified.
 param(
-    [Parameter(Mandatory = $true)][string]$ServerImage
+    [Parameter(Mandatory = $true)][string]$ServerImage,
+    [string]$LensImage = ""
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -9,9 +10,11 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $fixtureName = 'matrix-querydoc-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $dbName = "$fixtureName-db"
 $serverName = "$fixtureName-server"
+$lensName = "$fixtureName-lens"
 $networkCreated = $false
 $dbCreated = $false
 $serverCreated = $false
+$lensCreated = $false
 $matrixProcess = $null
 
 function Check-Native([string]$operation) {
@@ -69,7 +72,17 @@ try {
     $dbPort = [int](($dbMapping -split ':')[-1])
     foreach ($file in (Get-ChildItem -LiteralPath 'fixtures/t0/sql' -Filter '*.sql' | Sort-Object Name)) { Sql-File $file.FullName }
 
-    docker run -d --name $serverName --network $fixtureName -p '127.0.0.1::8080' -e MUNARIUM_HTTP_ADDR=0.0.0.0:8080 -e MUNARIUM_GRPC_ADDR=disabled -e MUNARIUM_OPS_ADDR=0.0.0.0:9090 -e MUNARIUM_STORE=postgres -e MUNARIUM_SOURCE_STORE=pg -e "MUNARIUM_DATABASE_URL=postgres://matrix:matrix-dev@${dbName}:5432/munarium" -e MUNARIUM_AUTH_MODE=static -e MUNARIUM_STATIC_TOKENS=fixture-rw:tenant-default:rw -e MUNARIUM_TOKEN_SECRET=fixture-query-document-secret-32-bytes -e MUNARIUM_REQUIRE_UID=true -e MUNARIUM_EVIDENCE_PURGE_INTERVAL_SECS=0 $ServerImage | Out-Null
+    if ($LensImage) {
+        docker run -d --name $lensName --network $fixtureName --network-alias lens -p '127.0.0.1::8787' -e LENS_HOST=0.0.0.0 -e LENS_ALLOW_UNAUTHENTICATED_NON_LOOPBACK=1 $LensImage | Out-Null
+        Check-Native 'Lens start'
+        $lensCreated = $true
+        $lensMapping = docker port $lensName 8787
+        Check-Native 'Lens port lookup'
+        $lensPort = [int](($lensMapping -split ':')[-1])
+        Write-Host 'Waiting for Lens models to become ready'
+        $null = Wait-Http "http://127.0.0.1:$lensPort/readyz"
+    }
+    docker run -d --name $serverName --network $fixtureName -p '127.0.0.1::8080' -e MUNARIUM_HTTP_ADDR=0.0.0.0:8080 -e MUNARIUM_GRPC_ADDR=disabled -e MUNARIUM_OPS_ADDR=0.0.0.0:9090 -e MUNARIUM_STORE=postgres -e MUNARIUM_SOURCE_STORE=pg -e "MUNARIUM_DATABASE_URL=postgres://matrix:matrix-dev@${dbName}:5432/munarium" -e MUNARIUM_AUTH_MODE=static -e MUNARIUM_STATIC_TOKENS=fixture-rw:tenant-default:rw,fixture-mgmt:tenant-default:mgmt -e MUNARIUM_INFERENCE=enabled -e MUNARIUM_DATASTORE_BUILDER=enabled -e MUNARIUM_TOKEN_SECRET=fixture-query-document-secret-32-bytes -e MUNARIUM_REQUIRE_UID=true -e MUNARIUM_EVIDENCE_PURGE_INTERVAL_SECS=0 $ServerImage | Out-Null
     Check-Native 'Server start'
     $serverCreated = $true
     $serverMapping = docker port $serverName 8080
@@ -98,6 +111,7 @@ try {
     $null = Wait-Http "$matrixUrl/healthz"
     $matrixHeaders = @{ Authorization = 'Bearer fixture-matrix' }
     $serverHeaders = @{ Authorization = 'Bearer fixture-rw'; 'X-Munarium-Uid' = 'fixture-operator' }
+    $managementHeaders = @{ Authorization = 'Bearer fixture-mgmt'; 'X-Munarium-Uid' = 'fixture-operator' }
     foreach ($asset in @('source.yaml', 'joined-contract.yaml', 'events-contract.yaml', 'document.yaml')) {
         $null = Invoke-RestMethod -Method Post -Uri "$matrixUrl/v1/assets" -Headers $matrixHeaders -ContentType 'text/yaml' -InFile "fixtures/query-documents/$asset"
     }
@@ -121,8 +135,34 @@ try {
     $null = Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/runs/$($run.run_id)/steps/$($step.ordinal)/approve" -Headers $serverHeaders
     $status = Invoke-RestMethod -Uri "$serverUrl/v1/runs/$($run.run_id)" -Headers $serverHeaders
     if ($status.state -ne 'done') { throw 'Index run did not complete' }
+    if ($LensImage) {
+        Write-Host 'Probing Lens and building a semantic index'
+        $null = Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/providers" -Headers $serverHeaders -ContentType 'text/yaml' -InFile 'fixtures/query-documents/lens-provider.yaml'
+        $probe = Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/providers/query-document-lens/inference-probe" -Headers $managementHeaders -TimeoutSec 180
+        if (-not $probe.passed) { throw 'Lens inference probe did not pass' }
+        $binding = @{ expected_revision = 0; provider_config = 'query-document-lens'; embedding = @{ model = 'gte-modernbert-base-int8' }; rerank = @{ model = 'gte-reranker-modernbert-base-int8'; max_candidates = 20 }; shadow = @{ semantic_index = $false; rerank = $false }; timeout_ms = 30000 } | ConvertTo-Json -Depth 6
+        $bound = Invoke-RestMethod -Method Put -Uri "$serverUrl/v1/collections/query-document-fixture/inference" -Headers $managementHeaders -ContentType 'application/json' -Body $binding
+        $body = @{ kind = 'semantic'; collection_id = $bound.collection_id } | ConvertTo-Json -Compress
+        $job = Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/index-build-jobs" -Headers $serverHeaders -ContentType 'application/json' -Body $body
+        for ($attempt = 0; $attempt -lt 180; $attempt++) {
+            $jobStatus = Invoke-RestMethod -Uri "$serverUrl/v1/index-build-jobs/$($job.job_id)" -Headers $serverHeaders
+            if ($jobStatus.state -eq 'succeeded') { break }
+            if ($jobStatus.state -in @('failed', 'cancelled', 'superseded')) { throw "Semantic build ended: $($jobStatus.state)" }
+            Start-Sleep -Seconds 1
+        }
+        if ($jobStatus.state -ne 'succeeded') { throw 'Semantic build did not complete' }
+        $state = Invoke-RestMethod -Uri "$serverUrl/v1/collections/query-document-fixture/inference" -Headers $managementHeaders
+        $body = @{ expected_revision = $state.revision } | ConvertTo-Json -Compress
+        $null = Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/collections/query-document-fixture/inference/enroll" -Headers $managementHeaders -ContentType 'application/json' -Body $body
+    }
     $query = @{ query = 'fictional event amounts'; top_k = 20; filter = @{ collections = @('query-document-fixture') } } | ConvertTo-Json -Depth 5
     $result = Invoke-RestMethod -Method Post -Uri "$serverUrl/v1/search" -Headers $serverHeaders -ContentType 'application/json' -Body $query
+    if ($LensImage) {
+        $embedding = $result.execution.stages | Where-Object { $_.stage -eq 'embedding' -and $_.applied }
+        $rerank = $result.execution.stages | Where-Object { $_.stage -eq 'reranking' -and $_.applied }
+        if (-not $embedding -or -not $rerank) { throw 'Search did not apply both Lens stages' }
+        Write-Host 'Lens embedding and reranking were applied'
+    }
     $allEvidence = @()
     foreach ($expected in @(@('2026-09-30', 1), @('2026-10-31', 2))) {
         $hits = @($result.hits | Where-Object { $_.source_path -eq "reports/fictional-pipeline/fictional-pipeline/$($expected[0]).md" })
@@ -146,6 +186,7 @@ try {
 } finally {
     if ($matrixProcess -and -not $matrixProcess.HasExited) { Stop-Process -Id $matrixProcess.Id }
     if ($serverCreated) { docker rm -f $serverName | Out-Null }
+    if ($lensCreated) { docker rm -f $lensName | Out-Null }
     if ($dbCreated) { docker rm -f $dbName | Out-Null }
     if ($networkCreated) { docker network rm $fixtureName | Out-Null }
     Pop-Location

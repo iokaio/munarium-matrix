@@ -49,8 +49,20 @@ Indexed 2026-09-30; two evidence records each have 1 row(s)
 Indexed 2026-10-31; two evidence records each have 2 row(s)
 ```
 
-This example was run locally with a built Server 1.5.2 image. It uses Server's
-local retrieval and does not start Lens.
+This example was run locally with a built Server 1.5.2 image. To also run
+Lens 1.5.2 CPU embedding and reranking, make the Lens image available and add
+`-LensImage iokaio/munarium-lens:1.5.2` to the script command. The script starts
+Lens on the private fixture network, probes it, builds and enrolls a semantic
+index, and requires applied embedding and reranking receipts in the search
+response. A successful Lens run also prints:
+
+```text
+Lens embedding and reranking were applied
+```
+
+The Lens variant was run locally with the CPU image. The unauthenticated Lens
+setting is confined to this disposable network; use authenticated, protected
+transport for service deployments.
 
 ## Manual commands
 
@@ -126,4 +138,5 @@ Invoke-RestMethod -Uri "$serverUrl/v1/evidence/$evidenceId/rows" -Headers $heade
 The observed local Server 1.5.2 run returned both paths and resolved four
 section evidence IDs: one row in each first-slice section and two rows in each
 second-slice section. It used a locally built Server image, a host-built Matrix
-and disposable PostgreSQL. It did not run Lens. See the [query-document guide](../../docs/guides/query-documents.md).
+and disposable PostgreSQL. A separate script run also used Lens 1.5.2 CPU.
+See the [query-document guide](../../docs/guides/query-documents.md).

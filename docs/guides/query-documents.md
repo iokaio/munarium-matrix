@@ -117,8 +117,9 @@ The checked-in PostgreSQL integration test exercises two slices, changed input,
 two sections, sealed evidence and bulk upload against a Server test double. The
 [fixture instructions](../../fixtures/query-documents/README.md) also provide a
 Windows Docker Desktop script that builds Matrix, starts Server 1.5.2 and
-PostgreSQL, and checks indexed search and all four evidence IDs. That script
-has run locally; Lens search has not been validated.
+PostgreSQL, and checks indexed search and all four evidence IDs. It can also
+start Lens, enroll a semantic index and verify applied embedding and reranking.
+Both variants have run locally.
 
 ## Refusals and troubleshooting
 
@@ -145,5 +146,5 @@ snapshot across sections, automatic history verification, or recurring
 scheduler. Source and contract limits still apply. Server collection access
 and exclusive-prefix protection are operator responsibilities; metadata alone
 is not an access control. The real-Server check used local PostgreSQL and a
-locally built Server image; it is not a Lens search or managed-database
-qualification.
+locally built Server image and a separate Lens CPU run. Neither is a
+managed-database or production qualification.
