@@ -359,6 +359,19 @@ pub trait SourceAdapter: Send + Sync {
         limits: Limits,
     ) -> Result<ExecutedResult>;
 
+    /// Execute with the contract's declared result schema available to decoders.
+    /// Adapters with typed source results can keep implementing only `execute`.
+    async fn execute_with_schema(
+        &self,
+        statement: &str,
+        parameters: &BoundParameters,
+        identity: &EffectiveIdentity,
+        limits: Limits,
+        _schema: &munarium_matrix_core::ResultSchema,
+    ) -> Result<ExecutedResult> {
+        self.execute(statement, parameters, identity, limits).await
+    }
+
     /// The source's own definition of a catalog object — for a metric view,
     /// the statement that created it. The workers fingerprint it; an adapter
     /// without a semantic layer keeps the default, which refuses by name.
@@ -441,6 +454,91 @@ pub struct ExecutedResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct LegacyAdapter;
+
+    #[async_trait]
+    impl SourceAdapter for LegacyAdapter {
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        fn adapter_version(&self) -> &'static str {
+            "test"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::minimal("sealed_result")
+        }
+        async fn probe(&self) -> Result<ProbeResult> {
+            unimplemented!()
+        }
+        async fn introspect(&self) -> Result<(RolePosture, SchemaFingerprint)> {
+            unimplemented!()
+        }
+        async fn read_batch(
+            &self,
+            _: &str,
+            _: &[String],
+            _: &Checkpoint,
+            _: ReadMode<'_>,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> Result<RecordBatch> {
+            unimplemented!()
+        }
+        async fn execute(
+            &self,
+            statement: &str,
+            parameters: &BoundParameters,
+            identity: &EffectiveIdentity,
+            limits: Limits,
+        ) -> Result<ExecutedResult> {
+            assert_eq!(statement, "SELECT $1");
+            assert_eq!(parameters.positional, vec![Value::Int64(42)]);
+            assert_eq!(identity.principal, "reader");
+            assert_eq!(limits.max_rows, 3);
+            Err(Refusal::not_covered("legacy execute called"))
+        }
+    }
+
+    #[test]
+    fn schema_aware_default_delegates_to_legacy_execute() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let identity = EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "reader".into(),
+        };
+        let parameters = BoundParameters {
+            positional: vec![Value::Int64(42)],
+            ..Default::default()
+        };
+        let limits = Limits {
+            max_rows: 3,
+            max_bytes: 100,
+            timeout_ms: 50,
+        };
+        let schema = munarium_matrix_core::ResultSchema {
+            columns: vec![],
+            row_id_rule: munarium_matrix_core::RowIdRule::Keys,
+            order_by: vec![],
+        };
+        let adapter: &dyn SourceAdapter = &LegacyAdapter;
+        let mut future = Box::pin(adapter.execute_with_schema(
+            "SELECT $1",
+            &parameters,
+            &identity,
+            limits,
+            &schema,
+        ));
+        let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("test adapter must complete immediately")
+        };
+        assert_eq!(result.unwrap_err().message, "legacy execute called");
+    }
 
     #[test]
     fn a_posture_check_is_ok_when_observation_matches_requirement() {
