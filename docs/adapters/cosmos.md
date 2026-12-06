@@ -22,6 +22,12 @@ The intended aggregation scope is one logical partition: every partition-key com
 
 Both examples bind an inclusive `month_start` and an exclusive `as_of`. Capturing a past slice requires a history-preserving source and declaration; filtering current items by date does not recreate a past database state.
 
+The [runnable capture fixture](../../fixtures/cosmos-query/README.md) uses the pinned Linux emulator, a test-only query-capability wrapper and a mock Server to check sealed captures and verified questions. It does not enable Mode B for a deployed adapter.
+
+### Class credential isolation
+
+The planned query path constructs a separate Cosmos client for each resolved authorization-class credential. Each execution selects the client for the class chosen by the worker; an absent, unresolved or mismatched class credential is refused before a source request. A source-wide client must not be used as a fallback. This isolation is not implemented yet, and Mode B remains disabled until it and the shared worker interface are integrated and tested. The existing source identity continues to govern Mode A reads.
+
 This source configuration reads one logical partition with the system watermark.
 
 ```yaml

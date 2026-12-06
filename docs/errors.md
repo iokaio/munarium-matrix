@@ -62,7 +62,7 @@ listed here.
 
 | Code | Class | Meaning, and what to do |
 |---|---|---|
-| `not_covered` | not_covered | The generic form. A contract, view or collection cannot answer this. For Cosmos, cross-partition aggregation is not supported; pin every partition-key component in the query or derive a total over the sealed cells. |
+| `not_covered` | not_covered | The generic form. A contract, view or collection cannot answer this. For Cosmos, cross-partition aggregation is not supported; pin every partition-key component in the query or derive a total over the sealed cells. Cross-partition `ORDER BY` is also unsupported by the direct gateway path. |
 | `contract_not_found` | not_covered | No asset by that name in this tenant's registry. Check `mxctl list`. |
 | `adapter_not_available` | not_covered | This build has no registered adapter or document connector for the kind named by the asset. See the [adapter support matrix](adapters/build-matrix.md) and [document connector registration](adapters/document-sources.md#registration-in-15). |
 | `policy_denied` | denied | The authorization class does not permit this read. |

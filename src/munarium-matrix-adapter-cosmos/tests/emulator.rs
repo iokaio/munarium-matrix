@@ -289,30 +289,9 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     let worker_adapter = support::query_adapter::QueryTestAdapter(
         CosmosAdapter::from_source(&worker_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
     );
-    let asset = munarium_matrix_types::parse_asset(
-        r#"
-apiVersion: munarium.ioka.io/v1
-kind: QueryContract
-metadata: {name: cosmos-capture, version: 1}
-spec:
-  source: fictional-cosmos
-  parameters:
-    region: {type: string, required: true}
-    as_of: {type: date, required: true}
-  statementByDialect:
-    cosmos: {inline: "SELECT c.id, c.units FROM orders c WHERE c.region = :region AND c.event_date <= :as_of"}
-  reads: {tables: [orders], columns: [id, units, region, event_date]}
-  result:
-    columns:
-      id: {type: string, key: true}
-      units: {type: int64}
-    columnOrder: [id, units]
-  verifiedQuestions:
-    - question: Orders in west
-      parameters: {region: west, as_of: "2100-01-01"}
-      expect: {rows: 2}
-"#,
-    )
+    let asset = munarium_matrix_types::parse_asset(include_str!(
+        "../../../fixtures/cosmos-query/contract.yaml"
+    ))
     .unwrap();
     assert!(asset
         .validate()

@@ -186,6 +186,11 @@ this client, or invent a union that nothing on the wire writes.
 
 ## Versioning
 
+The [Cosmos capture contract](../../fixtures/cosmos-query/contract.yaml) is an
+example of the YAML accepted by `apply`; the client forwards it unchanged.
+Its [emulator fixture](../../fixtures/cosmos-query/README.md) uses a test-only
+adapter because Cosmos Mode B execution is not enabled yet.
+
 This library targets Matrix `1.5.1` and supports the existing client operations
 on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
 assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source

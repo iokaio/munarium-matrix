@@ -1,5 +1,14 @@
 # Munarium Matrix — release notes
 
+## 1.5.2 (unreleased)
+
+- Add the Cosmos SQL contract compiler and a
+  [runnable emulator capture fixture](fixtures/cosmos-query/README.md). The
+  compiler and adapter check partition predicates; the adapter refuses
+  cross-partition aggregation and ordering. Cosmos Mode B remains disabled while
+  aggregate completeness, class-scoped credentials and shared backfill
+  enforcement are completed.
+
 ## 1.5.1 — maintenance release (unreleased)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed
