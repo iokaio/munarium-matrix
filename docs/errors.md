@@ -86,7 +86,7 @@ listed here.
 | `budget_exceeded` | exhausted | `budgetPerHour` is spent for this source. `retry_after_seconds` says when. |
 | `rate_limited` | exhausted | The engine pushed back. |
 | `result_too_large` | exhausted | A result exceeds its row or byte budget, or a document-source cursor exceeds 65,536 UTF-8 bytes. |
-| `result_truncated` | incomplete | Rows came back, and they are not all of them. **Never equal to a complete result** — the logical hash differs by construction. |
+| `result_truncated` | incomplete | Rows came back, and they are not all of them. **Never equal to a complete result** — the logical hash differs by construction. Cosmos also refuses an aggregate when direct execution reports continuation or distribution; narrow the partition query or derive a total over sealed cells. |
 | `partial_result` | incomplete | Some part of a multi-part read did not complete. |
 | `statement_refused` | invalid | The compiler's allowlist walk refused the statement. |
 | `schema_drift` | invalid | The source's schema is not the one the contract was verified against. Spends budget: the ENGINE rejected it, so the source was reached. |

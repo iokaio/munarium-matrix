@@ -2,7 +2,7 @@
 mod support;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,7 @@ impl Reply {
 struct FixtureState {
     transcript: Arc<Mutex<(VecDeque<Reply>, Vec<Request>)>>,
     metadata_headers: Arc<Mutex<Vec<HeaderMap>>>,
+    distribution_marker: Arc<AtomicU8>,
     metadata: Value,
     omit_session: Arc<AtomicBool>,
 }
@@ -110,6 +111,21 @@ async fn query(
     )
         .into_response();
     let headers = response.headers_mut();
+    match state.distribution_marker.load(Ordering::Relaxed) {
+        1 => {
+            headers.insert(
+                "x-ms-cosmos-query-requiresdistribution",
+                "true".parse().unwrap(),
+            );
+        }
+        2 => {
+            headers.insert(
+                "x-ms-cosmos-query-requiresdistribution",
+                "invalid".parse().unwrap(),
+            );
+        }
+        _ => {}
+    }
     if !state.omit_session.load(Ordering::Relaxed) {
         headers.insert("x-ms-session-token", SESSION_TOKEN.parse().unwrap());
     }
@@ -141,6 +157,7 @@ impl Fixture {
         let state = FixtureState {
             transcript: Arc::new(Mutex::new((replies.into(), vec![]))),
             metadata_headers: Arc::new(Mutex::new(vec![])),
+            distribution_marker: Arc::new(AtomicU8::new(0)),
             metadata: metadata_response,
             omit_session: Arc::new(AtomicBool::new(false)),
         };
@@ -514,6 +531,170 @@ async fn aggregate_queries_check_the_actual_partition_definition() {
         .message
         .contains("cross-partition aggregation is not supported"));
     assert!(fixture.requests().is_empty());
+}
+
+#[tokio::test]
+async fn partition_grouping_refuses_continuation_and_distribution() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule, Value as Cell};
+    let schema = ResultSchema {
+        columns: vec![
+            Column::new("units", "units", ColumnType::Int64).key(),
+            Column::new("n", "n", ColumnType::Int64),
+        ],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let statement = "SELECT c.units, COUNT(c.units) AS n FROM orders c WHERE c.region = @region GROUP BY c.units";
+    let parameters = BoundParameters {
+        positional: vec![Cell::String("west".into())],
+        index: [("region".into(), 0)].into_iter().collect(),
+    };
+    for (continuation, marker, expected) in [
+        (None, 0, None),
+        (Some(PAGE_TOKEN), 0, Some("result_truncated")),
+        (None, 1, Some("result_truncated")),
+        (None, 2, Some("partial_result")),
+    ] {
+        let fixture =
+            Fixture::open(vec![Reply::page(&[r#"{"units":5,"n":2}"#], continuation)]).await;
+        fixture
+            .state
+            .distribution_marker
+            .store(marker, Ordering::Relaxed);
+        let adapter = support::query_client(&source(&fixture.origin, true)).unwrap();
+        let result = adapter
+            .execute_with_schema(
+                statement,
+                &parameters,
+                &support::query_identity(),
+                limits(),
+                &schema,
+            )
+            .await;
+        match expected {
+            Some(code) => assert_eq!(result.unwrap_err().code, code),
+            None => assert_eq!(result.unwrap().result.rows.len(), 1),
+        }
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body["query"], statement);
+        assert_eq!(
+            requests[0].header("x-ms-cosmos-query-optimisticdirectexecute"),
+            Some("true")
+        );
+        assert_eq!(
+            requests[0].header("x-ms-documentdb-query-iscontinuationexpected"),
+            Some("false")
+        );
+    }
+}
+
+#[tokio::test]
+async fn partition_scalar_aggregate_uses_reviewed_statement_directly() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule, Value as Cell};
+    let fixture = Fixture::open(vec![Reply::page(&[r#"{"n":2}"#], None)]).await;
+    let adapter = support::query_client(&source(&fixture.origin, true)).unwrap();
+    let schema = ResultSchema {
+        columns: vec![Column::new("n", "n", ColumnType::Int64).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let parameters = BoundParameters {
+        positional: vec![Cell::String("west".into())],
+        index: [("region".into(), 0)].into_iter().collect(),
+    };
+    let statement = "SELECT COUNT(c.units) AS n FROM orders c WHERE c.region = @region";
+    let result = adapter
+        .execute_with_schema(
+            statement,
+            &parameters,
+            &support::query_identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.result.rows[0].cells, [Cell::Int64(2)]);
+    let requests = fixture.requests();
+    assert_eq!(requests[0].body["query"], statement);
+    assert_eq!(
+        requests[0].header("x-ms-cosmos-query-optimisticdirectexecute"),
+        Some("true")
+    );
+}
+
+#[tokio::test]
+async fn partition_grouping_is_sealed_by_the_query_worker() {
+    use munarium_matrix_core::{artifact_hash, logical_result_hash, AuthorizationClass};
+    use munarium_matrix_server_client::MockServer;
+    use munarium_matrix_types::{
+        contract::{EvidenceBlock, QueryIntent},
+        Asset,
+    };
+    use munarium_matrix_workers::{execute_with_result, ExecuteContext};
+    let fixture = Fixture::open(vec![Reply::page(&[r#"{"units":5,"n":2}"#], None)]).await;
+    let adapter = QueryTestAdapter(support::query_client(&source(&fixture.origin, true)).unwrap());
+    let asset = munarium_matrix_types::parse_asset(r#"
+apiVersion: munarium.ioka.io/v1
+kind: QueryContract
+metadata: {name: grouped-orders, version: 1}
+spec:
+  source: fictional-cosmos
+  parameters:
+    region: {type: string, required: true}
+  statementByDialect:
+    cosmos: {inline: "SELECT c.units, COUNT(c.units) AS n FROM orders c WHERE c.region = :region GROUP BY c.units"}
+  reads: {tables: [orders], columns: [units, region]}
+  result:
+    columns:
+      units: {type: int64, key: true}
+      n: {type: int64}
+    columnOrder: [units, n]
+"#).unwrap();
+    let Asset::QueryContract(contract) = asset else {
+        panic!("expected contract")
+    };
+    let intent: QueryIntent = serde_json::from_value(json!({
+        "kind":"structured_query", "contract":"grouped-orders@1",
+        "parameters":{"region":{"type":"string","value":"west"}},
+        "authorization":{"tenant":"fixture","access_level":2,"compartments":["sales"]},
+        "limits":{"max_rows":10,"max_bytes":16384}
+    }))
+    .unwrap();
+    let domains = std::collections::BTreeMap::new();
+    let identity = support::query_identity();
+    let ctx = ExecuteContext {
+        source_id: "fictional-cosmos",
+        source_version: 1,
+        dialect: "cosmos",
+        pinned_domains: &domains,
+        identity: &identity,
+        authorization_class: AuthorizationClass {
+            name: Some(support::QUERY_CLASS.into()),
+            access_level: 2,
+            compartments: vec!["sales".into()],
+        },
+        source_limits: limits(),
+    };
+    let server = MockServer::new();
+    let (block, result) = execute_with_result(&adapter, &server, &contract, &intent, &ctx)
+        .await
+        .unwrap();
+    let EvidenceBlock::CompleteTable {
+        evidence_id,
+        manifest,
+        ..
+    } = block
+    else {
+        panic!("expected table")
+    };
+    assert_eq!(manifest.logical_result_hash, logical_result_hash(&result));
+    assert_eq!(
+        manifest.artifact_hash,
+        artifact_hash(&server.evidence_bytes(&evidence_id).unwrap())
+    );
+    assert!(!manifest.completeness.truncated);
+    fixture.requests();
 }
 
 #[tokio::test]

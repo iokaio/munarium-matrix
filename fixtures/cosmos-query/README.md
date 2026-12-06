@@ -17,7 +17,6 @@ the test prints a skip reason if the daemon is unavailable.
 
 This is a test harness, not a production deployment: a test-only wrapper
 enables the unfinished query capability. Mode B remains disabled in the Cosmos
-adapter until aggregate completeness and the shared backfill guard are
-integrated. The date predicate does not reconstruct a past
+adapter until the shared backfill guard is integrated. The date predicate does not reconstruct a past
 snapshot. For a grouped contract and a cross-partition derivation, see the
 [Cosmos adapter guide](../../docs/adapters/cosmos.md).

@@ -435,6 +435,7 @@ impl CosmosAdapter {
             parameters: vec![],
             composite_index: None,
             consistency: None,
+            optimistic_direct: false,
         };
         if let Some(position) = &position {
             position.apply(&mut query);

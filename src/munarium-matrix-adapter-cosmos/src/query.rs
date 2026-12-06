@@ -98,7 +98,7 @@ impl CosmosAdapter {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let query = Query {
+        let mut query = Query {
             query: statement.into(),
             parameters: bound,
             composite_index: None,
@@ -106,6 +106,7 @@ impl CosmosAdapter {
                 QueryConsistency::Session => "Session",
                 QueryConsistency::Strong => "Strong",
             }),
+            optimistic_direct: false,
         };
         let started_at = Utc::now();
         let auth = self
@@ -131,7 +132,7 @@ impl CosmosAdapter {
             })
             .collect();
         let complete_definition = partition_columns.len() == paths.len();
-        if munarium_matrix_core::compile::cosmos::validate_bound_partition(
+        let aggregate = munarium_matrix_core::compile::cosmos::validate_bound_partition(
             statement,
             &self.entity,
             &columns,
@@ -142,11 +143,11 @@ impl CosmosAdapter {
                 &[]
             },
             self.partition_arity.is_some(),
-        )? {
-            return Err(Refusal::not_covered(
-                "Cosmos aggregation requires gateway completeness verification",
-            ));
-        }
+        )?;
+        // The SDK's single-partition direct-execution path falls back when the
+        // backend returns continuation state. Matrix refuses instead.
+        // https://github.com/Azure/azure-cosmos-dotnet-v3/blob/1f45816c77c17b65e5750fe450be7f52d6bccf73/Microsoft.Azure.Cosmos/src/Query/Core/Pipeline/OptimisticDirectExecution/OptimisticDirectExecutionQueryPipelineStage.cs
+        query.optimistic_direct = aggregate;
         let mut rows = Vec::new();
         let mut remaining_bytes = limits.max_bytes;
         let mut continuation = None;
@@ -168,6 +169,11 @@ impl CosmosAdapter {
             if self.query_consistency == QueryConsistency::Session && page.session.is_none() {
                 return Err(Refusal::partial_result(
                     "Cosmos DB did not return a session token for the query page",
+                ));
+            }
+            if aggregate && (page.continuation.is_some() || page.requires_distribution) {
+                return Err(Refusal::result_truncated(
+                    "Cosmos aggregate requires additional query execution",
                 ));
             }
             remaining_bytes -= page.bytes.len() as u64;

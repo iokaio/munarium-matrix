@@ -5,8 +5,9 @@
 - Add the Cosmos SQL contract compiler and a
   [runnable emulator capture fixture](fixtures/cosmos-query/README.md). The
   compiler and adapter check partition predicates; the adapter refuses
-  cross-partition aggregation and ordering. Cosmos Mode B remains disabled while
-  aggregate completeness and shared backfill enforcement are completed.
+  cross-partition aggregation and ordering, and refuses partition-bound
+  aggregates that need continuation or distribution. Cosmos Mode B remains
+  disabled while shared backfill enforcement is integrated.
 ### Fixed
 
 - Verified queries now run under the authorization class's own credential.

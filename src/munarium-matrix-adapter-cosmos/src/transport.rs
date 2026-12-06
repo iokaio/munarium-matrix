@@ -385,6 +385,8 @@ pub(crate) struct Query {
     pub(crate) composite_index: Option<String>,
     #[serde(skip)]
     pub(crate) consistency: Option<&'static str>,
+    #[serde(skip)]
+    pub(crate) optimistic_direct: bool,
 }
 
 #[derive(Serialize)]
@@ -397,6 +399,7 @@ pub(crate) struct Page {
     pub(crate) bytes: Vec<u8>,
     pub(crate) continuation: Option<HeaderValue>,
     pub(crate) session: Option<HeaderValue>,
+    pub(crate) requires_distribution: bool,
 }
 
 impl Transport {
@@ -427,10 +430,24 @@ impl Transport {
             .get("x-ms-session-token")
             .filter(|value| !value.is_empty())
             .map(sensitive);
+        let requires_distribution = match response
+            .headers()
+            .get("x-ms-cosmos-query-requiresdistribution")
+        {
+            None => false,
+            Some(value) if value.as_bytes().eq_ignore_ascii_case(b"true") => true,
+            Some(value) if value.as_bytes().eq_ignore_ascii_case(b"false") => false,
+            Some(_) => {
+                return Err(Refusal::partial_result(
+                    "Cosmos DB returned an invalid query distribution marker",
+                ))
+            }
+        };
         Ok(Page {
             bytes: limited_body(response, max_bytes).await?,
             continuation,
             session,
+            requires_distribution,
         })
     }
 
@@ -475,6 +492,11 @@ impl Transport {
                     .json(query);
                 if let Some(consistency) = query.consistency {
                     request = request.header("x-ms-consistency-level", consistency);
+                }
+                if query.optimistic_direct {
+                    request = request
+                        .header("x-ms-documentdb-query-iscontinuationexpected", "false")
+                        .header("x-ms-cosmos-query-optimisticdirectexecute", "true");
                 }
                 if let Some(key) = &self.partition_key {
                     request = request.header("x-ms-documentdb-partitionkey", key);
@@ -604,6 +626,7 @@ mod tests {
             }],
             composite_index: None,
             consistency: None,
+            optimistic_direct: false,
         };
         let body = serde_json::to_value(&query).unwrap();
         assert_eq!(body["query"], query.query);

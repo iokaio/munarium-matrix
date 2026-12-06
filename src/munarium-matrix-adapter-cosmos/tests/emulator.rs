@@ -573,8 +573,8 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     }
 
     // A GROUP BY response cannot be assumed complete merely because the REST
-    // gateway omitted a continuation even when the request declared that
-    // continuations were expected. Observe the pinned emulator separately;
+    // gateway omitted a continuation. The request uses the direct-execution
+    // flags used by the Cosmos SDK; observe the pinned emulator separately;
     // the adapter continues to refuse grouped queries until completeness is
     // established for the supported gateway path.
     let grouped = client.post(docs_url)
@@ -582,7 +582,8 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .header("x-ms-documentdb-isquery", "true")
         .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
         .header("x-ms-max-item-count", "1")
-        .header("x-ms-documentdb-query-iscontinuationexpected", "true")
+        .header("x-ms-documentdb-query-iscontinuationexpected", "false")
+        .header("x-ms-cosmos-query-optimisticdirectexecute", "true")
         .header("content-type", "application/query+json")
         .json(&json!({"query":"SELECT c.units, COUNT(1) AS n FROM orders c WHERE c.region = @region GROUP BY c.units","parameters":[{"name":"@region","value":"west"}]}))
         .send().await.unwrap();
@@ -635,6 +636,29 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         row_id_rule: RowIdRule::Keys,
         order_by: vec![],
     };
+    let mut grouped_limits = limits();
+    grouped_limits.max_rows = 20;
+    let grouped_result = adapter
+        .execute_with_schema(
+            "SELECT c.units, COUNT(c.units) AS n FROM orders c WHERE c.region = @region GROUP BY c.units",
+            &parameters,
+            &support::query_identity(),
+            grouped_limits,
+            &grouped_schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(grouped_result.result.rows.len(), 14);
+    let grouped_count: i64 = grouped_result
+        .result
+        .rows
+        .iter()
+        .map(|row| match row.cells[1] {
+            Cell::Int64(n) => n,
+            _ => panic!("expected integer count"),
+        })
+        .sum();
+    assert_eq!(grouped_count, 15);
     let refusal = adapter
         .execute_with_schema(
             "SELECT c.units, COUNT(1) AS n FROM orders c GROUP BY c.units",
