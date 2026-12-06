@@ -15,7 +15,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [user-guide.md](user-guide.md) | Author a DataSource, a QueryContract and a ClaimMapping; apply them; read a refusal. |
 | [adapters/build-matrix.md](adapters/build-matrix.md) | **What each adapter can actually do, and what it refuses** — mode A/B support, replay level, the run behind each row, and which adapters are in this repository. |
 | [adapters/cosmos.md](adapters/cosmos.md) | Configure Azure Cosmos DB for NoSQL materialization, partition scope, and watermark coverage. |
-| [adapters/dynamodb.md](adapters/dynamodb.md) | DynamoDB table projection, scan checkpoints, credential setup, and local qualification. |
+| [adapters/dynamodb.md](adapters/dynamodb.md) | DynamoDB table projection, scan checkpoints, PartiQL query configuration and refusals, credential setup, and local qualification. |
 | [adapters/document-object-stores.md](adapters/document-object-stores.md) | Document connector setup and coverage for Azure Blob Storage, Amazon S3 and Google Cloud Storage. |
 | [adapters/box.md](adapters/box.md) | Set up the Box document source and assess download qualification, coverage and ACL lag. |
 | [adapters/msgraph.md](adapters/msgraph.md) | SharePoint Online and OneDrive document coverage, authentication, version pinning and ACL limits. |

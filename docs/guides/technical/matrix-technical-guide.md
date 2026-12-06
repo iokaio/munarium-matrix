@@ -348,6 +348,7 @@ text.
 | Databricks, Snowflake, BigQuery, Cube, dbt | — | — | Not in this repository — Munarium Matrix Enterprise; a core build refuses them by name with `adapter_not_available` | Registered through `adapters::AdapterRegistry`. |
 | SQL Server | Snapshot, watermark | SQL | Compose 7/7 | No CDC; certificate mode must be chosen deliberately. |
 | MySQL | Snapshot, watermark | SQL | Compose 7/7 | No binlog CDC; cancellation capability is false. |
+| [DynamoDB](../../adapters/dynamodb.md#mode-b-queries) | Snapshot and watermark Scan | Partition-key-bounded PartiQL | DynamoDB Local and mock Server | No point-in-time query isolation; live AWS and real Server remain unqualified. |
 
 The full evidence and cycle record is maintained in
 [`build-matrix.md`](../../adapters/build-matrix.md). Treat that file, not the
