@@ -113,6 +113,21 @@ options.
 
 ## Mode B queries
 
+```mermaid
+flowchart LR
+    A[Reviewed QueryContract] --> B[Allowlist compiler]
+    B --> C[Bound PartiQL parameters]
+    C --> D[DynamoDB pages]
+    D --> E[Typed result and derivations]
+    E --> F[Sealed evidence in Server]
+```
+
+The [local fixture](../../fixtures/dynamodb-query-document/README.md) gives
+commands for a fresh DynamoDB Local container, seeds fictional rows and
+validates the source and contract. Its emulator test runs the verified
+question and seals the answer to a Server test double. It does not establish
+that a real Server indexed the answer.
+
 Declare a reviewed statement under `statementByDialect.dynamodb-partiql`, with
 exactly one table in `reads.tables`. The current compiler accepts simple,
 case-sensitive ASCII identifiers, an explicit projection, and `=`, `<`, `<=`,
@@ -140,6 +155,52 @@ eventual item reads; neither gives snapshot isolation across pages. The
 manifest records the consistency choice, execution times and no snapshot
 marker. DynamoDB offers no query time travel. Historical query-document
 backfills require the separately declared and reviewed history capability.
+
+### Query configuration reference
+
+The following fields affect this adapter's query path. The
+[Mode B guide](../guides/mode-b-query.md) describes shared contract fields and
+the [source example](../../fixtures/dynamodb-query-document/source.yaml)
+shows a complete declaration.
+
+| Field | Default | Requirement or limit |
+|---|---|---|
+| `connection.region` | Required | AWS region containing the table; also required for DynamoDB Local. |
+| `connection.attributes` | Required | Typed top-level attributes in exactly the order of `sync.projection`. The partition key and optional sort key must be non-null. |
+| `connection.consistentRead` | `false` | `true` requests strongly consistent item reads; it does not isolate a multi-page result. |
+| `connection.fips` | `false` | Selects supported AWS FIPS endpoints. Must be `false` with `emulatorEndpoint`. |
+| `connection.emulatorEndpoint` | Absent | Optional literal loopback HTTP origin with an explicit port. Egress must allow `127.0.0.1` and private ranges. |
+| `connection.segments` | `1` | Range 1–16; applies to Mode A scans, not PartiQL. |
+| `connection.watermarkLookbackSeconds` | `300` | Mode A timestamp watermark overlap, in seconds; does not change query snapshots. |
+| `connection.allowMaxObservedWatermark` | `false` | Opts into Mode A non-timestamp watermark behavior; does not change query snapshots. |
+| `sync.entity.table`, `sync.entity.key` | Required | One configured table and one partition key, with an optional sort key. |
+| `sync.projection` | Required | Must match the ordered attribute declarations. The generated projection expression is limited to 4 KiB. |
+| `statementByDialect.dynamodb-partiql` | Required for DynamoDB queries | Use a reviewed inline statement in the supported subset. A file-backed declaration also requires a hash and a caller that loads its contents before execution. |
+| `parameters` | Empty | Declare every named predicate parameter and its Matrix type; mark mandatory values `required: true`. Values are bound separately. |
+| `reads.tables`, `reads.columns` | Empty | Declare one table and every source attribute used in the statement, including filters. |
+| `result.columns`, `result.columnOrder` | Columns required; order defaults to sorted column names | Use the projected source names and types in statement order; identify rows with keys or a total order. Declare `columnOrder` when statement order differs from sorted names. |
+| `result.derivations` | Empty | Declare calculations such as `sum` over sealed result columns. |
+| `policy.deniedColumns` | Empty | Denied attributes cannot appear in any clause, even if listed in `reads.columns`. |
+| `limits.maxRows`, `limits.maxBytes`, `limits.timeoutMs` | `500`, `1048576`, `6000` | Effective limits are the smallest of the source, contract and request limits. For PartiQL, each page consumes one row of the conservative page budget. |
+| `evidence.retentionDays`, `evidence.replayLevel` | `400`, `sealed_result` | Govern sealed evidence retention and replay; they do not create source time travel. |
+| `verifiedQuestions` | Empty | Optional parameter sets and expected invariants. A contract with questions is verified before use and when its declared source fingerprint changes. |
+
+### Troubleshooting query refusals
+
+| Refusal | What to check |
+|---|---|
+| `not_covered` | Use one declared table, an explicit projection and supported comparisons; include partition-key equality and declare all parameters and attributes. Scans and writes are refused. |
+| `policy_denied` | Remove the denied attribute from every clause, or review the policy and source scope before changing it. For an endpoint refusal, check the egress allowlist. |
+| `schema_drift` | Compare the table keys and the contract's result names, types and nullability with the source projection. Reverify after correcting the declaration. |
+| `partial_result` | The source did not provide a usable continuation. Retry the complete query; do not treat returned pages as a complete result. |
+| `budget_exceeded`, `result_too_large`, `result_truncated` | Narrow the reviewed query or adjust authorized limits. A truncated result cannot substantiate a derivation total. |
+| `deadline_exceeded` | Retry with an appropriate deadline or reduce the amount read. |
+| `credential_unresolved` | Check the configured AWS credential provider and its access to the table. DynamoDB Local uses its own fictional credentials. |
+
+See the [refusal registry](../errors.md) for the complete definitions. A
+failed verified question requires correcting its fixture or contract and
+running verification again; a passing expectation is not proof of historical
+completeness.
 
 ## AWS access
 
