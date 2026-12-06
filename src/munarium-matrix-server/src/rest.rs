@@ -873,14 +873,14 @@ pub(crate) async fn op_verify_contract(
         },
     };
 
-    let outcomes = munarium_matrix_workers::verify(
+    let (outcomes, fingerprint) = munarium_matrix_workers::verify_with_fingerprint(
         wiring.adapter.as_ref(),
         wiring.server.as_ref(),
         &contract,
         &caller.tenant,
         &ctx,
     )
-    .await;
+    .await?;
     let failed = outcomes.iter().filter(|o| !o.ok).count();
     journal_outcome(
         state,
@@ -897,7 +897,7 @@ pub(crate) async fn op_verify_contract(
         contract: contract.metadata.asset_ref(),
         passed: outcomes.len() - failed,
         failed,
-        fingerprint: None,
+        fingerprint: Some(fingerprint),
         questions: outcomes
             .into_iter()
             .map(|o| VerifiedQuestionResult {

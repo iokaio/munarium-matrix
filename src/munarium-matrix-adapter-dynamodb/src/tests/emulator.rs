@@ -309,9 +309,16 @@ spec:
         authorization_class: munarium_matrix_core::AuthorizationClass::default(),
         source_limits: query_limits,
     };
-    let verified =
-        munarium_matrix_workers::verify(&adapter, &server, &contract, "fixture-tenant", &context)
-            .await;
+    let (verified, fingerprint) = munarium_matrix_workers::verify_with_fingerprint(
+        &adapter,
+        &server,
+        &contract,
+        "fixture-tenant",
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fingerprint, adapter.fingerprint.fingerprint);
     assert_eq!(verified.len(), 1);
     assert!(verified[0].ok, "{:?}", verified[0].failures);
     assert_eq!(server.evidence_count(), 1);

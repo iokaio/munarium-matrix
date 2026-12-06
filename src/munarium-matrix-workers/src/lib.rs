@@ -31,8 +31,8 @@ pub use classes::{resolve_classes, ResolvedClass};
 pub use evidence::{build_manifest, canonical_csv, count_result, seal, SealContext};
 pub use observe::{observe, ObserveContext, ObserveStats};
 pub use query::{
-    execute, execute_traced, execute_with_result, verify, ExecuteContext, ExecuteTimings, Traced,
-    VerifiedQuestionOutcome,
+    execute, execute_traced, execute_with_result, verify, verify_with_fingerprint, ExecuteContext,
+    ExecuteTimings, Traced, VerifiedQuestionOutcome,
 };
 pub use reconcile::{
     compare, reconcile, reconcile_with, ProposalLedger, ProposalRecord, ReconcileOptions,
