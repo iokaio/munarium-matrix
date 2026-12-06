@@ -69,6 +69,23 @@ impl Credentials {
         )
         .unwrap()
     }
+
+    fn from_class_secret(secret: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct ClassSecret {
+            access_key_id: String,
+            secret_access_key: String,
+            #[serde(default)]
+            session_token: Option<String>,
+        }
+        let value: ClassSecret = serde_json::from_str(secret).map_err(|_| credential_error())?;
+        Self::new(
+            value.access_key_id,
+            value.secret_access_key,
+            value.session_token,
+        )
+    }
 }
 
 enum Provider {
@@ -319,6 +336,7 @@ pub(crate) struct Transport {
     provider: Result<Provider>,
     retry_quota: AtomicU32,
     emulator: bool,
+    class_bound: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -395,6 +413,7 @@ impl Transport {
             provider,
             retry_quota: AtomicU32::new(MAX_RETRY_TOKENS),
             emulator: false,
+            class_bound: false,
         })
     }
 
@@ -425,6 +444,32 @@ impl Transport {
         Ok(transport)
     }
 
+    /// A class gets a separate client, credential provider and retry quota.
+    pub(crate) fn for_class(
+        region: &str,
+        fips: bool,
+        emulator_endpoint: Option<&str>,
+        egress: &EgressSpec,
+        secret: &str,
+    ) -> Result<Self> {
+        let credentials = Credentials::from_class_secret(secret)?;
+        let mut transport = if let Some(endpoint) = emulator_endpoint {
+            if fips {
+                return Err(Refusal::not_covered(
+                    "DynamoDB Local cannot use the AWS FIPS endpoint",
+                ));
+            }
+            let mut transport = Self::emulator(region, endpoint, egress)?;
+            transport.provider = Ok(Provider::Static(credentials));
+            transport
+        } else {
+            let url = aws_endpoint("dynamodb", region, fips, egress)?;
+            Self::new(region, url, egress, Ok(Provider::Static(credentials)))?
+        };
+        transport.class_bound = true;
+        Ok(transport)
+    }
+
     #[cfg(test)]
     pub(crate) fn local(url: &str, egress: &EgressSpec) -> Result<Self> {
         let url = checked_endpoint(url, egress)?;
@@ -438,6 +483,9 @@ impl Transport {
     }
 
     pub(crate) fn principal(&self) -> &'static str {
+        if self.class_bound {
+            return "dynamodb-class-credential";
+        }
         if self.emulator {
             return "dynamodb-local";
         }
@@ -1052,6 +1100,32 @@ mod tests {
         routing::{get, post},
         Json, Router,
     };
+
+    #[test]
+    fn class_secret_accepts_a_session_token_without_exposing_it() {
+        let secret = serde_json::json!({
+            "accessKeyId": "FixtureSessionKey",
+            "secretAccessKey": "local-only-session",
+            "sessionToken": "fictional-session-token"
+        })
+        .to_string();
+        let credentials = Credentials::from_class_secret(&secret).unwrap();
+        let headers = signed_headers(
+            "127.0.0.1:8000",
+            "us-east-1",
+            Operation::ExecuteStatement.target(),
+            b"{}",
+            &credentials,
+        )
+        .unwrap();
+        assert!(headers["authorization"].is_sensitive());
+        assert!(headers["x-amz-security-token"].is_sensitive());
+        assert_eq!(headers["x-amz-security-token"], "fictional-session-token");
+        assert!(Credentials::from_class_secret(
+            r#"{"accessKeyId":"FixtureKey","secretAccessKey":"local-only","unexpected":true}"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn regional_endpoints_match_supported_partitions_and_fips_variants() {
