@@ -149,9 +149,10 @@ Rules for these files:
   fails; register a scenario, do not edit the table. Every cited conformance
   cycle has a results file, and `scripts/doclint.py` fails on a cycle the
   repository cannot show or a dead relative link in any Markdown file.
-- **One version from 1.5.0.** The service, its image, the Helm chart's
-  `appVersion` and the three clients share one version number.
-  `clients/check_compatibility.py` fails when manifests disagree.
+- **Release versions.** The service, its image and the Helm chart's
+  `appVersion` share a version. Client packages change version when their own
+  content changes; `clients/check_compatibility.py` checks their manifests and
+  the service compatibility record.
 - Preserve declared query scopes, row filters, column masks and watermark
   semantics across every affected path. A read that escapes its declared scope,
   or evidence that does not describe what happened, is the class of defect
