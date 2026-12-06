@@ -1,8 +1,8 @@
 # Query-document declaration: coordination design
 
-This is the proposed declaration for the 1.5.2 query-document work. It is not
-implemented in this revision: Matrix cannot yet apply this asset or run it.
-The names below coordinate the query-document and NoSQL query-contract work.
+This declaration coordinates the 1.5.2 query-document and NoSQL
+query-contract work. Matrix can apply and run this asset; adapter support
+depends on the available Mode B implementation.
 
 A `QueryDocument` is a separate asset with an ordered `spec.sections` list.
 Each section names an existing reviewed `QueryContract` and binds its declared
@@ -53,7 +53,7 @@ document class; metadata alone is not an access control.
 
 ## History declaration
 
-The proposed optional `spec.history` on a `QueryContract` names a reviewed
+The optional `spec.history` on a `QueryContract` names a reviewed
 historical-read capability independently of the adapter:
 
 ```yaml
@@ -75,21 +75,23 @@ or overwritten records. The normal contract review and adapter limits still
 apply.
 
 Without `history.preservesHistory: true`, a section may only capture the
-current run date or the period end being closed, and a past backfill is refused.
+current UTC run date; a past backfill is refused.
 Every section must satisfy that rule independently. A truncated section is
 refused; the document is not published with incomplete results presented as
 complete.
 
 ## Publication and retries
 
-A slice path is immutable. The intended implementation records the publication
-decision durably and coordinates concurrent workers before upload. Re-running
-the same slice with the same section results is a no-op, preserving the
+Matrix records the publication decision durably and coordinates its workers
+before upload. A slice path is immutable within that coordination boundary.
+Re-running the same slice with the same section results is a no-op, preserving the
 original captured time and evidence references. A changed result refuses rather
 than overwriting the document. This avoids inventing a supersession protocol
-before one exists. The design must also recover safely when a worker stops
-between Server upload and recording completion; a manifest diff by itself does
-not provide an atomic create-only operation.
+before one exists. If an upload is not confirmed, Matrix retains its original
+bytes. A retry re-executes the contracts and sends those bytes only if the results still
+match. The retry can be refused if the source changed or the UTC date advanced
+without preserved history; an operator must investigate the reservation and
+Server state. A manifest diff does not provide an atomic create-only operation.
 
 Server bulk ingest permits replacement at an existing path. The Matrix
 reservation can coordinate only workers sharing its store; it cannot stop an
@@ -101,6 +103,5 @@ publication cannot be guaranteed by this design.
 The existing queue runs submitted work but does not establish a recurring
 calendar schedule. An operator scheduler or cron can submit slices until a
 recurring scheduler is implemented. The cross-repository evidence and bulk
-ingest wire contract is expected to remain unchanged; Matrix's own REST and
-gRPC APIs need new operations. This remains to be confirmed during
-implementation.
+ingest wire contract is unchanged. Matrix has its own REST and gRPC operations for submitting runs and listing
+slice status.

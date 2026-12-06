@@ -702,6 +702,17 @@ mod tests {
         assert!(!first.document.published);
         assert_eq!(first.document.body, staged.body);
         drop(first);
+        // A changed result cannot replace even an unconfirmed reservation.
+        let mut changed = staged.clone();
+        changed.fingerprint = "sha256:changed-before-confirmation".into();
+        changed.body = b"changed result".to_vec();
+        assert_eq!(
+            publish_staged(&store, &server, &changed, "test")
+                .await
+                .unwrap_err()
+                .code,
+            "query_document_slice_changed"
+        );
         // Server accepted the original bytes, but Matrix did not record the
         // response. A retry must send those same bytes and complete the row.
         munarium_matrix_server_client::ServerClient::bulk_upload(
