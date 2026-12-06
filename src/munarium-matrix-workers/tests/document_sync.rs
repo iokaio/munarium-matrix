@@ -518,6 +518,93 @@ async fn folder_scan_keeps_its_committed_cursor_until_a_complete_pass() {
 
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn real_folder_source_rescans_edits_additions_and_deletions() {
+    use munarium_matrix_docsource_folder::{scope_id, FolderDocumentSource};
+
+    let store = store().await;
+    let key = key();
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("documents");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), b"Fictional first edition").unwrap();
+    std::fs::write(folder.join("empty.txt"), []).unwrap();
+    let scope = scope_id("manuals", "documents", "readers").unwrap();
+    let yaml = format!(
+        r#"
+apiVersion: munarium.ioka.io/v1
+kind: DocumentSource
+metadata: {{name: manuals, version: 1}}
+spec:
+  connector: folder
+  connection: {{settings: {{path: documents}}}}
+  egress: {{allowHosts: []}}
+  scope: {{id: "{scope}", mediaTypes: [text/plain]}}
+  maxBytes: 1024
+  serverTargets:
+    readers: {{label: manuals, pathPrefix: uploads/readers, principal: loader, credentialRef: env:MANUAL_INGEST}}
+  sourceClass: readers
+  unmapped: skip
+"#
+    );
+    let asset = parse_asset(&yaml).unwrap();
+    assert!(asset.validate().is_empty(), "{:?}", asset.validate());
+    store.apply_asset(&key.tenant, &asset, &yaml).await.unwrap();
+    let Asset::DocumentSource(doc) = asset else {
+        panic!("document source expected")
+    };
+    let source = FolderDocumentSource::from_asset(&doc, directory.path().to_owned()).unwrap();
+    let server = MockServer::new();
+    let clients = client(&server);
+    let cancel = AtomicBool::new(false);
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    let first = page.item("a.txt").await.unwrap().unwrap();
+    assert!(first.present);
+    assert!(first.version.starts_with("sha256:"));
+    drop(page);
+    assert_eq!(
+        store.list_document_skips(&key, "", 10).await.unwrap()[0].reason,
+        "empty"
+    );
+    assert_eq!(server.document_count(), 1);
+
+    std::fs::write(folder.join("a.txt"), b"Fictional revised edition").unwrap();
+    std::fs::write(folder.join("b.txt"), b"Fictional addition").unwrap();
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    let revised = page.item("a.txt").await.unwrap().unwrap();
+    assert_ne!(revised.version, first.version);
+    assert!(page.item("b.txt").await.unwrap().unwrap().present);
+    drop(page);
+    assert_eq!(server.document_count(), 2);
+
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert!(!page.item("a.txt").await.unwrap().unwrap().present);
+    drop(page);
+    let denials = store
+        .list_document_denials(&key.tenant, "", 100)
+        .await
+        .unwrap();
+    assert!(denials
+        .iter()
+        .any(|event| event.item_id == "a.txt" && event.reason == "deleted"));
+    let before = server.document_count();
+    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(server.document_count(), before);
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn folder_polls_are_durable_and_do_not_duplicate_pending_jobs() {
     let store = store().await;
     let tenant = new_id("folder-poll-test");

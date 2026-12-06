@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+mod source;
+pub use source::FolderDocumentSource;
+
 use std::{
     io::Read,
     path::{Component, Path},
