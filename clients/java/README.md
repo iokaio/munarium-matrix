@@ -92,6 +92,14 @@ first about what a refusal means. A test asserts the two twins are
 **method-for-method** the same, because a method that exists on one and not the
 other is a trap for a caller porting between them.
 
+### Query documents
+
+The [query-document example](examples/QueryDocumentExample.java) declares two
+sections, queues a date and reads slice status. Apply its referenced query
+contracts and configure their source first. Both clients expose
+`applyQueryDocument`, `runQueryDocument` and `queryDocumentSlices`. Check the
+slice status for publication or a refusal; queueing only accepts the job.
+
 ### Refusals are typed
 
 Matrix answers a refusal as RFC 9457 problem+json carrying a `refusal` object

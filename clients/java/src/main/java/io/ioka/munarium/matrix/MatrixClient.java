@@ -14,6 +14,7 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -25,12 +26,8 @@ import java.util.Map;
  * twin over the same code.
  *
  * <p>It speaks Matrix's REST API and nothing else. <b>There is no gRPC
- * transport here.</b> Matrix's gRPC plane serves {@code MatrixQuery/Execute}
- * alone, and that call is service-to-service: the munarium-server makes it
- * while answering a turn, carrying a session's authorization snapshot an
- * application does not hold. When Matrix grows an RPC an application is
- * entitled to make, this class grows a transport rather than acquiring a
- * sibling.
+ * transport here.</b> Matrix's gRPC plane also serves query-document control;
+ * this client uses the REST control API.
  *
  * <p>Three absences are design decisions, not gaps:
  *
@@ -132,6 +129,27 @@ public final class MatrixClient implements AutoCloseable {
      */
     public ApplyOutcome apply(String yaml) {
         return writeYaml("POST", "/v1/assets", yaml, ApplyOutcome.class);
+    }
+
+    /** Apply a typed query-document asset through the regular registry. */
+    public ApplyOutcome applyQueryDocument(QueryDocument document) {
+        try {
+            return apply(MatrixJson.MAPPER.writeValueAsString(document));
+        } catch (IOException e) {
+            throw new MatrixException("unserializable document: " + e.getMessage(), null, "invalid", null, null);
+        }
+    }
+
+    /** Queue a declared date. Publication status is reported separately. */
+    public JobAccepted runQueryDocument(String name, LocalDate slice) {
+        return writeJson("POST", "/v1/query-documents/" + seg(name) + "/runs",
+                Map.of("slice", slice.toString()), JobAccepted.class);
+    }
+
+    /** List declared slices with their latest job and publication status. */
+    public List<QueryDocumentSlice> queryDocumentSlices(String name) {
+        JsonNode root = readTree("GET", "/v1/query-documents/" + seg(name) + "/slices", null);
+        return convert(root.path("slices"), new TypeReference<List<QueryDocumentSlice>>() {});
     }
 
     /** Matrix's own validators, run without applying anything. */
