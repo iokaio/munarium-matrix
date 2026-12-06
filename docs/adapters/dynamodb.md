@@ -5,6 +5,13 @@ Use `spec.adapter: dynamodb` in a `DataSource`. Matrix opens it directly as a
 core adapter.
 [Example DataSource](../../fixtures/assets/valid/dynamodb-datasource.yaml).
 
+For DynamoDB Local on the same host as Matrix, set `connection.emulatorEndpoint`
+to an HTTP origin such as `http://127.0.0.1:8000/`, set
+`egress.allowHosts: [127.0.0.1]`, and set `egress.allowPrivateRanges: true`.
+Matrix accepts only a literal `127.0.0.1` address with an explicit port, uses
+fictional emulator credentials, and does not load AWS credentials for that
+endpoint. Keep `connection.fips` false. Omit `emulatorEndpoint` for AWS.
+
 ## Table and projection
 
 Set `connection.region`, `sync.entity.table`, and `sync.projection`.
