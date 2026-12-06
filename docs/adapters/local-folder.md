@@ -7,6 +7,78 @@ read-only mount and a dedicated Server ingest identity. The folder connector
 does not read file ACLs: the selected Server class applies to every eligible
 file in the source.
 
+## Try it on Docker Desktop
+
+Start Docker Desktop in Linux-container mode and install Python 3. Clone this
+repository and use a checkout containing the 1.5.2 fixture. The complete
+[fictional example](../../fixtures/local-folder/README.md) contains its source,
+Server shape, runbook, Compose file and executable REST walkthrough.
+
+From the repository root, use a fresh project name and loopback ports 18091
+and 18190:
+
+```powershell
+$project = 'matrix-folder-demo-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+docker compose -p $project -f fixtures/local-folder/compose.yaml config --quiet
+docker compose -p $project -f fixtures/local-folder/compose.yaml up -d
+python fixtures/local-folder/demo.py
+```
+
+The Compose defaults use the Matrix and Server 1.5.2 images after they are
+published. Before publication, set `MATRIX_IMAGE` and `SERVER_IMAGE` to local
+images at those versions. The script waits for both services, applies the shape
+and runbook to Server, then applies the folder asset to Matrix. It enqueues a
+document sync and waits for committed status. Next, it starts the Server
+runbook, checks the index reached its cutover approval, approves the fictional
+fixture and searches with completion disabled. Successful output is:
+
+```text
+Matrix uploaded report.md and recorded its provenance.
+Search returned report.md: pump maintenance is every Tuesday.
+```
+
+The script uses the fixture's local `rw` credentials for asset apply, sync,
+Server build and approval, and its Matrix `mgmt` credential for item status.
+The credentials are public development values. Review real data and apply your
+own approval process before activating an index. Remove this example's
+containers and disposable volumes when finished:
+
+```powershell
+docker compose -p $project -f fixtures/local-folder/compose.yaml down --volumes
+```
+
+### Mount your own folder
+
+On Linux, bind an operator-chosen base directory into Matrix as read-only. The
+source path remains relative to the container path, not to the host:
+
+```yaml
+environment:
+  MUNARIUM_MATRIX_FOLDER_ROOT: /folder-root
+volumes:
+  - /srv/matrix-files:/folder-root:ro
+```
+
+On Docker Desktop for Windows or macOS, share the host directory with Docker
+Desktop first. Set `FOLDER_HOST_PATH` to its absolute host path and use the
+same container root and read-only bind mount:
+
+```yaml
+environment:
+  MUNARIUM_MATRIX_FOLDER_ROOT: /folder-root
+volumes:
+  - type: bind
+    source: "${FOLDER_HOST_PATH}"
+    target: /folder-root
+    read_only: true
+```
+
+For example, `C:/Users/example/Documents/matrix-files` on Windows or
+`/Users/example/Documents/matrix-files` on macOS can be the host base. Set the
+asset's relative `path` to a directory inside it, such as `documents`. Ensure
+the image's nonroot user can read the directory and its files. Do not mount a
+parent directory containing unrelated material.
+
 ```mermaid
 flowchart LR
     F["Read-only mounted folder"] --> M["Matrix folder source"]
