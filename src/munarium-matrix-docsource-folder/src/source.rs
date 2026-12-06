@@ -76,6 +76,29 @@ async fn bounded<T: Send + 'static>(
     .map_err(|_| DocError::Unavailable)?
 }
 
+// Cloud clients commonly append a suffix while downloading. Match the
+// intended name as well, so an include such as **/*.md reports a partial
+// report.md instead of silently hiding it. Both names must pass exclusions.
+fn selected_for_scan(path: &str, include: &[String], exclude: &[String]) -> Result<bool> {
+    if selected(path, include, exclude)? {
+        return Ok(true);
+    }
+    if !selected(path, &[], exclude)? {
+        return Ok(false);
+    }
+    let lower = path.to_ascii_lowercase();
+    for suffix in [".partial", ".part", ".crdownload", ".tmp"] {
+        if lower.ends_with(suffix) {
+            let candidate = &path[..path.len() - suffix.len()];
+            if candidate.is_empty() || candidate.ends_with('/') {
+                return Ok(false);
+            }
+            return selected(candidate, include, exclude);
+        }
+    }
+    Ok(false)
+}
+
 impl FolderDocumentSource {
     pub fn from_asset(asset: &DocumentSourceDoc, base: PathBuf) -> Result<Self> {
         let spec = &asset.spec;
@@ -163,7 +186,7 @@ impl FolderDocumentSource {
             while offset < entries.len() && changes.len() + skipped.len() < limits.max_items {
                 let entry = &entries[offset];
                 offset += 1;
-                if !selected(&entry.path, &include, &exclude)? {
+                if !selected_for_scan(&entry.path, &include, &exclude)? {
                     continue;
                 }
                 let reason = skip_reason(entry, limits.max_bytes)
@@ -387,6 +410,36 @@ spec:
         });
         let parsed = parse_asset(&json.to_string()).unwrap();
         assert!(parsed.validate().is_empty(), "{:?}", parsed.validate());
+    }
+
+    #[test]
+    fn partial_downloads_follow_selection_and_exclusions() {
+        let include = vec!["**/*.txt".into()];
+        let exclude = vec!["private/**".into(), "*.tmp".into()];
+        assert!(selected_for_scan("reports/report.txt.part", &include, &exclude).unwrap());
+        assert!(selected_for_scan("reports/report.txt.CRDOWNLOAD", &include, &exclude).unwrap());
+        assert!(!selected_for_scan("private/report.txt.part", &include, &exclude).unwrap());
+        assert!(!selected_for_scan("reports/image.pdf.part", &include, &exclude).unwrap());
+        assert!(!selected_for_scan(".tmp", &include, &exclude).unwrap());
+    }
+
+    #[tokio::test]
+    async fn timed_out_operation_releases_its_gate_after_the_os_call_returns() {
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(bounded(Duration::from_secs(1), move || {
+            let _ = started.send(());
+            let _ = receiver.recv();
+            Ok(())
+        }));
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let result = task.await.unwrap();
+        assert_eq!(result, Err(DocError::Unavailable));
+        sender.send(()).unwrap();
+        assert_eq!(bounded(Duration::from_secs(5), || Ok(())).await, Ok(()));
     }
 
     #[tokio::test]
