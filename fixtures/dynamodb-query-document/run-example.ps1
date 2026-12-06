@@ -174,7 +174,9 @@ try {
         if ($hits.Count -eq 0) { throw "Search did not return $path" }
         $text = ($hits | ForEach-Object { $_.text }) -join "`n"
         $amount = if ($document -eq 'customer-balance-before') { '200' } else { '250' }
+        $total = if ($document -eq 'customer-balance-before') { '300' } else { '350' }
         if (-not $text.Contains("| customer-1 | 2 | $amount |")) { throw "Unexpected cells in $path" }
+        if (-not $text.Contains("| total_balance | sum | $total |")) { throw "Unexpected derivation in $path" }
         $hash = [regex]::Match($text, 'Logical result hash: (sha256:[a-f0-9]{64})')
         $evidence = [regex]::Match($text, 'Evidence: (ev-[a-z0-9]+)')
         if (-not $hash.Success -or -not $evidence.Success) { throw "Missing provenance in $path" }

@@ -70,9 +70,10 @@ index using [shape.yaml](shape.yaml) and [runbook.yaml](runbook.yaml).
 
 Success reports both published and indexed paths, two evidence rows for each,
 the backfill refusal, and `Capture hashes differ after the source change.`
-The script asserts the before and after amounts, resolves both evidence IDs,
-and compares their logical hashes. It stops its hidden Matrix process and its
-`--rm` containers, then removes its network, on success or failure. If UTC
+The script asserts the before and after amounts and derived totals (`300` and
+`350`), resolves both evidence IDs, and compares their logical hashes. It stops
+its hidden Matrix process and its `--rm` containers, then removes its network,
+on success or failure. If UTC
 crosses midnight during the captures, rerun the fixture. Its date-filtered
 items do not retain overwritten values: they do not justify a history claim.
 
