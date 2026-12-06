@@ -39,7 +39,7 @@ use transport::{Operation, Transport};
 
 /// One declared table, read by one IAM identity. The host owns asset validation
 /// and must bind the same key/projection to the Mode A renderer.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DynamoConfig {
     pub source_id: String,
     pub region: String,
@@ -48,12 +48,25 @@ pub struct DynamoConfig {
     pub projection: Vec<Attribute>,
     pub consistent_read: bool,
     pub fips: bool,
+    /// Optional loopback-only DynamoDB Local endpoint.
+    pub emulator_endpoint: Option<String>,
     pub watermark_lookback_seconds: u32,
     pub allow_max_observed_watermark: bool,
     /// 1 for a sequential scan, 2 through 16 for parallel segments.
     pub segments: u8,
     pub egress: EgressSpec,
     pub role: RoleRequirements,
+}
+
+impl std::fmt::Debug for DynamoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamoConfig")
+            .field("source_id", &self.source_id)
+            .field("region", &self.region)
+            .field("table", &self.table)
+            .field("emulator_configured", &self.emulator_endpoint.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize)]
@@ -65,6 +78,7 @@ struct Connection {
     consistent_read: bool,
     #[serde(default)]
     fips: bool,
+    emulator_endpoint: Option<String>,
     watermark_lookback_seconds: Option<u32>,
     #[serde(default)]
     allow_max_observed_watermark: bool,
@@ -119,6 +133,7 @@ impl DynamoConfig {
             projection: connection.attributes,
             consistent_read: connection.consistent_read,
             fips: connection.fips,
+            emulator_endpoint: connection.emulator_endpoint,
             watermark_lookback_seconds: connection.watermark_lookback_seconds.unwrap_or(300),
             allow_max_observed_watermark: connection.allow_max_observed_watermark,
             segments: connection.segments.unwrap_or(1),
@@ -172,7 +187,16 @@ struct AttributeDefinition {
 
 impl DynamoAdapter {
     pub fn new(config: DynamoConfig) -> Result<Self> {
-        let transport = Transport::aws(&config.region, config.fips, &config.egress)?;
+        let transport = if let Some(endpoint) = &config.emulator_endpoint {
+            if config.fips {
+                return Err(Refusal::not_covered(
+                    "DynamoDB Local cannot use the AWS FIPS endpoint",
+                ));
+            }
+            Transport::emulator(&config.region, endpoint, &config.egress)?
+        } else {
+            Transport::aws(&config.region, config.fips, &config.egress)?
+        };
         Self::with_transport(config, transport)
     }
 

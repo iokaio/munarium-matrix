@@ -61,7 +61,6 @@ impl Credentials {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn local() -> Self {
         Self::new(
             "FictionalLocalKey".into(),
@@ -319,6 +318,7 @@ pub(crate) struct Transport {
     client: Client,
     provider: Result<Provider>,
     retry_quota: AtomicU32,
+    emulator: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -394,7 +394,35 @@ impl Transport {
             })?,
             provider,
             retry_quota: AtomicU32::new(MAX_RETRY_TOKENS),
+            emulator: false,
         })
+    }
+
+    /// DynamoDB Local uses fictional credentials and cannot reach a non-loopback host.
+    pub(crate) fn emulator(region: &str, raw: &str, egress: &EgressSpec) -> Result<Self> {
+        let url = Url::parse(raw)
+            .map_err(|_| Refusal::policy_denied("invalid DynamoDB Local endpoint"))?;
+        let host = check_endpoint_host(&url, egress)?;
+        if !raw.starts_with("http://127.0.0.1:")
+            || !egress.allow_private_ranges
+            || host != "127.0.0.1"
+            || url.scheme() != "http"
+            || url.port().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+        {
+            return Err(Refusal::policy_denied(
+                "DynamoDB Local requires an allowlisted loopback HTTP origin with a port",
+            ));
+        }
+        let mut transport = Self::new(
+            region,
+            url,
+            egress,
+            Ok(Provider::Static(Credentials::local())),
+        )?;
+        transport.emulator = true;
+        Ok(transport)
     }
 
     #[cfg(test)]
@@ -410,6 +438,9 @@ impl Transport {
     }
 
     pub(crate) fn principal(&self) -> &'static str {
+        if self.emulator {
+            return "dynamodb-local";
+        }
         match self.provider {
             Ok(Provider::Static(_)) => "aws-environment",
             Ok(Provider::Web(_)) => "aws-web-identity",

@@ -40,6 +40,7 @@ fn config() -> DynamoConfig {
         ],
         consistent_read: true,
         fips: false,
+        emulator_endpoint: None,
         watermark_lookback_seconds: 300,
         allow_max_observed_watermark: true,
         segments: 1,
@@ -58,6 +59,40 @@ fn identity() -> EffectiveIdentity {
         credential_ref: None,
         principal: "aws-environment".into(),
     }
+}
+
+#[test]
+fn local_emulator_requires_an_explicit_allowlisted_loopback_origin() {
+    let valid = DynamoConfig {
+        emulator_endpoint: Some("http://127.0.0.1:8000/".into()),
+        ..config()
+    };
+    let adapter = DynamoAdapter::new(valid.clone()).unwrap();
+    assert_eq!(adapter.transport.principal(), "dynamodb-local");
+    for endpoint in [
+        "http://192.0.2.1:8000/",
+        "http://localhost:8000/",
+        "http://127.1:8000/",
+        "https://127.0.0.1:8000/",
+        "http://127.0.0.1:8000/path",
+        "http://127.0.0.1:8000/?target=elsewhere",
+        "http://127.0.0.1:8000/#fragment",
+        "http://user@127.0.0.1:8000/",
+        "http://127.0.0.1/",
+    ] {
+        let mut changed = valid.clone();
+        changed.emulator_endpoint = Some(endpoint.into());
+        assert!(DynamoAdapter::new(changed).is_err(), "{endpoint}");
+    }
+    let mut changed = valid.clone();
+    changed.egress.allow_private_ranges = false;
+    assert!(DynamoAdapter::new(changed).is_err());
+    let mut changed = valid.clone();
+    changed.egress.allow_hosts.clear();
+    assert!(DynamoAdapter::new(changed).is_err());
+    let mut changed = valid;
+    changed.fips = true;
+    assert!(DynamoAdapter::new(changed).is_err());
 }
 
 fn description() -> JsonValue {
@@ -564,6 +599,14 @@ async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_ident
     else {
         panic!("expected a DynamoDB DataSource");
     };
+    let mut local_doc = doc.clone();
+    local_doc
+        .spec
+        .connection
+        .insert("emulatorEndpoint".into(), json!("http://127.0.0.1:8000/"));
+    local_doc.spec.egress = egress();
+    let local = DynamoConfig::from_data_source(&local_doc).unwrap();
+    assert!(DynamoAdapter::new(local).is_ok());
     let wiring = DynamoConfig::from_data_source(&doc).unwrap();
     assert_eq!(wiring.source_id, "inventory");
     assert_eq!(wiring.table, "Inventory");

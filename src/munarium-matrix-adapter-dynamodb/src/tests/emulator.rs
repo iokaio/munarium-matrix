@@ -230,6 +230,7 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
     }
     let mut config = config();
     config.source_id = "inventory".into();
+    config.emulator_endpoint = Some(endpoint.clone());
     config.key = vec!["id".into(), "version".into()];
     config.projection = vec![
         attr("id", AttributeKind::S, ColumnType::String),
@@ -237,9 +238,7 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         attr("amount", AttributeKind::N, ColumnType::Int64),
         attr("effective_at", AttributeKind::S, ColumnType::String),
     ];
-    let adapter =
-        DynamoAdapter::with_transport(config, Transport::local(&endpoint, &egress()).unwrap())
-            .unwrap();
+    let adapter = DynamoAdapter::new(config).unwrap();
     let schema = ResultSchema {
         columns: vec![
             Column::new("id", "id", ColumnType::String).key(),
