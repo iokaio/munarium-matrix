@@ -16,8 +16,10 @@
 //!   rather than handing back numbers nobody can later check.
 
 use crate::evidence::{seal, SealContext};
-use munarium_matrix_adapter::{bind_parameters, EffectiveIdentity, Limits, SourceAdapter};
-use munarium_matrix_core::{compile, Refusal};
+use munarium_matrix_adapter::{
+    bind_parameters, BoundParameters, EffectiveIdentity, Limits, SourceAdapter,
+};
+use munarium_matrix_core::Refusal;
 use munarium_matrix_server_client::ServerClient;
 use munarium_matrix_types::assets::QueryContractDoc;
 use munarium_matrix_types::contract::*;
@@ -92,6 +94,22 @@ fn statement_for(contract: &QueryContractDoc, dialect: &str) -> Result<String, R
     }
 }
 
+/// Arrange values in the order assigned to placeholders by the compiler.
+fn statement_parameters(
+    bound: &BoundParameters,
+    order: &[String],
+) -> Result<BoundParameters, Refusal> {
+    let mut result = BoundParameters::default();
+    for name in order {
+        let value = bound.get(name).ok_or_else(|| {
+            Refusal::not_covered(format!("statement parameter '{name}' was not supplied"))
+        })?;
+        result.index.insert(name.clone(), result.positional.len());
+        result.positional.push(value.clone());
+    }
+    Ok(result)
+}
+
 /// The effective ceiling: the smallest of every limit in play. A contract can
 /// only ever tighten the source's, and an intent can only tighten the
 /// contract's — nothing raises a ceiling by asking.
@@ -163,10 +181,13 @@ pub async fn execute_traced(
 
     // --- 2. Compile: parse, allowlist-walk, rewrite to placeholders.
     let declared = contract_schema(&contract.spec);
-    let scope = munarium_matrix_types::validate::compile_scope(&contract.spec);
-
     let statement = statement_for(contract, ctx.dialect)?;
-    let compiled = compile(&statement, ctx.dialect, &scope)?;
+    let compiled = munarium_matrix_types::validate::compile_contract_statement(
+        &contract.spec,
+        &statement,
+        ctx.dialect,
+    )?;
+    let statement_bound = statement_parameters(&bound, &compiled.parameter_order)?;
 
     // --- 3. Deadline. Checked before the call, and passed to the source so it
     // can cancel its own statement rather than being abandoned.
@@ -189,7 +210,13 @@ pub async fn execute_traced(
 
     // --- 4. Execute.
     let executed = adapter
-        .execute(&compiled.sql, &bound, ctx.identity, limits)
+        .execute_with_schema(
+            &compiled.sql,
+            &statement_bound,
+            ctx.identity,
+            limits,
+            &declared,
+        )
         .await?;
     let source_ms = (executed.ended_at - executed.started_at)
         .num_milliseconds()
@@ -564,6 +591,36 @@ pub async fn verify(
     out
 }
 
+/// Run verified questions against one stable observed source schema.
+/// A schema change during the run invalidates the verification outcome.
+pub async fn verify_with_fingerprint(
+    adapter: &dyn SourceAdapter,
+    server: &dyn ServerClient,
+    contract: &QueryContractDoc,
+    tenant: &str,
+    ctx: &ExecuteContext<'_>,
+) -> Result<(Vec<VerifiedQuestionOutcome>, String), Refusal> {
+    let (posture, before) = adapter.introspect().await?;
+    if !posture.ok() {
+        return Err(Refusal::policy_denied(
+            "source posture does not satisfy its requirements",
+        ));
+    }
+    let outcomes = verify(adapter, server, contract, tenant, ctx).await;
+    let (posture, after) = adapter.introspect().await?;
+    if !posture.ok() {
+        return Err(Refusal::policy_denied(
+            "source posture changed during verification",
+        ));
+    }
+    if before.fingerprint != after.fingerprint {
+        return Err(Refusal::schema_drift(
+            "source schema changed during contract verification",
+        ));
+    }
+    Ok((outcomes, before.fingerprint))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedQuestionOutcome {
     pub question: String,
@@ -576,7 +633,253 @@ pub struct VerifiedQuestionOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use munarium_matrix_core::compile;
     use munarium_matrix_core::{AuthorizationClass, RefusalClass};
+
+    struct SchemaAdapter(std::sync::Mutex<Option<munarium_matrix_core::ResultSchema>>);
+
+    struct FingerprintAdapter(std::sync::Mutex<std::collections::VecDeque<&'static str>>);
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for FingerprintAdapter {
+        fn kind(&self) -> &'static str {
+            "fingerprint-test"
+        }
+        fn adapter_version(&self) -> &'static str {
+            "test"
+        }
+        fn capabilities(&self) -> munarium_matrix_adapter::Capabilities {
+            munarium_matrix_adapter::Capabilities::minimal("sealed_result")
+        }
+        async fn probe(
+            &self,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ProbeResult> {
+            unreachable!()
+        }
+        async fn introspect(
+            &self,
+        ) -> munarium_matrix_adapter::Result<(
+            munarium_matrix_adapter::RolePosture,
+            munarium_matrix_adapter::SchemaFingerprint,
+        )> {
+            let fingerprint = self.0.lock().unwrap().pop_front().unwrap();
+            Ok((
+                munarium_matrix_adapter::RolePosture {
+                    principal: "test".into(),
+                    checks: vec![],
+                },
+                munarium_matrix_adapter::SchemaFingerprint {
+                    fingerprint: fingerprint.into(),
+                    tables: vec![],
+                },
+            ))
+        }
+        async fn read_batch(
+            &self,
+            _: &str,
+            _: &[String],
+            _: &munarium_matrix_core::checkpoint::Checkpoint,
+            _: munarium_matrix_adapter::ReadMode<'_>,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::RecordBatch> {
+            unreachable!()
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: &BoundParameters,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_requires_a_stable_source_fingerprint() {
+        let mut contract = contract();
+        contract.spec.verified_questions.clear();
+        let domains = BTreeMap::new();
+        let identity = EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "reader".into(),
+        };
+        let ctx = ExecuteContext {
+            source_id: "crm",
+            source_version: 1,
+            dialect: "postgres",
+            pinned_domains: &domains,
+            identity: &identity,
+            authorization_class: AuthorizationClass::default(),
+            source_limits: Limits {
+                max_rows: 10,
+                max_bytes: 1024,
+                timeout_ms: 1000,
+            },
+        };
+        let server = munarium_matrix_server_client::MockServer::new();
+        let stable = FingerprintAdapter(std::sync::Mutex::new(["a", "a"].into()));
+        let (outcomes, fingerprint) =
+            verify_with_fingerprint(&stable, &server, &contract, "tenant", &ctx)
+                .await
+                .unwrap();
+        assert!(outcomes.is_empty());
+        assert_eq!(fingerprint, "a");
+        let changing = FingerprintAdapter(std::sync::Mutex::new(["a", "b"].into()));
+        assert_eq!(
+            verify_with_fingerprint(&changing, &server, &contract, "tenant", &ctx)
+                .await
+                .unwrap_err()
+                .code,
+            "schema_drift"
+        );
+    }
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for SchemaAdapter {
+        fn kind(&self) -> &'static str {
+            "schema-test"
+        }
+        fn adapter_version(&self) -> &'static str {
+            "test"
+        }
+        fn capabilities(&self) -> munarium_matrix_adapter::Capabilities {
+            let mut c = munarium_matrix_adapter::Capabilities::minimal("sealed_result");
+            c.query_contracts = true;
+            c
+        }
+        async fn probe(
+            &self,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ProbeResult> {
+            unimplemented!()
+        }
+        async fn introspect(
+            &self,
+        ) -> munarium_matrix_adapter::Result<(
+            munarium_matrix_adapter::RolePosture,
+            munarium_matrix_adapter::SchemaFingerprint,
+        )> {
+            unimplemented!()
+        }
+        async fn read_batch(
+            &self,
+            _: &str,
+            _: &[String],
+            _: &munarium_matrix_core::checkpoint::Checkpoint,
+            _: munarium_matrix_adapter::ReadMode<'_>,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::RecordBatch> {
+            unimplemented!()
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: &BoundParameters,
+            _: &EffectiveIdentity,
+            _: Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+            panic!("schema-aware path expected")
+        }
+        async fn execute_with_schema(
+            &self,
+            _: &str,
+            _: &BoundParameters,
+            _: &EffectiveIdentity,
+            _: Limits,
+            schema: &munarium_matrix_core::ResultSchema,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+            *self.0.lock().unwrap() = Some(schema.clone());
+            Err(Refusal::not_covered("captured schema"))
+        }
+    }
+
+    #[tokio::test]
+    async fn execution_passes_the_declared_contract_schema_to_the_adapter() {
+        let adapter = SchemaAdapter(std::sync::Mutex::new(None));
+        let c = contract();
+        let domains = BTreeMap::new();
+        let identity = EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "reader".into(),
+        };
+        let ctx = ExecuteContext {
+            source_id: "crm",
+            source_version: 1,
+            dialect: "postgres",
+            pinned_domains: &domains,
+            identity: &identity,
+            authorization_class: AuthorizationClass::default(),
+            source_limits: Limits {
+                max_rows: 100,
+                max_bytes: 1 << 20,
+                timeout_ms: 1000,
+            },
+        };
+        let error = execute(
+            &adapter,
+            &munarium_matrix_server_client::MockServer::new(),
+            &c,
+            &intent(as_of("2026-06-30")),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "captured schema");
+        let schema = adapter.0.lock().unwrap().clone().unwrap();
+        assert_eq!(schema, contract_schema(&c.spec));
+        assert_eq!(schema.order_by, vec!["region"]);
+        assert!(schema.columns[0].key);
+        assert_eq!(schema.columns[1].scale, Some(2));
+        assert_eq!(schema.columns[1].unit.as_deref(), Some("USD"));
+    }
+
+    #[tokio::test]
+    async fn dynamodb_contract_compiles_through_the_worker_path() {
+        let adapter = SchemaAdapter(std::sync::Mutex::new(None));
+        let mut c = contract();
+        let mut statement = c.spec.statement_by_dialect.remove("postgres").unwrap();
+        statement.inline = Some("SELECT region FROM opportunities WHERE region = :as_of".into());
+        c.spec
+            .statement_by_dialect
+            .insert("dynamodb-partiql".into(), statement);
+        let domains = BTreeMap::new();
+        let identity = EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "reader".into(),
+        };
+        let ctx = ExecuteContext {
+            source_id: "crm",
+            source_version: 1,
+            dialect: "dynamodb-partiql",
+            pinned_domains: &domains,
+            identity: &identity,
+            authorization_class: AuthorizationClass::default(),
+            source_limits: Limits {
+                max_rows: 100,
+                max_bytes: 1 << 20,
+                timeout_ms: 1000,
+            },
+        };
+        let error = execute(
+            &adapter,
+            &munarium_matrix_server_client::MockServer::new(),
+            &c,
+            &intent(as_of("2026-06-30")),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "captured schema");
+        assert_eq!(
+            adapter.0.lock().unwrap().as_ref(),
+            Some(&contract_schema(&c.spec))
+        );
+    }
 
     /// The COMMITTED fixture, not a copy of it.
     ///
@@ -741,6 +1044,23 @@ mod tests {
         assert_eq!(compiled.parameter_order, vec!["as_of".to_string()]);
         assert!(compiled.sql.contains("$1"));
         assert!(!compiled.sql.contains("2026-06-30"));
+    }
+
+    #[test]
+    fn statement_bindings_follow_placeholder_order_and_refuse_missing_values() {
+        use munarium_matrix_core::Value;
+
+        let bound = BoundParameters {
+            positional: vec![Value::Int64(10), Value::Int64(20), Value::Int64(30)],
+            index: [("a".into(), 0), ("b".into(), 1), ("unused".into(), 2)]
+                .into_iter()
+                .collect(),
+        };
+        let ordered = statement_parameters(&bound, &["b".into(), "a".into()]).unwrap();
+        assert_eq!(ordered.positional, vec![Value::Int64(20), Value::Int64(10)]);
+        assert_eq!(ordered.get("a"), Some(&Value::Int64(10)));
+        assert_eq!(ordered.get("b"), Some(&Value::Int64(20)));
+        assert!(statement_parameters(&bound, &["missing".into()]).is_err());
     }
 
     #[test]

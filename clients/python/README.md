@@ -54,6 +54,16 @@ async with AsyncMatrixClient("https://matrix.example", token="...") as mx:
     await mx.sync("crm")
 ```
 
+### Query documents
+
+The [query-document example](examples/query_document.py) declares ordered
+sections with typed parameter bindings, queues a date, and reads slice status.
+Apply its referenced query contracts and configure their source first. Both
+the synchronous and asynchronous clients provide `apply_query_document`,
+`run_query_document`, and `query_document_slices`. A queued job is not yet a
+published document: inspect the returned slice status for completion or a
+typed refusal.
+
 ### Folder documents
 
 The 1.5.2 folder helper derives the source scope and produces JSON accepted by
@@ -65,8 +75,15 @@ while `mgmt` reads status, skips and denials or resets a pass.
 from munarium_matrix import FolderSource, FolderTarget, MatrixClient
 
 target = FolderTarget("documents", "uploads/documents", "loader", "env:INGEST_TOKEN")
-source = FolderSource("docs", 1, "documents", "readers", target,
-                      include=("**/*.md",), exclude=("drafts/**",))
+source = FolderSource(
+    "docs",
+    1,
+    "documents",
+    "readers",
+    target,
+    include=("**/*.md",),
+    exclude=("drafts/**",),
+)
 with MatrixClient("http://127.0.0.1:18190", token="rw-token") as mx:
     mx.apply(source.to_json())
     mx.sync_documents("docs")

@@ -23,7 +23,7 @@ silently substitutes a different adapter: it refuses, by name.
 | **mysql** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `mysql` tier |
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
 | [**cosmos**](cosmos.md) | snapshot + watermark, deletion detection unavailable | `not_covered` — declared projections only | `sealed_result` | Axum fake and Linux vNext emulator (AMD64). Live service testing pending. |
-| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | `not_covered` | `sealed_result` | Axum protocol tests and DynamoDB Local 3.3.2 on amd64. Live service and worker coverage testing pending. |
+| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | [PartiQL SELECT](dynamodb.md#mode-b-queries); key-bounded or explicitly declared, budgeted scan | `sealed_result` | Axum protocol tests, DynamoDB Local and a local Server search fixture. Live AWS qualification pending. |
 | **[Document sources](document-sources.md)** | Version-pinned binary sync when a connector is registered | — | Resume by cursor and Server path plus content hash | Foundation transport fakes and opt-in PostgreSQL worker tests. See local and live validation by connector. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
@@ -44,6 +44,12 @@ legacy tables; the class starts with no checkpoint or fingerprint. Legacy
 reconcile jobs without an identifiable class are refused and can be submitted
 again after checking the source declaration.
 
+Query documents use each section’s Mode B contract path. Their PostgreSQL
+worker test covers joined tables and two slices against a Server test double.
+A separate local Server 1.5.2 and Lens CPU 1.5.2 run indexed and searched
+both paths. Other adapters have not been qualified for this feature.
+See the [query-document guide](../guides/query-documents.md).
+
 The [document connector matrix](document-sources.md#connector-coverage) lists
 change detection, ACL coverage, registration and validation for all ten
 connectors.
@@ -52,6 +58,9 @@ The registered [folder source](local-folder.md) reads a read-only mounted
 directory, uses content hashes for versions and requires a Server class for
 the entire source. The fictional Docker example exercises sync and retrieval
 against a local Server; cloud-synced files must be available offline.
+
+The [DynamoDB query-document guide](../guides/dynamodb-query-documents.md)
+describes the separately run Server search fixture and its integration status.
 
 **What an Enterprise adapter must satisfy** is a specification, not an
 inventory of runs: exact decimals survive the wire at their declared scale; a

@@ -188,7 +188,9 @@ async fn sync_loop(state: Arc<AppState>) {
         match state.store.claim_sync_job(&worker, job_lease_secs()).await {
             Ok(Some(job)) => {
                 let id = job.id.clone();
-                let outcome = if job.is_document {
+                let outcome = if job.is_query_document {
+                    crate::query_documents::run_job(&state, &job).await
+                } else if job.is_document {
                     crate::document_sources::run_job(&state, &job).await
                 } else {
                     run_one_sync(&state, &job).await
@@ -207,7 +209,16 @@ async fn sync_loop(state: Arc<AppState>) {
                         ("failed", Some(r.message.as_str()))
                     }
                 };
-                if let Err(e) = state.store.finish_sync_job(&id, status, detail).await {
+                let finish = if job.is_query_document {
+                    state
+                        .store
+                        .finish_query_document_job(&job, outcome.as_ref().err())
+                        .await
+                        .map(|_| ())
+                } else {
+                    state.store.finish_sync_job(&id, status, detail).await
+                };
+                if let Err(e) = finish {
                     // The one genuinely bad case: we cannot record what
                     // happened, so the job may be re-claimed after its lease
                     // expires. Say so loudly.

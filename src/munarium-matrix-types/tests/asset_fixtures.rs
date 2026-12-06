@@ -49,6 +49,31 @@ fn every_valid_fixture_parses_and_validates_clean() {
 }
 
 #[test]
+fn query_document_requires_safe_pinned_and_explicit_declarations() {
+    let fixture = include_str!("../../../fixtures/assets/valid/query-document.yaml");
+    for yaml in [
+        fixture.replace("reports/pipeline", "evidence/pipeline"),
+        fixture.replace("open-opportunities@1", "open-opportunities"),
+        fixture.replace("open-opportunities@1", "open-opportunities@0"),
+        fixture.replace("sourceClass: sales", "sourceClass: '..'"),
+        fixture.replace("slice: true", "slice: false"),
+        fixture.replace("\"2026-10-31\"", "\"2026-09-30\""),
+        fixture.replace("name: accounts", "name: opportunities"),
+        fixture.replace("accessLevel: 2", "accessLevel: -1"),
+    ] {
+        let asset = parse_asset(&yaml).unwrap();
+        assert!(asset.validate().iter().any(is_error), "accepted {yaml}");
+    }
+    for yaml in [
+        fixture.replace("accessLevel: 2, ", ""),
+        fixture.replace("compartments: [sales]", "compartment: [sales]"),
+        fixture.replace("slice: true", "slice: true, extra: 1"),
+    ] {
+        assert!(parse_asset(&yaml).is_err(), "accepted {yaml}");
+    }
+}
+
+#[test]
 fn dynamodb_kind_round_trips_without_the_adapter_crate() {
     use munarium_matrix_types::{assets::AdapterKind, Asset};
 
@@ -181,7 +206,7 @@ const NO_FIXTURE: &[(&str, &str)] = &[
     ),
     (
         "authorization.classes-ignored",
-        "advisory: classes declared under source_native are inert, not invalid",
+        "advisory: source_native uses the first class and ignores additional classes",
     ),
     (
         "mapping.authority-inert",

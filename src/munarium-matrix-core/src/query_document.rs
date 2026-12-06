@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure rendering for sealed query-document sections.
+
+use crate::derivation::ComputedDerivation;
+use crate::result::{RowIdRule, TypedResult};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+pub const QUERY_DOCUMENT_RENDER_VERSION: &str = "query-documents@1";
+
+/// One section's result and provenance. The caller must supply the evidence ID
+/// and snapshot of the same execution that produced `result`.
+pub struct QueryDocumentSection<'a> {
+    pub title: &'a str,
+    pub description: &'a str,
+    pub parameters: &'a BTreeMap<String, String>,
+    pub result: &'a TypedResult,
+    /// True only if the sealed manifest reports complete coverage.
+    pub complete: bool,
+    pub derivations: &'a [ComputedDerivation],
+    pub evidence_id: &'a str,
+    pub snapshot: &'a str,
+    pub captured_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum QueryDocumentRenderError {
+    #[error("invalid output path")]
+    InvalidPath,
+    #[error("a query document requires at least one section")]
+    NoSections,
+    #[error("a section has no evidence ID")]
+    MissingEvidence,
+    #[error("a truncated result cannot be rendered")]
+    Truncated,
+    #[error("a denied column is present in the result")]
+    DeniedColumn,
+    #[error("invalid result: {0}")]
+    InvalidResult(String),
+}
+
+/// Rendered bytes are a function of the inputs; retry callers must retain the
+/// first publication's captured times and evidence references.
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueryDocument {
+    pub path: String,
+    pub body: String,
+}
+
+fn segment_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '|' => out.push_str("&#124;"),
+            '\\' => out.push_str("&#92;"),
+            '\n' | '\r' => out.push_str("<br>"),
+            c if c.is_control() => out.push_str("&#xfffd;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn render_query_document(
+    prefix: &str,
+    name: &str,
+    slice: chrono::NaiveDate,
+    sections: &[QueryDocumentSection<'_>],
+) -> Result<QueryDocument, QueryDocumentRenderError> {
+    if prefix.len() > 900
+        || !prefix.split('/').all(segment_ok)
+        || prefix.split('/').next() == Some("evidence")
+        || !segment_ok(name)
+    {
+        return Err(QueryDocumentRenderError::InvalidPath);
+    }
+    if sections.is_empty() {
+        return Err(QueryDocumentRenderError::NoSections);
+    }
+    let path = format!("{prefix}/{name}/{slice}.md");
+    if path.len() > 1024 {
+        return Err(QueryDocumentRenderError::InvalidPath);
+    }
+    let mut body = format!(
+        "# {}\n\nSlice: {slice}\n\nRender version: {QUERY_DOCUMENT_RENDER_VERSION}\n",
+        escape(name)
+    );
+    for section in sections {
+        let result = section.result;
+        if section.evidence_id.trim().is_empty() {
+            return Err(QueryDocumentRenderError::MissingEvidence);
+        }
+        if result.truncated || !section.complete {
+            return Err(QueryDocumentRenderError::Truncated);
+        }
+        result
+            .validate()
+            .map_err(|e| QueryDocumentRenderError::InvalidResult(e.to_string()))?;
+        if result.schema.columns.iter().any(|column| {
+            result.denied_columns.iter().any(|denied| {
+                denied.eq_ignore_ascii_case(&column.name) || denied.eq_ignore_ascii_case(&column.id)
+            })
+        }) {
+            return Err(QueryDocumentRenderError::DeniedColumn);
+        }
+        write!(
+            body,
+            "\n## {}\n\n{}\n\n",
+            escape(section.title),
+            escape(section.description)
+        )
+        .unwrap();
+        writeln!(body, "Captured at: {}  ", section.captured_at.to_rfc3339()).unwrap();
+        writeln!(body, "Snapshot: {}  ", escape(section.snapshot)).unwrap();
+        writeln!(body, "Evidence: {}  ", escape(section.evidence_id)).unwrap();
+        writeln!(
+            body,
+            "Logical result hash: {}  ",
+            crate::logical_result_hash(result)
+        )
+        .unwrap();
+        writeln!(body, "Row count: {}  ", result.rows.len()).unwrap();
+        body.push_str(
+            "Completeness: complete\n\n### Parameters\n\n| Name | Value |\n| --- | --- |\n",
+        );
+        for (name, value) in section.parameters {
+            writeln!(body, "| {} | {} |", escape(name), escape(value)).unwrap();
+        }
+        body.push_str("\n### Results\n\n");
+        for column in &result.schema.columns {
+            write!(
+                body,
+                "| {} ({}, {}) ",
+                escape(&column.name),
+                column.ty.as_str(),
+                escape(column.unit.as_deref().unwrap_or("no unit"))
+            )
+            .unwrap();
+        }
+        body.push_str("|\n");
+        for _ in &result.schema.columns {
+            body.push_str("| --- ");
+        }
+        body.push_str("|\n");
+        let mut rows: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| {
+                let values: Vec<_> = row
+                    .cells
+                    .iter()
+                    .map(|cell| cell.canonical_text().unwrap_or_default())
+                    .collect();
+                let bytes: Vec<_> = row
+                    .cells
+                    .iter()
+                    .map(|cell| cell.canonical_bytes())
+                    .collect();
+                (bytes, values)
+            })
+            .collect();
+        if result.schema.row_id_rule == RowIdRule::Keys {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        for (_, values) in rows {
+            for value in values {
+                write!(body, "| {} ", escape(&value)).unwrap();
+            }
+            body.push_str("|\n");
+        }
+        body.push_str(
+            "\n### Derivations\n\n| Name | Operation | Value | Unit |\n| --- | --- | --- | --- |\n",
+        );
+        for d in section.derivations {
+            writeln!(
+                body,
+                "| {} | {} | {} | {} |",
+                escape(&d.reference),
+                d.op.as_str(),
+                escape(d.value.as_deref().unwrap_or("undefined")),
+                escape(d.unit.as_deref().unwrap_or(""))
+            )
+            .unwrap();
+        }
+    }
+    Ok(QueryDocument { path, body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AuthorizationClass, Column, ColumnType, ResultSchema, Row, Value};
+
+    fn result() -> TypedResult {
+        TypedResult {
+            schema: ResultSchema {
+                columns: vec![
+                    Column::new("id", "id", ColumnType::Int64).key(),
+                    Column::new("amount", "amount", ColumnType::Int64).unit("USD"),
+                ],
+                row_id_rule: RowIdRule::Keys,
+                order_by: vec![],
+            },
+            rows: vec![
+                Row::new(vec![Value::Int64(2), Value::Int64(20)]),
+                Row::new(vec![Value::Int64(1), Value::Int64(10)]),
+            ],
+            truncated: false,
+            denied_columns: vec!["secret".into()],
+            authorization_class: AuthorizationClass::default(),
+        }
+    }
+
+    fn section<'a>(
+        result: &'a TypedResult,
+        params: &'a BTreeMap<String, String>,
+        evidence: &'a str,
+    ) -> QueryDocumentSection<'a> {
+        QueryDocumentSection {
+            title: "Pipeline",
+            description: "Open | opportunities",
+            parameters: params,
+            result,
+            complete: true,
+            derivations: &[],
+            evidence_id: evidence,
+            snapshot: "position-1",
+            captured_at: chrono::DateTime::parse_from_rfc3339("2026-10-31T12:00:00Z")
+                .unwrap()
+                .to_utc(),
+        }
+    }
+
+    #[test]
+    fn renders_distinct_slices_and_two_separately_cited_sections() {
+        let data = result();
+        let params = BTreeMap::from([("as_of".into(), "2026-10-31".into())]);
+        let sections = [
+            section(&data, &params, "ev-one"),
+            section(&data, &params, "ev-two"),
+        ];
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        let a = render_query_document("reports/pipeline", "monthly", date, &sections).unwrap();
+        assert_eq!(
+            a,
+            render_query_document("reports/pipeline", "monthly", date, &sections).unwrap()
+        );
+        assert_eq!(a.path, "reports/pipeline/monthly/2026-10-31.md");
+        assert_ne!(
+            a.path,
+            render_query_document(
+                "reports/pipeline",
+                "monthly",
+                date.succ_opt().unwrap(),
+                &sections
+            )
+            .unwrap()
+            .path
+        );
+        assert!(a.body.contains("Evidence: ev-one") && a.body.contains("Evidence: ev-two"));
+        assert!(a.body.contains("amount (int64, USD)"));
+        assert!(a.body.contains("Open &#124; opportunities"));
+        assert!(!a.body.contains("secret"));
+        let mut reversed = data.clone();
+        reversed.rows.reverse();
+        let other = [
+            section(&reversed, &params, "ev-one"),
+            section(&reversed, &params, "ev-two"),
+        ];
+        assert_eq!(
+            a,
+            render_query_document("reports/pipeline", "monthly", date, &other).unwrap()
+        );
+    }
+
+    #[test]
+    fn refuses_unsafe_or_incomplete_input() {
+        let mut data = result();
+        let params = BTreeMap::new();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        assert_eq!(
+            render_query_document(
+                "../reports",
+                "monthly",
+                date,
+                &[section(&data, &params, "ev")]
+            ),
+            Err(QueryDocumentRenderError::InvalidPath)
+        );
+        assert_eq!(
+            render_query_document(
+                "evidence",
+                "monthly",
+                date,
+                &[section(&data, &params, "ev")]
+            ),
+            Err(QueryDocumentRenderError::InvalidPath)
+        );
+        assert_eq!(
+            render_query_document("reports", "monthly", date, &[section(&data, &params, "")]),
+            Err(QueryDocumentRenderError::MissingEvidence)
+        );
+        data.truncated = true;
+        assert_eq!(
+            render_query_document("reports", "monthly", date, &[section(&data, &params, "ev")]),
+            Err(QueryDocumentRenderError::Truncated)
+        );
+        data.truncated = false;
+        let mut incomplete = section(&data, &params, "ev");
+        incomplete.complete = false;
+        assert_eq!(
+            render_query_document("reports", "monthly", date, &[incomplete]),
+            Err(QueryDocumentRenderError::Truncated)
+        );
+        data.denied_columns.push("AMOUNT".into());
+        assert_eq!(
+            render_query_document("reports", "monthly", date, &[section(&data, &params, "ev")]),
+            Err(QueryDocumentRenderError::DeniedColumn)
+        );
+    }
+}

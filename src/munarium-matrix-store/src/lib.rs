@@ -19,6 +19,7 @@ pub mod document_sources;
 pub mod journal;
 pub mod metric_views;
 pub mod promotions;
+pub mod query_documents;
 pub mod queue;
 pub mod registry;
 pub mod reports;

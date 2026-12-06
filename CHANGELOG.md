@@ -1,9 +1,19 @@
 # Munarium Matrix — release notes
 
-## 1.5.2 — maintenance release (unreleased)
+## 1.5.2 — unreleased
 
 ### Added
 
+- Add DynamoDB PartiQL query contracts with key-bounded reads and explicitly
+  declared, budgeted scans. DynamoDB Local covers
+  typed paginated reads and verified questions sealed through a mock Server.
+  The query-document fixture exercises search with a local Server; live AWS
+  qualification remains pending. See
+  [DynamoDB Mode B](docs/adapters/dynamodb.md#mode-b-queries).
+
+- Add dated [query documents](docs/guides/query-documents.md) with ordered
+  contract sections, sealed evidence, history declarations and immutable
+  publication reservations. Add Matrix control APIs and client helpers.
 - Add the [folder document source](docs/adapters/local-folder.md) for local and
   mounted documents, with confined reads, content-hash versions, polling,
   skip diagnostics and operator-reviewed deletion denials. A fictional
@@ -17,6 +27,7 @@
 
 - Mode B queries, DataView and MetricView reads, sync and reconcile use the authorization class's own credential.
 - Mode A sync refuses multiple authorization classes when separate destinations cannot be verified.
+- Bind query parameters in the order the statement uses them.
 
 ## 1.5.1 — maintenance release (unreleased)
 

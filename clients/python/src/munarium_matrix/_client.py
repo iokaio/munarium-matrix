@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 import httpx
+
+from ._query_documents import QueryDocument, QueryDocumentSlice, decode_slices
 
 if TYPE_CHECKING:
     # `Self` is `typing.Self` only from 3.11, and this package's floor is
@@ -19,6 +24,16 @@ if TYPE_CHECKING:
 DEFAULT_TIMEOUT = 30.0
 """Seconds. Long enough for a verify that runs a contract's whole suite
 against a cold warehouse, short enough that a wedged call is not forever."""
+
+
+def _query_document_name(name: str) -> str:
+    if (
+        len(name) > 140
+        or name in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:@[1-9][0-9]*)?", name)
+    ):
+        raise ValueError("invalid query-document name")
+    return name
 
 
 class MatrixError(Exception):
@@ -376,6 +391,29 @@ class MatrixClient(_Base):
             unchanged=bool(raw.get("unchanged", False)),
         )
 
+    def apply_query_document(self, document: QueryDocument) -> ApplyOutcome:
+        """Apply a typed declaration; Matrix remains the validation authority."""
+        return self.apply(json.dumps(document.as_dict()))
+
+    def run_query_document(self, name: str, slice: date) -> JobAccepted:
+        raw = self._request(
+            "POST",
+            f"/v1/query-documents/{_query_document_name(name)}/runs",
+            json={"slice": slice.isoformat()},
+        ).json()
+        return JobAccepted(
+            accepted=int(raw["accepted"]),
+            jobs=list(raw["jobs"]),
+            detail=str(raw["detail"]),
+        )
+
+    def query_document_slices(self, name: str) -> list[QueryDocumentSlice]:
+        return decode_slices(
+            self._request(
+                "GET", f"/v1/query-documents/{_query_document_name(name)}/slices"
+            ).json()
+        )
+
     def validate(self, yaml: str) -> Validation:
         """Matrix's own verdict and its findings.
 
@@ -630,6 +668,32 @@ class AsyncMatrixClient(_Base):
             asset_ref=raw.get("asset_ref", ""),
             kind=raw.get("kind", ""),
             unchanged=bool(raw.get("unchanged", False)),
+        )
+
+    async def apply_query_document(self, document: QueryDocument) -> ApplyOutcome:
+        return await self.apply(json.dumps(document.as_dict()))
+
+    async def run_query_document(self, name: str, slice: date) -> JobAccepted:
+        raw = (
+            await self._request(
+                "POST",
+                f"/v1/query-documents/{_query_document_name(name)}/runs",
+                json={"slice": slice.isoformat()},
+            )
+        ).json()
+        return JobAccepted(
+            accepted=int(raw["accepted"]),
+            jobs=list(raw["jobs"]),
+            detail=str(raw["detail"]),
+        )
+
+    async def query_document_slices(self, name: str) -> list[QueryDocumentSlice]:
+        return decode_slices(
+            (
+                await self._request(
+                    "GET", f"/v1/query-documents/{_query_document_name(name)}/slices"
+                )
+            ).json()
         )
 
     async def validate(self, yaml: str) -> Validation:

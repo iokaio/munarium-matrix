@@ -18,9 +18,8 @@ suspected vulnerabilities go to the private channel in
 | Transport | REST | REST | REST |
 | Runtime dependencies | `httpx` | none beyond the shared framework | Jackson databind |
 
-None of them has a gRPC transport. Matrix's gRPC plane serves
-`MatrixQuery/Execute` alone, a service-to-service call the Server makes while
-answering a turn; see the [release notes](CHANGELOG.md#accepted-limitations).
+None of them has a gRPC transport. Matrix's gRPC plane serves query execution
+and query-document control; see the [gRPC reference](../docs/api/grpc.md).
 
 ## Installation and publication
 

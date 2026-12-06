@@ -2,10 +2,7 @@
 """Munarium Matrix — the Python client for the structured-evidence plane.
 
 The client for Matrix. It speaks Matrix's REST API and nothing
-else: there is no gRPC transport here, because Matrix's gRPC plane serves
-`Execute` alone and `Execute` is service-to-service — the server calls it, not
-an application. When that changes, this package grows a transport rather than
-a second client.
+else: there is no gRPC transport in this package.
 
 What it deliberately does NOT do, mirroring the Rust client:
 
@@ -43,6 +40,14 @@ from ._client import (
     Version,
 )
 from ._folder import FOLDER_MEDIA_TYPES, FolderSource, FolderTarget, folder_scope_id
+from ._query_documents import (
+    LiteralBinding,
+    QueryDocument,
+    QueryDocumentRefusal,
+    QueryDocumentSection,
+    QueryDocumentSlice,
+    SliceBinding,
+)
 
 __all__ = [
     "FOLDER_MEDIA_TYPES",
@@ -51,10 +56,16 @@ __all__ = [
     "FolderSource",
     "FolderTarget",
     "JobAccepted",
+    "LiteralBinding",
     "MatrixClient",
     "MatrixError",
     "PromotionGates",
     "PromotionStatus",
+    "QueryDocument",
+    "QueryDocumentRefusal",
+    "QueryDocumentSection",
+    "QueryDocumentSlice",
+    "SliceBinding",
     "Validation",
     "ValidationFinding",
     "VerifiedQuestion",

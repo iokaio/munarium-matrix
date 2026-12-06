@@ -14,6 +14,7 @@ vocabulary; it never widens the contract.
 |---|---|---|
 | `DataSource` | Adapter kind, connection metadata, `credentialRef`, egress allowlist, the role posture the source principal must have, limits, sync policy | below |
 | `DocumentSource` | Document connector, credential references, egress, verified scope, byte limit and Server ingest targets by class | [document sources](adapters/document-sources.md), [local folders](adapters/local-folder.md) |
+| `QueryDocument` | Ordered contract sections, bindings, dates, output prefix and authorization class | [query documents](guides/query-documents.md) |
 | `QueryContract` | One reviewed SQL statement per dialect, typed parameters, the tables and columns it may read, the result schema, verified questions | [mode B](guides/mode-b-query.md) |
 | `DataView` / `MetricView` | Closed lists of measures and dimensions over a native aggregate or a provider's semantic layer | [mode B](guides/mode-b-query.md) |
 | `ClaimMapping` | Row identity, properties, aliases, temporal meaning, shadow or authoritative mode, authority scopes | [mode C](guides/mode-c-reconcile.md) |
@@ -24,6 +25,11 @@ are complete and annotated; start from
 [`contract.open-pipeline.yaml`](../fixtures/assets/valid/contract.open-pipeline.yaml).
 Every file under [`fixtures/assets/invalid/`](../fixtures/assets/invalid/) is
 one fail-closed rule, named for the finding it produces.
+
+For a DynamoDB query, start with the [PartiQL configuration and local
+fixture](adapters/dynamodb.md#mode-b-queries). The fixture verifies and seals
+to a mock Server. The [DynamoDB query-document guide](guides/dynamodb-query-documents.md)
+describes the separate Server search walkthrough and its integration requirement.
 
 A `DataSource` names a **reference** to a credential, never a value:
 `credentialRef: matrix-crm` resolves at call time from

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The gRPC data plane: `matrix.v1.MatrixQuery`, one server-streaming
-//! `Execute`, on its own port.
+//! The gRPC plane: streaming query execution and query-document control.
 //!
 //! Three rules, each with a scenario in the `grpc` conformance tier:
 //!
@@ -60,7 +59,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn metadata_str<'a>(req: &'a Request<ExecuteRequest>, key: &str) -> Option<&'a str> {
+fn metadata_str<'a, T>(req: &'a Request<T>, key: &str) -> Option<&'a str> {
     req.metadata().get(key).and_then(|v| v.to_str().ok())
 }
 
@@ -68,13 +67,106 @@ fn metadata_str<'a>(req: &'a Request<ExecuteRequest>, key: &str) -> Option<&'a s
 impl MatrixQuery for MatrixQuerySvc {
     type ExecuteStream = Pin<Box<dyn Stream<Item = Result<ExecuteEvent, Status>> + Send>>;
 
+    async fn run_query_document(
+        &self,
+        req: Request<pb::RunQueryDocumentRequest>,
+    ) -> Result<Response<pb::RunQueryDocumentResponse>, Status> {
+        if !self.state.config.role.serves_control() {
+            return Err(Status::unimplemented(
+                "role does not serve query-document control",
+            ));
+        }
+        let bearer = metadata_str(&req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
+        let caller = self
+            .state
+            .authenticate(bearer)
+            .map_err(|p| Status::unauthenticated(p.detail))?;
+        caller
+            .require_rw()
+            .map_err(|p| Status::permission_denied(p.detail))?;
+        let inner = req.into_inner();
+        let date = chrono::NaiveDate::parse_from_str(&inner.slice, "%Y-%m-%d");
+        let outcome = match date {
+            Ok(date) if date.to_string() == inner.slice => {
+                crate::query_documents::enqueue_slice(
+                    &self.state,
+                    &caller,
+                    &inner.name,
+                    date,
+                    "grpc",
+                )
+                .await
+            }
+            _ => Err(munarium_matrix_core::Refusal::invalid(
+                "asset_invalid",
+                "slice must use YYYY-MM-DD",
+            )),
+        };
+        use pb::run_query_document_response::Outcome;
+        let outcome = match outcome {
+            Ok(accepted) => Outcome::JobId(
+                accepted
+                    .jobs
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Status::internal("enqueue returned no job"))?,
+            ),
+            Err(refusal) => Outcome::Refusal((&refusal).into()),
+        };
+        Ok(Response::new(pb::RunQueryDocumentResponse {
+            outcome: Some(outcome),
+        }))
+    }
+
+    async fn list_query_document_slices(
+        &self,
+        req: Request<pb::ListQueryDocumentSlicesRequest>,
+    ) -> Result<Response<pb::ListQueryDocumentSlicesResponse>, Status> {
+        if !self.state.config.role.serves_control() {
+            return Err(Status::unimplemented(
+                "role does not serve query-document control",
+            ));
+        }
+        let bearer = metadata_str(&req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
+        let caller = self
+            .state
+            .authenticate(bearer)
+            .map_err(|p| Status::unauthenticated(p.detail))?;
+        let inner = req.into_inner();
+        use pb::list_query_document_slices_response::Outcome;
+        let outcome =
+            match crate::query_documents::list_slices(&self.state, &caller, &inner.name).await {
+                Ok(page) => {
+                    let mut slices = Vec::with_capacity(page.slices.len());
+                    for s in page.slices {
+                        let refusal = s
+                            .refusal
+                            .map(serde_json::from_value::<munarium_matrix_core::Refusal>)
+                            .transpose()
+                            .map_err(|_| Status::internal("stored refusal is malformed"))?;
+                        slices.push(pb::QueryDocumentSlice {
+                            slice: s.slice,
+                            job_id: s.job_id,
+                            state: s.state,
+                            refusal: refusal.as_ref().map(Into::into),
+                            path: s.path,
+                            published: s.published,
+                        });
+                    }
+                    Outcome::Result(pb::QueryDocumentSlices { slices })
+                }
+                Err(refusal) => Outcome::Refusal((&refusal).into()),
+            };
+        Ok(Response::new(pb::ListQueryDocumentSlicesResponse {
+            outcome: Some(outcome),
+        }))
+    }
+
     async fn execute(
         &self,
         req: Request<ExecuteRequest>,
     ) -> Result<Response<Self::ExecuteStream>, Status> {
-        // Structural, like the REST router: a container that does not serve
-        // the query plane does not have this service, and says so with the
-        // status that means "not here", not with a refusal.
+        // Control-only roles expose document-control RPCs but not Execute.
         if !self.state.config.role.serves_query() {
             return Err(Status::unimplemented(format!(
                 "role '{:?}' does not serve the query plane",
@@ -173,4 +265,197 @@ pub async fn serve(
         .add_service(MatrixQuerySvc::server(state))
         .serve_with_shutdown(addr, shutdown)
         .await
+}
+
+#[cfg(test)]
+mod query_document_tests {
+    use super::*;
+    use crate::config::{AuthMode, Config, Role};
+    use munarium_matrix_store::MatrixStore;
+
+    fn service(role: Role) -> MatrixQuerySvc {
+        let config = Config {
+            role,
+            http_addr: "127.0.0.1:0".into(),
+            ops_addr: "127.0.0.1:0".into(),
+            grpc_addr: None,
+            database_url: Some("postgres://unused".into()),
+            db_max_conns: 1,
+            auth: AuthMode::Disabled,
+            server_url: None,
+            server_token_ref: None,
+            target_server_version: "0.3.0".into(),
+            max_concurrency: 8,
+            egress_default_deny: true,
+            log_format_json: false,
+            instance_id: "test".into(),
+            file_root: None,
+            promotion_min_identity_precision: 0.95,
+            promotion_min_value_conformance: 0.99,
+            admin_enabled: true,
+            boot_secret: "test-boot-secret".into(),
+        };
+        MatrixQuerySvc {
+            state: AppState::new(config, MatrixStore::disconnected_for_tests()),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+    async fn rest_and_grpc_share_query_document_jobs_and_slice_status() {
+        use crate::config::StaticToken;
+        use axum::{body::Body, http::Request as HttpRequest};
+        use munarium_matrix_types::Asset;
+        use tower::ServiceExt;
+
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL")
+            .expect("set a disposable test database URL");
+        let store = MatrixStore::connect(&url, 4).await.unwrap();
+        store.migrate().await.unwrap();
+        let tenant = format!("query-document-parity-{}", uuid::Uuid::new_v4());
+        let today = chrono::Utc::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let document_yaml = include_str!("../../../fixtures/query-documents/document.yaml")
+            .replace("2026-09-30", &yesterday.to_string())
+            .replace("2026-10-31", &today.to_string());
+        for yaml in [
+            include_str!("../../../fixtures/query-documents/joined-contract.yaml"),
+            include_str!("../../../fixtures/query-documents/events-contract.yaml"),
+            document_yaml.as_str(),
+        ] {
+            let asset = munarium_matrix_types::parse_asset(yaml).unwrap();
+            assert!(munarium_matrix_types::is_valid(&asset.validate()));
+            store.apply_asset(&tenant, &asset, yaml).await.unwrap();
+        }
+        assert!(matches!(
+            munarium_matrix_types::parse_asset(&document_yaml).unwrap(),
+            Asset::QueryDocument(_)
+        ));
+        let mut config = service(Role::All).state.config.clone();
+        config.auth = AuthMode::Static(vec![StaticToken {
+            token: "parity-fixture-token".into(),
+            tenant: tenant.clone(),
+            role: "rw".into(),
+        }]);
+        let state = AppState::new(config, store.clone());
+        let grpc = MatrixQuerySvc {
+            state: state.clone(),
+        };
+        let mut run = Request::new(pb::RunQueryDocumentRequest {
+            name: "fictional-pipeline".into(),
+            slice: yesterday.to_string(),
+        });
+        run.metadata_mut().insert(
+            "authorization",
+            "Bearer parity-fixture-token".parse().unwrap(),
+        );
+        let outcome = grpc
+            .run_query_document(run)
+            .await
+            .unwrap()
+            .into_inner()
+            .outcome
+            .unwrap();
+        let pb::run_query_document_response::Outcome::JobId(grpc_job) = outcome else {
+            panic!("gRPC did not queue the slice")
+        };
+        let response = crate::rest::router(state.clone())
+            .oneshot(
+                HttpRequest::get("/v1/query-documents/fictional-pipeline/slices")
+                    .header("authorization", "Bearer parity-fixture-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["slices"][0]["job_id"], grpc_job);
+        assert_eq!(status["slices"][0]["state"], "queued");
+
+        let response = crate::rest::router(state)
+            .oneshot(
+                HttpRequest::post("/v1/query-documents/fictional-pipeline/runs")
+                    .header("authorization", "Bearer parity-fixture-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"slice": today.to_string()}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let accepted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let rest_job = accepted["jobs"][0].as_str().unwrap();
+        let mut list = Request::new(pb::ListQueryDocumentSlicesRequest {
+            name: "fictional-pipeline".into(),
+        });
+        list.metadata_mut().insert(
+            "authorization",
+            "Bearer parity-fixture-token".parse().unwrap(),
+        );
+        let outcome = grpc
+            .list_query_document_slices(list)
+            .await
+            .unwrap()
+            .into_inner()
+            .outcome
+            .unwrap();
+        let pb::list_query_document_slices_response::Outcome::Result(result) = outcome else {
+            panic!("gRPC did not list slices")
+        };
+        assert_eq!(result.slices.len(), 2);
+        assert_eq!(result.slices[0].job_id.as_deref(), Some(grpc_job.as_str()));
+        assert_eq!(result.slices[1].job_id.as_deref(), Some(rest_job));
+        assert_eq!(result.slices[1].state, "queued");
+        for table in ["sync_jobs", "assets", "journal"] {
+            let query = format!("DELETE FROM matrix.{table} WHERE tenant_id = $1");
+            sqlx::query(&query)
+                .bind(&tenant)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn document_control_is_role_gated_and_returns_typed_refusals() {
+        let request = || {
+            Request::new(pb::RunQueryDocumentRequest {
+                name: "report".into(),
+                slice: "not-a-date".into(),
+            })
+        };
+        let denied = service(Role::Query)
+            .run_query_document(request())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::Unimplemented);
+        let response = service(Role::Control)
+            .run_query_document(request())
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(pb::run_query_document_response::Outcome::Refusal(refusal)) = response.outcome
+        else {
+            panic!("expected refusal")
+        };
+        assert_eq!(refusal.code, "asset_invalid");
+        let status = service(Role::Control)
+            .execute(Request::new(pb::ExecuteRequest {
+                contract: "x".into(),
+                intent: None,
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
 }

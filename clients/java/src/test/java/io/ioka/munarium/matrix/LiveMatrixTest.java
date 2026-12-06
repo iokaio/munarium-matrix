@@ -4,6 +4,7 @@ package io.ioka.munarium.matrix;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import io.ioka.munarium.matrix.examples.QueryDocumentExample;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
@@ -46,6 +47,10 @@ class LiveMatrixTest {
 
             // The registry answers, and a listing is a list even when empty.
             assertNotNull(mx.listAssets("datasources"));
+            if ("1".equals(System.getenv("MUNARIUM_MATRIX_QUERY_DOCUMENT_FIXTURE"))) {
+                QueryDocumentExample.run(mx);
+                assertFalse(mx.queryDocumentSlices("fictional-pipeline-java").get(0).jobId().isBlank());
+            }
         }
     }
 }

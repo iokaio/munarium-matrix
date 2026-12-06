@@ -40,6 +40,9 @@ jobs:
           command -v pwsh
           python3 -m unittest discover -s tools -p test_validation.py
 
+      - name: DynamoDB Local fixture safety
+        run: python3 -B -m unittest discover -s fixtures/dynamodb-query-document -p test_seed.py
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -60,6 +63,9 @@ jobs:
       # cfg(unix), and a prefix match cannot tell it from openssl.
       - name: ground rules (boundaries, rustls-only, additive migrations)
         run: python3 scripts/boundaries.py
+
+      - name: migration version guard tests
+        run: python3 -m unittest discover -s scripts -p test_boundaries.py
 
       - name: cargo-deny
         run: |
@@ -168,6 +174,15 @@ jobs:
       - name: unit tests
         run: cargo test --workspace --all-features
 
+      - name: Rust query-document client example
+        run: cargo test -p munarium-matrix-client --example query_document
+
+      - name: DynamoDB Local PartiQL and verified evidence
+        run: cargo test -p munarium-matrix-adapter-dynamodb --lib dynamodb_local_executes_paginated_partiql_with_typed_results -- --ignored --nocapture
+
+      - name: Rust DynamoDB contract example
+        run: cargo test -p munarium-matrix-client --example dynamodb_contract
+
       - name: conformance (offline + postgres tiers)
         env:
           MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
@@ -178,10 +193,20 @@ jobs:
           MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
         run: cargo test -p munarium-matrix-workers --test document_sync -- --ignored
 
+      - name: query-document publication (postgres)
+        env:
+          MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: cargo test -p munarium-matrix-server --lib query_document -- --ignored
+
       - name: Confluence OAuth store (postgres)
         env:
           MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
         run: 'cargo test -p munarium-matrix-server --lib document_sources::confluence_oauth:: -- --ignored --test-threads=1'
+
+      - name: query-contract fingerprint re-verification (postgres)
+        env:
+          MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: 'cargo test -p munarium-matrix-server --lib changed_fingerprint_reverifies_and_failed_result_blocks_execution -- --ignored'
 
       - name: openapi generates and parses
         run: |

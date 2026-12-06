@@ -313,6 +313,79 @@ pub struct EntitySpec {
 // QueryContract
 // ---------------------------------------------------------------------------
 
+/// A document assembled from independently sealed query-contract sections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryDocumentDoc {
+    #[serde(rename = "apiVersion")]
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: Metadata,
+    pub spec: QueryDocumentSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueryDocumentSpec {
+    pub output_prefix: String,
+    pub authorization_class: QueryDocumentClass,
+    pub slices: QueryDocumentSlices,
+    pub sections: Vec<QueryDocumentSectionSpec>,
+}
+
+/// The class is explicit: neither the level nor the compartments default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueryDocumentClass {
+    pub access_level: i32,
+    pub compartments: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryDocumentSlices {
+    pub dates: Vec<chrono::NaiveDate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueryDocumentSectionSpec {
+    pub name: String,
+    pub contract: String,
+    pub source_class: String,
+    pub parameters: std::collections::BTreeMap<String, QueryDocumentBinding>,
+}
+
+/// Slice and literal forms are closed so a typo cannot silently change a binding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QueryDocumentBinding {
+    Slice(QueryDocumentSliceBinding),
+    Literal(QueryDocumentLiteralBinding),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryDocumentSliceBinding {
+    pub slice: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryDocumentLiteralBinding {
+    #[serde(rename = "type")]
+    pub ty: ColumnType,
+    pub value: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u32>,
+    #[serde(
+        default,
+        rename = "elementType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub element_type: Option<ColumnType>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryContractDoc {
@@ -329,6 +402,9 @@ pub struct QueryContractSpec {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Reviewed assertion that this contract can reconstruct historical slices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<QueryHistorySpec>,
     #[serde(default)]
     pub parameters: std::collections::BTreeMap<String, ParameterSpec>,
     pub statement_by_dialect: std::collections::BTreeMap<String, StatementSpec>,
@@ -355,6 +431,16 @@ pub struct QueryContractSpec {
     pub evidence: EvidencePolicy,
     #[serde(default)]
     pub verified_questions: Vec<VerifiedQuestion>,
+}
+
+/// Historical coverage is a property of the data and the reviewed query
+/// together, not proof supplied by the presence of a timestamp field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueryHistorySpec {
+    pub preserves_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_time_field: Option<String>,
 }
 
 /// What a contract's statement may read.

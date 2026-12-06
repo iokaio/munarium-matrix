@@ -12,7 +12,7 @@ cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi > docs/a
 ```
 
 Ops (`/metrics`, liveness) is on **9190**, its own listener.
-[gRPC](grpc.md) is on **50151** and serves `Execute` alone.
+[gRPC](grpc.md) is on **50151**; it serves query execution and query-document control operations.
 
 ## Shape
 
@@ -47,6 +47,16 @@ idempotent by `name@version`, and re-applying identical bytes answers
 | `POST /v1/assets/validate` | Run the same validators without applying. A valid asset can carry advisory findings. If valid YAML fails to deserialize as a `DocumentSource`, Matrix returns a redacted `DocumentSource did not parse` finding. |
 | `GET/POST /v1/{datasources,contracts,metricviews,dataviews,mappings}` | List (`?all_versions=true` for history) and apply. |
 | `GET /v1/{kind}/{name}` | The applied YAML, **verbatim** — the bytes Matrix stored, not a re-serialisation of a parse. |
+
+## Query documents
+
+Apply a declaration through `POST /v1/assets` or `POST /v1/query-documents`.
+List declarations with `GET /v1/query-documents` and retrieve one with
+`GET /v1/query-documents/{name}`. An `rw` caller queues a slice with
+`POST /v1/query-documents/{name}/runs` and JSON `{ "slice": "YYYY-MM-DD" }`.
+`GET /v1/query-documents/{name}/slices` reports each declared date, the latest
+job and publication status. See the [query-document guide](../guides/query-documents.md)
+for history, authorization and immutable-path limits.
 
 ## Sources — `control`
 

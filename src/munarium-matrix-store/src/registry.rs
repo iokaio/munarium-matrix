@@ -73,7 +73,7 @@ pub fn confluence_grant_id(asset: &DocumentSourceDoc) -> Option<String> {
 /// The source an asset belongs to, denormalized for listing and joins.
 fn source_of(asset: &Asset) -> Option<String> {
     match asset {
-        Asset::DataSource(_) | Asset::DocumentSource(_) => None,
+        Asset::DataSource(_) | Asset::DocumentSource(_) | Asset::QueryDocument(_) => None,
         Asset::QueryContract(c) => Some(c.spec.source.clone()),
         Asset::ClaimMapping(m) => Some(m.spec.source.clone()),
         Asset::MetricView(m) => Some(m.spec.source.clone()),
