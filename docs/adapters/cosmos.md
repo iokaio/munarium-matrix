@@ -76,6 +76,19 @@ contracts, read modes and missing composite indexes return `not_covered`.
 Read limits can return `result_too_large` or `deadline_exceeded`. See the
 [refusal registry](../errors.md) for the shared codes.
 
+## Query consistency and replay
+
+Set `connection.queryConsistency` to `session` (the default) or `strong`.
+Session queries carry the service session token across pages and refuse a page
+that does not return one. Strong queries request strong consistency. The sealed
+manifest records the chosen consistency, execution times and **no snapshot
+isolation**; it does not claim a snapshot marker. Neither setting makes a
+multi-page query a point-in-time snapshot.
+
+| Guarantee | Cosmos query behavior |
+|---|---|
+| G2 source time travel | Query pages have no point-in-time isolation or historical query time travel. Replay uses the sealed result; a backfill requires a contract that declares preserved history. |
+
 ## Verification
 
 **Live validation. To be validated.** Local tests cover protocol behavior.
