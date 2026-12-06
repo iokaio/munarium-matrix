@@ -325,6 +325,7 @@ pub(crate) struct Transport {
 pub(crate) enum Operation {
     Describe,
     Scan,
+    ExecuteStatement,
 }
 
 #[derive(Debug)]
@@ -355,6 +356,7 @@ impl Operation {
         match self {
             Self::Describe => "DynamoDB_20120810.DescribeTable",
             Self::Scan => "DynamoDB_20120810.Scan",
+            Self::ExecuteStatement => "DynamoDB_20120810.ExecuteStatement",
         }
     }
 }

@@ -138,7 +138,9 @@ impl Fake {
                         .is_some_and(|path| path.as_str() == "/")
                     && matches!(
                         target,
-                        "DynamoDB_20120810.DescribeTable" | "DynamoDB_20120810.Scan"
+                        "DynamoDB_20120810.DescribeTable"
+                            | "DynamoDB_20120810.Scan"
+                            | "DynamoDB_20120810.ExecuteStatement"
                     ),
                 "unexpected DynamoDB operation {method} {uri} {target}"
             );
@@ -182,6 +184,146 @@ impl Fake {
     fn push(&self, step: Step) {
         self.steps.lock().unwrap().push_back(step);
     }
+}
+
+#[tokio::test]
+async fn partiql_execution_binds_values_and_decodes_declared_schema() {
+    use munarium_matrix_core::{ResultSchema, RowIdRule};
+    let sql = "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?";
+    let value = "customer'; DELETE FROM Inventory";
+    let fake = Fake::new(vec![
+        describe_step(),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            json!({
+                "Statement": sql, "ConsistentRead": true, "Limit": 1,
+                "Parameters": [{"S": value}]
+            }),
+            json!({"Items": [{"id": {"S": value}}]}),
+        ),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let parameters = BoundParameters {
+        positional: vec![Value::String(value.into())],
+        index: [("id".into(), 0)].into_iter().collect(),
+    };
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let result = adapter
+        .execute_with_schema(
+            sql,
+            &parameters,
+            &identity(),
+            Limits {
+                max_rows: 10,
+                max_bytes: 10000,
+                timeout_ms: 10000,
+            },
+            &schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.result.rows[0].cells,
+        vec![Value::String(value.into())]
+    );
+    assert!(result.isolation.unwrap().contains("no snapshot isolation"));
+    assert!(result.snapshot_marker.is_none());
+    fake.complete();
+}
+
+#[tokio::test]
+async fn partiql_execution_resumes_empty_pages_and_refuses_unresumable_keys() {
+    use munarium_matrix_core::{ResultSchema, RowIdRule};
+    let sql = "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?";
+    let request = json!({"Statement": sql, "ConsistentRead": true, "Limit": 1, "Parameters": [{"S": "item"}]});
+    let mut next = request.clone();
+    next["NextToken"] = json!("next-page");
+    let fake = Fake::new(vec![
+        describe_step(),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            request.clone(),
+            json!({"Items": [], "NextToken": "next-page"}),
+        ),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            next,
+            json!({"Items": [{"id": {"S": "item"}}]}),
+        ),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            request,
+            json!({"Items": [], "LastEvaluatedKey": {"id": {"S": "item"}}}),
+        ),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let parameters = BoundParameters {
+        positional: vec![Value::String("item".into())],
+        index: [("id".into(), 0)].into_iter().collect(),
+    };
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let limits = Limits {
+        max_rows: 10,
+        max_bytes: 10000,
+        timeout_ms: 10000,
+    };
+    let result = adapter
+        .execute_with_schema(sql, &parameters, &identity(), limits, &schema)
+        .await
+        .unwrap();
+    assert_eq!(result.result.rows.len(), 1);
+    let refusal = adapter
+        .execute_with_schema(sql, &parameters, &identity(), limits, &schema)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "partial_result");
+    fake.complete();
+}
+
+#[tokio::test]
+async fn partiql_execution_refuses_statements_outside_the_configured_scope() {
+    use munarium_matrix_core::{ResultSchema, RowIdRule};
+    let fake = Fake::new(vec![]).await;
+    let adapter = fake.adapter(config());
+    let params = BoundParameters {
+        positional: vec![Value::String("item".into())],
+        index: [("id".into(), 0)].into_iter().collect(),
+    };
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let limits = Limits {
+        max_rows: 10,
+        max_bytes: 10000,
+        timeout_ms: 10000,
+    };
+    for statement in [
+        "DELETE FROM \"Inventory\" WHERE \"id\" = ?",
+        "SELECT \"id\" FROM \"Other\" WHERE \"id\" = ?",
+        "SELECT \"id\" FROM \"Inventory\" WHERE \"missing\" = ?",
+        "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?; DELETE FROM \"Inventory\"",
+    ] {
+        assert!(
+            adapter
+                .execute_with_schema(statement, &params, &identity(), limits, &schema)
+                .await
+                .is_err(),
+            "{statement}"
+        );
+    }
+    fake.complete();
 }
 
 // Verify the raw HTTP body and request headers independently of production's
