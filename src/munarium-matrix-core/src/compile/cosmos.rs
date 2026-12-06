@@ -157,6 +157,34 @@ pub fn validate_bound(
     columns: &[String],
     parameter_names: &[String],
 ) -> Result<bool> {
+    validate_bound_inner(sql, container, columns, parameter_names, None)
+}
+
+/// Revalidate a bound query and require every declared partition-key component
+/// to be pinned by a conjunctive equality when the query aggregates.
+pub fn validate_bound_partition(
+    sql: &str,
+    container: &str,
+    columns: &[String],
+    parameter_names: &[String],
+    partition_columns: &[String],
+) -> Result<bool> {
+    validate_bound_inner(
+        sql,
+        container,
+        columns,
+        parameter_names,
+        Some(partition_columns),
+    )
+}
+
+fn validate_bound_inner(
+    sql: &str,
+    container: &str,
+    columns: &[String],
+    parameter_names: &[String],
+    partition_columns: Option<&[String]>,
+) -> Result<bool> {
     let mut input = String::new();
     let mut chars = sql.chars().peekable();
     let mut quoted = false;
@@ -190,7 +218,77 @@ pub fn validate_bound(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(refuse("Cosmos contracts require SELECT"));
     };
-    Ok(matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if !exprs.is_empty()))
+    let grouped =
+        matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if !exprs.is_empty());
+    let aggregate = select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            has_aggregate(expr)
+        }
+        _ => false,
+    }) || query
+        .order_by
+        .as_ref()
+        .is_some_and(|order| order.exprs.iter().any(|item| has_aggregate(&item.expr)));
+    if let Some(keys) = partition_columns.filter(|_| grouped || aggregate) {
+        let from = &select.from[0];
+        let TableFactor::Table { name, alias, .. } = &from.relation else {
+            unreachable!()
+        };
+        let binding = alias
+            .as_ref()
+            .map_or(&name.0[0].value, |alias| &alias.name.value);
+        if keys.is_empty()
+            || !keys.iter().all(|key| {
+                select
+                    .selection
+                    .as_ref()
+                    .is_some_and(|expr| pins_key(expr, binding, key))
+            })
+        {
+            return Err(refuse("cross-partition aggregation is not supported"));
+        }
+    }
+    Ok(grouped || aggregate)
+}
+
+fn has_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(_) => true,
+        Expr::BinaryOp { left, right, .. } => has_aggregate(left) || has_aggregate(right),
+        Expr::Nested(expr) | Expr::UnaryOp { expr, .. } => has_aggregate(expr),
+        _ => false,
+    }
+}
+
+fn pins_key(expr: &Expr, binding: &str, key: &str) -> bool {
+    match expr {
+        Expr::Nested(expr) => pins_key(expr, binding, key),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => pins_key(left, binding, key) || pins_key(right, binding, key),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            let property = |expr: &Expr| matches!(expr, Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == binding && parts[1].value == key);
+            let value = |expr: &Expr| {
+                matches!(
+                    expr,
+                    Expr::Value(
+                        Value::Placeholder(_)
+                            | Value::Number(_, _)
+                            | Value::SingleQuotedString(_)
+                            | Value::Boolean(_)
+                    )
+                )
+            };
+            (property(left) && value(right)) || (property(right) && value(left))
+        }
+        _ => false,
+    }
 }
 
 fn cosmos_parameters(sql: &str, order: &[String]) -> String {
@@ -446,6 +544,28 @@ mod tests {
             &names,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn aggregation_requires_every_partition_component_in_a_conjunction() {
+        let columns = ["region".into(), "amount".into(), "tenant".into()];
+        let names = ["tenant".into()];
+        let keys = ["tenant".into(), "region".into()];
+        let check = |sql: &str| validate_bound_partition(sql, "orders", &columns, &names, &keys);
+        let prefix = "SELECT SUM(c.amount) AS total FROM orders c WHERE ";
+        assert!(check(&format!("{prefix}c.tenant = @tenant AND c.region = 'west'")).unwrap());
+        assert!(check(&format!("{prefix}c.tenant = @tenant")).is_err());
+        assert!(check(&format!("{prefix}c.tenant = @tenant OR c.region = 'west'")).is_err());
+        assert!(check(&format!(
+            "{prefix}c.tenant = @tenant AND c.region = c.tenant"
+        ))
+        .is_err());
+        assert!(check("SELECT c.region FROM orders c WHERE c.region = 'west'").is_ok());
+        let err = check(&format!("{prefix}c.tenant = @tenant")).unwrap_err();
+        assert_eq!(err.code, "not_covered");
+        assert!(err
+            .message
+            .contains("cross-partition aggregation is not supported"));
     }
 
     #[test]
