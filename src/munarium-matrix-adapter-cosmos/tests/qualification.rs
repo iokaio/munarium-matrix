@@ -168,6 +168,194 @@ impl Drop for Fixture {
     }
 }
 
+// The production adapter keeps query contracts disabled until history and
+// grouped-query handling are ready. This wrapper exercises the real worker
+// and sealer without advertising that unfinished capability.
+struct QueryTestAdapter(CosmosAdapter);
+
+#[async_trait::async_trait]
+impl SourceAdapter for QueryTestAdapter {
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+    fn adapter_version(&self) -> &'static str {
+        self.0.adapter_version()
+    }
+    fn capabilities(&self) -> munarium_matrix_adapter::Capabilities {
+        let mut capabilities = self.0.capabilities();
+        capabilities.query_contracts = true;
+        capabilities.dialect = Some("cosmos".into());
+        capabilities
+    }
+    async fn probe(&self) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ProbeResult> {
+        self.0.probe().await
+    }
+    async fn introspect(
+        &self,
+    ) -> munarium_matrix_adapter::Result<(
+        munarium_matrix_adapter::RolePosture,
+        munarium_matrix_adapter::SchemaFingerprint,
+    )> {
+        self.0.introspect().await
+    }
+    async fn read_batch(
+        &self,
+        entity: &str,
+        projection: &[String],
+        checkpoint: &munarium_matrix_core::checkpoint::Checkpoint,
+        read: ReadMode<'_>,
+        identity: &munarium_matrix_adapter::EffectiveIdentity,
+        limits: munarium_matrix_adapter::Limits,
+    ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::RecordBatch> {
+        self.0
+            .read_batch(entity, projection, checkpoint, read, identity, limits)
+            .await
+    }
+    async fn execute(
+        &self,
+        statement: &str,
+        parameters: &BoundParameters,
+        identity: &munarium_matrix_adapter::EffectiveIdentity,
+        limits: munarium_matrix_adapter::Limits,
+    ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+        self.0
+            .execute(statement, parameters, identity, limits)
+            .await
+    }
+    async fn execute_with_schema(
+        &self,
+        statement: &str,
+        parameters: &BoundParameters,
+        identity: &munarium_matrix_adapter::EffectiveIdentity,
+        limits: munarium_matrix_adapter::Limits,
+        schema: &munarium_matrix_core::ResultSchema,
+    ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+        self.0
+            .execute_with_schema(statement, parameters, identity, limits, schema)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn cosmos_contract_runs_through_worker_sealing_and_verified_questions() {
+    use munarium_matrix_core::{artifact_hash, logical_result_hash, AuthorizationClass};
+    use munarium_matrix_server_client::MockServer;
+    use munarium_matrix_types::{
+        contract::{EvidenceBlock, QueryIntent},
+        Asset,
+    };
+    use munarium_matrix_workers::{execute_with_result, verify, ExecuteContext};
+
+    let row = r#"{"id":"a","amount":0.125}"#;
+    let fixture = Fixture::open(vec![
+        Reply::page(&[row], None),
+        Reply::page(&[row], None),
+        Reply::page(&[row], None),
+    ])
+    .await;
+    let adapter = QueryTestAdapter(
+        CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
+            Ok::<_, ()>(fictional_key())
+        })
+        .unwrap(),
+    );
+    let contract = r#"
+apiVersion: munarium.ioka.io/v1
+kind: QueryContract
+metadata: {name: orders-by-region, version: 1}
+spec:
+  source: fictional-cosmos
+  parameters:
+    region: {type: string, required: true}
+  statementByDialect:
+    cosmos: {inline: "SELECT c.id, c.amount FROM orders c WHERE c.region = :region"}
+  reads:
+    tables: [orders]
+    columns: [id, amount, region]
+  result:
+    columns:
+      id: {type: string, key: true}
+      amount: {type: decimal, scale: 3}
+    columnOrder: [id, amount]
+  verifiedQuestions:
+    - question: Orders in west
+      parameters: {region: west}
+      expect: {rows: 1}
+"#;
+    let asset = munarium_matrix_types::parse_asset(contract).unwrap();
+    assert!(asset
+        .validate()
+        .iter()
+        .all(|finding| !munarium_matrix_types::validate::is_error(finding)));
+    let Asset::QueryContract(contract) = asset else {
+        panic!("expected contract")
+    };
+    let intent: QueryIntent = serde_json::from_value(json!({
+        "kind":"structured_query", "contract":"orders-by-region@1",
+        "parameters":{"region":{"type":"string","value":"west"}},
+        "authorization":{"tenant":"fixture","access_level":0},
+        "limits":{"max_rows":10,"max_bytes":16384}
+    }))
+    .unwrap();
+    let domains = std::collections::BTreeMap::new();
+    let identity = identity();
+    let ctx = ExecuteContext {
+        source_id: "fictional-cosmos",
+        source_version: 1,
+        dialect: "cosmos",
+        pinned_domains: &domains,
+        identity: &identity,
+        authorization_class: AuthorizationClass::default(),
+        source_limits: limits(),
+    };
+    let server = MockServer::new();
+    let (block, result) = execute_with_result(&adapter, &server, &contract, &intent, &ctx)
+        .await
+        .unwrap();
+    let EvidenceBlock::CompleteTable {
+        evidence_id,
+        manifest,
+        ..
+    } = block
+    else {
+        panic!("expected table")
+    };
+    assert_eq!(manifest.logical_result_hash, logical_result_hash(&result));
+    assert_eq!(
+        manifest.artifact_hash,
+        artifact_hash(&server.evidence_bytes(&evidence_id).unwrap())
+    );
+    assert_eq!(
+        manifest.snapshot_vector[0].isolation.as_deref(),
+        Some("session consistency; no snapshot isolation")
+    );
+    assert!(!manifest.completeness.truncated);
+    let outcomes = verify(&adapter, &server, &contract, "fixture", &ctx).await;
+    assert_eq!(outcomes.len(), 1);
+    assert!(outcomes[0].ok, "{:?}", outcomes[0].failures);
+    assert_eq!(
+        outcomes[0].logical_result_hash.as_deref(),
+        Some(manifest.logical_result_hash.as_str())
+    );
+    let before = adapter.introspect().await.unwrap().1.fingerprint;
+    let mut changed_source = source(&fixture.origin, true);
+    changed_source.spec.connection["columns"][4]["scale"] = json!(6);
+    let changed = QueryTestAdapter(
+        CosmosAdapter::from_source(&changed_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
+    );
+    let after = changed.introspect().await.unwrap().1.fingerprint;
+    assert_ne!(before, after);
+    let reverified = verify(&changed, &server, &contract, "fixture", &ctx).await;
+    assert!(reverified[0].ok, "{:?}", reverified[0].failures);
+    assert_eq!(
+        reverified[0].logical_result_hash.as_deref(),
+        Some(manifest.logical_result_hash.as_str())
+    );
+    // The mock deduplicates the same logical result in the same policy class.
+    assert_eq!(server.evidence_count(), 1);
+    fixture.requests();
+}
+
 #[tokio::test]
 async fn schema_aware_queries_bind_values_and_read_every_page() {
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule, Value as Cell};
