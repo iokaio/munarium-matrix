@@ -466,6 +466,38 @@ class MatrixClient(_Base):
             detail=str(raw.get("detail", "")),
         )
 
+    def sync_documents(self, source: str) -> JobAccepted:
+        """Enqueue a document source sync with an rw credential."""
+        raw = self._request("POST", f"/v1/document-sources/{source}/sync").json()
+        return JobAccepted(
+            accepted=int(raw.get("accepted", 0)),
+            jobs=list(raw.get("jobs", [])),
+            detail=str(raw.get("detail", "")),
+        )
+
+    def document_status(self, source: str, item_id: str) -> dict[str, Any]:
+        """Read the last committed status for an item with a mgmt credential."""
+        return self._request(
+            "GET", f"/v1/document-sources/{source}/status", params={"itemId": item_id}
+        ).json()
+
+    def document_denials(
+        self, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """List pending Server denials with a mgmt credential."""
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return self._request("GET", "/v1/document-denials", params=params).json()
+
+    def acknowledge_document_denial(self, denial_id: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/v1/document-denials/{denial_id}/acknowledge"
+        ).json()
+
+    def reset_document_pass(self, source: str) -> dict[str, Any]:
+        return self._request("POST", f"/v1/document-sources/{source}/reset-pass").json()
+
     def verify(self, contract: str) -> VerifyOutcome:
         """Run a query contract's verified questions — its regression suite.
 
@@ -697,6 +729,45 @@ class AsyncMatrixClient(_Base):
             jobs=list(raw.get("jobs", [])),
             detail=str(raw.get("detail", "")),
         )
+
+    async def sync_documents(self, source: str) -> JobAccepted:
+        raw = (
+            await self._request("POST", f"/v1/document-sources/{source}/sync")
+        ).json()
+        return JobAccepted(
+            accepted=int(raw.get("accepted", 0)),
+            jobs=list(raw.get("jobs", [])),
+            detail=str(raw.get("detail", "")),
+        )
+
+    async def document_status(self, source: str, item_id: str) -> dict[str, Any]:
+        return (
+            await self._request(
+                "GET",
+                f"/v1/document-sources/{source}/status",
+                params={"itemId": item_id},
+            )
+        ).json()
+
+    async def document_denials(
+        self, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return (
+            await self._request("GET", "/v1/document-denials", params=params)
+        ).json()
+
+    async def acknowledge_document_denial(self, denial_id: str) -> dict[str, Any]:
+        return (
+            await self._request("POST", f"/v1/document-denials/{denial_id}/acknowledge")
+        ).json()
+
+    async def reset_document_pass(self, source: str) -> dict[str, Any]:
+        return (
+            await self._request("POST", f"/v1/document-sources/{source}/reset-pass")
+        ).json()
 
     async def verify(self, contract: str) -> VerifyOutcome:
         return _verify(
