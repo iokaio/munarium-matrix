@@ -63,6 +63,17 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(check(token.replace('    environment: release\n', ''), False))
         self.assertTrue(check(token.replace('    if: inputs.publish\n', ''), False))
 
+    def test_pulled_image_uses_shared_verifier(self):
+        job = BASE + '''
+  verify-pulled:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: python3 scripts/release/verify_signature.py "$IMAGE" signature.json
+'''
+        self.assertEqual(check(job, True), [])
+        self.assertTrue(check(job.replace('python3 scripts/release/verify_signature.py', 'cosign verify'), True))
+        self.assertTrue(check(job.replace('python3 scripts/release/verify_signature.py', 'echo'), True))
+
     def test_unpinned_and_duplicate(self):
         self.assertTrue(check(BASE.replace('0123456789abcdef0123456789abcdef01234567', 'v4'), True))
         with self.assertRaises(ValueError):

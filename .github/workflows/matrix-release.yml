@@ -320,7 +320,7 @@ jobs:
           test "$IMAGE" = "docker.io/iokaio/munarium-matrix@$EXPECTED_DIGEST"
           echo "$ARCHIVE_SHA256  candidate.tar" | sha256sum -c -
           python3 scripts/release/oci.py audit candidate.tar audit --revision "$GITHUB_SHA" --version "$VERSION"
-          cosign verify --certificate-identity 'https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main' --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE" > signature.json
+          python3 scripts/release/verify_signature.py "$IMAGE" signature.json
           docker pull --platform "linux/$ARCH" "$IMAGE"
           python3 scripts/release/certify.py "$ARCH" audit "pulled-$ARCH.json" --pulled-image "$IMAGE"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

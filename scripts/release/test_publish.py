@@ -99,6 +99,24 @@ class PublishTests(unittest.TestCase):
         with patch.object(publish, 'invoke', return_value='null'):
             with self.assertRaises(ValueError): publish.tags('regctl')
 
+    def test_only_signature_tags_can_change_during_signing(self):
+        fallback = 'sha256-' + self.digest[7:]
+        for tag, allowed in ((fallback, True), (fallback + '.sig', True), ('unrelated', False)):
+            with self.subTest(tag=tag):
+                self.calls.clear()
+                self.existing = {tag: 'sha256:' + 'c' * 64}
+                def signing_changes_tag(binary, *args):
+                    result = self.invoke(binary, *args)
+                    if str(binary) == 'cosign' and args[0] == 'sign':
+                        self.existing[tag] = 'sha256:' + 'd' * 64
+                    return result
+                with patch.object(publish, 'invoke', signing_changes_tag):
+                    if allowed:
+                        publish.publish('regctl', self.archive, self.audit, self.receipts, self.source, False, self.signature)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'previous tag'):
+                            publish.publish('regctl', self.archive, self.audit, self.receipts, self.source, False, self.signature)
+
 
 if __name__ == '__main__':
     unittest.main()

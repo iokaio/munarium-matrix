@@ -82,6 +82,10 @@ def check(text, release):
             if not publish_gate(job.get("if", "")):
                 errors.append(f"{name}: privileged job must require inputs.publish")
         uses = [job.get("uses")] + [s.get("uses") for s in job.get("steps", []) if isinstance(s, dict)]
+        if release and name == 'verify-pulled':
+            scripts = [s.get('run', '') for s in job.get('steps', []) if isinstance(s, dict)]
+            if not any('python3 scripts/release/verify_signature.py ' in script for script in scripts) or any('cosign verify' in script for script in scripts):
+                errors.append(f'{name}: must use the shared signature verifier')
         for action in uses:
             if action and not action.startswith("./") and not PIN.fullmatch(action):
                 errors.append(f"{name}: action is not pinned to a full SHA: {action}")

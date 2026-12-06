@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 from evidence import validate
+from verify_signature import verify
 
 REPO = 'docker.io/iokaio/munarium-matrix'
 REGCTL_VERSION = '0.11.6'
@@ -37,10 +38,6 @@ def tags(binary):
     return set(result)
 
 
-IDENTITY = 'https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main'
-ISSUER = 'https://token.actions.githubusercontent.com'
-
-
 def publish(binary, archive, audit, receipts, source, move_latest, signature_path):
     signature_path.unlink(missing_ok=True)
     with archive.open('rb') as stream:
@@ -62,8 +59,7 @@ def publish(binary, archive, audit, receipts, source, move_latest, signature_pat
         raise ValueError('published source tag differs from audited index')
     image = REPO + '@' + digest
     invoke('cosign', 'sign', '--yes', image)
-    verification = invoke('cosign', 'verify', '--certificate-identity', IDENTITY,
-                          '--certificate-oidc-issuer', ISSUER, image)
+    verification = verify(image, invoke)
     signature_path.write_text(verification + '\n', encoding='utf-8')
     if invoke(binary, 'image', 'digest', REPO + ':' + sha_tag) != digest:
         raise ValueError('source tag changed before promotion')
@@ -76,8 +72,9 @@ def publish(binary, archive, audit, receipts, source, move_latest, signature_pat
         if invoke(binary, 'image', 'digest', REPO + ':' + alias) != digest:
             raise ValueError(f'published tag {alias} differs from audited index')
     movable = {version.rsplit('.', 1)[0]} | ({'latest'} if move_latest else set())
-    # Cosign can update this digest's signature tag while adding a signature.
+    # Cosign may update a legacy signature tag or an OCI referrers fallback.
     movable.add('sha256-' + digest[7:] + '.sig')
+    movable.add('sha256-' + digest[7:])
     for tag, previous in old_digests.items():
         if tag not in movable and invoke(binary, 'image', 'digest', REPO + ':' + tag) != previous:
             raise ValueError(f'previous tag {tag} changed during publication')
