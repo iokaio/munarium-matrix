@@ -502,7 +502,11 @@ impl DocumentSyncPage {
                 || skip.id.as_deref().is_none_or(str::is_empty)
                 || !matches!(
                     skip.reason,
-                    DocError::Invalid | DocError::UnsupportedMedia | DocError::TooLarge
+                    DocError::Invalid
+                        | DocError::UnsupportedMedia
+                        | DocError::TooLarge
+                        | DocError::Empty
+                        | DocError::Temporary
                 )
             {
                 return Err(DocError::Invalid);

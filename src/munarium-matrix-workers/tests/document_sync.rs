@@ -347,6 +347,105 @@ async fn document_skip_diagnostics_are_transactional_and_tenant_scoped() {
 
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn folder_skips_are_visible_and_removed_only_after_a_completed_scan() {
+    use munarium_matrix_docsource::{DocError, DocSkip};
+    use munarium_matrix_types::document_sources::DocumentConnector;
+
+    let store = store().await;
+    let key = key();
+    let mut spec = spec().spec;
+    spec.connector = DocumentConnector::Folder;
+    spec.source_class = Some("readers".into());
+    spec.acl_mapping.clear();
+    let scope = spec.scope.id.clone();
+    let mut initial_page = page(vec![], "next", false);
+    initial_page.skipped.push(DocSkip {
+        id: Some("empty.md".into()),
+        reason: DocError::Empty,
+    });
+    let mut source = full(&[("", scan("initial", &scope, true, true, initial_page, &[]))]);
+    source.kind = "folder";
+    source.acl_support = AclSupport::None;
+    let server = MockServer::new();
+    let clients = client(&server);
+    let outcome = run_document_sync(
+        &store,
+        &key,
+        &source,
+        &spec,
+        &clients,
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.meter.skips.get("empty"), Some(&1));
+    let skips = store.list_document_skips(&key, "", 10).await.unwrap();
+    assert_eq!(skips.len(), 1);
+    assert_eq!(
+        (&skips[0].item_id[..], &skips[0].reason[..]),
+        ("empty.md", "empty")
+    );
+
+    let mut incomplete = full(&[(
+        "next",
+        scan(
+            "next-pass",
+            &scope,
+            true,
+            false,
+            page(vec![], "retry", false),
+            &[],
+        ),
+    )]);
+    incomplete.kind = "folder";
+    incomplete.acl_support = AclSupport::None;
+    run_document_sync(
+        &store,
+        &key,
+        &incomplete,
+        &spec,
+        &clients,
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.list_document_skips(&key, "", 10).await.unwrap().len(),
+        1
+    );
+
+    let mut complete = full(&[(
+        "retry",
+        scan(
+            "final",
+            &scope,
+            true,
+            true,
+            page(vec![], "done", false),
+            &[],
+        ),
+    )]);
+    complete.kind = "folder";
+    complete.acl_support = AclSupport::None;
+    run_document_sync(
+        &store,
+        &key,
+        &complete,
+        &spec,
+        &clients,
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .list_document_skips(&key, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn folder_polls_are_durable_and_do_not_duplicate_pending_jobs() {
     let store = store().await;
     let tenant = new_id("folder-poll-test");

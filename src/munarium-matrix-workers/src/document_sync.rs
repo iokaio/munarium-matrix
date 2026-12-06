@@ -168,15 +168,37 @@ pub async fn run_document_sync(
         let mut plan = PagePlan::default();
         let mut skipped_ids = Vec::new();
         for (index, change) in page.changes.into_iter().enumerate() {
+            if source.kind() == "folder" {
+                let id = match &change {
+                    DocChange::Upsert { item }
+                    | DocChange::Moved { item, .. }
+                    | DocChange::AccessChanged { item } => &item.id,
+                    DocChange::Delete { id, .. } => id,
+                };
+                tx.clear_skip(id).await.map_err(store_refusal)?;
+            }
             let provenance = listed.provenance.remove(&index);
             plan.observe(&mut tx, change, provenance, spec, &policy, caps)
                 .await?;
         }
         for (index, skip) in page.skipped.into_iter().enumerate() {
             match skip.reason {
-                DocError::UnsupportedMedia | DocError::TooLarge | DocError::Invalid => {
+                DocError::UnsupportedMedia
+                | DocError::TooLarge
+                | DocError::Invalid
+                | DocError::Empty
+                | DocError::Temporary => {
                     plan.meter.items += 1;
                     plan.skip(skip.reason.reason());
+                    if source.kind() == "folder" {
+                        let id = skip
+                            .id
+                            .as_deref()
+                            .ok_or_else(|| DocError::Invalid.to_refusal())?;
+                        tx.record_skip(id, skip.reason.reason())
+                            .await
+                            .map_err(store_refusal)?;
+                    }
                     if retiring_skips.contains(&index) {
                         let id = skip
                             .id
