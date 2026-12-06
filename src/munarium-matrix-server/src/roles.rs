@@ -696,6 +696,16 @@ mod tests {
             .apply_asset(&tenant, &multi, multi_yaml)
             .await
             .unwrap();
+        let mapping_yaml = "apiVersion: munarium.ioka.io/v1\nkind: ClaimMapping\nmetadata: { name: fixture-mapping, version: 1 }\nspec:\n  source: fixture\n  entity: { table: records, key: [id], subjectTemplate: 'item.{id}' }\n  properties: { name: { column: name, type: string } }\n  temporal: { validTime: { column: effective_on } }\n";
+        let mapping = munarium_matrix_types::parse_asset(mapping_yaml).unwrap();
+        store
+            .apply_asset(&tenant, &mapping, mapping_yaml)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO matrix.mapping_jobs (id, tenant_id, mapping_name) VALUES ($1,$2,'fixture-mapping')")
+            .bind(format!("legacy-job-{tenant}")).bind(&tenant).execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO matrix.mapping_runs (id, tenant_id, mapping_name, state) VALUES ($1,$2,'fixture-mapping','ok')")
+            .bind(format!("legacy-mapping-{tenant}")).bind(&tenant).execute(store.pool()).await.unwrap();
         sqlx::query("INSERT INTO matrix.sync_checkpoints (tenant_id, source_name, entity, version, watermark) VALUES ($1,'fixture','records','1','10')")
             .bind(&tenant).execute(store.pool()).await.unwrap();
         sqlx::query("INSERT INTO matrix.sync_checkpoints (tenant_id, source_name, entity, version, watermark) VALUES ($1,'multi','records','1','99')")
@@ -737,6 +747,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(run_class, (Some("source-native".into()), Some("1".into())));
+        for table in ["mapping_jobs", "mapping_runs"] {
+            let class: Option<String> = sqlx::query_scalar(&format!(
+                "SELECT class_name FROM matrix.{table} WHERE tenant_id=$1"
+            ))
+            .bind(&tenant)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(class.as_deref(), Some("source-native"));
+        }
         assert!(store
             .load_checkpoint(&tenant, "fixture", "records", "1", "other")
             .await
@@ -784,6 +804,8 @@ mod tests {
             "class_state_backfilled",
             "sync_checkpoints",
             "sync_runs",
+            "mapping_jobs",
+            "mapping_runs",
             "schema_fingerprints",
             "assets",
         ] {

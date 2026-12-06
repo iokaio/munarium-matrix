@@ -162,15 +162,22 @@ async fn two_classes_use_their_own_rows_and_evidence() {
             is_document: false,
         };
         run_one_sync(&state, &job).await.unwrap();
-        let mapping_job = ClaimedJob {
-            id: format!("mapping-{class}"),
-            tenant_id: tenant.clone(),
-            target: "class-mapping".into(),
-            entity: class.into(),
-            attempts: 1,
-            is_document: false,
-        };
+        let queued = store
+            .enqueue_mapping(&tenant, "class-mapping", class)
+            .await
+            .unwrap();
+        let mapping_job = store
+            .claim_mapping_job("fixture", 300)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapping_job.id, queued);
+        assert_eq!(mapping_job.entity, class);
         run_one_reconcile(&state, &mapping_job).await.unwrap();
+        store
+            .finish_mapping_job(&queued, "done", None)
+            .await
+            .unwrap();
     }
     {
         let captures = captures.lock().unwrap();
