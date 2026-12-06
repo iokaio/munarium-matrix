@@ -230,20 +230,50 @@ async fn execute_structured_intent(
 
     progress("executing");
     let started = std::time::Instant::now();
-    let outcome = munarium_matrix_workers::execute_traced(
-        wiring.adapter.as_ref(),
-        wiring.server.as_ref(),
-        &contract,
-        intent,
-        &ctx,
-    )
+    let mut verification_started = false;
+    let outcome = async {
+        if !contract.spec.verified_questions.is_empty() {
+            let verification =
+                ensure_contract_verification(state, caller, &wiring, &contract, &ctx);
+            if let Some(deadline) = intent.deadline_at {
+                let remaining = (deadline - chrono::Utc::now()).num_milliseconds();
+                if remaining <= 0 {
+                    return Err(Refusal::deadline_exceeded(
+                        "the intent deadline passed before verification",
+                    ));
+                }
+                verification_started = true;
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(remaining as u64),
+                    verification,
+                )
+                .await
+                .map_err(|_| {
+                    Refusal::deadline_exceeded("contract verification exceeded the intent deadline")
+                })??;
+            } else {
+                verification_started = true;
+                verification.await?;
+            }
+        }
+        munarium_matrix_workers::execute_traced(
+            wiring.adapter.as_ref(),
+            wiring.server.as_ref(),
+            &contract,
+            intent,
+            &ctx,
+        )
+        .await
+    }
     .await;
     let elapsed = started.elapsed();
 
     // Settle or release. A reservation left held is reclaimed by the sweep, so
     // the failure direction here is "budget stays spent", which is the safe one.
     if let Some(r) = &reservation {
-        let spent = outcome.is_ok() || outcome.as_ref().err().is_some_and(source_was_touched);
+        let spent = verification_started
+            || outcome.is_ok()
+            || outcome.as_ref().err().is_some_and(source_was_touched);
         let _ = if spent {
             state.store.settle_budget(r, None).await
         } else {
@@ -294,6 +324,135 @@ async fn execute_structured_intent(
         };
         (t, report)
     })
+}
+
+/// Ensure the latest verification covers the current source schema. Automatic
+/// verification reserves its own budget because it runs additional queries.
+async fn ensure_contract_verification(
+    state: &AppState,
+    caller: &Caller,
+    wiring: &crate::runtime::Wiring,
+    contract: &munarium_matrix_types::QueryContractDoc,
+    ctx: &munarium_matrix_workers::ExecuteContext<'_>,
+) -> Result<(), Refusal> {
+    let latest = state
+        .store
+        .latest_metric_verification(
+            &caller.tenant,
+            "QueryContract",
+            &contract.metadata.name,
+            contract.metadata.version,
+        )
+        .await
+        .map_err(|e| Refusal::source_unavailable(format!("verification store: {e}")))?;
+    let (posture, current) = wiring.adapter.introspect().await?;
+    if !posture.ok() {
+        return Err(Refusal::policy_denied(
+            "source posture does not satisfy its requirements",
+        ));
+    }
+    if !needs_contract_verification(latest.as_ref(), &current.fingerprint)? {
+        return Ok(());
+    }
+    let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
+    let class = classes
+        .iter()
+        .max_by_key(|class| class.access_level)
+        .ok_or_else(|| {
+            Refusal::policy_delegation_unavailable("source has no verification class")
+        })?;
+    let units = i64::try_from(contract.spec.verified_questions.len()).unwrap_or(i64::MAX);
+    let reservation = match state
+        .store
+        .reserve_budget(
+            &caller.tenant,
+            &wiring.source.metadata.name,
+            units,
+            wiring.source.spec.limits.budget_per_hour,
+        )
+        .await
+        .map_err(|e| Refusal::source_unavailable(format!("verification budget: {e}")))?
+    {
+        munarium_matrix_store::BudgetOutcome::Granted(r) => Some(r),
+        munarium_matrix_store::BudgetOutcome::Unlimited => None,
+        munarium_matrix_store::BudgetOutcome::Exhausted { .. } => {
+            return Err(Refusal::budget_exceeded(
+                "insufficient budget to verify this contract",
+            ));
+        }
+    };
+    let identity = munarium_matrix_adapter::EffectiveIdentity {
+        class: Some(class.name.clone()),
+        credential_ref: class.credential_ref.clone(),
+        principal: class
+            .credential_ref
+            .clone()
+            .unwrap_or_else(|| "source-native".into()),
+    };
+    let verification_ctx = munarium_matrix_workers::ExecuteContext {
+        source_id: ctx.source_id,
+        source_version: ctx.source_version,
+        dialect: ctx.dialect,
+        pinned_domains: ctx.pinned_domains,
+        identity: &identity,
+        authorization_class: class.as_core(),
+        source_limits: ctx.source_limits,
+    };
+    let verification = munarium_matrix_workers::verify_with_fingerprint(
+        wiring.adapter.as_ref(),
+        wiring.server.as_ref(),
+        contract,
+        &caller.tenant,
+        &verification_ctx,
+    )
+    .await;
+    if let Some(reservation) = &reservation {
+        // Once verification starts, conservatively charge all reserved units.
+        state
+            .store
+            .settle_budget(reservation, None)
+            .await
+            .map_err(|e| {
+                Refusal::source_unavailable(format!("verification budget settlement: {e}"))
+            })?;
+    }
+    let (outcomes, fingerprint) = verification?;
+    let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
+    state
+        .store
+        .record_metric_verification(
+            &caller.tenant,
+            &munarium_matrix_store::MetricVerificationRecord {
+                kind: "QueryContract",
+                view_name: &contract.metadata.name,
+                view_version: contract.metadata.version,
+                fingerprint: &fingerprint,
+                passed: outcomes.len() - failed,
+                failed,
+            },
+        )
+        .await
+        .map_err(|e| Refusal::source_unavailable(format!("verification store: {e}")))?;
+    if failed > 0 {
+        return Err(Refusal::schema_drift(
+            "the contract's verified questions failed",
+        ));
+    }
+    Ok(())
+}
+
+fn needs_contract_verification(
+    latest: Option<&munarium_matrix_store::MetricVerification>,
+    fingerprint: &str,
+) -> Result<bool, Refusal> {
+    match latest {
+        None => Ok(true),
+        Some(record) if record.fingerprint != fingerprint => Ok(true),
+        Some(record) if record.failed > 0 => Err(Refusal::schema_drift(
+            "the latest verification of this contract failed",
+        )),
+        Some(_) => Ok(false),
+    }
 }
 
 /// The semantic half of [`execute_intent`]: load the metric view instead of a
@@ -473,5 +632,271 @@ pub fn rows_of(block: &EvidenceBlock) -> usize {
 async fn journal(state: &AppState, caller: &Caller, rec: JournalRecord) {
     if let Err(e) = state.store.journal(&caller.tenant, rec).await {
         tracing::warn!(error = %e, tenant = %caller.tenant, "journal write failed");
+    }
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    struct FakeAdapter {
+        fingerprint: std::sync::Arc<std::sync::Mutex<String>>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl munarium_matrix_adapter::SourceAdapter for FakeAdapter {
+        fn kind(&self) -> &'static str {
+            "dynamodb"
+        }
+        fn adapter_version(&self) -> &'static str {
+            "test"
+        }
+        fn capabilities(&self) -> munarium_matrix_adapter::Capabilities {
+            let mut caps = munarium_matrix_adapter::Capabilities::minimal("sealed_result");
+            caps.query_contracts = true;
+            caps.dialect = Some("dynamodb-partiql".into());
+            caps
+        }
+        async fn probe(
+            &self,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ProbeResult> {
+            unreachable!()
+        }
+        async fn introspect(
+            &self,
+        ) -> munarium_matrix_adapter::Result<(
+            munarium_matrix_adapter::RolePosture,
+            munarium_matrix_adapter::SchemaFingerprint,
+        )> {
+            Ok((
+                munarium_matrix_adapter::RolePosture {
+                    principal: "fixture".into(),
+                    checks: vec![],
+                },
+                munarium_matrix_adapter::SchemaFingerprint {
+                    fingerprint: self.fingerprint.lock().unwrap().clone(),
+                    tables: vec![],
+                },
+            ))
+        }
+        async fn read_batch(
+            &self,
+            _: &str,
+            _: &[String],
+            _: &munarium_matrix_core::checkpoint::Checkpoint,
+            _: munarium_matrix_adapter::ReadMode<'_>,
+            _: &munarium_matrix_adapter::EffectiveIdentity,
+            _: munarium_matrix_adapter::Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::RecordBatch> {
+            unreachable!()
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: &munarium_matrix_adapter::BoundParameters,
+            _: &munarium_matrix_adapter::EffectiveIdentity,
+            _: munarium_matrix_adapter::Limits,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+            unreachable!()
+        }
+        async fn execute_with_schema(
+            &self,
+            _: &str,
+            _: &munarium_matrix_adapter::BoundParameters,
+            _: &munarium_matrix_adapter::EffectiveIdentity,
+            _: munarium_matrix_adapter::Limits,
+            schema: &munarium_matrix_core::ResultSchema,
+        ) -> munarium_matrix_adapter::Result<munarium_matrix_adapter::ExecutedResult> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(Refusal::not_covered("fixture failure"));
+            }
+            let now = chrono::Utc::now();
+            Ok(munarium_matrix_adapter::ExecutedResult {
+                result: munarium_matrix_core::TypedResult {
+                    schema: schema.clone(),
+                    rows: vec![],
+                    truncated: false,
+                    denied_columns: vec![],
+                    authorization_class: Default::default(),
+                },
+                snapshot_marker: None,
+                isolation: Some("no snapshot isolation".into()),
+                engine: None,
+                statement_id: None,
+                started_at: now,
+                ended_at: now,
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a disposable MUNARIUM_MATRIX_TEST_DATABASE_URL"]
+    async fn changed_fingerprint_reverifies_and_failed_result_blocks_execution() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        let url =
+            std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL").expect("disposable PostgreSQL URL");
+        let store = munarium_matrix_store::MatrixStore::connect(&url, 5)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let config = crate::config::Config {
+            role: crate::config::Role::All,
+            http_addr: "127.0.0.1:0".into(),
+            ops_addr: "127.0.0.1:0".into(),
+            grpc_addr: None,
+            database_url: None,
+            db_max_conns: 5,
+            auth: crate::config::AuthMode::Disabled,
+            server_url: None,
+            server_token_ref: None,
+            target_server_version: "1.5.1".into(),
+            max_concurrency: 1,
+            egress_default_deny: true,
+            log_format_json: false,
+            instance_id: "test".into(),
+            file_root: None,
+            promotion_min_identity_precision: 0.95,
+            promotion_min_value_conformance: 0.99,
+            admin_enabled: false,
+            boot_secret: "fixture".into(),
+        };
+        let state = AppState::new(config, store);
+        let caller = Caller {
+            tenant: format!("verify-fixture-{}", std::process::id()),
+            role: "rw".into(),
+            disabled_mode: false,
+        };
+        let munarium_matrix_types::Asset::DataSource(mut source) =
+            munarium_matrix_types::parse_asset(include_str!(
+                "../../../fixtures/assets/valid/dynamodb-datasource.yaml"
+            ))
+            .unwrap()
+        else {
+            panic!("source");
+        };
+        source.spec.limits.budget_per_hour = Some(10);
+        let munarium_matrix_types::Asset::QueryContract(mut contract) =
+            munarium_matrix_types::parse_asset(include_str!(
+                "../../../fixtures/assets/valid/contract.dynamodb-customer-balance.yaml"
+            ))
+            .unwrap()
+        else {
+            panic!("contract");
+        };
+        contract.spec.verified_questions[0].expect.rows = Some(0);
+        contract.spec.verified_questions[0]
+            .expect
+            .invariants
+            .clear();
+        let fingerprint = Arc::new(Mutex::new("first".to_string()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut wiring = crate::runtime::Wiring {
+            source: *source,
+            adapter: Box::new(FakeAdapter {
+                fingerprint: fingerprint.clone(),
+                calls: calls.clone(),
+                fail: fail.clone(),
+            }),
+            server: Box::new(munarium_matrix_server_client::MockServer::new()),
+        };
+        let domains = std::collections::BTreeMap::new();
+        let identity = munarium_matrix_adapter::EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "fixture".into(),
+        };
+        let ctx = munarium_matrix_workers::ExecuteContext {
+            source_id: "inventory",
+            source_version: 1,
+            dialect: "dynamodb-partiql",
+            pinned_domains: &domains,
+            identity: &identity,
+            authorization_class: Default::default(),
+            source_limits: munarium_matrix_adapter::Limits {
+                max_rows: 10,
+                max_bytes: 100_000,
+                timeout_ms: 10_000,
+            },
+        };
+        ensure_contract_verification(&state, &caller, &wiring, &contract, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        ensure_contract_verification(&state, &caller, &wiring, &contract, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        *fingerprint.lock().unwrap() = "second".into();
+        ensure_contract_verification(&state, &caller, &wiring, &contract, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        *fingerprint.lock().unwrap() = "third".into();
+        fail.store(true, Ordering::SeqCst);
+        assert_eq!(
+            ensure_contract_verification(&state, &caller, &wiring, &contract, &ctx)
+                .await
+                .unwrap_err()
+                .code,
+            "schema_drift"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            ensure_contract_verification(&state, &caller, &wiring, &contract, &ctx)
+                .await
+                .unwrap_err()
+                .code,
+            "schema_drift"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        contract.metadata.version = 2;
+        wiring.source.spec.limits.budget_per_hour = Some(0);
+        assert_eq!(
+            ensure_contract_verification(&state, &caller, &wiring, &contract, &ctx)
+                .await
+                .unwrap_err()
+                .code,
+            "budget_exceeded"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let (settled, held): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(units) FILTER (WHERE state = 'settled'), 0)::bigint, \
+                    COALESCE(SUM(units) FILTER (WHERE state = 'held'), 0)::bigint \
+               FROM matrix.budget_reservations WHERE tenant_id = $1 AND source_name = $2",
+        )
+        .bind(&caller.tenant)
+        .bind(&wiring.source.metadata.name)
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!((settled, held), (3, 0));
+    }
+
+    #[test]
+    fn contract_verification_tracks_changes_and_failing_latest_results() {
+        let record = |fingerprint: &str, failed| munarium_matrix_store::MetricVerification {
+            fingerprint: fingerprint.into(),
+            passed: 1,
+            failed,
+            verified_at: "test".into(),
+        };
+        assert!(needs_contract_verification(None, "first").unwrap());
+        assert!(!needs_contract_verification(Some(&record("first", 0)), "first").unwrap());
+        assert!(needs_contract_verification(Some(&record("first", 0)), "second").unwrap());
+        assert_eq!(
+            needs_contract_verification(Some(&record("first", 1)), "first")
+                .unwrap_err()
+                .code,
+            "schema_drift"
+        );
+        assert!(needs_contract_verification(Some(&record("first", 1)), "second").unwrap());
     }
 }

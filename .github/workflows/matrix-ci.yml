@@ -194,6 +194,11 @@ jobs:
           MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
         run: 'cargo test -p munarium-matrix-server --lib document_sources::confluence_oauth:: -- --ignored --test-threads=1'
 
+      - name: query-contract fingerprint re-verification (postgres)
+        env:
+          MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: 'cargo test -p munarium-matrix-server --lib changed_fingerprint_reverifies_and_failed_result_blocks_execution -- --ignored'
+
       - name: openapi generates and parses
         run: |
           cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi > /tmp/openapi.json

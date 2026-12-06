@@ -166,6 +166,11 @@ function Add-MatrixValidationTiers {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','document_sources::confluence_oauth::','--','--ignored','--test-threads=1')
                 }
             } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.query-reverification' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','changed_fingerprint_reverifies_and_failed_result_blocks_execution','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
         }
     }
     if ($BlackBox) {
