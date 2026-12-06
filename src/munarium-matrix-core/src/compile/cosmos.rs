@@ -178,17 +178,19 @@ pub fn validate_bound(
     columns: &[String],
     parameter_names: &[String],
 ) -> Result<bool> {
-    validate_bound_inner(sql, container, columns, parameter_names, None)
+    validate_bound_inner(sql, container, columns, parameter_names, None, false)
 }
 
 /// Revalidate a bound query and require every declared partition-key component
-/// to be pinned by a conjunctive equality when the query aggregates.
+/// to be pinned by a conjunctive equality when the query aggregates. Ordered
+/// queries also require a pinned key or an already scoped partition request.
 pub fn validate_bound_partition(
     sql: &str,
     container: &str,
     columns: &[String],
     parameter_names: &[String],
     partition_columns: &[String],
+    single_partition: bool,
 ) -> Result<bool> {
     validate_bound_inner(
         sql,
@@ -196,6 +198,7 @@ pub fn validate_bound_partition(
         columns,
         parameter_names,
         Some(partition_columns),
+        single_partition,
     )
 }
 
@@ -205,6 +208,7 @@ fn validate_bound_inner(
     columns: &[String],
     parameter_names: &[String],
     partition_columns: Option<&[String]>,
+    single_partition: bool,
 ) -> Result<bool> {
     let mut input = String::new();
     let mut chars = sql.chars().peekable();
@@ -250,7 +254,7 @@ fn validate_bound_inner(
         .order_by
         .as_ref()
         .is_some_and(|order| order.exprs.iter().any(|item| has_aggregate(&item.expr)));
-    if let Some(keys) = partition_columns.filter(|_| grouped || aggregate) {
+    if let Some(keys) = partition_columns {
         let from = &select.from[0];
         let TableFactor::Table { name, alias, .. } = &from.relation else {
             unreachable!()
@@ -258,15 +262,20 @@ fn validate_bound_inner(
         let binding = alias
             .as_ref()
             .map_or(&name.0[0].value, |alias| &alias.name.value);
-        if keys.is_empty()
-            || !keys.iter().all(|key| {
+        let pinned = !keys.is_empty()
+            && keys.iter().all(|key| {
                 select
                     .selection
                     .as_ref()
                     .is_some_and(|expr| pins_key(expr, binding, key))
-            })
-        {
+            });
+        if (grouped || aggregate) && !pinned {
             return Err(refuse("cross-partition aggregation is not supported"));
+        }
+        if query.order_by.is_some() && !single_partition && !pinned {
+            return Err(refuse(
+                "Cosmos cross-partition ORDER BY is not supported by the gateway",
+            ));
         }
     }
     Ok(grouped || aggregate)
@@ -572,7 +581,8 @@ mod tests {
         let columns = ["region".into(), "amount".into(), "tenant".into()];
         let names = ["tenant".into()];
         let keys = ["tenant".into(), "region".into()];
-        let check = |sql: &str| validate_bound_partition(sql, "orders", &columns, &names, &keys);
+        let check =
+            |sql: &str| validate_bound_partition(sql, "orders", &columns, &names, &keys, false);
         let prefix = "SELECT SUM(c.amount) AS total FROM orders c WHERE ";
         assert!(check(&format!("{prefix}c.tenant = @tenant AND c.region = 'west'")).unwrap());
         assert!(check(&format!("{prefix}c.tenant = @tenant")).is_err());
@@ -594,6 +604,19 @@ mod tests {
             .message
             .contains("cross-partition aggregation is not supported"));
         assert!(compile("SELECT SUM(c.amount) AS total FROM orders c WHERE c.region = 'west' OR c.created = :as_of", &scope()).is_err());
+    }
+
+    #[test]
+    fn ordered_queries_need_one_logical_partition() {
+        let columns = ["region".into(), "tenant".into()];
+        let keys = ["tenant".into()];
+        let sql = "SELECT c.region FROM orders c ORDER BY c.region";
+        let err = validate_bound_partition(sql, "orders", &columns, &[], &keys, false).unwrap_err();
+        assert_eq!(err.code, "not_covered");
+        assert!(err.message.contains("cross-partition ORDER BY"));
+        assert!(!validate_bound_partition(sql, "orders", &columns, &[], &keys, true).unwrap());
+        let pinned = "SELECT c.region FROM orders c WHERE c.tenant = 'acme' ORDER BY c.region";
+        assert!(!validate_bound_partition(pinned, "orders", &columns, &[], &keys, false).unwrap());
     }
 
     #[test]

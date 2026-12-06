@@ -508,6 +508,34 @@ async fn aggregate_queries_check_the_actual_partition_definition() {
 }
 
 #[tokio::test]
+async fn cross_partition_ordering_is_refused_before_querying_documents() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
+    let fixture = Fixture::open(vec![]).await;
+    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, false), |_| {
+        Ok::<_, ()>(fictional_key())
+    })
+    .unwrap();
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let refusal = adapter
+        .execute_with_schema(
+            "SELECT c.id FROM orders c ORDER BY c.id",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "not_covered");
+    assert!(refusal.message.contains("cross-partition ORDER BY"));
+    assert!(fixture.requests().is_empty());
+}
+
+#[tokio::test]
 async fn cross_partition_queries_read_every_page_and_require_session_tokens() {
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
     let schema = ResultSchema {

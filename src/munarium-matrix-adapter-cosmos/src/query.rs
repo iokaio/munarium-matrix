@@ -141,6 +141,7 @@ impl CosmosAdapter {
             } else {
                 &[]
             },
+            self.partition_arity.is_some(),
         )? {
             return Err(Refusal::not_covered(
                 "Cosmos aggregation requires gateway completeness verification",
