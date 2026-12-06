@@ -893,6 +893,44 @@ pub fn compile_scope(
     .deny(&spec.policy.denied_columns)
 }
 
+/// Compile a reviewed contract using the same rules at apply and execution.
+/// DynamoDB verifies the actual partition key against DescribeTable in the
+/// adapter, where the configured source and its key are available.
+pub fn compile_contract_statement(
+    spec: &QueryContractSpec,
+    statement: &str,
+    dialect: &str,
+) -> Result<munarium_matrix_core::CompiledStatement, munarium_matrix_core::Refusal> {
+    if dialect != "dynamodb-partiql" {
+        return munarium_matrix_core::compile(statement, dialect, &compile_scope(spec));
+    }
+    if spec.reads.tables.len() != 1 {
+        return Err(munarium_matrix_core::Refusal::not_covered(
+            "DynamoDB PartiQL contracts must declare exactly one table in reads.tables",
+        ));
+    }
+    let mut columns = spec
+        .reads
+        .columns
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    columns.extend(spec.result.columns.keys().cloned());
+    let denied = spec.policy.denied_columns.iter().cloned().collect();
+    let parameters = spec.parameters.keys().cloned().collect();
+    let scope = munarium_matrix_core::partiql::Scope {
+        table: &spec.reads.tables[0],
+        attributes: &columns,
+        denied: &denied,
+        parameters: &parameters,
+        partition_key: "",
+        // Validation cannot identify a source's key. The adapter must refuse
+        // an unbounded statement using the verified source key before I/O.
+        allow_scan: true,
+    };
+    munarium_matrix_core::partiql::compile(statement, &scope)
+}
+
 pub fn contract_schema(spec: &QueryContractSpec) -> ResultSchema {
     let order: Vec<String> = if spec.result.column_order.is_empty() {
         spec.result.columns.keys().cloned().collect()
@@ -962,7 +1000,7 @@ pub fn validate_query_contract(doc: &QueryContractDoc) -> Vec<Finding> {
         let Some(sql) = st.inline.as_deref() else {
             continue;
         };
-        if let Err(e) = munarium_matrix_core::compile::compile(sql, dialect, &compile_scope(spec)) {
+        if let Err(e) = compile_contract_statement(spec, sql, dialect) {
             f.push(Finding::new(
                 "contract.statement-not-compilable",
                 &format!("spec.statementByDialect.{dialect}"),

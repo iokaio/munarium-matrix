@@ -283,6 +283,40 @@ spec:
     }
 
     #[test]
+    fn dynamodb_contract_validation_checks_the_reviewed_statement() {
+        let Asset::QueryContract(mut doc) = parse_asset(CONTRACT).unwrap() else {
+            panic!("query contract fixture");
+        };
+        let statement = doc.spec.statement_by_dialect.remove("postgres").unwrap();
+        doc.spec
+            .statement_by_dialect
+            .insert("dynamodb-partiql".into(), statement);
+        doc.spec
+            .statement_by_dialect
+            .get_mut("dynamodb-partiql")
+            .unwrap()
+            .inline = Some("SELECT region FROM opportunities WHERE region = :as_of".into());
+        let findings = validate::validate_query_contract(&doc);
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.code == "contract.statement-not-compilable"),
+            "{findings:?}"
+        );
+        doc.spec.policy.denied_columns.push("region".into());
+        let findings = validate::validate_query_contract(&doc);
+        assert!(findings
+            .iter()
+            .any(|f| f.code == "contract.statement-not-compilable"));
+        doc.spec.policy.denied_columns.clear();
+        doc.spec.reads.tables.clear();
+        let findings = validate::validate_query_contract(&doc);
+        assert!(findings
+            .iter()
+            .any(|f| f.code == "contract.statement-not-compilable"));
+    }
+
+    #[test]
     fn kind_is_read_by_parsing_not_by_grepping() {
         // A description that MENTIONS another kind must not reroute the parse.
         let yaml = CONTRACT.replace(
