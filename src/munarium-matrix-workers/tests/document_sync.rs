@@ -521,6 +521,47 @@ async fn folder_scan_keeps_its_committed_cursor_until_a_complete_pass() {
 async fn real_folder_source_rescans_edits_additions_and_deletions() {
     use munarium_matrix_docsource_folder::{scope_id, FolderDocumentSource};
 
+    struct FailOneFetch<'a>(&'a FolderDocumentSource);
+    #[async_trait::async_trait]
+    impl DocumentSource for FailOneFetch<'_> {
+        fn kind(&self) -> &'static str {
+            self.0.kind()
+        }
+        fn connector_version(&self) -> &'static str {
+            self.0.connector_version()
+        }
+        fn capabilities(&self) -> DocCapabilities {
+            self.0.capabilities()
+        }
+        fn incomplete_cursor(&self, cursor: &Cursor) -> Result<Cursor> {
+            self.0.incomplete_cursor(cursor)
+        }
+        async fn probe(&self) -> Result<DocPosture> {
+            self.0.probe().await
+        }
+        async fn list_changes(
+            &self,
+            cursor: Option<&Cursor>,
+            limits: DocLimits,
+        ) -> Result<ChangePage> {
+            self.0.list_changes(cursor, limits).await
+        }
+        async fn list_sync_page(
+            &self,
+            cursor: Option<&Cursor>,
+            limits: DocLimits,
+            known: &mut dyn KnownDocumentLookup,
+        ) -> Result<DocumentSyncPage> {
+            self.0.list_sync_page(cursor, limits, known).await
+        }
+        async fn fetch(&self, item: &DocumentRef, limits: DocLimits) -> Result<FetchedDocument> {
+            if item.id == "a.txt" {
+                return Err(munarium_matrix_docsource::DocError::VersionChanged);
+            }
+            self.0.fetch(item, limits).await
+        }
+    }
+
     let store = store().await;
     let key = key();
     let directory = tempfile::tempdir().unwrap();
@@ -578,6 +619,30 @@ spec:
 
     std::fs::write(folder.join("a.txt"), b"Fictional revised edition").unwrap();
     std::fs::write(folder.join("b.txt"), b"Fictional addition").unwrap();
+    let partial = run_document_sync(
+        &store,
+        &key,
+        &FailOneFetch(&source),
+        &doc.spec,
+        &clients,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(partial.meter.skips.get("version_changed"), Some(&1));
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert_eq!(
+        page.item("a.txt").await.unwrap().unwrap().version,
+        first.version
+    );
+    assert!(page.item("b.txt").await.unwrap().unwrap().present);
+    drop(page);
+    assert!(store
+        .list_document_skips(&key, "", 10)
+        .await
+        .unwrap()
+        .iter()
+        .any(|skip| skip.item_id == "a.txt" && skip.reason == "version_changed"));
     run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
         .await
         .unwrap();

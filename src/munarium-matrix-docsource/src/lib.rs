@@ -741,6 +741,12 @@ pub trait DocumentSource: Send + Sync {
         true
     }
 
+    /// Carry an item-level failure across a paged enumeration. Connectors
+    /// that support partial pages override this for their own cursor format.
+    fn incomplete_cursor(&self, _cursor: &Cursor) -> Result<Cursor> {
+        Err(DocError::Invalid)
+    }
+
     async fn probe(&self) -> Result<DocPosture>;
 
     /// Fail a partial page as a unit. Emit a deletion by set difference only

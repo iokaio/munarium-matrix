@@ -159,8 +159,8 @@ pub async fn run_document_sync(
         }
         let retiring_skips: BTreeSet<_> = listed.skip_retirements().keys().copied().collect();
         let mut listed = listed.listing;
-        let enumeration = listed.listing.enumeration;
-        let page = listed.listing.page;
+        let mut enumeration = listed.listing.enumeration;
+        let mut page = listed.listing.page;
         if !page.more && enumeration.as_ref().is_some_and(|pass| !pass.complete) {
             tx.close_incomplete_enumeration();
         }
@@ -248,6 +248,7 @@ pub async fn run_document_sync(
         };
 
         let mut uploads = BTreeMap::<String, Vec<UploadDocument>>::new();
+        let mut folder_fetch_failed = false;
         for (
             id,
             PlannedFetch {
@@ -263,13 +264,25 @@ pub async fn run_document_sync(
             }
             let fetched = tokio::time::timeout(limits.timeout, source.fetch(&item, limits))
                 .await
-                .map_err(|_| DocError::Unavailable.to_refusal())?
+                .unwrap_or(Err(DocError::Unavailable))
                 .and_then(|fetched| {
                     fetched.validate(&item, limits.max_bytes)?;
                     Ok(fetched)
                 });
             let fetched = match fetched {
                 Ok(fetched) => fetched,
+                Err(error) if source.kind() == "folder" => {
+                    // Keep the previously committed item, record the failed
+                    // read, and prohibit a deletion sweep for this pass.
+                    folder_fetch_failed = true;
+                    plan.items.remove(&id);
+                    plan.denials.retain(|denial| denial.item_id != id);
+                    *plan.meter.skips.entry(error.reason()).or_default() += 1;
+                    tx.record_skip(&id, error.reason())
+                        .await
+                        .map_err(store_refusal)?;
+                    continue;
+                }
                 Err(error @ (DocError::TooLarge | DocError::UnsupportedMedia)) => {
                     *plan.meter.skips.entry(error.reason()).or_default() += 1;
                     continue;
@@ -308,6 +321,26 @@ pub async fn run_document_sync(
                 plan.meter.unchanged += 1;
             } else {
                 uploads.entry(class).or_default().push(document);
+            }
+        }
+
+        if folder_fetch_failed {
+            if page.more {
+                page.next_cursor = Some(
+                    source
+                        .incomplete_cursor(
+                            page.next_cursor
+                                .as_ref()
+                                .ok_or_else(|| DocError::Invalid.to_refusal())?,
+                        )
+                        .map_err(DocError::to_refusal)?,
+                );
+            } else {
+                let pass = enumeration
+                    .as_mut()
+                    .ok_or_else(|| DocError::Invalid.to_refusal())?;
+                pass.complete = false;
+                tx.close_incomplete_enumeration();
             }
         }
 

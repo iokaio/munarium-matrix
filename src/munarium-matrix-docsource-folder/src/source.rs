@@ -424,6 +424,15 @@ impl DocumentSource for FolderDocumentSource {
     fn stable_identity_across_renames(&self) -> bool {
         false
     }
+    fn incomplete_cursor(&self, cursor: &Cursor) -> Result<Cursor> {
+        let mut position: Position =
+            serde_json::from_str(cursor.as_str()).map_err(|_| DocError::Invalid)?;
+        if position.scope != self.scope {
+            return Err(DocError::OutOfScope);
+        }
+        position.incomplete = true;
+        Cursor::try_new(serde_json::to_string(&position).map_err(|_| DocError::Invalid)?)
+    }
     async fn probe(&self) -> Result<DocPosture> {
         let base = self.base.clone();
         let path = self.path.clone();
@@ -742,5 +751,34 @@ spec:
             .listing;
         assert!(!last.page.more);
         assert!(!last.enumeration.unwrap().complete);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_failure_marks_the_resume_cursor_incomplete() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"first").unwrap();
+        std::fs::write(folder.join("b.txt"), b"second").unwrap();
+        let source = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 1,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let first = source.scan(None, limits).await.unwrap().listing.listing;
+        let cursor = source
+            .incomplete_cursor(&first.page.next_cursor.unwrap())
+            .unwrap();
+        let reopened = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let last = reopened
+            .scan(Some(&cursor), limits)
+            .await
+            .unwrap()
+            .listing
+            .listing;
+        assert!(!last.page.more);
+        assert!(!last.enumeration.unwrap().complete);
+        assert_eq!(last.page.changes.len(), 1);
     }
 }
