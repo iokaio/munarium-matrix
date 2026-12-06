@@ -108,7 +108,7 @@ pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> 
         "list concrete media types, such as application/pdf",
     );
     require(
-        !spec.egress.allow_hosts.is_empty()
+        (spec.connector == DocumentConnector::Folder || !spec.egress.allow_hosts.is_empty())
             && spec.egress.allow_hosts.iter().all(|host| {
                 looks_like_a_hostname(host)
                     || host
@@ -206,7 +206,30 @@ pub fn validate_document_source(doc: &crate::DocumentSourceDoc) -> Vec<Finding> 
             ));
         }
     }
+    if spec.connector == DocumentConnector::Folder {
+        require_folder_settings(doc, &mut findings);
+    }
     findings
+}
+
+fn require_folder_settings(doc: &crate::DocumentSourceDoc, findings: &mut Vec<Finding>) {
+    let settings = &doc.spec.connection.settings;
+    let valid = settings.len() == 1
+        && settings.get("path").is_some_and(|path| {
+            !path.is_empty()
+                && path.len() <= 1024
+                && !path.contains(['\\', '\0', ':'])
+                && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        })
+        && doc.spec.connection.credential_refs.is_empty()
+        && doc.spec.scope.path_prefix.is_none();
+    if !valid {
+        findings.push(Finding::new(
+            "document-source.folder",
+            "spec.connection",
+            "folder needs one relative path, no source credentials and no pathPrefix",
+        ));
+    }
 }
 
 /// A validation finding. `code` is the stable identity; the message is for a
