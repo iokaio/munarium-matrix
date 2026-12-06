@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Verified queries now run under the authorization class's own credential.
+- Mode B queries, DataView and MetricView reads, sync and reconcile use the authorization class's own credential.
 
 ## 1.5.1 — maintenance release (unreleased)
 
