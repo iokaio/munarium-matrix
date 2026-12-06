@@ -326,6 +326,97 @@ async fn partiql_execution_refuses_statements_outside_the_configured_scope() {
     fake.complete();
 }
 
+#[tokio::test]
+async fn verified_partiql_question_runs_through_worker_and_seals_evidence() {
+    use munarium_matrix_core::AuthorizationClass;
+    use munarium_matrix_server_client::MockServer;
+    use munarium_matrix_workers::{verify, ExecuteContext};
+
+    let yaml = r#"
+apiVersion: munarium.ioka.io/v1
+kind: QueryContract
+metadata: { name: customer-query, version: 1 }
+spec:
+  source: fictional
+  parameters:
+    customer: { type: string, required: true }
+  statementByDialect:
+    dynamodb-partiql:
+      inline: 'SELECT id FROM Inventory WHERE id = :customer'
+  reads:
+    tables: [Inventory]
+    columns: [id]
+  result:
+    columns:
+      id: { type: string, key: true }
+    columnOrder: [id]
+  verifiedQuestions:
+    - question: customer exists
+      parameters: { customer: customer-1 }
+      expect: { rows: 1 }
+"#;
+    let munarium_matrix_types::Asset::QueryContract(contract) =
+        munarium_matrix_types::parse_asset(yaml).unwrap()
+    else {
+        panic!("contract fixture");
+    };
+    assert!(munarium_matrix_types::validate::is_valid(
+        &munarium_matrix_types::validate::validate_query_contract(&contract)
+    ));
+    let sql = "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?";
+    let fake = Fake::new(vec![
+        describe_step(),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            json!({
+                "Statement":sql, "Parameters":[{"S":"customer-1"}], "ConsistentRead":true, "Limit":1
+            }),
+            json!({"Items":[{"id":{"S":"customer-1"}}]}),
+        ),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let server = MockServer::new();
+    let identity = identity();
+    let domains = std::collections::BTreeMap::new();
+    let ctx = ExecuteContext {
+        source_id: "fictional",
+        source_version: 1,
+        dialect: "dynamodb-partiql",
+        pinned_domains: &domains,
+        identity: &identity,
+        authorization_class: AuthorizationClass::default(),
+        source_limits: Limits {
+            max_rows: 10,
+            max_bytes: 100_000,
+            timeout_ms: 10_000,
+        },
+    };
+    let results = verify(&adapter, &server, &contract, "fixture-tenant", &ctx).await;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].ok, "{:?}", results[0].failures);
+    assert_eq!(results[0].rows, Some(1));
+    assert!(results[0].logical_result_hash.is_some());
+    assert_eq!(server.evidence_count(), 1);
+    fake.complete();
+}
+
+#[tokio::test]
+async fn dynamodb_declared_projection_changes_the_schema_fingerprint() {
+    let fake = Fake::new(vec![]).await;
+    let original = config();
+    let baseline = fake
+        .adapter(original.clone())
+        .fingerprint
+        .fingerprint
+        .clone();
+    let mut changed = original;
+    changed.projection[1].column.nullable = true;
+    let revised = fake.adapter(changed).fingerprint.fingerprint.clone();
+    assert_ne!(baseline, revised);
+    fake.complete();
+}
+
 // Verify the raw HTTP body and request headers independently of production's
 // ring signer. The two signers share neither key derivation nor canonicalizer.
 fn valid_fake_signature(headers: &HeaderMap, body: &[u8]) -> bool {

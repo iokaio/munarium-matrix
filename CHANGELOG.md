@@ -3,8 +3,9 @@
 ## 1.5.2 — unreleased
 
 - Add bounded DynamoDB PartiQL query-contract execution. DynamoDB Local covers
-  typed paginated adapter reads; end-to-end query-document and live AWS
-  qualification remain pending. See [DynamoDB Mode B](docs/adapters/dynamodb.md#mode-b-queries).
+  typed paginated reads and verified questions sealed through a mock Server;
+  query-document, real Server and live AWS qualification remain pending. See
+  [DynamoDB Mode B](docs/adapters/dynamodb.md#mode-b-queries).
 
 ## 1.5.1 — maintenance release (unreleased)
 
