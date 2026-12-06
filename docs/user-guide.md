@@ -26,6 +26,10 @@ are complete and annotated; start from
 Every file under [`fixtures/assets/invalid/`](../fixtures/assets/invalid/) is
 one fail-closed rule, named for the finding it produces.
 
+For a DynamoDB query, start with the [PartiQL configuration and local
+fixture](adapters/dynamodb.md#mode-b-queries). The fixture verifies and seals
+to a mock Server; it does not test Server search indexing.
+
 A `DataSource` names a **reference** to a credential, never a value:
 `credentialRef: matrix-crm` resolves at call time from
 `MUNARIUM_MATRIX_SECRET_MATRIX_CRM` (or an `env:NAME` / `file:PATH` form). The
