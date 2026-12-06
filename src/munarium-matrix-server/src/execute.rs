@@ -145,19 +145,21 @@ async fn execute_structured_intent(
     progress("loading");
     let contract = crate::runtime::load_contract(state, &caller.tenant, name).await?;
     progress("wiring");
-    let wiring = crate::runtime::wire(state, &caller.tenant, &contract.spec.source).await?;
+    let source =
+        crate::runtime::load_data_source(state, &caller.tenant, &contract.spec.source).await?;
 
     let class = if let Some((name, document)) = document_class {
         munarium_matrix_workers::query_document::select_source_class(
-            &wiring.source.spec.authorization,
+            &source.spec.authorization,
             name,
             document,
             &intent.authorization,
         )?
     } else {
-        let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
+        let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
         class_for_intent(&classes, &intent.authorization)?.clone()
     };
+    let wiring = crate::runtime::wire_for_class(state, source, &class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
 
@@ -310,10 +312,10 @@ async fn execute_metric_intent(
     let doc = crate::runtime::load_semantic_view(state, &caller.tenant, name, None).await?;
     let view = doc.as_view();
     progress("wiring");
-    let wiring = crate::runtime::wire(state, &caller.tenant, view.source()).await?;
-
-    let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
+    let source = crate::runtime::load_data_source(state, &caller.tenant, view.source()).await?;
+    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     let class = class_for_intent(&classes, &intent.authorization)?;
+    let wiring = crate::runtime::wire_for_class(state, source, class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = std::collections::BTreeMap::new();
 

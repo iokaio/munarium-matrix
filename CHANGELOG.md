@@ -14,6 +14,9 @@
 - Add folder asset helpers and document operations to the Matrix clients.
   The service, image and client packages move to 1.5.2. The Server consumer
   contract remains unchanged.
+### Fixed
+
+- Verified queries now run under the authorization class's own credential.
 
 ## 1.5.1 — maintenance release (unreleased)
 

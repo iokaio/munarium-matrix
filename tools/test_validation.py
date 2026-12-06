@@ -114,6 +114,11 @@ function Invoke-MatrixTests {
             $script:Validation.Current['fixture_arguments'] = @($Arguments)
             return
         }
+        if ($Arguments -contains 'class_connections_use_their_own_postgres_principals') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
+            $script:Validation.Current['fixture_filter'] = 'class_connections_use_their_own_postgres_principals'
+            return
+        }
         $documentFilter = $Arguments | Where-Object { $_ -in @('document_sync', 'document_sources::confluence_oauth::') }
         if ($documentFilter) {
             if ($env:MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost document database' }
@@ -144,7 +149,8 @@ Add-MatrixValidationTiers $true $false $false $false $false
         self.assertEqual(Path(drift_args[2]).name, "vendored-contract")
         filters = [s["fixture_filter"] for s in receipt["steps"] if "fixture_filter" in s]
         self.assertEqual(filters, [
-            "scenarios::postgres::", "scenarios::cdc::", "query_document", "document_sync",
+            "scenarios::postgres::", "scenarios::cdc::",
+            "query_document", "class_connections_use_their_own_postgres_principals", "document_sync",
             "document_sources::confluence_oauth::",
         ])
         self.assertEqual(steps["matrix.confluence-oauth"]["fixture_arguments"], [
