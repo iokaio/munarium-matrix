@@ -40,12 +40,21 @@ services:
       MUNARIUM_STATIC_TOKENS: "folder-server:folder-demo:rw,folder-server-mgmt:folder-demo:mgmt"
       MUNARIUM_TOKEN_SECRET: fictional-folder-demo-secret-not-production
       MUNARIUM_REQUIRE_UID: "true"
+      MUNARIUMCTL_URL: http://127.0.0.1:8080
+      MUNARIUMCTL_TOKEN: folder-server
+      MUNARIUMCTL_UID: folder-evaluator
     ports:
       - "127.0.0.1:18091:8080"
+    healthcheck:
+      test: ["CMD", "/mmctl", "runbook", "list"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
   matrix:
     image: ${MATRIX_IMAGE:-iokaio/munarium-matrix:1.5.2}
     depends_on:
       matrix-db: {condition: service_healthy}
+      server: {condition: service_healthy}
     environment:
       MUNARIUM_MATRIX_ROLE: all
       MUNARIUM_MATRIX_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@matrix-db:5432/matrix
