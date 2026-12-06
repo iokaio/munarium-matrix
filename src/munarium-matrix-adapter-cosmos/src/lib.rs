@@ -256,16 +256,7 @@ impl CosmosAdapter {
     }
 
     async fn check_partition_scope(&self, auth: &Authorization) -> Result<()> {
-        let bytes = self.transport.metadata(auth).await?;
-        let metadata: ContainerMetadata = serde_json::from_slice(&bytes).map_err(|_| {
-            Refusal::source_unavailable("Cosmos DB returned malformed container metadata")
-        })?;
-        let paths = metadata.partition_key.paths;
-        if metadata.id != self.entity || paths.is_empty() || paths.len() > 3 {
-            return Err(Refusal::not_covered(
-                "Cosmos DB container or partition definition is unsupported",
-            ));
-        }
+        let paths = self.partition_paths(auth).await?;
         if let Some(arity) = self.partition_arity {
             if arity != paths.len() {
                 return Err(Refusal::not_covered(
@@ -283,6 +274,20 @@ impl CosmosAdapter {
             }
         }
         Ok(())
+    }
+
+    async fn partition_paths(&self, auth: &Authorization) -> Result<Vec<String>> {
+        let bytes = self.transport.metadata(auth).await?;
+        let metadata: ContainerMetadata = serde_json::from_slice(&bytes).map_err(|_| {
+            Refusal::source_unavailable("Cosmos DB returned malformed container metadata")
+        })?;
+        let paths = metadata.partition_key.paths;
+        if metadata.id != self.entity || paths.is_empty() || paths.len() > 3 {
+            return Err(Refusal::not_covered(
+                "Cosmos DB container or partition definition is unsupported",
+            ));
+        }
+        Ok(paths)
     }
 
     fn row_key(&self, cells: &[Value]) -> Result<String> {

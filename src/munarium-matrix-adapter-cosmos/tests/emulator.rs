@@ -289,6 +289,30 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .unwrap_err();
     assert_eq!(error.code, "result_too_large");
 
+    let cross =
+        CosmosAdapter::from_source(&source(origin, false), |_| Ok::<_, ()>(fictional_key()))
+            .unwrap();
+    let cross_schema = ResultSchema {
+        columns: vec![
+            Column::new("id", "id", ColumnType::String).key(),
+            Column::new("region", "region", ColumnType::String).key(),
+            Column::new("units", "units", ColumnType::Int64),
+        ],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let all = cross
+        .execute_with_schema(
+            "SELECT c.id, c.region, c.units FROM orders c WHERE c.units >= 0",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+            &cross_schema,
+        )
+        .await
+        .unwrap();
+    assert!(all.result.rows.len() >= 4);
+
     // A GROUP BY response cannot be assumed complete merely because the REST
     // gateway omitted a continuation. Observe the pinned emulator separately;
     // the adapter continues to refuse grouped queries until completeness is

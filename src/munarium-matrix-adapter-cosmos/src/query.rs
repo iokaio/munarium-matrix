@@ -62,11 +62,6 @@ impl CosmosAdapter {
                 "Cosmos DB query needs positive row and byte limits",
             ));
         }
-        if self.partition_arity.is_none() {
-            return Err(Refusal::not_covered(
-                "Cosmos query contracts require one configured logical partition",
-            ));
-        }
         schema
             .validate()
             .map_err(|e| Refusal::not_covered(e.to_string()))?;
@@ -85,16 +80,12 @@ impl CosmosAdapter {
         }
         let names: Vec<String> = parameters.index.keys().cloned().collect();
         let columns: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
-        if munarium_matrix_core::compile::cosmos::validate_bound(
+        munarium_matrix_core::compile::cosmos::validate_bound(
             statement,
             &self.entity,
             &columns,
             &names,
-        )? {
-            return Err(Refusal::not_covered(
-                "Cosmos GROUP BY requires gateway completeness verification",
-            ));
-        }
+        )?;
         let bound = names
             .iter()
             .map(|name| {
@@ -122,7 +113,39 @@ impl CosmosAdapter {
             .auth
             .authorize(&self.transport.client)
             .await?;
-        self.check_partition_scope(&auth).await?;
+        let paths = self.partition_paths(&auth).await?;
+        if self
+            .partition_arity
+            .is_some_and(|arity| arity != paths.len())
+        {
+            return Err(Refusal::not_covered(
+                "Cosmos DB partitionKey must supply every component of one logical partition",
+            ));
+        }
+        let partition_columns: Vec<String> = paths
+            .iter()
+            .filter_map(|path| {
+                path.strip_prefix('/')
+                    .filter(|field| crate::attribute_name(field))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let complete_definition = partition_columns.len() == paths.len();
+        if munarium_matrix_core::compile::cosmos::validate_bound_partition(
+            statement,
+            &self.entity,
+            &columns,
+            &names,
+            if complete_definition {
+                &partition_columns
+            } else {
+                &[]
+            },
+        )? {
+            return Err(Refusal::not_covered(
+                "Cosmos aggregation requires gateway completeness verification",
+            ));
+        }
         let mut rows = Vec::new();
         let mut remaining_bytes = limits.max_bytes;
         let mut continuation = None;
