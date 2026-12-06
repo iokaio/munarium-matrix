@@ -17,16 +17,31 @@ const ARM64: &str = "sha256:33e45798d0e7a6cfbeeb9585e63f91245f227f800b4edf725f81
 
 struct Container(String);
 
+fn docker_command() -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut command = Command::new("docker");
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("docker")
+    }
+}
+
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["stop", &self.0]).output();
+        let _ = docker_command().args(["stop", &self.0]).output();
     }
 }
 
 #[tokio::test]
 #[ignore = "opt in with --ignored --nocapture to start the Microsoft Linux emulator"]
 async fn official_emulator_snapshot_and_watermark() {
-    let Ok(info) = Command::new("docker")
+    let Ok(info) = docker_command()
         .args(["info", "--format", "{{.OSType}}/{{.Architecture}}"])
         .output()
     else {
@@ -50,7 +65,7 @@ async fn official_emulator_snapshot_and_watermark() {
     };
     let name = format!("cv-cosmos-nosql-{}", std::process::id());
     let image = format!("{MCR}@{digest}");
-    let result = Command::new("docker")
+    let result = docker_command()
         .args([
             "run",
             "--rm",
@@ -68,7 +83,7 @@ async fn official_emulator_snapshot_and_watermark() {
         "could not start the pinned Cosmos emulator container"
     );
     let container = Container(name);
-    let port = Command::new("docker")
+    let port = docker_command()
         .args(["port", &container.0, "8081/tcp"])
         .output()
         .unwrap();
