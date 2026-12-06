@@ -12,6 +12,8 @@ Documentation only. There is no version bump, API change or release.
   documentation index.
 - Pin the Server links in the document-source and README pages to `v1.5.1`, and
   refresh the Lens and upgrade-target notes.
+- Add [CONTAINER.md](CONTAINER.md), the Docker Hub README for
+  `docker.io/iokaio/munarium-matrix`. Publishing it to Docker Hub stays manual.
 
 ## 1.5.1 — maintenance release (unreleased)
 

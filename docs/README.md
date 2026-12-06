@@ -30,7 +30,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [guides/mode-a-materialize.md](guides/mode-a-materialize.md) | Mode A: render source rows into a governed collection, and why a watermark cannot see a delete. |
 | [guides/mode-b-query.md](guides/mode-b-query.md) | Mode B: contracts, metric views and native data views — one execution path, and what makes a result sealable. |
 | [guides/mode-c-reconcile.md](guides/mode-c-reconcile.md) | Mode C: shadow first, the two promotion gates, and why rollback is supersession. |
-| [Image release](ops/image-release.md) | Rehearse, publish and verify Matrix container images. |
+| [Image release](ops/image-release.md) | Rehearse, publish and verify Matrix container images. The [Docker Hub README](../CONTAINER.md) is the source of the repository page for `docker.io/iokaio/munarium-matrix`. |
 | [ops/runbooks.md](ops/runbooks.md) | Resnapshot, retention and legal holds, the circuit breaker — each with the reasoning that decides whether to act. |
 | [Upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) | Migrations, pool sizing, Server lockstep, Confluence key rotation and operational changes. |
 | [guides/admin-ui.md](guides/admin-ui.md) | **The operator console** (`/admin`): every page, the configure loop, and why exporting a bundle is the default path. |

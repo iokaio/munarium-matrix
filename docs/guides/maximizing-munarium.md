@@ -564,6 +564,9 @@ itself needs no change: Lens works on the documents Server already indexes.
 
 [Munarium Lens](https://github.com/iokaio/munarium-lens/blob/v1.5.2/README.md)
 serves embeddings and reranking over a loopback or private network endpoint.
+Lens is distributed only as images on Docker Hub, `docker.io/iokaio/munarium-lens`,
+in a CPU and a CUDA (`-cuda`) variant, with no GitHub releases, archives or GHCR
+images. Lens's own `v1.5.2` pages can still mention other channels.
 Server calls it as an `openai-compatible` inference endpoint. Matrix never
 calls a model provider, so Lens affects only how Server retrieves from the
 documents Matrix delivered.
