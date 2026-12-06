@@ -22,6 +22,7 @@
 ### Fixed
 
 - Verified queries now run under the authorization class's own credential.
+- Bind query parameters in the order the statement uses them.
 
 ## 1.5.1 — maintenance release (unreleased)
 
