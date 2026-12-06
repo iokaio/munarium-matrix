@@ -3,6 +3,7 @@ package io.ioka.munarium.matrix;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
+import java.time.LocalDate;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -25,8 +26,7 @@ import java.util.function.Supplier;
  * {@code CompletionException}, per the {@code CompletableFuture} convention.
  *
  * <p>Like the synchronous client, this speaks REST only. There is no gRPC
- * transport, because Matrix's gRPC plane serves {@code Execute} alone and that
- * call is service-to-service.
+ * transport; this client uses Matrix's REST API.
  */
 public final class AsyncMatrixClient implements AutoCloseable {
 
@@ -89,6 +89,18 @@ public final class AsyncMatrixClient implements AutoCloseable {
         return async(() -> delegate.apply(yaml));
     }
 
+    public CompletableFuture<ApplyOutcome> applyQueryDocument(QueryDocument document) {
+        return async(() -> delegate.applyQueryDocument(document));
+    }
+
+    public CompletableFuture<JobAccepted> runQueryDocument(String name, LocalDate slice) {
+        return async(() -> delegate.runQueryDocument(name, slice));
+    }
+
+    public CompletableFuture<List<QueryDocumentSlice>> queryDocumentSlices(String name) {
+        return async(() -> delegate.queryDocumentSlices(name));
+    }
+
     public CompletableFuture<Validation> validate(String yaml) {
         return async(() -> delegate.validate(yaml));
     }
@@ -117,6 +129,30 @@ public final class AsyncMatrixClient implements AutoCloseable {
 
     public CompletableFuture<JobAccepted> sync(String source) {
         return async(() -> delegate.sync(source));
+    }
+
+    public CompletableFuture<JobAccepted> syncDocuments(String source) {
+        return async(() -> delegate.syncDocuments(source));
+    }
+
+    public CompletableFuture<JsonNode> documentStatus(String source, String itemId) {
+        return async(() -> delegate.documentStatus(source, itemId));
+    }
+
+    public CompletableFuture<JsonNode> documentSkips(String source, String after, int limit) {
+        return async(() -> delegate.documentSkips(source, after, limit));
+    }
+
+    public CompletableFuture<JsonNode> documentDenials(String after, int limit) {
+        return async(() -> delegate.documentDenials(after, limit));
+    }
+
+    public CompletableFuture<JsonNode> acknowledgeDocumentDenial(String id) {
+        return async(() -> delegate.acknowledgeDocumentDenial(id));
+    }
+
+    public CompletableFuture<JsonNode> resetDocumentPass(String source) {
+        return async(() -> delegate.resetDocumentPass(source));
     }
 
     // -- contracts and views --------------------------------------------------

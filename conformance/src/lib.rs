@@ -231,6 +231,18 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "offline",
     },
     ScenarioInfo {
+        name: "query_document.each_section_requires_history_for_backfill",
+        guarantee: "G4",
+        phase: "3",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "query_document.refuses_incomplete_or_denied_sections",
+        guarantee: "G6",
+        phase: "3",
+        tier: "offline",
+    },
+    ScenarioInfo {
         name: "evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation",
         guarantee: "G5",
         phase: "3",

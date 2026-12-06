@@ -46,8 +46,7 @@ historical backfill.
 
 ## Run through Server search
 
-This walkthrough requires the query-document implementation from
-`feat/query-documents` integrated with the DynamoDB adapter. It uses Windows,
+This walkthrough uses Windows,
 PowerShell 7, Python, the Rust toolchain, Docker Desktop in Linux-container
 mode, and a locally available Server 1.5.2 image. Start Docker Desktop, then
 build a Server image from a clean Server checkout as described in the pinned
@@ -88,10 +87,8 @@ Indexed reports/dynamodb-balances/customer-balance-after/2026-12-06.md with two 
 Capture hashes differ after the source change.
 ```
 
-This example was run locally against a combined integration preview and a
-Server 1.5.2 image. The current branch still needs the shared query-document
-integration before the command is runnable from this branch alone. A local
-emulator and Server do not qualify live AWS.
+This example was run locally with a Server 1.5.2 image. A local emulator and
+Server do not qualify live AWS.
 
 To apply this source and contract through a client, keep the emulator running,
 start and configure Matrix with a compatible Server, and use one of these

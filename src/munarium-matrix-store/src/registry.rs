@@ -72,7 +72,7 @@ pub fn confluence_grant_id(asset: &DocumentSourceDoc) -> Option<String> {
 /// The source an asset belongs to, denormalized for listing and joins.
 fn source_of(asset: &Asset) -> Option<String> {
     match asset {
-        Asset::DataSource(_) | Asset::DocumentSource(_) => None,
+        Asset::DataSource(_) | Asset::DocumentSource(_) | Asset::QueryDocument(_) => None,
         Asset::QueryContract(c) => Some(c.spec.source.clone()),
         Asset::ClaimMapping(m) => Some(m.spec.source.clone()),
         Asset::MetricView(m) => Some(m.spec.source.clone()),
@@ -223,6 +223,37 @@ impl MatrixStore {
                         "cannot change the encryption key of a retained Confluence grant; apply a new identity and re-bootstrap".into(),
                     ));
                 }
+            }
+        }
+
+        if let Asset::DocumentSource(source) = asset {
+            if source.spec.connector == DocumentConnector::Folder {
+                sqlx::query(
+                    "INSERT INTO matrix.folder_poll_schedules (tenant_id, source_name, asset_version)
+                     SELECT $1, $2, $3 WHERE NOT EXISTS (
+                         SELECT 1 FROM matrix.assets
+                          WHERE tenant_id = $1 AND kind = 'DocumentSource'
+                            AND name = $2 AND version > $3
+                     )
+                     ON CONFLICT (tenant_id, source_name) DO UPDATE
+                        SET asset_version = EXCLUDED.asset_version, next_poll_at = now()
+                      WHERE matrix.folder_poll_schedules.asset_version < EXCLUDED.asset_version",
+                )
+                .bind(tenant)
+                .bind(&meta.name)
+                .bind(meta.version as i32)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "DELETE FROM matrix.folder_poll_schedules
+                      WHERE tenant_id = $1 AND source_name = $2 AND asset_version <= $3",
+                )
+                .bind(tenant)
+                .bind(&meta.name)
+                .bind(meta.version as i32)
+                .execute(&mut *tx)
+                .await?;
             }
         }
 

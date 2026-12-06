@@ -78,7 +78,7 @@ pub async fn execute_intent_timed(
     intent: &QueryIntent,
     request_id: Option<String>,
     via: &'static str,
-    mut progress: impl FnMut(&'static str),
+    progress: impl FnMut(&'static str),
 ) -> Result<(EvidenceBlock, ExecuteReport), Refusal> {
     // The intent carries its own tenant in the authorization snapshot. It must
     // match the token's, or a caller could seal evidence into someone else's
@@ -96,15 +96,70 @@ pub async fn execute_intent_timed(
         return execute_metric_intent(state, caller, name, intent, request_id, via, progress).await;
     }
 
+    execute_structured_intent(state, caller, name, intent, request_id, via, None, progress)
+        .await
+        .map(|(traced, report)| (traced.block, report))
+}
+
+/// Execute under a specifically named, explicitly declared source class.
+/// Query-document jobs use the same budget, journaling and sealing path as
+/// interactive Mode B calls while retaining the sealed typed result.
+pub async fn execute_document_section(
+    state: &std::sync::Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    intent: &QueryIntent,
+    source_class: &str,
+    document_class: &munarium_matrix_types::assets::QueryDocumentClass,
+) -> Result<munarium_matrix_workers::query::Traced, Refusal> {
+    if intent.authorization.tenant != caller.tenant || intent.kind != IntentKind::StructuredQuery {
+        return Err(Refusal::policy_denied(
+            "query-document section has an invalid tenant or intent kind",
+        ));
+    }
+    execute_structured_intent(
+        state,
+        caller,
+        name,
+        intent,
+        None,
+        "query-document",
+        Some((source_class, document_class)),
+        |_| {},
+    )
+    .await
+    .map(|(traced, _)| traced)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_structured_intent(
+    state: &std::sync::Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    intent: &QueryIntent,
+    request_id: Option<String>,
+    via: &'static str,
+    document_class: Option<(&str, &munarium_matrix_types::assets::QueryDocumentClass)>,
+    mut progress: impl FnMut(&'static str),
+) -> Result<(munarium_matrix_workers::query::Traced, ExecuteReport), Refusal> {
     progress("loading");
     let contract = crate::runtime::load_contract(state, &caller.tenant, name).await?;
     progress("wiring");
     let source =
         crate::runtime::load_data_source(state, &caller.tenant, &contract.spec.source).await?;
 
-    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
-    let class = class_for_intent(&classes, &intent.authorization)?;
-    let wiring = crate::runtime::wire_for_class(state, source, class).await?;
+    let class = if let Some((name, document)) = document_class {
+        munarium_matrix_workers::query_document::select_source_class(
+            &source.spec.authorization,
+            name,
+            document,
+            &intent.authorization,
+        )?
+    } else {
+        let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
+        class_for_intent(&classes, &intent.authorization)?.clone()
+    };
+    let wiring = crate::runtime::wire_for_class(state, source, &class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
 
@@ -267,7 +322,7 @@ pub async fn execute_intent_timed(
             source_ms: t.timings.source_ms,
             seal_ms: t.timings.seal_ms,
         };
-        (t.block, report)
+        (t, report)
     })
 }
 
@@ -296,16 +351,10 @@ async fn ensure_contract_verification(
             "source posture does not satisfy its requirements",
         ));
     }
-    if !needs_contract_verification(latest.as_ref(), &current.fingerprint)? {
+    let current_fingerprint = class_scoped_fingerprint(&current.fingerprint, ctx);
+    if !needs_contract_verification(latest.as_ref(), &current_fingerprint)? {
         return Ok(());
     }
-    let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
-    let class = classes
-        .iter()
-        .max_by_key(|class| class.access_level)
-        .ok_or_else(|| {
-            Refusal::policy_delegation_unavailable("source has no verification class")
-        })?;
     let units = i64::try_from(contract.spec.verified_questions.len()).unwrap_or(i64::MAX);
     let reservation = match state
         .store
@@ -326,29 +375,12 @@ async fn ensure_contract_verification(
             ));
         }
     };
-    let identity = munarium_matrix_adapter::EffectiveIdentity {
-        class: Some(class.name.clone()),
-        credential_ref: class.credential_ref.clone(),
-        principal: class
-            .credential_ref
-            .clone()
-            .unwrap_or_else(|| "source-native".into()),
-    };
-    let verification_ctx = munarium_matrix_workers::ExecuteContext {
-        source_id: ctx.source_id,
-        source_version: ctx.source_version,
-        dialect: ctx.dialect,
-        pinned_domains: ctx.pinned_domains,
-        identity: &identity,
-        authorization_class: class.as_core(),
-        source_limits: ctx.source_limits,
-    };
     let verification = munarium_matrix_workers::verify_with_fingerprint(
         wiring.adapter.as_ref(),
         wiring.server.as_ref(),
         contract,
         &caller.tenant,
-        &verification_ctx,
+        ctx,
     )
     .await;
     if let Some(reservation) = &reservation {
@@ -362,6 +394,7 @@ async fn ensure_contract_verification(
             })?;
     }
     let (outcomes, fingerprint) = verification?;
+    let fingerprint = class_scoped_fingerprint(&fingerprint, ctx);
     let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
     state
         .store
@@ -384,6 +417,20 @@ async fn ensure_contract_verification(
         ));
     }
     Ok(())
+}
+
+pub(crate) fn class_scoped_fingerprint(
+    fingerprint: &str,
+    ctx: &munarium_matrix_workers::ExecuteContext<'_>,
+) -> String {
+    let input = serde_json::json!([
+        "query-contract-class-verification-v1",
+        fingerprint,
+        ctx.identity.class,
+        ctx.identity.credential_ref,
+        ctx.authorization_class,
+    ]);
+    munarium_matrix_core::canon::hash_hex(input.to_string().as_bytes())
 }
 
 fn needs_contract_verification(
@@ -843,5 +890,41 @@ mod verification_tests {
             "schema_drift"
         );
         assert!(needs_contract_verification(Some(&record("first", 1)), "second").unwrap());
+    }
+
+    #[test]
+    fn contract_verification_cache_is_scoped_to_class_and_credential() {
+        let domains = std::collections::BTreeMap::new();
+        let identity = munarium_matrix_adapter::EffectiveIdentity {
+            class: Some("reader-a".into()),
+            credential_ref: Some("env:READER_A".into()),
+            principal: "fixture".into(),
+        };
+        let mut ctx = munarium_matrix_workers::ExecuteContext {
+            source_id: "fixture",
+            source_version: 1,
+            dialect: "dynamodb-partiql",
+            pinned_domains: &domains,
+            identity: &identity,
+            authorization_class: Default::default(),
+            source_limits: munarium_matrix_adapter::Limits {
+                max_rows: 1,
+                max_bytes: 1,
+                timeout_ms: 1,
+            },
+        };
+        let original = class_scoped_fingerprint("schema", &ctx);
+        assert_eq!(original, class_scoped_fingerprint("schema", &ctx));
+        assert_ne!(original, class_scoped_fingerprint("changed", &ctx));
+        let other = munarium_matrix_adapter::EffectiveIdentity {
+            class: Some("reader-b".into()),
+            credential_ref: Some("env:READER_B".into()),
+            principal: "fixture".into(),
+        };
+        ctx.identity = &other;
+        assert_ne!(original, class_scoped_fingerprint("schema", &ctx));
+        ctx.identity = &identity;
+        ctx.authorization_class.access_level = 1;
+        assert_ne!(original, class_scoped_fingerprint("schema", &ctx));
     }
 }

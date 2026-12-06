@@ -19,8 +19,8 @@ Or install from the repository root:
 python -m pip install ./clients/python
 ```
 
-PyPI had **1.1.1** as of 2026-09-15. The checkout is **1.5.1**, prepared for
-release with no API changes. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
+PyPI had **1.1.1** as of 2026-09-15. The checkout is **1.5.2**, prepared for
+release with folder-source helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
 One runtime dependency, `httpx` — the same choice the server's Python client
 made, for the same reasons: one library for sync and async, a timeout that is
@@ -53,6 +53,48 @@ from munarium_matrix import AsyncMatrixClient
 async with AsyncMatrixClient("https://matrix.example", token="...") as mx:
     await mx.sync("crm")
 ```
+
+### Query documents
+
+The [query-document example](examples/query_document.py) declares ordered
+sections with typed parameter bindings, queues a date, and reads slice status.
+Apply its referenced query contracts and configure their source first. Both
+the synchronous and asynchronous clients provide `apply_query_document`,
+`run_query_document`, and `query_document_slices`. A queued job is not yet a
+published document: inspect the returned slice status for completion or a
+typed refusal.
+
+### Folder documents
+
+The 1.5.2 folder helper derives the source scope and produces JSON accepted by
+`apply`. Configure the target class's access level, compartments and tenant in
+Server first; Matrix does not infer filesystem ACLs. `rw` applies and syncs,
+while `mgmt` reads status, skips and denials or resets a pass.
+
+```python
+from munarium_matrix import FolderSource, FolderTarget, MatrixClient
+
+target = FolderTarget("documents", "uploads/documents", "loader", "env:INGEST_TOKEN")
+source = FolderSource(
+    "docs",
+    1,
+    "documents",
+    "readers",
+    target,
+    include=("**/*.md",),
+    exclude=("drafts/**",),
+)
+with MatrixClient("http://127.0.0.1:18190", token="rw-token") as mx:
+    mx.apply(source.to_json())
+    mx.sync_documents("docs")
+with MatrixClient("http://127.0.0.1:18190", token="mgmt-token") as mx:
+    print(mx.document_status("docs", "report.md"))
+    print(mx.document_skips("docs"))
+```
+
+Wait for the asynchronous sync to finish before reading item status. See the
+[folder guide](../../docs/adapters/local-folder.md) and the executable tests
+for [asset authoring](tests/test_folder.py) and [document calls](tests/test_documents.py).
 
 ### Refusals are typed
 
@@ -131,7 +173,7 @@ terminal state.
 
 ## Versioning
 
-This package targets Matrix `1.5.1` and supports the existing client operations
+This package targets Matrix `1.5.2` and supports the existing client operations
 on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
 assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source
 and denial operations require Matrix 1.5 and direct REST calls. See the

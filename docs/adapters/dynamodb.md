@@ -128,8 +128,7 @@ validates the source and contract. Its emulator test runs the verified
 question and seals the answer to a Server test double. It does not establish
 that a real Server indexed the answer. The fixture also includes a separate
 [Server search walkthrough](../../fixtures/dynamodb-query-document/README.md#run-through-server-search),
-run against a combined query-document integration preview; this branch still
-needs that shared feature integrated.
+run with the integrated query-document feature and a local Server.
 
 Declare a reviewed statement under `statementByDialect.dynamodb-partiql`, with
 exactly one table in `reads.tables`. The current compiler accepts simple,
@@ -223,15 +222,25 @@ completeness.
 Grant the process role `dynamodb:Scan`, `dynamodb:PartiQLSelect` and `dynamodb:DescribeTable` on the
 declared table ARN. For tables encrypted with a customer-managed key,
 authorize the required KMS use, including `kms:Decrypt` on that key through
-DynamoDB, in the IAM and KMS key policies. One adapter uses one ambient AWS
-identity. `DescribeTable` verifies the table key. The operator controls the IAM grant.
+DynamoDB, in the IAM and KMS key policies. `DescribeTable` verifies the table
+key. The operator controls the IAM grant.
 Matrix refuses declarations that require it to prove read-only IAM privileges,
 non-ownership, or row-level authorization from DynamoDB. The example explicitly
 waives those IAM posture checks and uses a single `source_native` collection.
-All DynamoDB sources in the process share its IAM grant. The runtime refuses
+Mode A uses the ambient IAM grant. Mode B can instead bind a separate credential
+to each declared authorization class. The runtime refuses
 multiple configured Matrix tenants. Use separate Matrix instances and database
 scopes for tenants with distinct AWS permissions. Matrix sends only
 `DescribeTable`, `Scan` and read-only `ExecuteStatement` requests to DynamoDB in production.
+
+For Mode B class-specific access, declare `authorization.strategy` as
+`per_class_principals` and set each class's `credentialRef` to an `env:` or
+`file:` secret reference. Each secret resolves to a JSON object with nonempty
+`accessKeyId` and `secretAccessKey` strings and an optional `sessionToken`.
+Keep these values in the secret store or local environment, not in the asset.
+Matrix opens a separate client for the selected class and refuses an unresolved
+or invalid secret rather than using ambient credentials. Replace temporary
+credentials before they expire. Mode A does not support per-class credentials.
 
 Matrix selects the first configured provider in this order. This gives
 explicitly provisioned workload identity precedence over inherited static
@@ -297,7 +306,7 @@ operation. Successful JSON responses require no checksum or request-ID header.
 
 Unsupported query and scan configurations return `not_covered`. A key type
 that disagrees with the table description returns `schema_drift`.
-Expect `policy_delegation_unavailable` for per-class or multi-tenant use,
+Expect `policy_delegation_unavailable` for per-class Mode A or multi-tenant use,
 `policy_denied` for endpoints blocked by the egress policy and `credential_unresolved` when the
 selected credential provider cannot supply a usable identity. An expired
 batch deadline returns `deadline_exceeded`. See the [refusal registry](../errors.md).
@@ -326,7 +335,7 @@ on arm64. Local qualification covers protocol behavior.
 
 The [conformance registry](../../conformance/SCENARIOS.md) includes DynamoDB's
 sealed replay declaration (G2), a verified query sealed through the worker (G3),
-and refusals for unverified statements and per-class credentials (G7). The
+and refusals for unverified statements and unsupported Mode A delegation (G7). The
 `dynamodb-fake` tier runs in the adapter crate and
 exercises stable record identity (G1), paginated row coverage (G4), and exact
 typed cells used in Matrix derivations (G5). Run it with
@@ -338,9 +347,9 @@ the shared parts of those guarantees.
 | Guarantee | DynamoDB scope |
 |---|---|
 | G2 source time travel | Scan and PartiQL have no point-in-time snapshot or source query time travel. Only sealed-result replay applies. |
-| G3 native query provenance | Mode B records the reviewed plan and bound parameter hashes. A DynamoDB Local verified question seals through a mock Server; real Server and live AWS qualification remain open. |
+| G3 native query provenance | Mode B records the reviewed plan and bound parameter hashes. DynamoDB Local tests seal a verified question through a mock Server, and the query-document fixture indexes results in a local Server. Live AWS qualification remains open. |
 | G5 native derivations | Scan returns typed cells. Matrix's shared derivation checks apply to sealed cells. |
-| G6 native row authorization | A single ambient role reads the table. Scan provides no row policies or per-class delegation, and live IAM and KMS policy remain open qualification. |
+| G6 native row authorization | Mode A Scan uses one ambient role. Mode B can bind a class-specific credential; live IAM and KMS policy remain open qualification. |
 
 Capacity units are available in adapter telemetry. Adding units to sealed
 coverage would require the worker and evidence format to carry those values.

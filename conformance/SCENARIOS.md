@@ -25,6 +25,8 @@ is a claim with no test.
 | `landing.declared_projection_bounds_rendered_records` | G6 | 2 | offline |
 | `landing.unavailable_capabilities_refuse` | G7 | 2 | offline |
 | `landing.separate_exports_bind_separate_class_principals` | G6 | 2 | offline |
+| `query_document.each_section_requires_history_for_backfill` | G4 | 3 | offline |
+| `query_document.refuses_incomplete_or_denied_sections` | G6 | 3 | offline |
 | `evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation` | G5 | 3 | postgres |
 | `evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim` | G1 | 4 | offline |
 | `verification.query_contract_records_are_scoped_and_append_only` | G3 | 3 | postgres |
@@ -117,9 +119,9 @@ is a claim with no test.
 - **G1**: 15 scenario(s)
 - **G2**: 4 scenario(s)
 - **G3**: 7 scenario(s)
-- **G4**: 17 scenario(s)
+- **G4**: 18 scenario(s)
 - **G5**: 4 scenario(s)
-- **G6**: 19 scenario(s)
+- **G6**: 20 scenario(s)
 - **G7**: 27 scenario(s)
 
 ## Tiers, and whether they have ever run
@@ -130,6 +132,6 @@ is a claim with no test.
 | `grpc` | 8 | yes — compose, $0 |
 | `http` | 7 | yes — compose, $0 |
 | `mysql` | 7 | yes — compose, $0, behind a profile and a variable |
-| `offline` | 53 | yes — every push, $0 |
+| `offline` | 55 | yes — every push, $0 |
 | `postgres` | 19 | yes — compose, $0 |
 | `sqlserver` | 7 | yes — compose, $0, behind a profile and a variable |

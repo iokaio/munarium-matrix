@@ -36,6 +36,7 @@ pub mod metrics;
 pub mod openapi;
 pub mod ops;
 pub mod proposals;
+pub mod query_documents;
 pub mod rest;
 pub mod roles;
 pub mod runtime;
@@ -238,8 +239,8 @@ pub async fn run() {
         Err(e) => tracing::warn!(error = %e, addr = %ops_addr, "ops plane not bound"),
     }
 
-    // Step 5a: the gRPC data plane, on its own port, only on a role that
-    // serves the query plane. A parse failure is fatal BEFORE the role loops
+    // Step 5a: gRPC on query and control roles. Each RPC checks its role.
+    // A parse failure is fatal BEFORE the role loops
     // start, like the REST bind — a misconfigured listener must not become a
     // worker that quietly claims jobs.
     let grpc_shutdown = Arc::new(tokio::sync::Notify::new());
@@ -254,7 +255,7 @@ pub async fn run() {
         },
     };
     if let Some(addr) = grpc_socket {
-        if state.config.role.serves_query() {
+        if state.config.role.serves_query() || state.config.role.serves_control() {
             let grpc_state = state.clone();
             let notify = grpc_shutdown.clone();
             tracing::info!(addr = %addr, "gRPC plane listening");
@@ -280,7 +281,7 @@ pub async fn run() {
         } else {
             tracing::info!(
                 role = ?state.config.role,
-                "gRPC plane not served: this role does not serve the query plane"
+                "gRPC plane not served: this role serves neither query nor control"
             );
         }
     }

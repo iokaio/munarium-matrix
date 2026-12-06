@@ -27,12 +27,15 @@ function Invoke-MatrixTests {
 
 function Assert-MatrixLocalImage {
     param([string]$Image)
-    # A digest can resolve locally even when `docker image ls --digests`
-    # displays a different digest for the image's tag. Inspect the exact
-    # digest-qualified reference that `docker create` will use, without pulling.
+    # Inspect the exact digest reference without pulling an image.
     $ids = @(Invoke-ValidationCommand docker @('image','inspect',$Image,'--format','{{.Id}}') -Capture -AcceptExitCodes @(0,1))
     if ($script:Validation.Current.commands[-1].exit_code -ne 0) { throw 'missing_image' }
     if ($ids.Count -ne 1 -or $ids[0] -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
+}
+
+function Test-MatrixPinnedImage {
+    param([string]$Image, [string[]]$RepoDigests)
+    return (($Image -replace ':pg16@','@') -in $RepoDigests)
 }
 
 function Assert-MatrixValidationImage([string]$image) {
@@ -142,6 +145,11 @@ function Add-MatrixValidationTiers {
         Add-ValidationStep 'matrix.postgres' { Invoke-MatrixPostgresTests 'scenarios::postgres::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         Add-ValidationStep 'matrix.cdc' { Invoke-MatrixPostgresTests 'scenarios::cdc::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         if ($Postgres) {
+            Add-ValidationStep 'matrix.query-document-publication' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','query_document','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
             Add-ValidationStep 'matrix.class-connections' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','class_connections_use_their_own_postgres_principals','--','--ignored')

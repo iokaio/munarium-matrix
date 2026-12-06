@@ -9,13 +9,7 @@
 // line cannot break a consumer's build over a transitive conflict.
 //
 // There are deliberately NO protobuf or gRPC dependencies here, and no protobuf
-// plugin. Matrix's gRPC plane serves `MatrixQuery/Execute` alone and that call
-// is service-to-service: the munarium-server makes it while answering a turn,
-// carrying a session's authorization snapshot an application does not hold.
-// Generating stubs for it would put ~15 MB of transitive netty on every
-// consumer's classpath to expose a call none of them may make. If Matrix ever
-// grows a second RPC that an application is entitled to, this file grows a
-// transport — not a second client.
+// plugin. This client exposes Matrix's operations through REST.
 //
 // Bytecode targets Java 21 (LTS: records, virtual threads) while building on
 // any newer JDK via `--release`.
@@ -26,7 +20,7 @@ plugins {
 }
 
 group = "io.ioka.munarium"
-version = "1.5.1"
+version = "1.5.2"
 
 repositories {
     mavenCentral()
@@ -71,6 +65,9 @@ tasks.test {
         showStandardStreams = true
     }
 }
+
+// Compile and exercise the checked-in example with the client tests.
+sourceSets.test { java.srcDir("examples") }
 
 // Apache packaging convention: LICENSE and NOTICE travel inside EVERY jar a
 // release ships, the main jar and the -sources and -javadoc jars Central

@@ -64,6 +64,9 @@ jobs:
       - name: ground rules (boundaries, rustls-only, additive migrations)
         run: python3 scripts/boundaries.py
 
+      - name: migration version guard tests
+        run: python3 -m unittest discover -s scripts -p test_boundaries.py
+
       - name: cargo-deny
         run: |
           cargo install cargo-deny --locked --quiet || true
@@ -171,6 +174,9 @@ jobs:
       - name: unit tests
         run: cargo test --workspace --all-features
 
+      - name: Rust query-document client example
+        run: cargo test -p munarium-matrix-client --example query_document
+
       - name: DynamoDB Local PartiQL and verified evidence
         run: cargo test -p munarium-matrix-adapter-dynamodb --lib dynamodb_local_executes_paginated_partiql_with_typed_results -- --ignored --nocapture
 
@@ -186,6 +192,11 @@ jobs:
         env:
           MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
         run: cargo test -p munarium-matrix-workers --test document_sync -- --ignored
+
+      - name: query-document publication (postgres)
+        env:
+          MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: cargo test -p munarium-matrix-server --lib query_document -- --ignored
 
       - name: Confluence OAuth store (postgres)
         env:

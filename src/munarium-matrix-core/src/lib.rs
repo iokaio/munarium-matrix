@@ -28,6 +28,7 @@ pub mod compile;
 pub mod derivation;
 pub mod partiql;
 pub mod planner;
+pub mod query_document;
 pub mod refusal;
 pub mod render;
 pub mod result;

@@ -5,14 +5,26 @@
 - Add DynamoDB PartiQL query contracts with key-bounded reads and explicitly
   declared, budgeted scans. DynamoDB Local covers
   typed paginated reads and verified questions sealed through a mock Server.
-  A combined integration preview also exercised query-document search with a
-  local Server; integration on this branch and live AWS qualification remain pending. See
+  The query-document fixture exercises search with a local Server; live AWS
+  qualification remains pending. See
   [DynamoDB Mode B](docs/adapters/dynamodb.md#mode-b-queries).
 
+- Add dated [query documents](docs/guides/query-documents.md) with ordered
+  contract sections, sealed evidence, history declarations and immutable
+  publication reservations. Add Matrix control APIs and client helpers.
+- Bind query parameters in the order the statement uses them.
+- Add the [folder document source](docs/adapters/local-folder.md) for local and
+  mounted documents, with confined reads, content-hash versions, polling,
+  skip diagnostics and operator-reviewed deletion denials. A fictional
+  [Docker example](fixtures/local-folder/README.md) demonstrates sync and
+  Server retrieval. Cloud-synced files must be available offline.
+- Add folder asset helpers and document operations to the Matrix clients.
+  The service, image and client packages move to 1.5.2. The Server consumer
+  contract remains unchanged.
 ### Fixed
 
-- Bind query parameters in the order the statement uses them.
 - Verified queries now run under the authorization class's own credential.
+- Bind query parameters in the order the statement uses them.
 
 ## 1.5.1 — maintenance release (unreleased)
 

@@ -57,6 +57,9 @@ This guide uses four evidence labels deliberately:
 | **Compose-tested** | Black-box scenarios exercise real local services over the network. |
 | **Live-proven** | A recorded, reviewable cycle exercised the actual managed provider or a deployed Matrix. |
 
+For dated, multi-section contract results, see the [query-document guide](../query-documents.md)
+for the publication boundary, history declaration and current qualification.
+
 ## 1. Executive technical evaluation
 
 ### 1.1 What Matrix is
@@ -430,6 +433,11 @@ that is not sealed must be replayable.*
   column list and row filter.
 
 ### 6.2 The durable sequence
+
+Binary document sources use a separate document-sync worker. The
+[folder connector](../../adapters/local-folder.md) reads version-pinned bytes
+from a confined mount and records document provenance and skips in Matrix. It
+does not seal the record-source count and coverage described below.
 
 The sync worker in
 [`sync.rs`](../../../src/munarium-matrix-workers/src/sync.rs) performs these
