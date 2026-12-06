@@ -520,20 +520,44 @@ mod tests {
     fn refuses_undeclared_denied_and_unsupported_constructs() {
         for sql in [
             "SELECT * FROM orders c",
+            "SELECT VALUE * FROM orders c",
             "SELECT c.secret FROM orders c",
             "SELECT c.region FROM orders c WHERE c.secret = 1",
             "SELECT c.region FROM orders c ORDER BY c.secret",
+            "SELECT c.region FROM orders c WHERE c.region = 'west' GROUP BY c.secret",
+            "SELECT SUM(c.secret) FROM orders c WHERE c.region = 'west'",
             "SELECT c.extra FROM orders c",
             "SELECT c.region FROM other c",
             "SELECT udf.foo(c.region) FROM orders c",
+            "SELECT GETCURRENTDATETIME() FROM orders c",
             "DELETE FROM orders",
+            "INSERT INTO orders (region) VALUES ('west')",
+            "UPDATE orders SET region = 'west'",
             "SELECT c.region FROM orders c WHERE c.created = :unknown",
             "SELECT c.region FROM orders c WHERE c.created = $1",
             "SELECT c.region FROM orders c WHERE c.region = 'x\\' OR c.secret = 1",
+            "SELECT c.region FROM orders c WHERE c.region = :as_of -- AND c.secret = 1",
+            "SELECT c.region FROM orders c WHERE c.region = :as_of /* hidden */",
             "SELECT c.region FROM orders c JOIN other d ON c.region = d.region",
             "SELECT c.region FROM orders c; DELETE FROM orders",
         ] {
             assert!(compile(sql, &scope()).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn policy_denials_apply_to_every_aggregate_clause() {
+        for sql in [
+            "SELECT c.region FROM orders c WHERE c.secret = 1",
+            "SELECT c.region FROM orders c ORDER BY c.secret",
+            "SELECT c.region FROM orders c WHERE c.region = 'west' GROUP BY c.secret",
+            "SELECT SUM(c.secret) FROM orders c WHERE c.region = 'west'",
+        ] {
+            assert_eq!(
+                compile(sql, &scope()).unwrap_err().code,
+                "policy_denied",
+                "{sql}"
+            );
         }
     }
 
