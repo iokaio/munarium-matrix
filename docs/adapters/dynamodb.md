@@ -347,7 +347,7 @@ the shared parts of those guarantees.
 | Guarantee | DynamoDB scope |
 |---|---|
 | G2 source time travel | Scan and PartiQL have no point-in-time snapshot or source query time travel. Only sealed-result replay applies. |
-| G3 native query provenance | Mode B records the reviewed plan and bound parameter hashes. A DynamoDB Local verified question seals through a mock Server; real Server and live AWS qualification remain open. |
+| G3 native query provenance | Mode B records the reviewed plan and bound parameter hashes. DynamoDB Local tests seal a verified question through a mock Server, and the query-document fixture indexes results in a local Server. Live AWS qualification remains open. |
 | G5 native derivations | Scan returns typed cells. Matrix's shared derivation checks apply to sealed cells. |
 | G6 native row authorization | Mode A Scan uses one ambient role. Mode B can bind a class-specific credential; live IAM and KMS policy remain open qualification. |
 
