@@ -10,12 +10,49 @@ The PostgreSQL integration test runs these source and SQL files with unique
 fixture IDs and dates relative to the test's UTC run date. It seals evidence
 and uploads both dated documents to a Server **test double**. A separate local
 run against Server 1.5.2 built and activated an index and retrieved both paths;
-that manual run is not an automated test. From the repository root, run the
-complete T0 PostgreSQL tier with Docker Desktop running:
+the end-to-end script below repeats that check. From the repository root, run
+the complete T0 PostgreSQL tier with Docker Desktop running:
 
 ```powershell
 ./test.ps1 -Postgres
 ```
+
+## Run the real-Server example
+
+Use Windows with Docker Desktop in Linux-container mode, PowerShell 7, Git and
+the Rust toolchain required by this checkout. Start Docker Desktop. Obtain a
+clean Server 1.5.2 source checkout, then build its `server/` directory as a
+local image. The [Server container instructions](https://github.com/iokaio/munarium/blob/336d822066f82c87e65f5ba58ef3e5943c82282c/server/CONTAINER.md)
+explain the source build; no image is pushed. For example, substitute the path
+to that clean checkout:
+
+```powershell
+$serverCheckout = 'C:/path/to/clean/munarium'
+docker build -t munarium-server:query-documents (Join-Path $serverCheckout 'server')
+pwsh -NoProfile -File fixtures/query-documents/run-example.ps1 -ServerImage munarium-server:query-documents
+```
+
+Run the second command from the Matrix repository root. The script builds Matrix,
+starts disposable PostgreSQL and Server containers on an isolated network,
+starts a hidden Matrix worker process, applies the declarations, captures the
+two slices with a source change between them, builds and approves the fixture
+index, searches both documents and checks four distinct evidence IDs. It uses
+public development credentials only on the local fixture. It removes the
+containers, network and worker process on completion or failure. The sample
+asserts Server reports version 1.5.2; the specified image must already exist or
+be pullable. Its two dates must not be in the future. A successful run prints:
+
+```text
+Published reports/fictional-pipeline/fictional-pipeline/2026-09-30.md
+Published reports/fictional-pipeline/fictional-pipeline/2026-10-31.md
+Indexed 2026-09-30; two evidence records each have 1 row(s)
+Indexed 2026-10-31; two evidence records each have 2 row(s)
+```
+
+This example was run locally with a built Server 1.5.2 image. It uses Server's
+local retrieval and does not start Lens.
+
+## Manual commands
 
 For a manual capture, use a fresh disposable T0 PostgreSQL database initialized
 with all files in [../t0/sql](../t0/sql). Run Matrix on the host with a control
@@ -89,5 +126,4 @@ Invoke-RestMethod -Uri "$serverUrl/v1/evidence/$evidenceId/rows" -Headers $heade
 The observed local Server 1.5.2 run returned both paths and resolved four
 section evidence IDs: one row in each first-slice section and two rows in each
 second-slice section. It used a locally built Server image, a host-built Matrix
-and disposable PostgreSQL. It did not run Lens. A complete empty-Docker setup
-script has not yet been validated; see the [query-document guide](../../docs/guides/query-documents.md).
+and disposable PostgreSQL. It did not run Lens. See the [query-document guide](../../docs/guides/query-documents.md).

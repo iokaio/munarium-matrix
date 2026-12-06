@@ -114,11 +114,11 @@ logical result hash. An authorized reader can retrieve sealed rows from Server's
 citations and evidence row citations refer to different objects.
 
 The checked-in PostgreSQL integration test exercises two slices, changed input,
-two sections, sealed evidence and bulk upload against a Server test double. A
-separate local run with Server 1.5.2 built and activated an index, searched both
-paths and resolved all four section evidence IDs. The [fixture instructions](../../fixtures/query-documents/README.md)
-show the Server calls. A complete empty-Docker setup script and a Lens search
-have not yet been validated.
+two sections, sealed evidence and bulk upload against a Server test double. The
+[fixture instructions](../../fixtures/query-documents/README.md) also provide a
+Windows Docker Desktop script that builds Matrix, starts Server 1.5.2 and
+PostgreSQL, and checks indexed search and all four evidence IDs. That script
+has run locally; Lens search has not been validated.
 
 ## Refusals and troubleshooting
 
