@@ -51,7 +51,7 @@ operations on Matrix 1.0 and 1.5. See [client compatibility](clients/README.md#c
   [refusal registry](docs/errors.md#document-sync-and-asset-errors).
 - Add `mxctl` document-source list and info, sync, pass reset and denial
   commands. The Rust client adds sync, reset and denial list and acknowledgement
-  helpers. See the [user guide](docs/user-guide.md#document-commands-in-matrix-15).
+  helpers. See the [user guide](docs/getting-started/user-guide.md#document-commands-in-matrix-15).
 - Extend the document connector interface with exact-path, descendant and
   active-pass lookups, pass supersession and verified skips that retire prior
   uploads. Persist optional derived provenance, limited to 8 KiB and screened

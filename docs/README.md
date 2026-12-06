@@ -12,7 +12,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 
 | Document | What it answers |
 |---|---|
-| [user-guide.md](user-guide.md) | Author a DataSource, a QueryContract and a ClaimMapping; apply them; read a refusal. |
+| [user-guide.md](getting-started/user-guide.md) | Author a DataSource, a QueryContract and a ClaimMapping; apply them; read a refusal. |
 | [adapters/build-matrix.md](adapters/build-matrix.md) | **What each adapter can actually do, and what it refuses** — mode A/B support, replay level, the run behind each row, and which adapters are in this repository. |
 | [adapters/cosmos.md](adapters/cosmos.md) | Configure Azure Cosmos DB for NoSQL materialization, partition scope, and watermark coverage. |
 | [adapters/dynamodb.md](adapters/dynamodb.md) | DynamoDB table projection, scan checkpoints, credential setup, and local qualification. |
@@ -23,7 +23,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [Confluence Cloud document source](adapters/confluence.md) | Configure a space, choose read-only credentials, and assess content, ACL and deletion coverage. |
 | [adapters/gdrive.md](adapters/gdrive.md) | Configure the Google Drive document source and understand its content, permission and deletion coverage. |
 | [adapters/dropbox.md](adapters/dropbox.md) | Dropbox document-source setup, revision and ACL coverage, and change lag. |
-| [architecture.md](architecture.md) | The shape in one sitting: three modes, seven guarantees, the runtime roles, the four ground rules, and how a query actually flows. |
+| [architecture.md](concepts/architecture.md) | The shape in one sitting: three modes, seven guarantees, the runtime roles, the four ground rules, and how a query actually flows. |
 | [errors.md](errors.md) | **The refusal registry** — the six closed classes, every code, and which refusals spend budget. Kept honest by a test. |
 | [api/rest.md](api/rest.md) | The REST surface, beside the generated [openapi.json](api/openapi.json). |
 | [guides/mode-a-materialize.md](guides/mode-a-materialize.md) | Mode A: render source rows into a governed collection, and why a watermark cannot see a delete. |
@@ -42,7 +42,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [../ui-smoke/smoke.mjs](../ui-smoke/smoke.mjs) | The console through a real browser (`test.ps1 -BlackBox -Browser`); the source of the guide's screenshots. |
 | [../contract/README.md](../contract/README.md) | The cross-tree wire contract, its versioning rule, and how it is vendored. |
 | [contract-publication.md](contract-publication.md) | Publish and verify the Server consumer profile and follow the ClearView transfer evidence. |
-| [clearview-transfer.md](clearview-transfer.md) | Pinned source inventory, the Matrix destinations and the remaining Server cutover evidence. |
+| [clearview-transfer.md](design/clearview-transfer.md) | Pinned source inventory, the Matrix destinations and the remaining Server cutover evidence. |
 | [../conformance/SCENARIOS.md](../conformance/SCENARIOS.md) | Every conformance scenario, its tier, and the guarantee it proves. Generated — a test fails if it drifts. |
 | [../fixtures/t0/README.md](../fixtures/t0/README.md) | The adversarial fixture and every trap planted in it. |
 

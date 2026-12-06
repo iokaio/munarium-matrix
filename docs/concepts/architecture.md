@@ -38,7 +38,7 @@ claim with no test.
 | **G4** | Coverage is stated. A collection says the rows it covers **and** the rows it excludes; truncated never equals complete. |
 | **G5** | Derivations recompute from sealed cells, and a derivation over a truncated result is not a total. |
 | **G6** | Authorization is the source's, proven rather than trusted: role posture read from the catalog, denied columns removed before rendering, row security reported present or absent. |
-| **G7** | A typed refusal, never a degraded answer. See [errors.md](errors.md). |
+| **G7** | A typed refusal, never a degraded answer. See [errors.md](../errors.md). |
 
 ## Runtime roles
 
@@ -60,7 +60,7 @@ different containers with different queues, pools, budgets and credentials.
 ## The four ground rules
 
 **Ground rule 1: `matrix/` never depends on a `server/` crate, and vice
-versa.** [`contract/`](../contract/) — JSON Schemas, vendored into
+versa.** [`contract/`](../../contract/) — JSON Schemas, vendored into
 `server/contract/matrix/` — is the entire boundary, and CI fails the build on a
 `cargo tree` grep. This is what forced a thin REST client rather than the
 official Rust client, which path-depends on three server crates.
@@ -126,9 +126,9 @@ milliseconds.
 
 ## Further reading
 
-- [errors.md](errors.md) — the refusal vocabulary
-- [api/rest.md](api/rest.md) — the REST surface
-- [api/grpc.md](api/grpc.md) · [api/mcp.md](api/mcp.md) · [api/planner.md](api/planner.md)
-- [guides/admin-ui.md](guides/admin-ui.md) · [security/admin-ui.md](security/admin-ui.md)
-- [adapters/build-matrix.md](adapters/build-matrix.md) — what each adapter can actually do
-- [ops/runbooks.md](ops/runbooks.md) — resnapshot, retention and legal holds, the circuit breaker
+- [errors.md](../errors.md) — the refusal vocabulary
+- [api/rest.md](../api/rest.md) — the REST surface
+- [api/grpc.md](../api/grpc.md) · [api/mcp.md](../api/mcp.md) · [api/planner.md](../api/planner.md)
+- [guides/admin-ui.md](../guides/admin-ui.md) · [security/admin-ui.md](../security/admin-ui.md)
+- [adapters/build-matrix.md](../adapters/build-matrix.md) — what each adapter can actually do
+- [ops/runbooks.md](../ops/runbooks.md) — resnapshot, retention and legal holds, the circuit breaker

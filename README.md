@@ -69,7 +69,7 @@ Matrix is versioned and released here. This release aligns with Munarium Server
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
 Server's `iokaio/munarium` image contains Server and `mmctl`; it does not contain
 Matrix or `mxctl`. Matrix's compatibility check distinguishes an exact version
-match from a compatible major; see [the user guide](docs/user-guide.md).
+match from a compatible major; see [the user guide](docs/getting-started/user-guide.md).
 
 ### Matrix in the Munarium Governance Platform
 
@@ -153,7 +153,7 @@ cargo run -p munarium-matrix-cli -- list datasources
 These are development credentials and ports. `cargo run` executes `mxctl` from
 source; building the container does not install that command on your host.
 Contracts and mappings must be applied before verification or reconciliation.
-See [the user guide](docs/user-guide.md) for the full asset workflow.
+See [the user guide](docs/getting-started/user-guide.md) for the full asset workflow.
 
 To exercise evidence sealing, build or supply a Munarium Server 1.5.1 image
 and configure Matrix's peer. Run from the repository root with your image tag.
