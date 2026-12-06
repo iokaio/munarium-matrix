@@ -823,6 +823,15 @@ pub fn validate_query_document(doc: &QueryDocumentDoc) -> Vec<Finding> {
     findings
 }
 
+/// Compile the reviewed statement using the contract's declared scope.
+pub fn compile_contract_statement(
+    spec: &QueryContractSpec,
+    statement: &str,
+    dialect: &str,
+) -> Result<munarium_matrix_core::CompiledStatement, munarium_matrix_core::Refusal> {
+    munarium_matrix_core::compile(statement, dialect, &compile_scope(spec))
+}
+
 /// The declared result, as a core [`ResultSchema`] — the bridge between the
 /// asset grammar and the kernel that hashes things.
 /// The allowlist a contract's statement is compiled against.

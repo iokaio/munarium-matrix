@@ -81,17 +81,75 @@ pub fn prepare_section(
             "a query document cannot capture a future slice",
         ));
     }
-    if slice < run_date
-        && !contract
-            .spec
-            .history
-            .as_ref()
-            .is_some_and(|history| history.preserves_history)
-    {
+    let history = contract
+        .spec
+        .history
+        .as_ref()
+        .filter(|history| history.preserves_history);
+    if slice < run_date && history.is_none() {
         return Err(Refusal::invalid(
             "query_document_history_required",
             "past slices require the contract to declare preserved history",
         ));
+    }
+    let slice_parameters: Vec<String> = contract
+        .spec
+        .parameters
+        .iter()
+        .filter(|(_, parameter)| parameter.ty == ColumnType::Date)
+        .filter_map(|(name, _)| match section.parameters.get(name) {
+            Some(QueryDocumentBinding::Slice(binding)) if binding.slice => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    if history.is_none()
+        && contract.spec.parameters.iter().any(|(name, parameter)| {
+            parameter.ty == ColumnType::Date && !slice_parameters.contains(name)
+        })
+    {
+        return Err(Refusal::invalid(
+            "query_document_history_required",
+            "without preserved history every Date parameter must be bound to the slice",
+        ));
+    }
+    if slice < run_date {
+        let field = history
+            .and_then(|history| history.effective_time_field.as_deref())
+            .filter(|field| {
+                contract
+                    .spec
+                    .reads
+                    .columns
+                    .iter()
+                    .any(|column| column == field)
+            })
+            .ok_or_else(|| {
+                Refusal::invalid(
+                    "query_document_history_required",
+                    "past slices require an effectiveTimeField declared in reads.columns",
+                )
+            })?;
+        if slice_parameters.is_empty()
+            || contract.spec.statement_by_dialect.is_empty()
+            || contract
+                .spec
+                .statement_by_dialect
+                .values()
+                .any(|statement| {
+                    !statement.inline.as_ref().is_some_and(|sql| {
+                        munarium_matrix_core::query_document::history_field_compares_to_slice(
+                            sql,
+                            field,
+                            &slice_parameters,
+                        )
+                    })
+                })
+        {
+            return Err(Refusal::invalid(
+                "query_document_history_required",
+                "past slices require a direct effectiveTimeField comparison to a slice-bound Date parameter in every reviewed statement",
+            ));
+        }
     }
     let mut parameters = BTreeMap::new();
     for (name, binding) in &section.parameters {
@@ -153,6 +211,45 @@ pub fn prepare_section(
         freshness: None,
         seal: SealPolicy::default(),
     })
+}
+
+/// Confirm that the selected dialect's compiled statement retains the
+/// historical field and a parameter bound to the requested slice.
+pub fn check_compiled_history(
+    contract: &QueryContractDoc,
+    section: &QueryDocumentSectionSpec,
+    dialect: &str,
+) -> Result<(), Refusal> {
+    let field = contract
+        .spec
+        .history
+        .as_ref()
+        .and_then(|history| history.effective_time_field.as_deref())
+        .ok_or_else(|| {
+            Refusal::invalid(
+                "query_document_history_required",
+                "historical field is missing",
+            )
+        })?;
+    let statement = crate::query::statement_for(contract, dialect)?;
+    let compiled = munarium_matrix_types::validate::compile_contract_statement(
+        &contract.spec,
+        &statement,
+        dialect,
+    )?;
+    let uses_slice = compiled.parameter_order.iter().any(|name| {
+        contract.spec.parameters.get(name).is_some_and(|parameter| parameter.ty == ColumnType::Date)
+            && matches!(section.parameters.get(name), Some(QueryDocumentBinding::Slice(binding)) if binding.slice)
+    });
+    if !uses_slice
+        || !munarium_matrix_core::query_document::compiled_history_field_is_referenced(
+            &compiled.sql,
+            field,
+        )
+    {
+        return Err(Refusal::invalid("query_document_history_required", "compiled historical statement must reference the effective-time field and a slice-bound Date parameter"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -241,7 +338,7 @@ mod tests {
         );
         contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
             preserves_history: true,
-            effective_time_field: Some("effective_at".into()),
+            effective_time_field: Some("updated_at".into()),
         });
         assert!(prepare_section(
             &document,
@@ -264,6 +361,224 @@ mod tests {
             .unwrap_err()
             .code,
             "query_document_future_slice"
+        );
+    }
+
+    #[test]
+    fn date_bindings_and_historical_filters_are_required_for_every_dialect() {
+        let (mut document, mut contract) = inputs();
+        let past = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        let original = document.spec.sections[0].parameters["as_of"].clone();
+        for binding in [
+            Some(serde_json::json!({"type":"date", "value":"2020-01-01"})),
+            None,
+        ] {
+            match binding {
+                Some(binding) => {
+                    document.spec.sections[0]
+                        .parameters
+                        .insert("as_of".into(), serde_json::from_value(binding).unwrap());
+                }
+                None => {
+                    document.spec.sections[0].parameters.remove("as_of");
+                }
+            }
+            assert_eq!(
+                prepare_section(
+                    &document,
+                    &document.spec.sections[0],
+                    &contract,
+                    "tenant",
+                    now,
+                    now
+                )
+                .unwrap_err()
+                .code,
+                "query_document_history_required"
+            );
+        }
+        document.spec.sections[0]
+            .parameters
+            .insert("as_of".into(), original);
+        contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
+            preserves_history: true,
+            effective_time_field: None,
+        });
+        assert_eq!(
+            prepare_section(
+                &document,
+                &document.spec.sections[0],
+                &contract,
+                "tenant",
+                past,
+                now
+            )
+            .unwrap_err()
+            .code,
+            "query_document_history_required"
+        );
+        contract.spec.history.as_mut().unwrap().effective_time_field = Some("updated_at".into());
+        document.spec.sections[0].parameters.remove("as_of");
+        assert_eq!(
+            prepare_section(
+                &document,
+                &document.spec.sections[0],
+                &contract,
+                "tenant",
+                past,
+                now
+            )
+            .unwrap_err()
+            .code,
+            "query_document_history_required"
+        );
+        document.spec.sections[0].parameters.insert(
+            "as_of".into(),
+            serde_json::from_value(serde_json::json!({"slice":true})).unwrap(),
+        );
+        contract.spec.history.as_mut().unwrap().effective_time_field = Some("missing_field".into());
+        assert_eq!(
+            prepare_section(
+                &document,
+                &document.spec.sections[0],
+                &contract,
+                "tenant",
+                past,
+                now
+            )
+            .unwrap_err()
+            .code,
+            "query_document_history_required"
+        );
+        contract.spec.history.as_mut().unwrap().effective_time_field = Some("updated_at".into());
+        let slice_binding = document.spec.sections[0].parameters["as_of"].clone();
+        for (dialect, marker) in [
+            ("postgres", ":as_of"),
+            ("generic", ":as_of"),
+            ("mysql", ":as_of"),
+            ("sqlserver", ":as_of"),
+            ("databricks", ":as_of"),
+            ("dynamodb-partiql", ":as_of"),
+            ("cosmos", "@as_of"),
+        ] {
+            let statement = contract
+                .spec
+                .statement_by_dialect
+                .values()
+                .next()
+                .unwrap()
+                .clone();
+            contract.spec.statement_by_dialect.clear();
+            let mut candidate = statement;
+            candidate.inline = Some(format!(
+                "SELECT region FROM opportunities WHERE updated_at <= {marker}"
+            ));
+            contract
+                .spec
+                .statement_by_dialect
+                .insert(dialect.into(), candidate);
+            let historical = contract.spec.history.take();
+            for binding in [
+                Some(serde_json::json!({"type":"date", "value":"2020-01-01"})),
+                None,
+            ] {
+                match binding {
+                    Some(binding) => {
+                        document.spec.sections[0]
+                            .parameters
+                            .insert("as_of".into(), serde_json::from_value(binding).unwrap());
+                    }
+                    None => {
+                        document.spec.sections[0].parameters.remove("as_of");
+                    }
+                }
+                assert_eq!(
+                    prepare_section(
+                        &document,
+                        &document.spec.sections[0],
+                        &contract,
+                        "tenant",
+                        now,
+                        now
+                    )
+                    .unwrap_err()
+                    .code,
+                    "query_document_history_required",
+                    "{dialect}"
+                );
+            }
+            document.spec.sections[0]
+                .parameters
+                .insert("as_of".into(), slice_binding.clone());
+            contract.spec.history = historical;
+            assert!(
+                prepare_section(
+                    &document,
+                    &document.spec.sections[0],
+                    &contract,
+                    "tenant",
+                    past,
+                    now
+                )
+                .is_ok(),
+                "{dialect}"
+            );
+            for invalid in [
+                format!("SELECT region FROM opportunities WHERE region = 'updated_at <= {marker}'"),
+                format!("SELECT region FROM opportunities WHERE updated_at <= {marker} OR region = 'all'"),
+                format!("SELECT region FROM opportunities WHERE (updated_at <= {marker}) IS FALSE"),
+                format!("SELECT region FROM opportunities WHERE coalesce(updated_at <= {marker}, true)"),
+                format!("SELECT region FROM opportunities WHERE :updated_at <= {marker}"),
+            ] {
+                contract.spec.statement_by_dialect.get_mut(dialect).unwrap().inline = Some(invalid);
+                assert_eq!(prepare_section(&document, &document.spec.sections[0], &contract, "tenant", past, now).unwrap_err().code, "query_document_history_required", "{dialect}");
+            }
+            contract
+                .spec
+                .statement_by_dialect
+                .get_mut(dialect)
+                .unwrap()
+                .inline = Some(format!(
+                "SELECT updated_at FROM opportunities WHERE region = {marker}"
+            ));
+            assert_eq!(
+                prepare_section(
+                    &document,
+                    &document.spec.sections[0],
+                    &contract,
+                    "tenant",
+                    past,
+                    now
+                )
+                .unwrap_err()
+                .code,
+                "query_document_history_required",
+                "{dialect}"
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_history_requires_both_field_and_slice_parameter() {
+        let (document, mut contract) = inputs();
+        contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
+            preserves_history: true,
+            effective_time_field: Some("updated_at".into()),
+        });
+        assert!(check_compiled_history(&contract, &document.spec.sections[0], "postgres").is_ok());
+        contract.spec.history.as_mut().unwrap().effective_time_field = Some("region".into());
+        contract
+            .spec
+            .statement_by_dialect
+            .get_mut("postgres")
+            .unwrap()
+            .inline = Some("SELECT amount FROM opportunities WHERE updated_at <= :as_of".into());
+        assert_eq!(
+            check_compiled_history(&contract, &document.spec.sections[0], "postgres")
+                .unwrap_err()
+                .code,
+            "query_document_history_required"
         );
     }
 

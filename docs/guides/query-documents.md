@@ -61,17 +61,25 @@ and execution limits. Runtime input never supplies a statement.
 
 ## Historical slices
 
-A contract may declare `spec.history.preservesHistory: true` and optionally
+A contract may declare `spec.history.preservesHistory: true` and
 `spec.history.effectiveTimeField`, the effective-time column or attribute used
-by a versioned record or event item. The latter defaults to absent and is not
-necessary for engine-native time travel. The assertion covers the data *and*
+by a versioned record or event item. `effectiveTimeField` defaults to absent;
+past slices require it to appear in `reads.columns` and in a direct comparison
+to a slice-bound Date parameter in each reviewed dialect statement, using an
+unquoted field identifier. The comparison must be a top-level `AND` conjunct,
+without parentheses around it. The check refuses historical filters containing
+`OR` or `NOT`, file-backed statements, and more complex comparisons; use an
+inline reviewed statement with a direct comparison. Before execution Matrix
+also checks that the selected compiled statement retains the field and a
+slice-bound Date parameter. The assertion covers the data *and*
 the reviewed query: they must reconstruct updates and deletions throughout the
 requested period. The declaration does not prove that retention or the query is
 correct. A current-state table filtered by `updated_at` cannot restore removed
 or overwritten rows.
 
-Without the assertion, a section can only run for the current UTC date; past
-slices are refused. Future dates are refused for all contracts. All sections
+Without the assertion, a section can only run for the current UTC date, and
+every declared Date parameter must bind to that slice. Past slices are refused.
+Future dates are refused for all contracts. All sections
 must meet the rule. This is dialect-neutral, including for versioned NoSQL
 items, but this branch has not qualified a NoSQL Mode B adapter.
 
@@ -133,7 +141,7 @@ job must still be checked for publication or a refusal.
 
 | Result | Action |
 |---|---|
-| `query_document_history_required` | Use a reviewed contract with real historical coverage, or run the current UTC date. |
+| `query_document_history_required` | Bind Date parameters to the current slice, or use a reviewed historical contract with a declared effective-time field directly compared to a slice binding. |
 | `query_document_future_slice` | Wait until the date or choose a declared nonfuture slice. |
 | `query_document_slice_changed` | Preserve the reserved path; use a new document name for a different capture. |
 | `result_truncated` | Narrow the reviewed query or raise authorized limits and run a new document; incomplete results are not published. |
