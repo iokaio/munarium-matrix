@@ -6,8 +6,7 @@
   [runnable emulator capture fixture](fixtures/cosmos-query/README.md). The
   compiler and adapter check partition predicates; the adapter refuses
   cross-partition aggregation and ordering. Cosmos Mode B remains disabled while
-  aggregate completeness, class-scoped credentials and shared backfill
-  enforcement are completed.
+  aggregate completeness and shared backfill enforcement are completed.
 ### Fixed
 
 - Verified queries now run under the authorization class's own credential.

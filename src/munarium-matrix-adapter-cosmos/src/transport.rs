@@ -76,6 +76,7 @@ pub(crate) enum AuthMode {
 
 // Neither this type nor the transport prints credential material.
 pub(crate) enum Auth {
+    ClassToken(String),
     ManagedIdentity {
         endpoint: Url,
         platform_header: Option<HeaderValue>,
@@ -107,6 +108,17 @@ pub(crate) fn allow_host(allow_hosts: &[String], endpoint: &Url) -> Result<()> {
 }
 
 impl Auth {
+    pub(crate) fn class_token(token: &str) -> Result<Self> {
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err(credential("invalid Cosmos DB class access token"));
+        }
+        Ok(Self::ClassToken(token.to_owned()))
+    }
+
     pub(crate) fn new(
         mode: AuthMode,
         allow_hosts: &[String],
@@ -203,6 +215,7 @@ impl Auth {
 
     pub(crate) async fn authorize(&self, client: &Client) -> Result<Authorization> {
         let request = match self {
+            Self::ClassToken(token) => return Ok(Authorization::Aad(token.clone())),
             Self::ManagedIdentity {
                 endpoint,
                 platform_header,
@@ -562,6 +575,21 @@ async fn limited_body(mut response: Response, limit: u64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn class_access_tokens_remain_bound_to_their_own_auth_state() {
+        let client = Client::new();
+        let a = Auth::class_token("fictional-token-a").unwrap();
+        let b = Auth::class_token("fictional-token-b").unwrap();
+        assert!(
+            matches!(a.authorize(&client).await.unwrap(), Authorization::Aad(value) if value == "fictional-token-a")
+        );
+        assert!(
+            matches!(b.authorize(&client).await.unwrap(), Authorization::Aad(value) if value == "fictional-token-b")
+        );
+        assert!(Auth::class_token("").is_err());
+        assert!(Auth::class_token("line\nbreak").is_err());
+    }
 
     #[test]
     fn dynamic_query_parameter_stays_out_of_statement_text() {

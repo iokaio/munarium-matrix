@@ -466,6 +466,19 @@ async fn open_adapter_for_class(
     source: &DataSourceDoc,
     class: &munarium_matrix_workers::ResolvedClass,
 ) -> Result<Box<dyn SourceAdapter>, Refusal> {
+    if source.spec.adapter == AdapterKind::Cosmos {
+        let reference = class.credential_ref.as_deref().ok_or_else(|| {
+            Refusal::policy_delegation_unavailable("Cosmos DB query class has no credential")
+        })?;
+        return Ok(Box::new(
+            munarium_matrix_adapter_cosmos::CosmosAdapter::from_source_for_class(
+                source,
+                &class.name,
+                reference,
+                crate::config::resolve_secret,
+            )?,
+        ));
+    }
     let connection_source = source_for_class(source, class)?;
     open_adapter(state, &connection_source).await
 }
@@ -576,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn class_credentials_are_refused_for_other_adapters() {
+    fn sql_credential_override_refuses_non_sql_adapters() {
         let class = munarium_matrix_workers::ResolvedClass {
             name: "fixture".into(),
             access_level: 0,

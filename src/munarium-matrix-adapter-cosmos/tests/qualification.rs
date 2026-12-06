@@ -61,6 +61,7 @@ impl Reply {
 #[derive(Clone)]
 struct FixtureState {
     transcript: Arc<Mutex<(VecDeque<Reply>, Vec<Request>)>>,
+    metadata_headers: Arc<Mutex<Vec<HeaderMap>>>,
     metadata: Value,
     omit_session: Arc<AtomicBool>,
 }
@@ -81,6 +82,7 @@ async fn metadata(State(state): State<FixtureState>, headers: HeaderMap) -> impl
     assert!(headers.contains_key("authorization"));
     assert_eq!(headers["x-ms-version"], "2018-12-31");
     assert!(!headers.contains_key("x-ms-documentdb-isquery"));
+    state.metadata_headers.lock().unwrap().push(headers);
     Json(state.metadata)
 }
 
@@ -138,6 +140,7 @@ impl Fixture {
     async fn with_metadata(replies: Vec<Reply>, metadata_response: Value) -> Self {
         let state = FixtureState {
             transcript: Arc::new(Mutex::new((replies.into(), vec![]))),
+            metadata_headers: Arc::new(Mutex::new(vec![])),
             metadata: metadata_response,
             omit_session: Arc::new(AtomicBool::new(false)),
         };
@@ -195,9 +198,7 @@ async fn cosmos_contract_runs_through_worker_sealing_and_verified_questions() {
             credential_ref: None,
         },
     );
-    let adapter = QueryTestAdapter(
-        CosmosAdapter::from_source(&classified_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
-    );
+    let adapter = QueryTestAdapter(support::query_client(&classified_source).unwrap());
     let contract = r#"
 apiVersion: munarium.ioka.io/v1
 kind: QueryContract
@@ -237,7 +238,7 @@ spec:
     }))
     .unwrap();
     let domains = std::collections::BTreeMap::new();
-    let identity = identity();
+    let identity = support::query_identity();
     let ctx = ExecuteContext {
         source_id: "fictional-cosmos",
         source_version: 1,
@@ -289,9 +290,7 @@ spec:
     let before = adapter.introspect().await.unwrap().1.fingerprint;
     let mut changed_source = classified_source;
     changed_source.spec.connection["columns"][4]["scale"] = json!(6);
-    let changed = QueryTestAdapter(
-        CosmosAdapter::from_source(&changed_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
-    );
+    let changed = QueryTestAdapter(support::query_client(&changed_source).unwrap());
     let after = changed.introspect().await.unwrap().1.fingerprint;
     assert_ne!(before, after);
     let reverified = verify(&changed, &server, &contract, "fixture", &ctx).await;
@@ -313,10 +312,7 @@ async fn schema_aware_queries_bind_values_and_read_every_page() {
         Reply::page(&[r#"{"id":"b","amount":0.5}"#], None),
     ])
     .await;
-    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
-        Ok::<_, ()>(fictional_key())
-    })
-    .unwrap();
+    let adapter = support::query_client(&source(&fixture.origin, true)).unwrap();
     let schema = ResultSchema {
         columns: vec![
             Column::new("id", "id", ColumnType::String).key(),
@@ -334,7 +330,7 @@ async fn schema_aware_queries_bind_values_and_read_every_page() {
         .execute_with_schema(
             "SELECT c.id, c.amount FROM orders c WHERE c.region = @region",
             &parameters,
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -371,10 +367,7 @@ async fn schema_aware_queries_bind_values_and_read_every_page() {
 async fn query_as_of_date_is_bound_as_a_parameter() {
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule, Value as Cell};
     let fixture = Fixture::open(vec![Reply::page(&[r#"{"id":"a"}"#], None)]).await;
-    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
-        Ok::<_, ()>(fictional_key())
-    })
-    .unwrap();
+    let adapter = support::query_client(&source(&fixture.origin, true)).unwrap();
     let schema = ResultSchema {
         columns: vec![Column::new("id", "id", ColumnType::String).key()],
         row_id_rule: RowIdRule::Keys,
@@ -390,7 +383,7 @@ async fn query_as_of_date_is_bound_as_a_parameter() {
         .execute_with_schema(
             "SELECT c.id FROM orders c WHERE c.region <= @as_of",
             &parameters,
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -427,17 +420,14 @@ async fn schema_aware_queries_refuse_partial_or_ambiguous_results() {
         ),
     ] {
         let fixture = Fixture::open(replies).await;
-        let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
-            Ok::<_, ()>(fictional_key())
-        })
-        .unwrap();
+        let adapter = support::query_client(&source(&fixture.origin, true)).unwrap();
         let mut budget = limits();
         budget.max_rows = 1;
         let error = adapter
             .execute_with_schema(
                 "SELECT c.id FROM orders c",
                 &BoundParameters::default(),
-                &identity(),
+                &support::query_identity(),
                 budget,
                 &schema,
             )
@@ -480,10 +470,7 @@ async fn query_deadlines_byte_limits_and_repeated_continuations_refuse() {
         ),
     ] {
         let fixture = Fixture::open(replies).await;
-        let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
-            Ok::<_, ()>(fictional_key())
-        })
-        .unwrap();
+        let adapter = support::query_client(&source(&fixture.origin, true)).unwrap();
         let mut budget = limits();
         budget.max_bytes = max_bytes;
         budget.timeout_ms = timeout_ms;
@@ -491,7 +478,7 @@ async fn query_deadlines_byte_limits_and_repeated_continuations_refuse() {
             .execute_with_schema(
                 "SELECT c.id FROM orders c",
                 &BoundParameters::default(),
-                &identity(),
+                &support::query_identity(),
                 budget,
                 &schema,
             )
@@ -506,10 +493,7 @@ async fn query_deadlines_byte_limits_and_repeated_continuations_refuse() {
 async fn aggregate_queries_check_the_actual_partition_definition() {
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
     let fixture = Fixture::open(vec![]).await;
-    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, false), |_| {
-        Ok::<_, ()>(fictional_key())
-    })
-    .unwrap();
+    let adapter = support::query_client(&source(&fixture.origin, false)).unwrap();
     let schema = ResultSchema {
         columns: vec![Column::new("total", "total", ColumnType::Int64).key()],
         row_id_rule: RowIdRule::Keys,
@@ -519,7 +503,7 @@ async fn aggregate_queries_check_the_actual_partition_definition() {
         .execute_with_schema(
             "SELECT COUNT(c.units) AS total FROM orders c WHERE c.units = 1",
             &BoundParameters::default(),
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -533,13 +517,186 @@ async fn aggregate_queries_check_the_actual_partition_definition() {
 }
 
 #[tokio::test]
-async fn cross_partition_ordering_is_refused_before_querying_documents() {
+async fn query_classes_use_distinct_credentials_and_fail_closed() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use munarium_matrix_adapter::EffectiveIdentity;
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
-    let fixture = Fixture::open(vec![]).await;
-    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, false), |_| {
+    use munarium_matrix_types::assets::{AuthorizationClassSpec, AuthorizationStrategy};
+
+    let fixture = Fixture::open(vec![
+        Reply::page(&[r#"{"id":"a"}"#], None),
+        Reply::page(&[r#"{"id":"b"}"#], None),
+    ])
+    .await;
+    let mut declaration = source(&fixture.origin, true);
+    declaration.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+    declaration.spec.authorization.max_authorization_classes = 2;
+    declaration.spec.authorization.classes = [("alpha", "fixture:alpha"), ("beta", "fixture:beta")]
+        .into_iter()
+        .map(|(name, reference)| AuthorizationClassSpec {
+            name: name.into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: Some(reference.into()),
+        })
+        .collect();
+    let make = |name: &str, reference: &str, key: u8| {
+        CosmosAdapter::from_source_for_class(&declaration, name, reference, |selected| {
+            assert_eq!(selected, reference);
+            Ok::<_, ()>(STANDARD.encode([key; 32]))
+        })
+        .unwrap()
+    };
+    let alpha = make("alpha", "fixture:alpha", 11);
+    let beta = make("beta", "fixture:beta", 22);
+    let ident = |name: &str, reference: &str| EffectiveIdentity {
+        class: Some(name.into()),
+        credential_ref: Some(reference.into()),
+        principal: name.into(),
+    };
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let statement = "SELECT c.id FROM orders c";
+    let wrong = alpha
+        .execute_with_schema(
+            statement,
+            &BoundParameters::default(),
+            &ident("beta", "fixture:beta"),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong.code, "policy_delegation_unavailable");
+    let missing_reference = EffectiveIdentity {
+        class: Some("alpha".into()),
+        credential_ref: None,
+        principal: "alpha".into(),
+    };
+    let refused = alpha
+        .execute_with_schema(
+            statement,
+            &BoundParameters::default(),
+            &missing_reference,
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "policy_delegation_unavailable");
+    let unbound = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
         Ok::<_, ()>(fictional_key())
     })
     .unwrap();
+    let refused = unbound
+        .execute_with_schema(
+            statement,
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "policy_delegation_unavailable");
+    let undeclared = CosmosAdapter::from_source_for_class(
+        &declaration,
+        "alpha",
+        "fixture:beta",
+        |_| -> Result<String, ()> { panic!("mismatched credential must not be resolved") },
+    )
+    .unwrap_err();
+    assert_eq!(undeclared.code, "policy_delegation_unavailable");
+    for (adapter, identity) in [
+        (&alpha, ident("alpha", "fixture:alpha")),
+        (&beta, ident("beta", "fixture:beta")),
+    ] {
+        adapter
+            .execute_with_schema(
+                statement,
+                &BoundParameters::default(),
+                &identity,
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap();
+    }
+    let unresolved = CosmosAdapter::from_source_for_class(
+        &declaration,
+        "alpha",
+        "fixture:alpha",
+        |_| -> Result<String, ()> { Err(()) },
+    )
+    .unwrap_err();
+    assert_eq!(unresolved.code, "credential_unresolved");
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2);
+    let metadata_headers = fixture.state.metadata_headers.lock().unwrap().clone();
+    assert_eq!(metadata_headers.len(), 2);
+    for (headers, key) in metadata_headers.iter().zip([11_u8, 22]) {
+        let header = headers["authorization"].to_str().unwrap();
+        let url = reqwest::Url::parse(&format!("http://localhost/?auth={header}")).unwrap();
+        let decoded = url.query_pairs().next().unwrap().1;
+        let signature = STANDARD
+            .decode(decoded.strip_prefix("type=master&ver=1.0&sig=").unwrap())
+            .unwrap();
+        let date = headers["x-ms-date"].to_str().unwrap().to_ascii_lowercase();
+        let payload = format!("get\ncolls\ndbs/{DATABASE}/colls/{CONTAINER}\n{date}\n\n");
+        let expected = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[key; 32]);
+        assert!(ring::hmac::verify(&expected, payload.as_bytes(), &signature).is_ok());
+    }
+    for (request, key) in requests.iter().zip([11_u8, 22]) {
+        let header = request.header("authorization").unwrap();
+        let url = reqwest::Url::parse(&format!("http://localhost/?auth={header}")).unwrap();
+        let decoded = url.query_pairs().next().unwrap().1;
+        let signature = STANDARD
+            .decode(decoded.strip_prefix("type=master&ver=1.0&sig=").unwrap())
+            .unwrap();
+        let date = request.header("x-ms-date").unwrap().to_ascii_lowercase();
+        let payload = format!("post\ndocs\ndbs/{DATABASE}/colls/{CONTAINER}\n{date}\n\n");
+        let expected = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[key; 32]);
+        assert!(ring::hmac::verify(&expected, payload.as_bytes(), &signature).is_ok());
+        let other = ring::hmac::Key::new(
+            ring::hmac::HMAC_SHA256,
+            &[if key == 11 { 22 } else { 11 }; 32],
+        );
+        assert!(ring::hmac::verify(&other, payload.as_bytes(), &signature).is_err());
+    }
+}
+
+#[test]
+fn azure_class_client_uses_resolved_access_token_without_ambient_identity() {
+    let mut declaration = support::query_source(source("http://127.0.0.1:1234", true));
+    declaration.spec.connection.remove("emulatorEndpoint");
+    declaration
+        .spec
+        .connection
+        .insert("account".into(), json!("fictional-cosmos"));
+    declaration
+        .spec
+        .connection
+        .insert("auth".into(), json!("managed_identity"));
+    declaration.spec.egress.allow_hosts = vec!["fictional-cosmos.documents.azure.com".into()];
+    declaration.spec.egress.allow_private_ranges = false;
+    let adapter = CosmosAdapter::from_source_for_class(
+        &declaration,
+        support::QUERY_CLASS,
+        support::QUERY_CREDENTIAL,
+        |_| Ok::<_, ()>("fictional-access-token".to_string()),
+    )
+    .unwrap();
+    assert!(!format!("{adapter:?}").contains("fictional-access-token"));
+}
+
+#[tokio::test]
+async fn cross_partition_ordering_is_refused_before_querying_documents() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
+    let fixture = Fixture::open(vec![]).await;
+    let adapter = support::query_client(&source(&fixture.origin, false)).unwrap();
     let schema = ResultSchema {
         columns: vec![Column::new("id", "id", ColumnType::String).key()],
         row_id_rule: RowIdRule::Keys,
@@ -549,7 +706,7 @@ async fn cross_partition_ordering_is_refused_before_querying_documents() {
         .execute_with_schema(
             "SELECT c.id FROM orders c ORDER BY c.id",
             &BoundParameters::default(),
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -573,15 +730,12 @@ async fn cross_partition_queries_read_every_page_and_require_session_tokens() {
         Reply::page(&[r#"{"id":"b"}"#], None),
     ])
     .await;
-    let adapter = CosmosAdapter::from_source(&source(&unpartitioned.origin, false), |_| {
-        Ok::<_, ()>(fictional_key())
-    })
-    .unwrap();
+    let adapter = support::query_client(&source(&unpartitioned.origin, false)).unwrap();
     let result = adapter
         .execute_with_schema(
             "SELECT c.id FROM orders c",
             &BoundParameters::default(),
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -598,15 +752,12 @@ async fn cross_partition_queries_read_every_page_and_require_session_tokens() {
 
     let fixture = Fixture::open(vec![Reply::page(&[r#"{"id":"a"}"#], None)]).await;
     fixture.state.omit_session.store(true, Ordering::Relaxed);
-    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
-        Ok::<_, ()>(fictional_key())
-    })
-    .unwrap();
+    let adapter = support::query_client(&source(&fixture.origin, true)).unwrap();
     let refusal = adapter
         .execute_with_schema(
             "SELECT c.id FROM orders c",
             &BoundParameters::default(),
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -626,8 +777,7 @@ async fn schema_aware_queries_report_configured_strong_consistency() {
         .spec
         .connection
         .insert("queryConsistency".into(), json!("strong"));
-    let adapter =
-        CosmosAdapter::from_source(&declaration, |_| Ok::<_, ()>(fictional_key())).unwrap();
+    let adapter = support::query_client(&declaration).unwrap();
     let schema = ResultSchema {
         columns: vec![Column::new("id", "id", ColumnType::String).key()],
         row_id_rule: RowIdRule::Keys,
@@ -637,7 +787,7 @@ async fn schema_aware_queries_report_configured_strong_consistency() {
         .execute_with_schema(
             "SELECT c.id FROM orders c",
             &BoundParameters::default(),
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -653,7 +803,7 @@ async fn schema_aware_queries_report_configured_strong_consistency() {
         .spec
         .connection
         .insert("queryConsistency".into(), json!("eventual"));
-    assert!(CosmosAdapter::from_source(&declaration, |_| Ok::<_, ()>(fictional_key())).is_err());
+    assert!(support::query_client(&declaration).is_err());
 }
 
 #[tokio::test]

@@ -253,9 +253,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         Asset,
     };
     use munarium_matrix_workers::{execute_with_result, verify, ExecuteContext};
-    let adapter =
-        CosmosAdapter::from_source(&source(origin, true), |_| Ok::<_, ()>(fictional_key()))
-            .unwrap();
+    let adapter = support::query_client(&source(origin, true)).unwrap();
     let schema = ResultSchema {
         columns: vec![
             Column::new("id", "id", ColumnType::String).key(),
@@ -270,7 +268,13 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     };
     let statement = "SELECT c.id, c.units FROM orders c WHERE c.region = @region";
     let first = adapter
-        .execute_with_schema(statement, &parameters, &identity(), limits(), &schema)
+        .execute_with_schema(
+            statement,
+            &parameters,
+            &support::query_identity(),
+            limits(),
+            &schema,
+        )
         .await
         .unwrap();
     assert_eq!(first.result.rows.len(), 2);
@@ -286,9 +290,8 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .unwrap()
         .projection
         .push("event_date".into());
-    let worker_adapter = support::query_adapter::QueryTestAdapter(
-        CosmosAdapter::from_source(&worker_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
-    );
+    let worker_adapter =
+        support::query_adapter::QueryTestAdapter(support::query_client(&worker_source).unwrap());
     let asset = munarium_matrix_types::parse_asset(include_str!(
         "../../../fixtures/cosmos-query/contract.yaml"
     ))
@@ -303,19 +306,23 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     let mut intent: QueryIntent = serde_json::from_value(json!({
         "kind":"structured_query", "contract":"cosmos-capture@1",
         "parameters":{"region":{"type":"string","value":"west"},"as_of":{"type":"date","value":chrono::Utc::now().date_naive().to_string()}},
-        "authorization":{"tenant":"fixture","access_level":0,"compartments":[]},
+        "authorization":{"tenant":"fixture","access_level":2,"compartments":["sales"]},
         "limits":{"max_rows":10,"max_bytes":16384}
     }))
     .unwrap();
     let domains = std::collections::BTreeMap::new();
-    let query_identity = identity();
+    let query_identity = support::query_identity();
     let ctx = ExecuteContext {
         source_id: "fictional-cosmos",
         source_version: 1,
         dialect: "cosmos",
         pinned_domains: &domains,
         identity: &query_identity,
-        authorization_class: AuthorizationClass::default(),
+        authorization_class: AuthorizationClass {
+            name: Some(support::QUERY_CLASS.into()),
+            access_level: 2,
+            compartments: vec!["sales".into()],
+        },
         source_limits: limits(),
     };
     let server = MockServer::new();
@@ -349,9 +356,8 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     let before_fingerprint = worker_adapter.introspect().await.unwrap().1.fingerprint;
     let mut changed_source = worker_source;
     changed_source.spec.connection["columns"][4]["scale"] = json!(6);
-    let changed_adapter = support::query_adapter::QueryTestAdapter(
-        CosmosAdapter::from_source(&changed_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
-    );
+    let changed_adapter =
+        support::query_adapter::QueryTestAdapter(support::query_client(&changed_source).unwrap());
     let after_fingerprint = changed_adapter.introspect().await.unwrap().1.fingerprint;
     assert_ne!(before_fingerprint, after_fingerprint);
     let reverified = verify(&changed_adapter, &server, &contract, "fixture", &ctx).await;
@@ -368,7 +374,13 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     )
     .await;
     let second = adapter
-        .execute_with_schema(statement, &parameters, &identity(), limits(), &schema)
+        .execute_with_schema(
+            statement,
+            &parameters,
+            &support::query_identity(),
+            limits(),
+            &schema,
+        )
         .await
         .unwrap();
     assert_eq!(second.result.rows.len(), 3);
@@ -411,7 +423,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .execute_with_schema(
             "SELECT c.id, c.units FROM orders c WHERE c.region = @region ORDER BY c.units",
             &parameters,
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -430,19 +442,23 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     let mut tight = limits();
     tight.max_rows = 1;
     let error = adapter
-        .execute_with_schema(statement, &parameters, &identity(), tight, &schema)
+        .execute_with_schema(
+            statement,
+            &parameters,
+            &support::query_identity(),
+            tight,
+            &schema,
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, "result_too_large");
 
-    let cross =
-        CosmosAdapter::from_source(&source(origin, false), |_| Ok::<_, ()>(fictional_key()))
-            .unwrap();
+    let cross = support::query_client(&source(origin, false)).unwrap();
     let ordered_by_predicate = cross
         .execute_with_schema(
             "SELECT c.id, c.units FROM orders c WHERE c.region = @region ORDER BY c.units",
             &parameters,
-            &identity(),
+            &support::query_identity(),
             limits(),
             &schema,
         )
@@ -468,7 +484,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .execute_with_schema(
             "SELECT c.id, c.region, c.units FROM orders c WHERE c.units >= 0",
             &BoundParameters::default(),
-            &identity(),
+            &support::query_identity(),
             limits(),
             &cross_schema,
         )
@@ -551,7 +567,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .execute_with_schema(
             "SELECT c.units, COUNT(1) AS n FROM orders c GROUP BY c.units",
             &BoundParameters::default(),
-            &identity(),
+            &support::query_identity(),
             limits(),
             &grouped_schema,
         )
@@ -614,7 +630,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .execute_with_schema(
             "SELECT c.id, c.region, c.units FROM orders c WHERE c.units >= 2000",
             &BoundParameters::default(),
-            &identity(),
+            &support::query_identity(),
             page_budget,
             &cross_schema,
         )
