@@ -22,7 +22,8 @@ flowchart LR
 
 ## Declaration
 
-The fictional [document](../../fixtures/query-documents/document.yaml) uses
+The [fictional fixture](../../fixtures/query-documents/README.md) supplies a
+source declaration and two staged SQL inputs. Its [document](../../fixtures/query-documents/document.yaml) uses
 [joined](../../fixtures/query-documents/joined-contract.yaml) and
 [event](../../fixtures/query-documents/events-contract.yaml) contracts against
 the [PostgreSQL fixture tables](../../fixtures/t0/sql/06-query-documents.sql).
@@ -78,12 +79,13 @@ items, but this branch has not qualified a NoSQL Mode B adapter.
 
 Start Matrix with a control role and a sync worker sharing its store, and a
 compatible Server reachable by the worker. Configure the fixture source and
-its read-only credential, apply both contracts and the document, and ensure
+its read-only credential, apply the source, both contracts and the document, and ensure
 the document class is appropriate for the destination collection. Use a fresh
 fixture tenant and an exclusive output prefix. With `MUNARIUM_MATRIX_URL` and
 `MUNARIUM_MATRIX_TOKEN` set, from the repository root:
 
 ```sh
+mxctl apply -f fixtures/query-documents/source.yaml
 mxctl apply -f fixtures/query-documents/joined-contract.yaml
 mxctl apply -f fixtures/query-documents/events-contract.yaml
 mxctl apply -f fixtures/query-documents/document.yaml

@@ -163,6 +163,7 @@ mod tests {
     #[test]
     fn joined_query_document_fixtures_validate() {
         for yaml in [
+            include_str!("../../../fixtures/query-documents/source.yaml"),
             include_str!("../../../fixtures/query-documents/joined-contract.yaml"),
             include_str!("../../../fixtures/query-documents/events-contract.yaml"),
             include_str!("../../../fixtures/query-documents/document.yaml"),

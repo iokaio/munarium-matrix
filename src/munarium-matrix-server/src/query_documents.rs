@@ -460,14 +460,11 @@ mod tests {
         let account = (uuid::Uuid::new_v4().as_u128() % 100_000_000_000u128) as i64 + 1;
         let today = chrono::Utc::now().date_naive();
         let yesterday = today.pred_opt().unwrap();
-        sqlx::query(
-            "INSERT INTO crm.query_document_accounts (account_id, region) VALUES ($1, 'west')",
-        )
-        .bind(account)
-        .execute(&admin)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO crm.query_document_events (event_id, account_id, effective_on, amount, private_note) VALUES ($1,$1,$2,10,'hidden-fixture')").bind(account).bind(yesterday).execute(&admin).await.unwrap();
+        let first_sql = include_str!("../../../fixtures/query-documents/first-slice.sql")
+            .replace("VALUES (1, 'west')", &format!("VALUES ({account}, 'west')"))
+            .replace("VALUES (1, 1,", &format!("VALUES ({account}, {account},"))
+            .replace("2026-09-30", &yesterday.to_string());
+        sqlx::raw_sql(&first_sql).execute(&admin).await.unwrap();
 
         let fake = Arc::new(std::sync::Mutex::new(EvidenceAndIngest::default()));
         let router = Router::new()
@@ -517,12 +514,7 @@ mod tests {
         let server_url = format!("http://{}", listener.local_addr().unwrap());
         let fake_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         std::env::set_var("MATRIX_QUERY_DOCUMENT_TEST_READER", &reader_url);
-        let source_yaml = serde_json::json!({
-            "apiVersion":"munarium.ioka.io/v1", "kind":"DataSource", "metadata":{"name":"query-document-source","version":1},
-            "spec":{"adapter":"postgres", "connection":{"host":"127.0.0.1","schema":"crm"},
-                "credentialRef":"env:MATRIX_QUERY_DOCUMENT_TEST_READER", "egress":{"allowHosts":["127.0.0.1"]},
-                "authorization":{"strategy":"source_native","classes":[{"name":"readers","accessLevel":0,"compartments":[]}]}}
-        }).to_string();
+        let source_yaml = include_str!("../../../fixtures/query-documents/source.yaml");
         let document_yaml = include_str!("../../../fixtures/query-documents/document.yaml")
             .replace(
                 "fictional-pipeline",
@@ -533,7 +525,7 @@ mod tests {
             .replace("value: \"1\"", &format!("value: \"{account}\""));
         let tenant = format!("query-doc-e2e-{account}");
         let assets = [
-            source_yaml.as_str(),
+            source_yaml,
             include_str!("../../../fixtures/query-documents/joined-contract.yaml"),
             include_str!("../../../fixtures/query-documents/events-contract.yaml"),
             document_yaml.as_str(),
@@ -579,8 +571,13 @@ mod tests {
         let first = publish_slice(&state, &caller, &document, yesterday)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO crm.query_document_events (event_id, account_id, effective_on, amount, private_note) VALUES ($1,$2,$3,20,'hidden-fixture')")
-            .bind(account + 1).bind(account).bind(today).execute(&admin).await.unwrap();
+        let second_sql = include_str!("../../../fixtures/query-documents/second-slice.sql")
+            .replace(
+                "VALUES (2, 1,",
+                &format!("VALUES ({}, {account},", account + 1),
+            )
+            .replace("2026-10-31", &today.to_string());
+        sqlx::raw_sql(&second_sql).execute(&admin).await.unwrap();
         let second = publish_slice(&state, &caller, &document, today)
             .await
             .unwrap();
