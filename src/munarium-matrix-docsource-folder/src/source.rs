@@ -370,6 +370,25 @@ spec:
         *doc
     }
 
+    #[test]
+    fn json_asset_from_sdk_uses_the_same_service_grammar() {
+        let scope = scope_id("docs", "files", "readers").unwrap();
+        let json = serde_json::json!({
+            "apiVersion": "munarium.ioka.io/v1", "kind": "DocumentSource",
+            "metadata": {"name": "docs", "version": 2},
+            "spec": {
+                "connector": "folder", "connection": {"settings": {"path": "files"}},
+                "egress": {"allowHosts": []},
+                "scope": {"id": scope, "include": ["**/*.txt"], "exclude": ["private/**"], "mediaTypes": ["text/plain"]},
+                "maxBytes": 4096,
+                "serverTargets": {"readers": {"label": "fictional", "pathPrefix": "uploads/readers", "principal": "loader", "credentialRef": "env:INGEST"}},
+                "sourceClass": "readers", "unmapped": "skip"
+            }
+        });
+        let parsed = parse_asset(&json.to_string()).unwrap();
+        assert!(parsed.validate().is_empty(), "{:?}", parsed.validate());
+    }
+
     #[tokio::test]
     async fn pages_bind_to_snapshot_and_fetch_checks_content_version() {
         let base = tempfile::tempdir().unwrap();
