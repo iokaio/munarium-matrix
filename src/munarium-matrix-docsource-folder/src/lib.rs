@@ -51,6 +51,21 @@ fn temporary(path: &str) -> bool {
     })
 }
 
+/// Classify entries without opening them. Empty files are not treated as proof
+/// of a cloud placeholder: a genuinely empty file receives the same outcome.
+pub fn skip_reason(entry: &FolderEntry, max_bytes: u64) -> Option<DocError> {
+    if temporary(&entry.path) {
+        return Some(DocError::Temporary);
+    }
+    match entry.size {
+        None => Some(DocError::OutOfScope),
+        Some(0) => Some(DocError::Empty),
+        Some(size) if size > max_bytes => Some(DocError::TooLarge),
+        Some(_) if media_type(&entry.path).is_none() => Some(DocError::UnsupportedMedia),
+        Some(_) => None,
+    }
+}
+
 /// Only formats handled by the Server extraction pipeline are admitted.
 pub fn media_type(path: &str) -> Option<&'static str> {
     match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
@@ -277,6 +292,32 @@ pub fn snapshot_fingerprint(entries: &[FolderEntry]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_files_and_download_artifacts_have_distinct_skip_reasons() {
+        let entry = |path: &str, size| FolderEntry {
+            path: path.into(),
+            size: Some(size),
+            modified: Some(std::time::UNIX_EPOCH),
+        };
+        assert_eq!(
+            skip_reason(&entry("empty.md", 0), 100),
+            Some(DocError::Empty)
+        );
+        assert_eq!(
+            skip_reason(&entry("report.md.part", 0), 100),
+            Some(DocError::Temporary)
+        );
+        assert_eq!(
+            skip_reason(&entry("large.pdf", 101), 100),
+            Some(DocError::TooLarge)
+        );
+        assert_eq!(
+            skip_reason(&entry("notes.bin", 1), 100),
+            Some(DocError::UnsupportedMedia)
+        );
+        assert_eq!(skip_reason(&entry("notes.md", 1), 100), None);
+    }
 
     #[test]
     fn traversal_and_absolute_names_are_rejected() {
