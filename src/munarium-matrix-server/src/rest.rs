@@ -866,6 +866,22 @@ pub(crate) async fn op_verify_contract(
     )
     .await?;
     let failed = outcomes.iter().filter(|o| !o.ok).count();
+    let passed = outcomes.len() - failed;
+    state
+        .store
+        .record_metric_verification(
+            &caller.tenant,
+            &munarium_matrix_store::MetricVerificationRecord {
+                kind: "QueryContract",
+                view_name: &contract.metadata.name,
+                view_version: contract.metadata.version,
+                fingerprint: &fingerprint,
+                passed,
+                failed,
+            },
+        )
+        .await
+        .map_err(|e| Refusal::source_unavailable(format!("verification store: {e}")))?;
     journal_outcome(
         state,
         caller,
@@ -879,7 +895,7 @@ pub(crate) async fn op_verify_contract(
     .await;
     Ok(VerifyResponse {
         contract: contract.metadata.asset_ref(),
-        passed: outcomes.len() - failed,
+        passed,
         failed,
         fingerprint: Some(fingerprint),
         questions: outcomes

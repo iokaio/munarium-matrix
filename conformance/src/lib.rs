@@ -243,6 +243,12 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "offline",
     },
     ScenarioInfo {
+        name: "verification.query_contract_records_are_scoped_and_append_only",
+        guarantee: "G3",
+        phase: "3",
+        tier: "postgres",
+    },
+    ScenarioInfo {
         name: "dynamodb.scan_declares_sealed_replay_without_a_source_snapshot",
         guarantee: "G2",
         phase: "2",
