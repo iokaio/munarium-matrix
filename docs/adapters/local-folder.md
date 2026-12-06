@@ -156,8 +156,14 @@ accepts `limit` and an `after` cursor; each page returns `items` and `next`.
 `mgmt`. Provenance is retained in Matrix status. Server bulk ingest does not
 persist the folder's free-form provenance fields.
 
-If Matrix returns `source_unavailable`, check the allowlisted root, mount,
-filesystem availability and paired Server. For `invalid_asset`, validate the
-asset and correct the reported field. If a file changes between listing and
-fetching, Matrix refuses that pass as `source_stale`; allow the file to settle
-and retry. See the [refusal registry](../errors.md#document-sync-and-asset-errors).
+| Refusal | What to check |
+|---|---|
+| `invalid_asset` | Validate the asset; correct its relative path, source class, scope, size or other reported field. |
+| `policy_denied` | Check the derived scope ID, confinement and Server credential. Do not widen the mount or Server class to bypass a denial. |
+| `source_unavailable` | Check the allowlisted root, mount, filesystem availability and paired Server. Make cloud files available offline. |
+| `source_stale` | A file or directory may have changed during enumeration or fetch. Let the source settle and retry the pass. |
+| `result_too_large` | Check the traversal's entry/depth limits and configured file limit; narrow the source or split it into assets. |
+| `seal_failed` | Check the Server bulk ingest response and health, then retry. The failed page does not advance the completed checkpoint. |
+
+See the [refusal registry](../errors.md#document-sync-and-asset-errors) for
+the Matrix-wide codes and classes.
