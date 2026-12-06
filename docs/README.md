@@ -31,6 +31,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [guides/mode-b-query.md](guides/mode-b-query.md) | Mode B: contracts, metric views and native data views — one execution path, and what makes a result sealable. |
 | [Query documents](guides/query-documents.md) | Declare dated, multi-section documents, run slices, inspect evidence and understand publication limits. |
 | [Query-document coordination design](guides/query-document-design.md) | Declaration and history names shared with the NoSQL work. |
+| [DynamoDB query documents](guides/dynamodb-query-documents.md) | Capture a reviewed DynamoDB query, understand history and consistency, and run the local Server search fixture. |
 | [guides/mode-c-reconcile.md](guides/mode-c-reconcile.md) | Mode C: shadow first, the two promotion gates, and why rollback is supersession. |
 | [Image release](ops/image-release.md) | Rehearse, publish and verify Matrix container images. |
 | [ops/runbooks.md](ops/runbooks.md) | Resnapshot, retention and legal holds, the circuit breaker — each with the reasoning that decides whether to act. |

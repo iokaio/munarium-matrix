@@ -353,6 +353,9 @@ text.
 | MySQL | Snapshot, watermark | SQL | Compose 7/7 | No binlog CDC; cancellation capability is false. |
 | [DynamoDB](../../adapters/dynamodb.md#mode-b-queries) | Snapshot and watermark Scan | PartiQL with a partition key or declared, budgeted scan | DynamoDB Local and mock Server | No point-in-time query isolation; live AWS and real Server remain unqualified. |
 
+The [DynamoDB query-document guide](../dynamodb-query-documents.md) documents
+the local Server search exercise and the outstanding shared-feature integration.
+
 The full evidence and cycle record is maintained in
 [`build-matrix.md`](../../adapters/build-matrix.md). Treat that file, not the
 existence of a crate, as the current support statement.

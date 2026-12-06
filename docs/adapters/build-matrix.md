@@ -42,6 +42,9 @@ directory, uses content hashes for versions and requires a Server class for
 the entire source. The fictional Docker example exercises sync and retrieval
 against a local Server; cloud-synced files must be available offline.
 
+The [DynamoDB query-document guide](../guides/dynamodb-query-documents.md)
+describes the separately run Server search fixture and its integration status.
+
 **What an Enterprise adapter must satisfy** is a specification, not an
 inventory of runs: exact decimals survive the wire at their declared scale; a
 named parameter binds rather than being interpolated into the statement text;
