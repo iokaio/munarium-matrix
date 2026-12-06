@@ -38,10 +38,59 @@ question through the worker, and seals evidence to a mock Server:
 cargo test -p munarium-matrix-adapter-dynamodb --lib dynamodb_local_executes_paginated_partiql_with_typed_results -- --ignored --nocapture
 ```
 
-This fixture does not itself start Matrix or a real Server, publish a query
-document, or prove search indexing. Those steps require the query-document
-integration. The source does not declare preserved history, so a date filter
-over its current items is suitable for capture now, not a historical backfill.
+The setup above stops after asset validation. For a real Server and searchable
+query documents, use the separate walkthrough below after integrating the
+query-document feature. The source does not declare preserved history, so a
+date filter over its current items is suitable for capture now, not a
+historical backfill.
+
+## Run through Server search
+
+This walkthrough requires the query-document implementation from
+`feat/query-documents` integrated with the DynamoDB adapter. It uses Windows,
+PowerShell 7, Python, the Rust toolchain, Docker Desktop in Linux-container
+mode, and a locally available Server 1.5.2 image. Start Docker Desktop, then
+build a Server image from a clean Server checkout as described in the pinned
+[Server container instructions](https://github.com/iokaio/munarium/blob/336d822066f82c87e65f5ba58ef3e5943c82282c/server/CONTAINER.md).
+From this repository's root, substitute that image name and run:
+
+```powershell
+pwsh -NoProfile -File fixtures/dynamodb-query-document/run-example.ps1 -ServerImage munarium-server:query-documents
+```
+
+The script builds Matrix and starts uniquely named PostgreSQL, DynamoDB Local
+and Server containers. It seeds the fictional entries and applies the
+[source](source.yaml), [contract](../assets/valid/contract.dynamodb-customer-balance.yaml)
+and [document template](document.yaml). The template's `2000-01-01` is a
+placeholder: the script substitutes today's UTC date and uses two distinct
+document names for two captures on that date. It changes the second entry
+between captures, checks that a request for yesterday is refused with
+`query_document_history_required`, and builds and approves a disposable Server
+index using [shape.yaml](shape.yaml) and [runbook.yaml](runbook.yaml).
+
+Success reports both published and indexed paths, two evidence rows for each,
+the backfill refusal, and `Capture hashes differ after the source change.`
+The script asserts the before and after amounts, resolves both evidence IDs,
+and compares their logical hashes. It stops its hidden Matrix process and its
+`--rm` containers, then removes its network, on success or failure. If UTC
+crosses midnight during the captures, rerun the fixture. Its date-filtered
+items do not retain overwritten values: they do not justify a history claim.
+
+For example, a run on 2026-12-06 prints:
+
+```text
+Published reports/dynamodb-balances/customer-balance-before/2026-12-06.md
+Published reports/dynamodb-balances/customer-balance-after/2026-12-06.md
+Backfill refused: query_document_history_required
+Indexed reports/dynamodb-balances/customer-balance-before/2026-12-06.md with two evidence rows
+Indexed reports/dynamodb-balances/customer-balance-after/2026-12-06.md with two evidence rows
+Capture hashes differ after the source change.
+```
+
+This example was run locally against a combined integration preview and a
+Server 1.5.2 image. The current branch still needs the shared query-document
+integration before the command is runnable from this branch alone. A local
+emulator and Server do not qualify live AWS.
 
 To apply this source and contract through a client, keep the emulator running,
 start and configure Matrix with a compatible Server, and use one of these
