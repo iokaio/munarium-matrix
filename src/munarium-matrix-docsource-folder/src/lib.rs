@@ -450,6 +450,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn character_devices_are_refused_without_opening_them() {
+        let root = FolderRoot::open(std::path::Path::new("/"), "dev").unwrap();
+        assert!(!root.is_regular("null").unwrap());
+        assert_eq!(root.read_bounded("null", 1024), Err(DocError::OutOfScope));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn named_pipes_are_refused_without_opening_them() {
         let base = tempfile::tempdir().unwrap();
         let source = base.path().join("source");
