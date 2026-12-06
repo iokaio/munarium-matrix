@@ -75,7 +75,7 @@ public class ConformanceTests
     [Fact]
     public async Task CosmosContractYamlIsForwardedUnchanged()
     {
-        const string contract = "kind: QueryContract\nspec:\n  statementByDialect:\n    cosmos:\n      inline: \"SELECT c.id FROM orders c\"\n";
+        const string contract = "kind: QueryContract\nspec:\n  parameters:\n    tenant: {type: string}\n    as_of: {type: date}\n  statementByDialect:\n    cosmos:\n      inline: \"SELECT c.region, SUM(c.amount) AS total FROM orders c WHERE c.tenant = :tenant AND c.ordered_on < :as_of GROUP BY c.region\"\n";
         var (client, stub) = Stub.Over(_ => Stub.Ok("""
             {"asset_ref":"orders@1","kind":"QueryContract","unchanged":false,"findings":[]}
             """));

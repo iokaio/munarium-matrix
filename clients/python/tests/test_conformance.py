@@ -90,8 +90,11 @@ def test_apply_posts_yaml_as_yaml_and_reports_unchanged():
 
 def test_cosmos_contract_yaml_is_forwarded_unchanged():
     contract = (
-        "kind: QueryContract\nspec:\n  statementByDialect:\n    cosmos:\n"
-        '      inline: "SELECT c.id FROM orders c"\n'
+        "kind: QueryContract\nspec:\n  parameters:\n    tenant: {type: string}\n"
+        "    as_of: {type: date}\n"
+        "  statementByDialect:\n    cosmos:\n"
+        '      inline: "SELECT c.region, SUM(c.amount) AS total FROM orders c '
+        'WHERE c.tenant = :tenant AND c.ordered_on < :as_of GROUP BY c.region"\n'
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
