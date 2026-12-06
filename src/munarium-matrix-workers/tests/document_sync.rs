@@ -274,6 +274,79 @@ async fn store() -> MatrixStore {
 
 #[tokio::test]
 #[ignore = "requires an opt-in disposable PostgreSQL database"]
+async fn document_skip_diagnostics_are_transactional_and_tenant_scoped() {
+    let store = store().await;
+    let key = DocumentSourceKey {
+        tenant: new_id("skip-test"),
+        asset_ref: "manuals@1".into(),
+    };
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert!(page.bind_scope("test-scope").await.unwrap());
+    page.start_enumeration("first".into()).unwrap();
+    page.record_skip("empty.md", "empty").await.unwrap();
+    page.commit_listing(
+        None,
+        &BTreeMap::new(),
+        &[],
+        &DocumentMeter::default(),
+        Some(DocumentEnumerationPage {
+            seen: &[],
+            complete: true,
+        }),
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    let skips = store.list_document_skips(&key, "", 10).await.unwrap();
+    assert_eq!(skips.len(), 1);
+    assert_eq!(
+        (&skips[0].item_id[..], &skips[0].reason[..]),
+        ("empty.md", "empty")
+    );
+    let other = DocumentSourceKey {
+        tenant: new_id("other-tenant"),
+        asset_ref: key.asset_ref.clone(),
+    };
+    assert!(store
+        .list_document_skips(&other, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A rolled-back page cannot expose new skips or clear old ones.
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    page.clear_skip("empty.md").await.unwrap();
+    page.record_skip("partial.pdf", "temporary").await.unwrap();
+    drop(page);
+    let skips = store.list_document_skips(&key, "", 10).await.unwrap();
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skips[0].item_id, "empty.md");
+
+    // The sweep occurs only after a complete later enumeration.
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    page.start_enumeration("second".into()).unwrap();
+    page.commit_listing(
+        None,
+        &BTreeMap::new(),
+        &[],
+        &DocumentMeter::default(),
+        Some(DocumentEnumerationPage {
+            seen: &[],
+            complete: true,
+        }),
+        &AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .list_document_skips(&key, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires an opt-in disposable PostgreSQL database"]
 async fn folder_polls_are_durable_and_do_not_duplicate_pending_jobs() {
     let store = store().await;
     let tenant = new_id("folder-poll-test");

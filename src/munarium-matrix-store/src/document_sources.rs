@@ -56,6 +56,15 @@ pub struct DocumentDenial {
     pub server_path: Option<String>,
 }
 
+/// A source item that was observed but could not be ingested.
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSkipStatus {
+    pub item_id: String,
+    pub reason: String,
+    pub observed_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentMeter {
@@ -90,6 +99,26 @@ pub struct DocumentPageCommit {
 }
 
 impl MatrixStore {
+    /// List a page of current skip diagnostics within one source and tenant.
+    pub async fn list_document_skips(
+        &self,
+        key: &DocumentSourceKey,
+        after: &str,
+        limit: i64,
+    ) -> Result<Vec<DocumentSkipStatus>> {
+        Ok(sqlx::query_as(
+            "SELECT item_id, reason, observed_at FROM matrix.document_source_skips
+             WHERE tenant_id = $1 AND asset_ref = $2 AND item_id > $3
+             ORDER BY item_id LIMIT $4",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
     /// Abandon an active traversal without discarding item state or visit marks.
     /// The next traversal starts without a cursor and uses a fresh epoch.
     pub async fn reset_document_pass(&self, key: &DocumentSourceKey) -> Result<bool> {
@@ -335,6 +364,39 @@ async fn retire_superseded_document_classes(
 }
 
 impl DocumentPage {
+    /// Record a skip transactionally with the current enumeration page.
+    pub async fn record_skip(&mut self, item_id: &str, reason: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO matrix.document_source_skips
+               (tenant_id, asset_ref, item_id, reason, seen_epoch)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (tenant_id, asset_ref, item_id) DO UPDATE
+             SET reason = EXCLUDED.reason, seen_epoch = EXCLUDED.seen_epoch,
+                 observed_at = now()",
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(item_id)
+        .bind(reason)
+        .bind(self.enumeration_epoch)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// An item successfully listed for ingestion is no longer a skip.
+    pub async fn clear_skip(&mut self, item_id: &str) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM matrix.document_source_skips
+             WHERE tenant_id = $1 AND asset_ref = $2 AND item_id = $3",
+        )
+        .bind(&self.key.tenant)
+        .bind(&self.key.asset_ref)
+        .bind(item_id)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
     /// Queue denials for uploads of this source under a superseded class.
     /// The worker must have opened the page with `begin_document_sync_page`.
     pub async fn retire_superseded_classes(&mut self, class: &str) -> Result<()> {
@@ -542,6 +604,15 @@ impl DocumentPage {
                 mark_seen(&mut sweep, &self.key, self.enumeration_epoch, pass.seen).await?;
                 let deletions =
                     delete_unseen(&mut sweep, &self.key, self.enumeration_epoch, cancel).await?;
+                sqlx::query(
+                    "DELETE FROM matrix.document_source_skips
+                     WHERE tenant_id = $1 AND asset_ref = $2 AND seen_epoch <> $3",
+                )
+                .bind(&self.key.tenant)
+                .bind(&self.key.asset_ref)
+                .bind(self.enumeration_epoch)
+                .execute(&mut *sweep)
+                .await?;
                 if cancel.load(Ordering::Acquire) {
                     sweep.rollback().await?;
                     self.tx.commit().await?;
