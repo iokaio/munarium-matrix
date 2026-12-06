@@ -39,8 +39,8 @@ cargo test -p munarium-matrix-adapter-dynamodb --lib dynamodb_local_executes_pag
 ```
 
 The setup above stops after asset validation. For a real Server and searchable
-query documents, use the separate walkthrough below after integrating the
-query-document feature. The source does not declare preserved history, so a
+query documents, use the separate walkthrough below. The source does not
+declare preserved history, so a
 date filter over its current items is suitable for capture now, not a
 historical backfill.
 

@@ -73,7 +73,9 @@ or overwritten rows.
 Without the assertion, a section can only run for the current UTC date; past
 slices are refused. Future dates are refused for all contracts. All sections
 must meet the rule. This is dialect-neutral, including for versioned NoSQL
-items, but this branch has not qualified a NoSQL Mode B adapter.
+items. The [DynamoDB Local example](dynamodb-query-documents.md) exercises a
+query document through Server search. Cosmos Mode B is covered by an emulator
+capture fixture; live AWS and Cosmos service qualification remain pending.
 
 ## Run and inspect
 
