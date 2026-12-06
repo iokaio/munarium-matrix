@@ -16,6 +16,16 @@ pub struct StagedQueryDocument {
     pub published: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct QueryDocumentSliceStatus {
+    pub slice: String,
+    pub job_id: Option<String>,
+    pub state: String,
+    pub refusal: Option<serde_json::Value>,
+    pub path: Option<String>,
+    pub published: bool,
+}
+
 /// Holds a row lock across the Server call. Dropping this guard rolls the
 /// transaction back, leaving the committed pending reservation available for
 /// a replay of the exact original bytes.
@@ -37,6 +47,56 @@ impl LockedQueryDocument {
 }
 
 impl MatrixStore {
+    /// The latest job per date, with the independently persisted publication
+    /// state. A failed rerun does not erase a previously published slice.
+    pub async fn list_query_document_slices(
+        &self,
+        tenant: &str,
+        document_ref: &str,
+        dates: &[chrono::NaiveDate],
+    ) -> Result<Vec<QueryDocumentSliceStatus>> {
+        type Row = (
+            String,
+            String,
+            String,
+            Option<serde_json::Value>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<Row> = sqlx::query_as("SELECT DISTINCT ON (j.entity) j.entity, j.id, j.state, j.refusal_json, p.path, p.state FROM matrix.sync_jobs j LEFT JOIN matrix.query_document_publications p ON p.tenant_id = j.tenant_id AND p.document_ref = j.source_name AND p.slice_date::text = j.entity WHERE j.tenant_id = $1 AND j.source_name = $2 AND j.is_query_document ORDER BY j.entity, j.created_at DESC, j.id DESC")
+            .bind(tenant).bind(document_ref).fetch_all(self.pool()).await?;
+        let mut latest: std::collections::BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|(slice, id, state, refusal, path, publication_state)| {
+                (
+                    slice.clone(),
+                    QueryDocumentSliceStatus {
+                        slice,
+                        job_id: Some(id),
+                        state,
+                        refusal,
+                        path,
+                        published: publication_state.as_deref() == Some("published"),
+                    },
+                )
+            })
+            .collect();
+        Ok(dates
+            .iter()
+            .map(|date| {
+                let slice = date.to_string();
+                latest.remove(&slice).unwrap_or(QueryDocumentSliceStatus {
+                    slice,
+                    job_id: None,
+                    state: "not_run".into(),
+                    refusal: None,
+                    path: None,
+                    published: false,
+                })
+            })
+            .collect())
+    }
+
     /// Reserve the path once, then take its row lock. A concurrent caller may
     /// insert first; compare its persisted identity while holding the lock.
     /// The insert commits before any network side effect can take place.

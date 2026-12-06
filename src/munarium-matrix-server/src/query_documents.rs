@@ -8,6 +8,130 @@ use munarium_matrix_types::contract::EvidenceBlock;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSliceRequest {
+    pub slice: String,
+}
+
+async fn load_document(
+    state: &AppState,
+    tenant: &str,
+    name: &str,
+) -> Result<QueryDocumentDoc, Refusal> {
+    match crate::runtime::load_asset(state, tenant, "QueryDocument", name).await? {
+        munarium_matrix_types::Asset::QueryDocument(document) => Ok(*document),
+        _ => Err(Refusal::invalid(
+            "asset_invalid",
+            "stored asset is not a query document",
+        )),
+    }
+}
+
+/// Enqueue one declared slice under the document version resolved at request time.
+pub(crate) async fn enqueue_slice(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    slice: chrono::NaiveDate,
+) -> Result<munarium_matrix_types::dto::JobAccepted, Refusal> {
+    caller
+        .require_rw()
+        .map_err(|_| Refusal::policy_denied("query-document execution requires a write role"))?;
+    let document = load_document(state, &caller.tenant, name).await?;
+    let today = chrono::Utc::now().date_naive();
+    if document.spec.sections.is_empty() {
+        return Err(Refusal::invalid(
+            "asset_invalid",
+            "query document has no sections",
+        ));
+    }
+    for section in &document.spec.sections {
+        let contract =
+            crate::runtime::load_contract(state, &caller.tenant, &section.contract).await?;
+        munarium_matrix_workers::query_document::prepare_section(
+            &document,
+            section,
+            &contract,
+            &caller.tenant,
+            slice,
+            today,
+        )?;
+    }
+    let job = state
+        .store
+        .enqueue_query_document(&caller.tenant, &document.metadata.asset_ref(), slice)
+        .await
+        .map_err(|e| Refusal::source_unavailable(format!("query-document queue: {e}")))?;
+    if let Err(e) = state
+        .store
+        .journal(
+            &caller.tenant,
+            munarium_matrix_store::journal::JournalRecord::new("enqueue_query_document", "ok")
+                .asset(document.metadata.asset_ref())
+                .via("api"),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "could not journal query-document enqueue");
+    }
+    Ok(munarium_matrix_types::dto::JobAccepted {
+        accepted: 1,
+        jobs: vec![job],
+        detail: format!("queued slice {slice}"),
+    })
+}
+
+pub(crate) async fn enqueue_http(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    axum::Json(request): axum::Json<RunSliceRequest>,
+) -> Result<axum::Json<munarium_matrix_types::dto::JobAccepted>, crate::rest::ApiError> {
+    let caller = crate::rest::auth(&state, &headers)?;
+    caller.require_rw()?;
+    let slice = chrono::NaiveDate::parse_from_str(&request.slice, "%Y-%m-%d")
+        .map_err(|_| Refusal::invalid("asset_invalid", "slice must be an ISO date"))?;
+    if slice.to_string() != request.slice {
+        return Err(Refusal::invalid("asset_invalid", "slice must use YYYY-MM-DD").into());
+    }
+    Ok(axum::Json(
+        enqueue_slice(&state, &caller, &name, slice).await?,
+    ))
+}
+
+#[derive(serde::Serialize)]
+pub struct SliceList {
+    pub slices: Vec<munarium_matrix_store::query_documents::QueryDocumentSliceStatus>,
+}
+
+pub(crate) async fn list_slices(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+) -> Result<SliceList, Refusal> {
+    let document = load_document(state, &caller.tenant, name).await?;
+    let slices = state
+        .store
+        .list_query_document_slices(
+            &caller.tenant,
+            &document.metadata.asset_ref(),
+            &document.spec.slices.dates,
+        )
+        .await
+        .map_err(|e| Refusal::source_unavailable(format!("query-document status: {e}")))?;
+    Ok(SliceList { slices })
+}
+
+pub(crate) async fn list_slices_http(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::Json<SliceList>, crate::rest::ApiError> {
+    let caller = crate::rest::auth(&state, &headers)?;
+    Ok(axum::Json(list_slices(&state, &caller, &name).await?))
+}
+
 /// The contract and its sealed result are kept together for rendering. A
 /// section can be sealed without the document being published; a refusal in
 /// any later section prevents the caller from publishing the whole document.
@@ -108,6 +232,38 @@ pub async fn execute_slice(
 pub struct PublicationOutcome {
     pub path: String,
     pub already_published: bool,
+}
+
+/// The sync role runs only pinned assets from jobs enqueued by an authorized
+/// control-plane caller. The date is checked again at execution time.
+pub(crate) async fn run_job(
+    state: &Arc<AppState>,
+    job: &munarium_matrix_store::queue::ClaimedJob,
+) -> Result<(), Refusal> {
+    let asset =
+        crate::runtime::load_asset(state, &job.tenant_id, "QueryDocument", &job.target).await?;
+    let munarium_matrix_types::Asset::QueryDocument(document) = asset else {
+        return Err(Refusal::invalid(
+            "asset_invalid",
+            "sync job does not name a query document",
+        ));
+    };
+    if document.metadata.asset_ref() != job.target {
+        return Err(Refusal::invalid(
+            "asset_invalid",
+            "query-document job must pin the asset version",
+        ));
+    }
+    let slice = chrono::NaiveDate::parse_from_str(&job.entity, "%Y-%m-%d").map_err(|_| {
+        Refusal::invalid("asset_invalid", "query-document job has an invalid slice")
+    })?;
+    let caller = Caller {
+        tenant: job.tenant_id.clone(),
+        role: "rw".into(),
+        disabled_mode: false,
+    };
+    publish_slice(state, &caller, &document, slice).await?;
+    Ok(())
 }
 
 /// Execute, stage the original bytes durably, then upload under a row lock.
@@ -364,6 +520,53 @@ mod tests {
                 .unwrap()
                 .already_published
         );
+        let job_id = store
+            .enqueue_query_document(&tenant, "test@1", staged.slice)
+            .await
+            .unwrap();
+        let statuses = store
+            .list_query_document_slices(&tenant, "test@1", &[staged.slice])
+            .await
+            .unwrap();
+        assert_eq!(statuses[0].state, "queued");
+        assert!(statuses[0].published);
+        assert_eq!(statuses[0].job_id.as_deref(), Some(job_id.as_str()));
+        sqlx::query("UPDATE matrix.sync_jobs SET state = 'running', attempts = 2 WHERE id = $1")
+            .bind(&job_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let mut job = munarium_matrix_store::queue::ClaimedJob {
+            id: job_id.clone(),
+            tenant_id: tenant.clone(),
+            target: "test@1".into(),
+            entity: staged.slice.to_string(),
+            attempts: 1,
+            is_document: false,
+            is_query_document: true,
+        };
+        assert!(!store.finish_query_document_job(&job, None).await.unwrap());
+        job.attempts = 2;
+        let refusal = Refusal::invalid("query_document_slice_changed", "fixture changed");
+        assert!(store
+            .finish_query_document_job(&job, Some(&refusal))
+            .await
+            .unwrap());
+        let statuses = store
+            .list_query_document_slices(&tenant, "test@1", &[staged.slice])
+            .await
+            .unwrap();
+        assert_eq!(statuses[0].state, "failed");
+        assert!(statuses[0].published);
+        assert_eq!(
+            statuses[0].refusal.as_ref().unwrap()["code"],
+            "query_document_slice_changed"
+        );
+        sqlx::query("DELETE FROM matrix.sync_jobs WHERE id = $1")
+            .bind(&job_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM matrix.query_document_publications WHERE tenant_id = $1")
             .bind(&tenant)
             .execute(store.pool())

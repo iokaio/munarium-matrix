@@ -1737,6 +1737,77 @@
         "summary": "Run the metric view’s verified questions under the definition the source reports now, and record that definition’s fingerprint (rw)"
       }
     },
+    "/v1/query-documents": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "assets"
+          }
+        },
+        "summary": "List query documents"
+      },
+      "post": {
+        "responses": {
+          "200": {
+            "description": "applied"
+          }
+        },
+        "summary": "Apply a QueryDocument"
+      }
+    },
+    "/v1/query-documents/{name}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "yaml"
+          }
+        },
+        "summary": "The applied query-document YAML"
+      }
+    },
+    "/v1/query-documents/{name}/runs": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "slice": {
+                    "format": "date",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "slice"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "queued job id"
+          },
+          "400": {
+            "description": "invalid slice or history declaration"
+          }
+        },
+        "summary": "Enqueue a query-document slice"
+      }
+    },
+    "/v1/query-documents/{name}/slices": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "slice statuses"
+          }
+        },
+        "summary": "List declared slice and publication statuses"
+      }
+    },
     "/version": {
       "get": {
         "responses": {

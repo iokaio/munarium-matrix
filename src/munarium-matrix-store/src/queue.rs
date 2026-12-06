@@ -28,6 +28,7 @@ pub struct ClaimedJob {
     pub entity: String,
     pub attempts: i32,
     pub is_document: bool,
+    pub is_query_document: bool,
 }
 
 impl MatrixStore {
@@ -39,6 +40,18 @@ impl MatrixStore {
 
     pub async fn enqueue_document_sync(&self, tenant: &str, asset_ref: &str) -> Result<String> {
         self.enqueue_sync_job(tenant, asset_ref, "", true).await
+    }
+
+    pub async fn enqueue_query_document(
+        &self,
+        tenant: &str,
+        asset_ref: &str,
+        slice: chrono::NaiveDate,
+    ) -> Result<String> {
+        let id = new_id("sjb");
+        sqlx::query("INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, is_query_document) VALUES ($1,$2,$3,$4,true)")
+            .bind(&id).bind(tenant).bind(asset_ref).bind(slice.to_string()).execute(self.pool()).await?;
+        Ok(id)
     }
 
     async fn enqueue_sync_job(
@@ -78,7 +91,7 @@ impl MatrixStore {
         worker: &str,
         lease_secs: i64,
     ) -> Result<Option<ClaimedJob>> {
-        let row: Option<(String, String, String, String, i32, bool)> = sqlx::query_as(
+        let row: Option<(String, String, String, String, i32, bool, bool)> = sqlx::query_as(
             "UPDATE matrix.sync_jobs SET state = 'running', claimed_by = $1, claimed_at = now(),
                                         attempts = attempts + 1, updated_at = now()
               WHERE id = (
@@ -90,22 +103,41 @@ impl MatrixStore {
                      ORDER BY scheduled_at
                      FOR UPDATE SKIP LOCKED
                      LIMIT 1)
-             RETURNING id, tenant_id, source_name, entity, attempts, is_document",
+             RETURNING id, tenant_id, source_name, entity, attempts, is_document, is_query_document",
         )
         .bind(worker)
         .bind(lease_secs as f64)
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(
-            |(id, tenant_id, target, entity, attempts, is_document)| ClaimedJob {
-                id,
-                tenant_id,
-                target,
-                entity,
-                attempts,
-                is_document,
+            |(id, tenant_id, target, entity, attempts, is_document, is_query_document)| {
+                ClaimedJob {
+                    id,
+                    tenant_id,
+                    target,
+                    entity,
+                    attempts,
+                    is_document,
+                    is_query_document,
+                }
             },
         ))
+    }
+
+    /// A reclaimed lease must not be finalized by the earlier worker.
+    pub async fn finish_query_document_job(
+        &self,
+        job: &ClaimedJob,
+        refusal: Option<&munarium_matrix_core::Refusal>,
+    ) -> Result<bool> {
+        let refusal = refusal
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| crate::StoreError::Conflict(format!("cannot encode refusal: {e}")))?;
+        let state = if refusal.is_some() { "failed" } else { "done" };
+        let result = sqlx::query("UPDATE matrix.sync_jobs SET state = $3, refusal_json = $4, updated_at = now() WHERE id = $1 AND attempts = $2 AND state = 'running' AND is_query_document")
+            .bind(&job.id).bind(job.attempts).bind(state).bind(refusal).execute(self.pool()).await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn finish_sync_job(
@@ -381,6 +413,7 @@ impl MatrixStore {
             entity: String::new(),
             attempts,
             is_document: false,
+            is_query_document: false,
         }))
     }
 

@@ -408,6 +408,21 @@ async fn get_contract(
 ) -> ApiResult<Response> {
     get_kind(&state, &headers, "QueryContract", &name).await
 }
+async fn list_query_documents(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AssetListResponse>> {
+    list_kind(&state, &headers, "QueryDocument", &q).await
+}
+
+async fn get_query_document(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    get_kind(&state, &headers, "QueryDocument", &name).await
+}
 async fn list_metric_views(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ListQuery>,
@@ -1784,6 +1799,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             )
             .route("/v1/contracts", get(list_contracts).post(apply_asset))
             .route("/v1/contracts/{name}", get(get_contract))
+            .route(
+                "/v1/query-documents",
+                get(list_query_documents).post(apply_asset),
+            )
+            .route("/v1/query-documents/{name}", get(get_query_document))
+            .route(
+                "/v1/query-documents/{name}/runs",
+                post(crate::query_documents::enqueue_http),
+            )
+            .route(
+                "/v1/query-documents/{name}/slices",
+                get(crate::query_documents::list_slices_http),
+            )
             .route("/v1/metricviews", get(list_metric_views).post(apply_asset))
             .route("/v1/metricviews/{name}", get(get_metric_view))
             .route("/v1/dataviews", get(list_data_views).post(apply_asset))
@@ -2012,7 +2040,17 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "{role:?} must not schedule work"
             );
+            let resp = router(state_with_role(role))
+                .oneshot(axum::http::Request::post("/v1/query-documents/report/runs")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"slice":"2026-10-31"}"#)).unwrap())
+                .await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{role:?} must not schedule query documents");
         }
+        let resp = router(state_with_role(Role::Control))
+            .oneshot(axum::http::Request::get("/v1/query-documents/report/runs").body(axum::body::Body::empty()).unwrap())
+            .await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     /// The planner route is a CONTROL-plane act: it configures nothing and

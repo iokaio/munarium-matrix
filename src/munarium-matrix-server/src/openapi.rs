@@ -144,6 +144,13 @@ pub fn document() -> serde_json::Value {
           "post": { "summary": "Apply a QueryContract", "responses": { "200": { "description": "applied" } } }
         },
         "/v1/contracts/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/query-documents": {
+          "get": { "summary": "List query documents", "responses": { "200": { "description": "assets" } } },
+          "post": { "summary": "Apply a QueryDocument", "responses": { "200": { "description": "applied" } } }
+        },
+        "/v1/query-documents/{name}": { "get": { "summary": "The applied query-document YAML", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/query-documents/{name}/runs": { "post": { "summary": "Enqueue a query-document slice", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["slice"], "properties": { "slice": { "type": "string", "format": "date" } }, "additionalProperties": false } } } }, "responses": { "200": { "description": "queued job id" }, "400": { "description": "invalid slice or history declaration" } } } },
+        "/v1/query-documents/{name}/slices": { "get": { "summary": "List declared slice and publication statuses", "responses": { "200": { "description": "slice statuses" } } } },
         "/v1/metricviews": {
           "get": { "summary": "List metric-view overlays", "responses": { "200": { "description": "assets" } } },
           "post": { "summary": "Apply a MetricView", "responses": { "200": { "description": "applied" } } }
