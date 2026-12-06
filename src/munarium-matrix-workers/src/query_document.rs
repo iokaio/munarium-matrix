@@ -614,6 +614,27 @@ mod tests {
                 .insert(dialect.into(), spec);
             check_compiled_history(&contract, &document.spec.sections[0], dialect)
                 .unwrap_or_else(|refusal| panic!("{dialect}: {refusal:?}"));
+            let mut unbound = document.spec.sections[0].clone();
+            unbound.parameters.remove("as_of");
+            assert_eq!(
+                check_compiled_history(&contract, &unbound, dialect)
+                    .unwrap_err()
+                    .code,
+                "query_document_history_required",
+                "{dialect}"
+            );
+            unbound.parameters.insert(
+                "as_of".into(),
+                serde_json::from_value(serde_json::json!({"type":"date", "value":"2020-01-01"}))
+                    .unwrap(),
+            );
+            assert_eq!(
+                check_compiled_history(&contract, &unbound, dialect)
+                    .unwrap_err()
+                    .code,
+                "query_document_history_required",
+                "{dialect}"
+            );
             contract.spec.history.as_mut().unwrap().effective_time_field = Some("amount".into());
             assert_eq!(
                 check_compiled_history(&contract, &document.spec.sections[0], dialect)
