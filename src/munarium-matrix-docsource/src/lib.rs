@@ -584,6 +584,12 @@ pub struct KnownDocument {
 pub trait KnownDocumentLookup: Send {
     async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>>;
 
+    /// Metadata of a previously ingested folder item, when available.
+    /// Connectors must read and hash the file when this information is absent.
+    async fn folder_metadata(&mut self, _item_id: &str) -> Result<Option<(u64, DateTime<Utc>)>> {
+        Ok(None)
+    }
+
     /// Check whether an earlier committed page marked this present item as
     /// seen in the active enumeration pass. Returns false without an
     /// active pass or a matching mark. Track observations on the current

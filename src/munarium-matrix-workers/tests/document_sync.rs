@@ -570,6 +570,12 @@ spec:
     );
     assert_eq!(server.document_count(), 1);
 
+    let unchanged = run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(unchanged.meter.unchanged, 1);
+    assert_eq!(server.document_count(), 1);
+
     std::fs::write(folder.join("a.txt"), b"Fictional revised edition").unwrap();
     std::fs::write(folder.join("b.txt"), b"Fictional addition").unwrap();
     run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)

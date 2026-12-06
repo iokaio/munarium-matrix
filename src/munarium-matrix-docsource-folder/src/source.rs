@@ -153,6 +153,15 @@ impl FolderDocumentSource {
     }
 
     async fn scan(&self, cursor: Option<&Cursor>, limits: DocLimits) -> Result<PageData> {
+        self.scan_known(cursor, limits, None).await
+    }
+
+    async fn scan_known(
+        &self,
+        cursor: Option<&Cursor>,
+        limits: DocLimits,
+        mut known: Option<&mut dyn KnownDocumentLookup>,
+    ) -> Result<PageData> {
         let previous = cursor
             .map(|cursor| {
                 serde_json::from_str::<Position>(cursor.as_str()).map_err(|_| DocError::Invalid)
@@ -164,10 +173,8 @@ impl FolderDocumentSource {
         let base = self.base.clone();
         let path = self.path.clone();
         let scope = self.scope.clone();
-        let include = self.include.clone();
-        let exclude = self.exclude.clone();
         let cache = self.snapshot.clone();
-        bounded(limits.timeout, move || {
+        let (entries, fingerprint, position, supersede) = bounded(limits.timeout, move || {
             let root = FolderRoot::open(&base, &path)?;
             let cached = {
                 let cache = cache.lock().map_err(|_| DocError::Unavailable)?;
@@ -217,14 +224,60 @@ impl FolderDocumentSource {
             if position.offset > entries.len() || limits.max_items == 0 {
                 return Err(DocError::Invalid);
             }
+            Ok((entries, fingerprint, position, supersede))
+        })
+        .await?;
+
+        // Only consult stored metadata for items on this page. A missing or
+        // incompatible record falls back to reading and hashing the file.
+        let mut unchanged = BTreeMap::new();
+        let mut count = 0;
+        for entry in entries.iter().skip(position.offset) {
+            if entry.failure.is_none()
+                && !selected_for_scan(&entry.path, &self.include, &self.exclude)?
+            {
+                continue;
+            }
+            if count == limits.max_items {
+                break;
+            }
+            count += 1;
+            if entry.failure.is_some() || skip_reason(entry, limits.max_bytes).is_some() {
+                continue;
+            }
+            if let Some(known) = known.as_deref_mut() {
+                if let (Some(size), Some(modified), Some((known_size, known_modified))) = (
+                    entry.size,
+                    entry.modified,
+                    known.folder_metadata(&entry.path).await?,
+                ) {
+                    let modified: DateTime<Utc> = modified.into();
+                    if size == known_size && modified == known_modified {
+                        unchanged.insert(entry.path.clone(), ());
+                    }
+                }
+            }
+        }
+
+        let base = self.base.clone();
+        let path = self.path.clone();
+        let scope = self.scope.clone();
+        let include = self.include.clone();
+        let exclude = self.exclude.clone();
+        let cache = self.snapshot.clone();
+        bounded(limits.timeout, move || {
+            let root = FolderRoot::open(&base, &path)?;
             let first = position.offset == 0;
             let mut changes = Vec::new();
             let mut skipped = Vec::new();
+            let mut seen = Vec::new();
             let mut provenance = BTreeMap::new();
             let mut retire = Vec::new();
             let mut offset = position.offset;
             let mut incomplete = position.incomplete;
-            while offset < entries.len() && changes.len() + skipped.len() < limits.max_items {
+            while offset < entries.len()
+                && changes.len() + skipped.len() + seen.len() < limits.max_items
+            {
                 let entry = &entries[offset];
                 offset += 1;
                 if let Some(reason) = entry.failure {
@@ -252,6 +305,10 @@ impl FolderDocumentSource {
                         id: Some(entry.path.clone()),
                         reason,
                     });
+                    continue;
+                }
+                if unchanged.contains_key(&entry.path) {
+                    seen.push(entry.path.clone());
                     continue;
                 }
                 let bytes = match root.read_bounded(&entry.path, limits.max_bytes) {
@@ -305,7 +362,7 @@ impl FolderDocumentSource {
             let more = offset < entries.len();
             if !more {
                 *cache.lock().map_err(|_| DocError::Unavailable)? = None;
-                if snapshot_fingerprint(&root.snapshot()?)? != fingerprint {
+                if !incomplete && snapshot_fingerprint(&root.snapshot()?)? != fingerprint {
                     return Err(DocError::VersionChanged);
                 }
             }
@@ -335,7 +392,7 @@ impl FolderDocumentSource {
                             scope,
                             first,
                             complete: !more && !incomplete,
-                            seen: vec![],
+                            seen,
                         }),
                     },
                     provenance,
@@ -384,9 +441,9 @@ impl DocumentSource for FolderDocumentSource {
         &self,
         cursor: Option<&Cursor>,
         limits: DocLimits,
-        _known: &mut dyn KnownDocumentLookup,
+        known: &mut dyn KnownDocumentLookup,
     ) -> Result<DocumentSyncPage> {
-        let data = self.scan(cursor, limits).await?;
+        let data = self.scan_known(cursor, limits, Some(known)).await?;
         let mut page = DocumentSyncPage::from(data.listing);
         if let Some(pass) = data.supersede {
             page = page.superseding(pass);
@@ -568,6 +625,53 @@ spec:
         assert!(data.listing.listing.page.changes.is_empty());
         assert_eq!(data.listing.listing.page.skipped[0].reason, DocError::Empty);
         assert!(data.listing.listing.enumeration.unwrap().complete);
+    }
+
+    #[tokio::test]
+    async fn matching_known_metadata_is_seen_without_an_upsert() {
+        struct Known(u64, DateTime<Utc>);
+        #[async_trait]
+        impl KnownDocumentLookup for Known {
+            async fn lookup(
+                &mut self,
+                _: &str,
+            ) -> Result<Option<munarium_matrix_docsource::KnownDocument>> {
+                Ok(None)
+            }
+            async fn folder_metadata(&mut self, _: &str) -> Result<Option<(u64, DateTime<Utc>)>> {
+                Ok(Some((self.0, self.1)))
+            }
+        }
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let mut known = Known(metadata.len(), metadata.modified().unwrap().into());
+        let source = FolderDocumentSource::from_asset(&asset(), base.path().to_owned()).unwrap();
+        let limits = DocLimits {
+            max_items: 4,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let page = source
+            .list_sync_page(None, limits, &mut known)
+            .await
+            .unwrap()
+            .listing
+            .listing;
+        assert!(page.page.changes.is_empty());
+        assert_eq!(page.enumeration.unwrap().seen, vec!["a.txt"]);
+        std::fs::write(&file, b"changed length").unwrap();
+        let page = source
+            .list_sync_page(None, limits, &mut known)
+            .await
+            .unwrap()
+            .listing
+            .listing;
+        assert_eq!(page.page.changes.len(), 1);
+        assert!(page.enumeration.unwrap().seen.is_empty());
     }
 
     #[cfg(unix)]

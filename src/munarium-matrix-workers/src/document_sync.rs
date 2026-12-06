@@ -407,6 +407,46 @@ impl KnownDocumentLookup for StoredKnownDocuments<'_> {
             .transpose()
     }
 
+    async fn folder_metadata(
+        &mut self,
+        item_id: &str,
+    ) -> Result<Option<(u64, chrono::DateTime<Utc>)>, DocError> {
+        let Some(item) = self
+            .0
+            .item(item_id)
+            .await
+            .map_err(|_| DocError::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        if !item.present || item.server_path.is_none() || item.content_hash.is_none() {
+            return Ok(None);
+        }
+        let Some(provenance) = item
+            .provenance
+            .and_then(|value| serde_json::from_value::<DocumentProvenance>(value).ok())
+        else {
+            return Ok(None);
+        };
+        if provenance.source_item_id != item_id
+            || provenance.source_version != item.version
+            || provenance.exporter_version != "folder@1"
+            || provenance.attributes.get("source_kind").map(String::as_str) != Some("folder")
+        {
+            return Ok(None);
+        }
+        let metadata = provenance
+            .attributes
+            .get("size")
+            .and_then(|size| size.parse().ok())
+            .zip(provenance.attributes.get("mtime").and_then(|mtime| {
+                chrono::DateTime::parse_from_rfc3339(mtime)
+                    .ok()
+                    .map(|value| value.with_timezone(&Utc))
+            }));
+        Ok(metadata)
+    }
+
     async fn visited_in_active_pass(&mut self, item_id: &str) -> Result<bool, DocError> {
         self.0
             .visited_in_active_pass(item_id)

@@ -200,7 +200,11 @@ impl FolderRoot {
                 } else {
                     format!("{prefix}/{name}")
                 };
-                if relative(&path).is_err() || path.len() > 256 {
+                if relative(&path).is_err()
+                    || munarium_matrix_docsource::LogicalPath::new(&path).is_err()
+                    || path.chars().any(char::is_control)
+                    || path.len() > 256
+                {
                     let name = format!(
                         "__invalid_name_{}",
                         hex::encode(Sha256::digest(path.as_bytes()))
