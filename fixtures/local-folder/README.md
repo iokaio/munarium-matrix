@@ -23,7 +23,9 @@ python fixtures/local-folder/demo.py
 if ($LASTEXITCODE -ne 0) { throw 'The example did not complete' }
 ```
 
-The script checks readiness, applies the tracked [Server shape](server-shape.yaml)
+Compose waits for Server before starting Matrix so Matrix can check the Server
+version at startup. The script checks readiness and exact version compatibility,
+applies the tracked [Server shape](server-shape.yaml)
 and [runbook](server-runbook.yaml), applies the [Matrix source](folder.source.yaml),
 syncs, verifies item status, approves the sample cutover and runs a retrieval
 with completion disabled. Expected output:

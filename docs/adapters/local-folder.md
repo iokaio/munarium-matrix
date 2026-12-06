@@ -26,7 +26,8 @@ python fixtures/local-folder/demo.py
 
 The Compose defaults use the Matrix and Server 1.5.2 images after they are
 published. Before publication, set `MATRIX_IMAGE` and `SERVER_IMAGE` to local
-images at those versions. The script waits for both services, applies the shape
+images at those versions. Compose waits for Server before starting Matrix. The
+script checks both services and exact version compatibility, applies the shape
 and runbook to Server, then applies the folder asset to Matrix. It enqueues a
 document sync and waits for committed status. Next, it starts the Server
 runbook, checks the index reached its cutover approval, approves the fictional
