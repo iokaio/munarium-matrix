@@ -67,6 +67,28 @@ Add-ValidationStep 'tests' {{ Invoke-MatrixTests @('test') }}
         receipt = self.summary_fixture("test result: ok. 12 passed; 0 failed; 3 ignored;", 0)
         self.assertEqual(receipt["steps"][0]["test_summary"], {"passed": 12, "failed": 0, "ignored": 3})
 
+    def test_postgres_preflight_inspects_the_exact_digest(self):
+        image = "fictional/image:tag@sha256:" + "b" * 64
+        for status, output, exit_code, reason in [
+            (0, "sha256:" + "a" * 64, 0, "completed"),
+            (1, "", 3, "missing_image"),
+            (0, "not-an-image-id", 1, "malformed_output"),
+        ]:
+            with self.subTest(status=status, output=output):
+                receipt = self.run_fixture(f"""
+function Invoke-ValidationCommand {{
+    param($Executable, $Arguments, [switch]$Capture, $AcceptExitCodes)
+    if ($Executable -ne 'docker' -or $Arguments[0] -ne 'image' -or
+        $Arguments[1] -ne 'inspect' -or $Arguments[2] -ne '{image}' -or
+        $Arguments[3] -ne '--format' -or $Arguments[4] -ne '{{{{.Id}}}}' -or
+        -not $Capture -or 1 -notin $AcceptExitCodes) {{ throw 'wrong image check' }}
+    $script:Validation.Current.commands += @{{exit_code={status}}}
+    if ('{output}') {{ return '{output}' }}
+}}
+Add-ValidationStep 'image' {{ Assert-MatrixLocalImage '{image}' }}
+""", exit_code)
+                self.assertEqual(receipt["steps"][0]["reason"], reason)
+
     @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable for prerequisite resolution")
     def test_registered_steps_keep_arguments_and_shared_database(self):
         receipt = self.run_fixture("""

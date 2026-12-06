@@ -25,11 +25,20 @@ function Invoke-MatrixTests {
     Write-Host "Matrix: $passed passed; $ignored ignored (not executed)."
 }
 
+function Assert-MatrixLocalImage {
+    param([string]$Image)
+    # A digest can resolve locally even when `docker image ls --digests`
+    # displays a different digest for the image's tag. Inspect the exact
+    # digest-qualified reference that `docker create` will use, without pulling.
+    $ids = @(Invoke-ValidationCommand docker @('image','inspect',$Image,'--format','{{.Id}}') -Capture -AcceptExitCodes @(0,1))
+    if ($script:Validation.Current.commands[-1].exit_code -ne 0) { throw 'missing_image' }
+    if ($ids.Count -ne 1 -or $ids[0] -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
+}
+
 function Start-MatrixValidationPostgres {
     $image = 'pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b'
     Invoke-ValidationCommand docker @('info','--format','{{.ServerVersion}}')
-    $images = @(Invoke-ValidationCommand docker @('image','ls','--digests','--format','{{.Repository}}@{{.Digest}}','--filter','reference=pgvector/pgvector') -Capture)
-    if (($image -replace ':pg16@','@') -notin $images) { throw 'missing_image' }
+    Assert-MatrixLocalImage $image
     # Copy only tracked public fixture SQL; never mount a local untracked addition.
     $fixture = Join-Path $script:Validation.Directory 'matrix-sql'
     [void][IO.Directory]::CreateDirectory($fixture)
