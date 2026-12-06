@@ -131,9 +131,11 @@ fn refuse(what: impl Into<String>) -> Refusal {
 fn dialect_for(name: &str) -> Result<Box<dyn Dialect>> {
     match name.to_lowercase().as_str() {
         "postgres" | "postgresql" => Ok(Box::new(PostgreSqlDialect {})),
-        // Databricks SQL is close enough to ANSI for the shapes a verified
-        // contract uses; the adapter's own limits do the rest.
-        "databricks" | "generic" | "ansi" => Ok(Box::new(GenericDialect {})),
+        // These engines use the generic parser for the allowlisted statement
+        // shapes; adapters translate positional placeholders for their drivers.
+        "databricks" | "generic" | "ansi" | "mysql" | "sqlserver" => {
+            Ok(Box::new(GenericDialect {}))
+        }
         other => Err(refuse(format!("no parser for dialect '{other}'"))),
     }
 }
