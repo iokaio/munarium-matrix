@@ -104,6 +104,47 @@
         ],
         "type": "object"
       },
+      "DocumentSkipPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentSkipStatus"
+            },
+            "type": "array"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "DocumentSkipStatus": {
+        "description": "A currently skipped item observed during document-source enumeration.",
+        "properties": {
+          "itemId": {
+            "type": "string"
+          },
+          "observedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "itemId",
+          "reason",
+          "observedAt"
+        ],
+        "type": "object"
+      },
       "DocumentSourceItemStatus": {
         "description": "Matrix's last committed publication of a document-source item.",
         "properties": {
@@ -1497,6 +1538,54 @@
           }
         },
         "summary": "Reset an active document enumeration pass (mgmt)"
+      }
+    },
+    "/v1/document-sources/{name}/skips": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentSkipPage"
+                }
+              }
+            },
+            "description": "a page of skipped source items"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "List current document-source skips (mgmt)"
       }
     },
     "/v1/document-sources/{name}/status": {

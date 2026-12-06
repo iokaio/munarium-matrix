@@ -25,6 +25,14 @@ def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.params["after"] == "a&b"
         assert request.url.params["limit"] == "7"
         return httpx.Response(200, json={"events": [], "next": None})
+    if path == "/v1/document-sources/docs/skips":
+        assert request.method == "GET"
+        assert request.url.params["after"] == "a&b"
+        assert request.url.params["limit"] == "7"
+        return httpx.Response(
+            200,
+            json={"items": [{"itemId": "empty.md", "reason": "empty"}], "next": None},
+        )
     assert request.method == "POST"
     assert path in (
         "/v1/document-denials/denial/acknowledge",
@@ -42,6 +50,10 @@ def test_document_routes_sync() -> None:
             client.document_status("docs", "folder/a & b.pdf")["assetRef"] == "docs@1"
         )
         assert client.document_denials(after="a&b", limit=7)["events"] == []
+        assert (
+            client.document_skips("docs", after="a&b", limit=7)["items"][0]["reason"]
+            == "empty"
+        )
         assert client.acknowledge_document_denial("denial")["ok"]
         assert client.reset_document_pass("docs")["ok"]
 
@@ -56,5 +68,8 @@ async def test_document_routes_async() -> None:
             "assetRef"
         ] == "docs@1"
         assert (await client.document_denials(after="a&b", limit=7))["events"] == []
+        assert (await client.document_skips("docs", after="a&b", limit=7))["items"][0][
+            "reason"
+        ] == "empty"
         assert (await client.acknowledge_document_denial("denial"))["ok"]
         assert (await client.reset_document_pass("docs"))["ok"]

@@ -452,6 +452,17 @@ class MatrixClient(_Base):
             params["after"] = after
         return self._request("GET", "/v1/document-denials", params=params).json()
 
+    def document_skips(
+        self, source: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """List skipped source items with a mgmt credential."""
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return self._request(
+            "GET", f"/v1/document-sources/{source}/skips", params=params
+        ).json()
+
     def acknowledge_document_denial(self, denial_id: str) -> dict[str, Any]:
         return self._request(
             "POST", f"/v1/document-denials/{denial_id}/acknowledge"
@@ -693,6 +704,18 @@ class AsyncMatrixClient(_Base):
             params["after"] = after
         return (
             await self._request("GET", "/v1/document-denials", params=params)
+        ).json()
+
+    async def document_skips(
+        self, source: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return (
+            await self._request(
+                "GET", f"/v1/document-sources/{source}/skips", params=params
+            )
         ).json()
 
     async def acknowledge_document_denial(self, denial_id: str) -> dict[str, Any]:

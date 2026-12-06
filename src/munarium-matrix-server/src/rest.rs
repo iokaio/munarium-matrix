@@ -1767,6 +1767,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 get(crate::document_sources::item_status),
             )
             .route(
+                "/v1/document-sources/{name}/skips",
+                get(crate::document_sources::list_skips),
+            )
+            .route(
                 "/v1/document-sources/{name}/sync",
                 post(crate::document_sources::enqueue),
             )

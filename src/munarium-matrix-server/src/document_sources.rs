@@ -22,7 +22,9 @@ use munarium_matrix_store::{
 };
 use munarium_matrix_types::{
     document_sources::DocumentConnector,
-    dto::{DocumentSourceItemStatus, JobAccepted, PendingDocumentDenials, Problem},
+    dto::{
+        DocumentSkipPage, DocumentSourceItemStatus, JobAccepted, PendingDocumentDenials, Problem,
+    },
     Asset, DocumentSourceDoc,
 };
 
@@ -226,6 +228,44 @@ pub(crate) async fn item_status(
         .await?
         .ok_or_else(|| Problem::new("not-found", 404, "not found", "document upload not found"))?;
     Ok(Json(item))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SkipQuery {
+    after: Option<String>,
+    limit: Option<u16>,
+}
+
+/// List observed skip diagnostics for the current source version.
+pub(crate) async fn list_skips(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(query): Query<SkipQuery>,
+    headers: HeaderMap,
+) -> Result<Json<DocumentSkipPage>, ApiError> {
+    let caller = auth(&state, &headers)?;
+    caller.require_mgmt()?;
+    let asset = load_asset(&state, &caller.tenant, &name).await?;
+    let key = DocumentSourceKey {
+        tenant: caller.tenant,
+        asset_ref: asset.metadata.asset_ref(),
+    };
+    let limit = query.limit.unwrap_or(100).clamp(1, 100) as usize;
+    let mut items = state
+        .store
+        .list_document_skips(
+            &key,
+            query.after.as_deref().unwrap_or_default(),
+            (limit + 1) as i64,
+        )
+        .await?;
+    let next = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|item| item.item_id.clone())
+    } else {
+        None
+    };
+    Ok(Json(DocumentSkipPage { items, next }))
 }
 
 pub(crate) async fn run_job(state: &AppState, job: &ClaimedJob) -> Result<(), Refusal> {

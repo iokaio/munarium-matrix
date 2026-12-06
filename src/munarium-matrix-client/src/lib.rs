@@ -231,6 +231,41 @@ impl MatrixClient {
         Self::send(request).await
     }
 
+    /// List skipped source items with a management credential.
+    pub async fn document_skips(
+        &self,
+        source: &str,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<DocumentSkipPage> {
+        let mut request = self
+            .req(
+                reqwest::Method::GET,
+                &format!("/v1/document-sources/{source}/skips"),
+            )
+            .query(&[("limit", limit)]);
+        if let Some(after) = after {
+            request = request.query(&[("after", after)]);
+        }
+        Self::send(request).await
+    }
+
+    /// Read the last committed upload for a source item.
+    pub async fn document_status(
+        &self,
+        source: &str,
+        item_id: &str,
+    ) -> Result<DocumentSourceItemStatus> {
+        Self::send(
+            self.req(
+                reqwest::Method::GET,
+                &format!("/v1/document-sources/{source}/status"),
+            )
+            .query(&[("itemId", item_id)]),
+        )
+        .await
+    }
+
     pub async fn reset_document_pass(&self, source: &str) -> Result<serde_json::Value> {
         Self::send(self.req(
             reqwest::Method::POST,
