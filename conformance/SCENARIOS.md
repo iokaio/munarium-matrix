@@ -33,7 +33,7 @@ is a claim with no test.
 | `dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key` | G1 | 2 | dynamodb-fake |
 | `dynamodb.service_data_limit_can_end_a_page_before_the_requested_limit` | G4 | 2 | dynamodb-fake |
 | `dynamodb.fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name` | G5 | 2 | dynamodb-fake |
-| `dynamodb.refuses_mode_b_and_per_class_credentials` | G7 | 2 | offline |
+| `dynamodb.refuses_unverified_statements_and_per_class_credentials` | G7 | 2 | offline |
 | `postgres.watermark_advances_and_an_unchanged_source_reads_nothing` | G4 | 2 | postgres |
 | `postgres.watermark_reads_the_columns_the_source_declared` | G4 | 2 | postgres |
 | `policy.denied_column_never_appears_anywhere` | G6 | 2 | offline |

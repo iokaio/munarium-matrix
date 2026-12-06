@@ -279,7 +279,7 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "dynamodb-fake",
     },
     ScenarioInfo {
-        name: "dynamodb.refuses_mode_b_and_per_class_credentials",
+        name: "dynamodb.refuses_unverified_statements_and_per_class_credentials",
         guarantee: "G7",
         phase: "2",
         tier: "offline",

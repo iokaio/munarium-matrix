@@ -12,6 +12,8 @@ A [query document](query-documents.md) runs one or more reviewed contracts for
 a declared date and publishes their separately sealed results as a dated
 Markdown document.
 
+For DynamoDB, see the supported [PartiQL subset and limits](../adapters/dynamodb.md#mode-b-queries).
+
 ## Three shapes, one execution path
 
 | Asset | What it is | When |
