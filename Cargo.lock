@@ -1975,6 +1975,7 @@ dependencies = [
  "munarium-matrix-docsource",
  "munarium-matrix-docsource-confluence",
  "munarium-matrix-docsource-dropbox",
+ "munarium-matrix-docsource-folder",
  "munarium-matrix-docsource-objstore",
  "munarium-matrix-proto",
  "munarium-matrix-server-client",
@@ -2065,6 +2066,7 @@ dependencies = [
  "munarium-matrix-adapter-landing",
  "munarium-matrix-core",
  "munarium-matrix-docsource",
+ "munarium-matrix-docsource-folder",
  "munarium-matrix-server-client",
  "munarium-matrix-store",
  "munarium-matrix-types",
@@ -2075,6 +2077,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "tempfile",
  "tokio",
  "tracing",
 ]

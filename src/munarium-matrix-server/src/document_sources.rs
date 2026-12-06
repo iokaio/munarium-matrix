@@ -15,6 +15,7 @@ use axum::{
 use munarium_matrix_core::Refusal;
 use munarium_matrix_docsource::{DocError, DocumentSource};
 use munarium_matrix_docsource_dropbox::DropboxSource;
+use munarium_matrix_docsource_folder::FolderDocumentSource;
 use munarium_matrix_docsource_objstore::ObjectDocumentSource;
 use munarium_matrix_server_client::{HttpServerClient, ServerClient};
 use munarium_matrix_store::{
@@ -62,6 +63,21 @@ impl DocumentConnectorFactory for ObjectStoreFactory {
 
 struct DropboxFactory;
 
+struct FolderFactory;
+
+#[async_trait::async_trait]
+impl DocumentConnectorFactory for FolderFactory {
+    async fn open(&self, asset: &DocumentSourceDoc) -> Result<Box<dyn DocumentSource>, DocError> {
+        let base = std::env::var_os("MUNARIUM_MATRIX_FOLDER_ROOT")
+            .filter(|value| !value.is_empty())
+            .ok_or(DocError::Unavailable)?;
+        Ok(Box::new(FolderDocumentSource::from_asset(
+            asset,
+            base.into(),
+        )?))
+    }
+}
+
 #[async_trait::async_trait]
 impl DocumentConnectorFactory for DropboxFactory {
     async fn open(&self, asset: &DocumentSourceDoc) -> Result<Box<dyn DocumentSource>, DocError> {
@@ -94,6 +110,7 @@ impl DocumentConnectorRegistry {
         // DocumentConnector::Gdrive — Google Drive
         // DocumentConnector::Box — Box
         registry.register(DocumentConnector::Dropbox, Arc::new(DropboxFactory));
+        registry.register(DocumentConnector::Folder, Arc::new(FolderFactory));
         registry.register(
             DocumentConnector::Confluence,
             Arc::new(confluence::ConfluenceFactory),
@@ -411,6 +428,13 @@ mod tests {
     }
 
     #[test]
+    fn builtins_register_folder() {
+        assert!(DocumentConnectorRegistry::builtins()
+            .factory(DocumentConnector::Folder)
+            .is_ok());
+    }
+
+    #[test]
     fn a_stock_build_refuses_every_unregistered_connector_by_name() {
         let registry = DocumentConnectorRegistry::default();
         for kind in [
@@ -423,6 +447,7 @@ mod tests {
             DocumentConnector::Azblob,
             DocumentConnector::S3,
             DocumentConnector::Gcs,
+            DocumentConnector::Folder,
         ] {
             let refusal = registry
                 .factory(kind)
