@@ -9,7 +9,7 @@ mod scan;
 mod transport;
 mod value;
 
-pub use value::{Attribute, AttributeKind};
+pub use value::{partiql_parameter, Attribute, AttributeKind};
 
 use async_trait::async_trait;
 use munarium_matrix_adapter::{

@@ -31,6 +31,92 @@ pub struct Attribute {
 
 pub(crate) type Item = BTreeMap<String, Json>;
 
+/// Encode one typed parameter as a DynamoDB AttributeValue. No parameter is
+/// interpolated into the PartiQL statement. Values with no exact mapping are
+/// refused instead of being rounded or converted to an unrelated type.
+pub fn partiql_parameter(value: &Value) -> Result<Json> {
+    use serde_json::json;
+    match value {
+        Value::Null => Ok(json!({"NULL": true})),
+        Value::Bool(v) => Ok(json!({"BOOL": v})),
+        Value::Int64(v) => Ok(json!({"N": v.to_string()})),
+        Value::Decimal { value, scale } => {
+            if *scale > Decimal::MAX_SCALE {
+                return Err(Refusal::not_covered(
+                    "DynamoDB parameter has an invalid decimal scale",
+                ));
+            }
+            let mut exact = *value;
+            exact.rescale(*scale);
+            if exact != *value || exact.scale() != *scale {
+                return Err(Refusal::not_covered(
+                    "DynamoDB parameter would lose decimal precision",
+                ));
+            }
+            Ok(json!({"N": exact.to_string()}))
+        }
+        Value::String(v) => Ok(json!({"S": v})),
+        Value::Bytes(v) => Ok(json!({"B": STANDARD.encode(v)})),
+        Value::Date(_) => Ok(json!({"S": value.canonical_text()})),
+        Value::TimestampTz(timestamp) if timestamp.timestamp_subsec_nanos() % 1_000 == 0 => {
+            Ok(json!({"S": value.canonical_text()}))
+        }
+        _ => Err(Refusal::not_covered(
+            "parameter type is not supported by DynamoDB PartiQL",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+    use serde_json::json;
+    use std::str::FromStr;
+
+    #[test]
+    fn encodes_typed_values_without_interpolating_them() {
+        let injection = "x' OR true; DELETE FROM Accounts";
+        assert_eq!(
+            partiql_parameter(&Value::String(injection.into())).unwrap(),
+            json!({"S": injection})
+        );
+        assert_eq!(
+            partiql_parameter(&Value::Int64(-42)).unwrap(),
+            json!({"N": "-42"})
+        );
+        assert_eq!(
+            partiql_parameter(&Value::Bytes(vec![0, 255])).unwrap(),
+            json!({"B": "AP8="})
+        );
+        assert_eq!(
+            partiql_parameter(&Value::Null).unwrap(),
+            json!({"NULL": true})
+        );
+        assert_eq!(
+            partiql_parameter(&Value::Decimal {
+                value: Decimal::from_str("1.5").unwrap(),
+                scale: 2
+            })
+            .unwrap(),
+            json!({"N": "1.50"})
+        );
+    }
+
+    #[test]
+    fn refuses_lossy_or_unsupported_values() {
+        assert!(partiql_parameter(&Value::Decimal {
+            value: Decimal::from_str("1.234").unwrap(),
+            scale: 2
+        })
+        .is_err());
+        assert!(partiql_parameter(&Value::Float64(1.5)).is_err());
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00.123456789Z")
+            .unwrap()
+            .to_utc();
+        assert!(partiql_parameter(&Value::TimestampTz(timestamp)).is_err());
+    }
+}
+
 impl Attribute {
     pub(crate) fn valid(&self) -> bool {
         use AttributeKind::*;
