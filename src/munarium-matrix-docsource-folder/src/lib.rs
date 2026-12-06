@@ -448,6 +448,25 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn named_pipes_are_refused_without_opening_them() {
+        let base = tempfile::tempdir().unwrap();
+        let source = base.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(source.join("pipe.txt"))
+            .status()
+            .unwrap()
+            .success());
+        let root = FolderRoot::open(base.path(), "source").unwrap();
+        assert!(!root.is_regular("pipe.txt").unwrap());
+        assert_eq!(
+            root.read_bounded("pipe.txt", 1024),
+            Err(DocError::OutOfScope)
+        );
+    }
+
     #[test]
     fn snapshot_is_recursive_and_sorted() {
         let base = tempfile::tempdir().unwrap();

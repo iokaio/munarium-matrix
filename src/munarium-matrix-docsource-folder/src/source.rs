@@ -532,4 +532,33 @@ spec:
         assert!(!page.page.more);
         assert!(!page.enumeration.unwrap().complete);
     }
+
+    #[tokio::test]
+    async fn partial_status_survives_a_paged_scan_and_connector_restart() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("files");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.txt.part"), b"downloading").unwrap();
+        std::fs::write(folder.join("z.txt"), b"complete").unwrap();
+        let doc = asset();
+        let limits = DocLimits {
+            max_items: 1,
+            max_bytes: 1024,
+            timeout: Duration::from_secs(5),
+        };
+        let source = FolderDocumentSource::from_asset(&doc, base.path().to_owned()).unwrap();
+        let first = source.scan(None, limits).await.unwrap().listing.listing;
+        assert_eq!(first.page.skipped[0].reason, DocError::Temporary);
+        assert!(first.page.more);
+        let cursor = first.page.next_cursor.unwrap();
+        let reopened = FolderDocumentSource::from_asset(&doc, base.path().to_owned()).unwrap();
+        let last = reopened
+            .scan(Some(&cursor), limits)
+            .await
+            .unwrap()
+            .listing
+            .listing;
+        assert!(!last.page.more);
+        assert!(!last.enumeration.unwrap().complete);
+    }
 }
