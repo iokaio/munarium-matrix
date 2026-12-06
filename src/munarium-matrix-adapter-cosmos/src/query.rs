@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Schema-aware Cosmos query execution. Capability remains disabled until the
-//! query-document history gate and emulator coverage are integrated.
+//! Schema-aware execution of reviewed Cosmos query contracts.
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -226,8 +225,8 @@ impl CosmosAdapter {
             snapshot_marker: None,
             isolation: Some(
                 match self.query_consistency {
-                    QueryConsistency::Session => "session consistency; no snapshot isolation",
-                    QueryConsistency::Strong => "strong consistency; no snapshot isolation",
+                    QueryConsistency::Session => "session requested; session token carried across pages only; no cross-request read-your-writes; no snapshot isolation",
+                    QueryConsistency::Strong => "strong consistency requested; no snapshot isolation",
                 }
                 .into(),
             ),

@@ -18,6 +18,8 @@ Matrix decodes exact decimals from JSON text and refuses numbers outside the dec
 
 The [monthly orders contract](../../fixtures/assets/valid/contract.cosmos-monthly-orders.yaml) illustrates a grouped query whose `tenant` equality pins the container's full `/tenant` partition key. The [order cells contract](../../fixtures/assets/valid/contract.cosmos-order-cells.yaml) illustrates a cross-partition projection and a Matrix derivation over its sealed cells. Both are reviewed contract examples.
 
+Asset validation and apply are offline: they cannot inspect the container partition key or prove a contract is runnable. Before executing, the class-bound adapter reads the actual container metadata and refuses a grouped or aggregate statement unless the full partition key is pinned.
+
 The class-bound query path permits grouping and aggregates only when a conjunctive equality to a parameter or literal pins every partition-key component. It sends the reviewed statement once using the direct-execution protocol used by the Cosmos SDK, and returns `result_truncated` if the response requires continuation or distribution. It never merges partial aggregates. This path has emulator and protocol-fake coverage but has not been validated against Azure. Cross-partition grouping and aggregates are refused with `not_covered` and the message `cross-partition aggregation is not supported`. Revisit that limit only when Matrix can qualify a complete cross-partition execution method that preserves reviewed statements, limits and exact results. The REST gateway directly serves cross-partition projections and filters, but not cross-partition `ORDER BY`; it cannot provide a global ordering for that path. [REST gateway queries](https://learn.microsoft.com/en-us/rest/api/cosmos-db/querying-cosmosdb-resources-using-the-rest-api), [Cosmos SDK direct execution](https://learn.microsoft.com/en-us/azure/cosmos-db/nosql/performance-tips-query-sdk#optimize-single-partition-queries-with-optimistic-direct-execution)
 
 Both examples bind an inclusive `month_start` and an exclusive `as_of`. A query-document backfill requires items that preserve the needed history and a contract with `history.preservesHistory: true`. Its `history.effectiveTimeField` must be declared in `reads.columns` and compared directly to a slice-bound Date parameter. The reviewed query must use that history correctly; declaring a field or filtering current items by date does not recreate a past database state. See the [historical-slice rules](../guides/query-documents.md#historical-slices) for the supported comparison form.
@@ -80,8 +82,10 @@ Read limits can return `result_too_large` or `deadline_exceeded`. See the
 
 Set `connection.queryConsistency` to `session` (the default) or `strong`.
 Session queries carry the service session token across pages and refuse a page
-that does not return one. Strong queries request strong consistency. The sealed
-manifest records the chosen consistency, execution times and **no snapshot
+that does not return one. Each query starts without a token from a prior request;
+Matrix does not claim cross-request read-your-writes. Strong queries request
+strong consistency, which the response does not independently confirm. The
+sealed manifest records the request, execution times and **no snapshot
 isolation**; it does not claim a snapshot marker. Neither setting makes a
 multi-page query a point-in-time snapshot.
 

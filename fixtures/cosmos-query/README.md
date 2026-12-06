@@ -17,5 +17,6 @@ the test prints a skip reason if the daemon is unavailable.
 
 The emulator harness exercises the production query capability, but does not
 qualify an Azure deployment. The date predicate does not reconstruct a past
-snapshot; backfill requires the contract to declare preserved history. For a grouped contract and a cross-partition derivation, see the
+snapshot; backfill requires the contract to declare preserved history.
+For grouped and cross-partition examples, see the
 [Cosmos adapter guide](../../docs/adapters/cosmos.md).

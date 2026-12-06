@@ -116,6 +116,9 @@ fn compile_for_source(
     }
     if let Some(e) = &select.selection {
         expression(e, binding, scope, source_columns)?;
+        if has_aggregate(e) {
+            return Err(refuse("Cosmos WHERE cannot contain aggregates"));
+        }
     }
     match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) if modifiers.is_empty() => {
@@ -543,6 +546,17 @@ mod tests {
         ] {
             assert!(compile(sql, &scope()).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn aggregate_in_where_is_refused_before_execution() {
+        let error = compile(
+            "SELECT c.region FROM orders c WHERE SUM(c.amount) > 1",
+            &scope(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "not_covered");
+        assert!(error.message.contains("WHERE cannot contain aggregates"));
     }
 
     #[test]

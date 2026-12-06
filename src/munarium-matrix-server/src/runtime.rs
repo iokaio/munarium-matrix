@@ -652,6 +652,24 @@ mod tests {
             })
             .unwrap();
         }
+        // Every class-bound client construction resolves the current token.
+        // The execution paths call this constructor for each wiring operation.
+        let same_class = ResolvedClass {
+            name: "alpha".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: Some("fixture:alpha".into()),
+        };
+        let mut resolutions = 0;
+        for _ in 0..2 {
+            open_cosmos_for_class(&source, &same_class, |reference| {
+                assert_eq!(reference, "fixture:alpha");
+                resolutions += 1;
+                Ok::<_, ()>(format!("fictional-token-{resolutions}"))
+            })
+            .unwrap();
+        }
+        assert_eq!(resolutions, 2);
         let missing = ResolvedClass {
             name: "alpha".into(),
             access_level: 0,

@@ -203,9 +203,21 @@ async fn cosmos_contract_runs_through_worker_sealing_and_verified_questions() {
         Reply::page(&[row], None),
         Reply::page(&[row], None),
         Reply::page(&[row], None),
+        Reply::page(&[row], None),
     ])
     .await;
     let mut classified_source = source(&fixture.origin, true);
+    classified_source.spec.connection["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"event_date","type":"string"}));
+    classified_source
+        .spec
+        .sync
+        .as_mut()
+        .unwrap()
+        .projection
+        .push("event_date".into());
     classified_source.spec.authorization.classes.push(
         munarium_matrix_types::assets::AuthorizationClassSpec {
             name: "restricted".into(),
@@ -223,11 +235,12 @@ spec:
   source: fictional-cosmos
   parameters:
     region: {type: string, required: true}
+    as_of: {type: date, required: true}
   statementByDialect:
-    cosmos: {inline: "SELECT c.id, c.amount FROM orders c WHERE c.region = :region"}
+    cosmos: {inline: "SELECT c.id, c.amount FROM orders c WHERE c.region = :region AND c.event_date <= :as_of"}
   reads:
     tables: [orders]
-    columns: [id, amount, region]
+    columns: [id, amount, region, event_date]
   result:
     columns:
       id: {type: string, key: true}
@@ -235,7 +248,7 @@ spec:
     columnOrder: [id, amount]
   verifiedQuestions:
     - question: Orders in west
-      parameters: {region: west}
+      parameters: {region: west, as_of: "2026-12-06"}
       expect: {rows: 1}
 "#;
     let asset = munarium_matrix_types::parse_asset(contract).unwrap();
@@ -248,7 +261,7 @@ spec:
     };
     let intent: QueryIntent = serde_json::from_value(json!({
         "kind":"structured_query", "contract":"orders-by-region@1",
-        "parameters":{"region":{"type":"string","value":"west"}},
+        "parameters":{"region":{"type":"string","value":"west"},"as_of":{"type":"date","value":"2026-12-06"}},
         "authorization":{"tenant":"fixture","access_level":2,"compartments":["sales"]},
         "limits":{"max_rows":10,"max_bytes":16384}
     }))
@@ -281,13 +294,32 @@ spec:
         panic!("expected table")
     };
     assert_eq!(manifest.logical_result_hash, logical_result_hash(&result));
+    let (repeat, repeated_result) =
+        execute_with_result(&adapter, &server, &contract, &intent, &ctx)
+            .await
+            .unwrap();
+    let EvidenceBlock::CompleteTable {
+        manifest: repeat_manifest,
+        ..
+    } = repeat
+    else {
+        panic!("expected repeated table")
+    };
+    assert_eq!(
+        manifest.logical_result_hash,
+        repeat_manifest.logical_result_hash
+    );
+    assert_eq!(
+        logical_result_hash(&result),
+        logical_result_hash(&repeated_result)
+    );
     assert_eq!(
         manifest.artifact_hash,
         artifact_hash(&server.evidence_bytes(&evidence_id).unwrap())
     );
     assert_eq!(
         manifest.snapshot_vector[0].isolation.as_deref(),
-        Some("session consistency; no snapshot isolation")
+        Some("session requested; session token carried across pages only; no cross-request read-your-writes; no snapshot isolation")
     );
     assert!(!manifest.completeness.truncated);
     assert_eq!(
@@ -360,7 +392,7 @@ async fn schema_aware_queries_bind_values_and_read_every_page() {
     assert!(!result.result.truncated);
     assert_eq!(
         result.isolation.as_deref(),
-        Some("session consistency; no snapshot isolation")
+        Some("session requested; session token carried across pages only; no cross-request read-your-writes; no snapshot isolation")
     );
     let requests = fixture.requests();
     assert_eq!(requests.len(), 2);
@@ -848,6 +880,57 @@ async fn query_classes_use_distinct_credentials_and_fail_closed() {
     }
 }
 
+#[tokio::test]
+async fn sequential_class_clients_resolve_rotated_credentials_for_each_query() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
+
+    let fixture = Fixture::open(vec![
+        Reply::page(&[r#"{"id":"a"}"#], None),
+        Reply::page(&[r#"{"id":"a"}"#], None),
+    ])
+    .await;
+    let declaration = support::query_source(source(&fixture.origin, true));
+    let resolutions = AtomicU8::new(0);
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    for _ in 0..2 {
+        let adapter = CosmosAdapter::from_source_for_class(
+            &declaration,
+            support::QUERY_CLASS,
+            support::QUERY_CREDENTIAL,
+            |_| Ok::<_, ()>(STANDARD.encode([resolutions.fetch_add(1, Ordering::SeqCst) + 11; 32])),
+        )
+        .unwrap();
+        adapter
+            .execute_with_schema(
+                "SELECT c.id FROM orders c",
+                &BoundParameters::default(),
+                &support::query_identity(),
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(resolutions.load(Ordering::SeqCst), 2);
+    for (request, key) in fixture.requests().iter().zip([11_u8, 12]) {
+        let header = request.header("authorization").unwrap();
+        let url = reqwest::Url::parse(&format!("http://localhost/?auth={header}")).unwrap();
+        let decoded = url.query_pairs().next().unwrap().1;
+        let signature = STANDARD
+            .decode(decoded.strip_prefix("type=master&ver=1.0&sig=").unwrap())
+            .unwrap();
+        let date = request.header("x-ms-date").unwrap().to_ascii_lowercase();
+        let payload = format!("post\ndocs\ndbs/{DATABASE}/colls/{CONTAINER}\n{date}\n\n");
+        let signing_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[key; 32]);
+        assert!(ring::hmac::verify(&signing_key, payload.as_bytes(), &signature).is_ok());
+    }
+}
+
 #[test]
 fn azure_class_client_uses_resolved_access_token_without_ambient_identity() {
     let mut declaration = support::query_source(source("http://127.0.0.1:1234", true));
@@ -975,7 +1058,7 @@ async fn schema_aware_queries_report_configured_strong_consistency() {
         .unwrap();
     assert_eq!(
         result.isolation.as_deref(),
-        Some("strong consistency; no snapshot isolation")
+        Some("strong consistency requested; no snapshot isolation")
     );
     let requests = fixture.requests();
     assert_eq!(requests[0].header("x-ms-consistency-level"), Some("Strong"));
