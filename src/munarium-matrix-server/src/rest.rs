@@ -881,7 +881,7 @@ pub(crate) async fn op_verify_contract(
         &ctx,
     )
     .await?;
-    let fingerprint = crate::execute::class_scoped_fingerprint(&fingerprint, &ctx);
+    let scoped_fingerprint = crate::execute::class_scoped_fingerprint(&fingerprint, &ctx);
     let failed = outcomes.iter().filter(|o| !o.ok).count();
     let passed = outcomes.len() - failed;
     state
@@ -892,7 +892,7 @@ pub(crate) async fn op_verify_contract(
                 kind: "QueryContract",
                 view_name: &contract.metadata.name,
                 view_version: contract.metadata.version,
-                fingerprint: &fingerprint,
+                fingerprint: &scoped_fingerprint,
                 passed,
                 failed,
             },

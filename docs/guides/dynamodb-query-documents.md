@@ -88,7 +88,7 @@ distinct document name for each capture. Unknown fields are refused.
 | `spec.sections` | Required | 1–16 sections, rendered in declaration order. |
 | `spec.sections[].name` | Required | Unique safe segment of at most 128 ASCII characters. |
 | `spec.sections[].contract` | Required | A reviewed contract pinned as `name@version`, with a positive version. |
-| `spec.sections[].sourceClass` | Required | An explicitly declared source class. DynamoDB uses a single ambient identity. |
+| `spec.sections[].sourceClass` | Required | An explicitly declared source class. Mode B uses that class's credential when one is declared. |
 | `spec.sections[].parameters` | Required | Up to 64 named bindings. Use `{ slice: true }` for a declared date parameter or a typed literal. |
 | Literal `type`, `value` | Required for a literal | A Matrix type and value, such as `{ type: string, value: customer-1 }`. |
 | Literal `scale`, `elementType` | Absent | Supply when required by the value's type. |
@@ -127,7 +127,7 @@ snapshot.
 | `query_document_future_slice` | Choose a declared nonfuture date. |
 | `query_document_slice_changed` | Use a new document name for changed results; a reserved path cannot be replaced with a different capture. |
 | `not_covered` | Check the table, partition-key equality or explicit scan declaration, supported PartiQL syntax, named parameters and source class. |
-| `policy_denied` or `policy_delegation_unavailable` | Check denied attributes, egress and the document and source classes. DynamoDB cannot delegate different per-class credentials. |
+| `policy_denied` or `policy_delegation_unavailable` | Check denied attributes, egress, the document and source classes, and the selected class's credential reference. |
 | `schema_drift` | Reconcile the table keys and source projection with the declared result, then reverify. |
 | `budget_exceeded`, `result_too_large`, `result_truncated` or `partial_result` | Narrow the reviewed query or adjust authorized limits; inspect pagination and do not use a partial total. |
 | `deadline_exceeded` | Retry with an appropriate deadline or reduce the amount read. |
