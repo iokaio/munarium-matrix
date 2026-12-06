@@ -126,7 +126,10 @@ The [local fixture](../../fixtures/dynamodb-query-document/README.md) gives
 commands for a fresh DynamoDB Local container, seeds fictional rows and
 validates the source and contract. Its emulator test runs the verified
 question and seals the answer to a Server test double. It does not establish
-that a real Server indexed the answer.
+that a real Server indexed the answer. The fixture also includes a separate
+[Server search walkthrough](../../fixtures/dynamodb-query-document/README.md#run-through-server-search),
+run against a combined query-document integration preview; this branch still
+needs that shared feature integrated.
 
 Declare a reviewed statement under `statementByDialect.dynamodb-partiql`, with
 exactly one table in `reads.tables`. The current compiler accepts simple,
