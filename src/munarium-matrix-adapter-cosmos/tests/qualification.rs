@@ -253,11 +253,17 @@ async fn cosmos_contract_runs_through_worker_sealing_and_verified_questions() {
         Reply::page(&[row], None),
     ])
     .await;
+    let mut classified_source = source(&fixture.origin, true);
+    classified_source.spec.authorization.classes.push(
+        munarium_matrix_types::assets::AuthorizationClassSpec {
+            name: "restricted".into(),
+            access_level: 2,
+            compartments: vec!["sales".into()],
+            credential_ref: None,
+        },
+    );
     let adapter = QueryTestAdapter(
-        CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
-            Ok::<_, ()>(fictional_key())
-        })
-        .unwrap(),
+        CosmosAdapter::from_source(&classified_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
     );
     let contract = r#"
 apiVersion: munarium.ioka.io/v1
@@ -293,7 +299,7 @@ spec:
     let intent: QueryIntent = serde_json::from_value(json!({
         "kind":"structured_query", "contract":"orders-by-region@1",
         "parameters":{"region":{"type":"string","value":"west"}},
-        "authorization":{"tenant":"fixture","access_level":0},
+        "authorization":{"tenant":"fixture","access_level":2,"compartments":["sales"]},
         "limits":{"max_rows":10,"max_bytes":16384}
     }))
     .unwrap();
@@ -305,7 +311,11 @@ spec:
         dialect: "cosmos",
         pinned_domains: &domains,
         identity: &identity,
-        authorization_class: AuthorizationClass::default(),
+        authorization_class: AuthorizationClass {
+            name: Some("restricted".into()),
+            access_level: 2,
+            compartments: vec!["sales".into()],
+        },
         source_limits: limits(),
     };
     let server = MockServer::new();
@@ -330,6 +340,12 @@ spec:
         Some("session consistency; no snapshot isolation")
     );
     assert!(!manifest.completeness.truncated);
+    assert_eq!(
+        manifest.authorization_class.name.as_deref(),
+        Some("restricted")
+    );
+    assert_eq!(manifest.authorization_class.access_level, 2);
+    assert_eq!(manifest.authorization_class.compartments, ["sales"]);
     let outcomes = verify(&adapter, &server, &contract, "fixture", &ctx).await;
     assert_eq!(outcomes.len(), 1);
     assert!(outcomes[0].ok, "{:?}", outcomes[0].failures);
@@ -338,7 +354,7 @@ spec:
         Some(manifest.logical_result_hash.as_str())
     );
     let before = adapter.introspect().await.unwrap().1.fingerprint;
-    let mut changed_source = source(&fixture.origin, true);
+    let mut changed_source = classified_source;
     changed_source.spec.connection["columns"][4]["scale"] = json!(6);
     let changed = QueryTestAdapter(
         CosmosAdapter::from_source(&changed_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
@@ -558,6 +574,29 @@ async fn rejects_policy_delegation_and_discloses_unsupported_sync_declarations()
     })
     .unwrap_err();
     assert_eq!(refused.code, "policy_delegation_unavailable");
+
+    let mut multiple = valid.clone();
+    let class = munarium_matrix_types::assets::AuthorizationClassSpec {
+        name: "restricted".into(),
+        access_level: 2,
+        compartments: vec!["sales".into()],
+        credential_ref: None,
+    };
+    multiple.spec.authorization.classes = vec![class.clone(), class.clone()];
+    assert_eq!(
+        CosmosAdapter::from_source(&multiple, |_| Ok::<_, ()>(fictional_key()))
+            .unwrap_err()
+            .code,
+        "policy_delegation_unavailable"
+    );
+    multiple.spec.authorization.classes = vec![class];
+    multiple.spec.authorization.classes[0].credential_ref = Some("env:CLASS_IDENTITY".into());
+    assert_eq!(
+        CosmosAdapter::from_source(&multiple, |_| Ok::<_, ()>(fictional_key()))
+            .unwrap_err()
+            .code,
+        "policy_delegation_unavailable"
+    );
 
     let mut row_policy = valid.clone();
     row_policy.spec.role.must_be.subject_to_row_security = true;

@@ -102,11 +102,16 @@ impl CosmosAdapter {
             Refusal::not_covered("Cosmos DB requires a sync declaration for Mode A")
         })?;
         if spec.authorization.strategy != AuthorizationStrategy::SourceNative
-            || !spec.authorization.classes.is_empty()
+            || spec.authorization.classes.len() > 1
+            || spec
+                .authorization
+                .classes
+                .iter()
+                .any(|class| class.credential_ref.is_some())
             || spec.role.must_be.subject_to_row_security
         {
             return Err(Refusal::policy_delegation_unavailable(
-                "Cosmos DB uses one deployment identity and container RBAC; it cannot enforce Matrix row or per-class policies",
+                "Cosmos DB uses one deployment identity and at most one class without a class credential; row security is unavailable",
             ));
         }
         if spec.snapshot.is_some() {
