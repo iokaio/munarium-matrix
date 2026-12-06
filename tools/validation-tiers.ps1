@@ -134,7 +134,7 @@ function Add-MatrixValidationTiers {
         if ($Postgres) {
             Add-ValidationStep 'matrix.query-document-publication' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
-                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','query_documents::tests::','--','--ignored')
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','query_document','--','--ignored')
                 }
             } -Requires cargo -DependsOn 'matrix.postgres.setup'
             Add-ValidationStep 'matrix.document-sync' {

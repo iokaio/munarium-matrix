@@ -301,6 +301,131 @@ mod query_document_tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+    async fn rest_and_grpc_share_query_document_jobs_and_slice_status() {
+        use crate::config::StaticToken;
+        use axum::{body::Body, http::Request as HttpRequest};
+        use munarium_matrix_types::Asset;
+        use tower::ServiceExt;
+
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL")
+            .expect("set a disposable test database URL");
+        let store = MatrixStore::connect(&url, 4).await.unwrap();
+        store.migrate().await.unwrap();
+        let tenant = format!("query-document-parity-{}", uuid::Uuid::new_v4());
+        let today = chrono::Utc::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let document_yaml = include_str!("../../../fixtures/query-documents/document.yaml")
+            .replace("2026-09-30", &yesterday.to_string())
+            .replace("2026-10-31", &today.to_string());
+        for yaml in [
+            include_str!("../../../fixtures/query-documents/joined-contract.yaml"),
+            include_str!("../../../fixtures/query-documents/events-contract.yaml"),
+            document_yaml.as_str(),
+        ] {
+            let asset = munarium_matrix_types::parse_asset(yaml).unwrap();
+            assert!(munarium_matrix_types::is_valid(&asset.validate()));
+            store.apply_asset(&tenant, &asset, yaml).await.unwrap();
+        }
+        assert!(matches!(
+            munarium_matrix_types::parse_asset(&document_yaml).unwrap(),
+            Asset::QueryDocument(_)
+        ));
+        let mut config = service(Role::All).state.config.clone();
+        config.auth = AuthMode::Static(vec![StaticToken {
+            token: "parity-fixture-token".into(),
+            tenant: tenant.clone(),
+            role: "rw".into(),
+        }]);
+        let state = AppState::new(config, store.clone());
+        let grpc = MatrixQuerySvc {
+            state: state.clone(),
+        };
+        let mut run = Request::new(pb::RunQueryDocumentRequest {
+            name: "fictional-pipeline".into(),
+            slice: yesterday.to_string(),
+        });
+        run.metadata_mut().insert(
+            "authorization",
+            "Bearer parity-fixture-token".parse().unwrap(),
+        );
+        let outcome = grpc
+            .run_query_document(run)
+            .await
+            .unwrap()
+            .into_inner()
+            .outcome
+            .unwrap();
+        let pb::run_query_document_response::Outcome::JobId(grpc_job) = outcome else {
+            panic!("gRPC did not queue the slice")
+        };
+        let response = crate::rest::router(state.clone())
+            .oneshot(
+                HttpRequest::get("/v1/query-documents/fictional-pipeline/slices")
+                    .header("authorization", "Bearer parity-fixture-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["slices"][0]["job_id"], grpc_job);
+        assert_eq!(status["slices"][0]["state"], "queued");
+
+        let response = crate::rest::router(state)
+            .oneshot(
+                HttpRequest::post("/v1/query-documents/fictional-pipeline/runs")
+                    .header("authorization", "Bearer parity-fixture-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"slice": today.to_string()}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let accepted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let rest_job = accepted["jobs"][0].as_str().unwrap();
+        let mut list = Request::new(pb::ListQueryDocumentSlicesRequest {
+            name: "fictional-pipeline".into(),
+        });
+        list.metadata_mut().insert(
+            "authorization",
+            "Bearer parity-fixture-token".parse().unwrap(),
+        );
+        let outcome = grpc
+            .list_query_document_slices(list)
+            .await
+            .unwrap()
+            .into_inner()
+            .outcome
+            .unwrap();
+        let pb::list_query_document_slices_response::Outcome::Result(result) = outcome else {
+            panic!("gRPC did not list slices")
+        };
+        assert_eq!(result.slices.len(), 2);
+        assert_eq!(result.slices[0].job_id.as_deref(), Some(grpc_job.as_str()));
+        assert_eq!(result.slices[1].job_id.as_deref(), Some(rest_job));
+        assert_eq!(result.slices[1].state, "queued");
+        for table in ["sync_jobs", "assets", "journal"] {
+            let query = format!("DELETE FROM matrix.{table} WHERE tenant_id = $1");
+            sqlx::query(&query)
+                .bind(&tenant)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn document_control_is_role_gated_and_returns_typed_refusals() {
         let request = || {
             Request::new(pb::RunQueryDocumentRequest {
