@@ -54,6 +54,16 @@ async with AsyncMatrixClient("https://matrix.example", token="...") as mx:
     await mx.sync("crm")
 ```
 
+### Query documents
+
+The [query-document example](examples/query_document.py) declares ordered
+sections with typed parameter bindings, queues a date, and reads slice status.
+Apply its referenced query contracts and configure their source first. Both
+the synchronous and asynchronous clients provide `apply_query_document`,
+`run_query_document`, and `query_document_slices`. A queued job is not yet a
+published document: inspect the returned slice status for completion or a
+typed refusal.
+
 ### Refusals are typed
 
 Matrix answers a refusal as RFC 9457 problem+json carrying a `refusal` object
