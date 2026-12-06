@@ -33,6 +33,17 @@ customer source.
 
 For image publication and signature verification, see the [image release guide](docs/ops/image-release.md). Matrix client packages publish through `iokaio/munarium-clients-publish`.
 
+## Documentation
+
+The [documentation index](docs/README.md) lists every document by section, with
+reading paths for evaluators, operators, developers, security reviewers and
+release reviewers. [docs/HISTORY.md](docs/HISTORY.md) records the current state
+and each release.
+
+**AI agents:** start at [docs/ai/README.md](docs/ai/README.md), also indexed by
+[llms.txt](llms.txt). Those pages describe how Matrix works, why it exists and
+how to run its Docker image in another project.
+
 ## New in 1.5
 
 - Mode A materialization from [Azure Cosmos DB for NoSQL](docs/adapters/cosmos.md)
