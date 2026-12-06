@@ -10,7 +10,7 @@ or document that backs it. What this guide could not verify is listed under
 [Limitations and open questions](#limitations-and-open-questions).
 
 - [What Matrix is](#what-matrix-is)
-- [Why materialized point-in-time documents](#why-materialized-point-in-time-documents)
+- [Why materialize documents](#why-materialize-documents)
 - [How Matrix output reaches Server](#how-matrix-output-reaches-server)
 - [What "point in time" means end to end](#what-point-in-time-means-end-to-end)
 - [Governance: tenants, access levels, compartments, audit](#governance-tenants-access-levels-compartments-audit)
@@ -89,7 +89,7 @@ flowchart LR
   LED --> OUT
 ```
 
-## Why materialized point-in-time documents
+## Why materialize documents
 
 Ad hoc retrieval answers from whatever a source holds at the moment of the
 question. Materialization gives Server a **stable, named input** instead.
@@ -172,10 +172,11 @@ sequenceDiagram
 
 ## What "point in time" means end to end
 
-Matrix does **not** write dated or versioned copies. A re-materialized record
-keeps its path and is updated in place ([Mode A](mode-a-materialize.md)). History
-is kept by Server, in four separate layers. They answer different questions and
-should not be confused.
+In Matrix 1.5.1, Mode A updates a re-materialized record in place at the same
+path ([Mode A](mode-a-materialize.md)). Dated query-result documents are
+planned for Matrix 1.5.2. <!-- TODO: Link query-documents.md when it exists. -->
+Server keeps history in four separate layers. They answer different questions
+and should not be confused.
 
 | Layer | Question it answers | How to read it | Source |
 |---|---|---|---|

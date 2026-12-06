@@ -42,9 +42,10 @@ ad hoc reads:
 - **Materialized documents.** A record becomes a deterministic Markdown document
   and a file becomes a version-pinned upload. Server ingests both; record sync
   seals count and coverage evidence, while document sync reports journal counters.
-- **Point in time through Server.** Matrix updates documents in place; Server's
+- **Point in time through Server.** Mode A updates documents in place; Server's
   immutable index versions, effective-dated publications, ledger `as_of_seq`
-  reads and sealed evidence keep the history.
+  reads and sealed evidence keep the history. Dated query-result documents are
+  planned for Matrix 1.5.2.
 - **Governed and read-only.** Classes carry access level and compartments, a
   source that cannot be classified is refused, and Matrix never writes to a source.
 
