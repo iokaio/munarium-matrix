@@ -29,6 +29,7 @@ is a claim with no test.
 | `query_document.refuses_incomplete_or_denied_sections` | G6 | 3 | offline |
 | `evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation` | G5 | 3 | postgres |
 | `evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim` | G1 | 4 | offline |
+| `verification.query_contract_records_are_scoped_and_append_only` | G3 | 3 | postgres |
 | `dynamodb.scan_declares_sealed_replay_without_a_source_snapshot` | G2 | 2 | offline |
 | `dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key` | G1 | 2 | dynamodb-fake |
 | `dynamodb.service_data_limit_can_end_a_page_before_the_requested_limit` | G4 | 2 | dynamodb-fake |
@@ -116,7 +117,7 @@ is a claim with no test.
 
 - **G1**: 15 scenario(s)
 - **G2**: 4 scenario(s)
-- **G3**: 5 scenario(s)
+- **G3**: 6 scenario(s)
 - **G4**: 18 scenario(s)
 - **G5**: 4 scenario(s)
 - **G6**: 20 scenario(s)
@@ -131,5 +132,5 @@ is a claim with no test.
 | `http` | 7 | yes — compose, $0 |
 | `mysql` | 7 | yes — compose, $0, behind a profile and a variable |
 | `offline` | 55 | yes — every push, $0 |
-| `postgres` | 18 | yes — compose, $0 |
+| `postgres` | 19 | yes — compose, $0 |
 | `sqlserver` | 7 | yes — compose, $0, behind a profile and a variable |

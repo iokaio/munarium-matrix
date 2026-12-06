@@ -892,6 +892,73 @@ mod postgres {
         )
     }
 
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL"]
+    async fn verification_query_contract_records_are_scoped_and_append_only() {
+        use munarium_matrix_store::MetricVerificationRecord;
+        let Some(store) = store().await else {
+            eprintln!("SKIP: no database url");
+            return;
+        };
+        let other_tenant = tenant("query-verify-other");
+        let tenant = tenant("query-verify");
+        fn make_record(
+            fingerprint: &str,
+            passed: usize,
+            failed: usize,
+        ) -> MetricVerificationRecord<'_> {
+            MetricVerificationRecord {
+                kind: "QueryContract",
+                view_name: "customer-balances",
+                view_version: 1,
+                fingerprint,
+                passed,
+                failed,
+            }
+        }
+        store
+            .record_metric_verification(&tenant, &make_record("sha256:first", 2, 0))
+            .await
+            .unwrap();
+        let first = store
+            .latest_metric_verification(&tenant, "QueryContract", "customer-balances", 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (first.fingerprint.as_str(), first.passed, first.failed),
+            ("sha256:first", 2, 0)
+        );
+        store
+            .record_metric_verification(&tenant, &make_record("sha256:second", 1, 1))
+            .await
+            .unwrap();
+        let latest = store
+            .latest_metric_verification(&tenant, "QueryContract", "customer-balances", 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (latest.fingerprint.as_str(), latest.passed, latest.failed),
+            ("sha256:second", 1, 1)
+        );
+        assert!(store
+            .latest_metric_verification(&other_tenant, "QueryContract", "customer-balances", 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .latest_metric_verification(&tenant, "DataView", "customer-balances", 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .latest_metric_verification(&tenant, "QueryContract", "customer-balances", 2)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     /// Two appliers of the same NEW version at once must not produce a 500.
     /// A deployment smoke measured exactly that: two gRPC scenarios
     /// called `ensure_contract` for a contract version the long-lived
