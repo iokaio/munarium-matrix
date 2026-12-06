@@ -42,3 +42,28 @@ This fixture does not itself start Matrix or a real Server, publish a query
 document, or prove search indexing. Those steps require the query-document
 integration. The source does not declare preserved history, so a date filter
 over its current items is suitable for capture now, not a historical backfill.
+
+To apply this source and contract through a client, keep the emulator running,
+start and configure Matrix with a compatible Server, and use one of these
+examples from the repository root. They apply both YAML files and run the
+contract's verified question. An exit value of 3 means verification failed.
+The examples do not publish a query document or search Server.
+
+| Client | Example |
+|---|---|
+| Python | [dynamodb_contract.py](../../clients/python/examples/dynamodb_contract.py) |
+| .NET | [DynamoDbContractExample.cs](../../clients/dotnet/examples/DynamoDbContractExample.cs) |
+| Java | [DynamoDbContractExample.java](../../clients/java/examples/DynamoDbContractExample.java) |
+| Rust | [dynamodb_contract.rs](../../src/munarium-matrix-client/examples/dynamodb_contract.rs) |
+
+For Python and Rust, set `MUNARIUM_MATRIX_URL` and `MUNARIUM_MATRIX_TOKEN`
+and run, respectively:
+
+```powershell
+python clients/python/examples/dynamodb_contract.py
+cargo run -p munarium-matrix-client --example dynamodb_contract
+```
+
+The .NET and Java examples expose `ApplyAndVerifyAsync` and `applyAndVerify`:
+pass a configured client and the repository root from your application.
+All four examples are tested against stub Matrix responses in CI.

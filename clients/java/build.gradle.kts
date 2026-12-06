@@ -49,6 +49,10 @@ java {
     sourceCompatibility = JavaVersion.VERSION_21
 }
 
+sourceSets.test {
+    java.srcDir("examples")
+}
+
 tasks.withType<JavaCompile>().configureEach {
     options.release = 21
     options.encoding = "UTF-8"
