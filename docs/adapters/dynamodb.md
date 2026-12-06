@@ -11,6 +11,8 @@ to an HTTP origin such as `http://127.0.0.1:8000/`, set
 Matrix accepts only a literal `127.0.0.1` address with an explicit port, uses
 fictional emulator credentials, and does not load AWS credentials for that
 endpoint. Keep `connection.fips` false. Omit `emulatorEndpoint` for AWS.
+The [fictional local fixture](../../fixtures/dynamodb-query-document/README.md)
+includes setup commands, a DataSource, and a verified query contract.
 
 ## Table and projection
 

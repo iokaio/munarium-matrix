@@ -95,6 +95,19 @@ fn local_emulator_requires_an_explicit_allowlisted_loopback_origin() {
     assert!(DynamoAdapter::new(changed).is_err());
 }
 
+#[test]
+fn fictional_query_document_source_wires_the_adapter() {
+    let yaml = include_str!("../../../fixtures/dynamodb-query-document/source.yaml");
+    let munarium_matrix_types::Asset::DataSource(source) =
+        munarium_matrix_types::parse_asset(yaml).unwrap()
+    else {
+        panic!("data source");
+    };
+    let _: Connection =
+        serde_json::from_value(serde_json::Value::Object(source.spec.connection.clone())).unwrap();
+    DynamoConfig::from_data_source(&source).unwrap();
+}
+
 fn description() -> JsonValue {
     json!({"Table": {
         "TableName": "Inventory", "TableStatus": "ACTIVE", "TableId": "test-table", "CreationDateTime": 1730000000.0,
