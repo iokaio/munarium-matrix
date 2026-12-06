@@ -158,7 +158,7 @@ async fn official_emulator_snapshot_and_watermark() {
     let docs_url = format!("{container_url}/{CONTAINER}/docs");
     for (id, region) in [("a", "west"), ("b", "west"), ("a", "east")] {
         insert_fixture(&client, &docs_url, region,
-            &json!({"id":id,"region":region,"units":5,"amount":0.125,"active":null,"undeclared":"ignored"}),
+            &json!({"id":id,"region":region,"units":5,"amount":0.125,"active":null,"undeclared":"ignored","event_date":chrono::Utc::now().date_naive().to_string()}),
         ).await;
     }
 
@@ -274,9 +274,20 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .await
         .unwrap();
     assert_eq!(first.result.rows.len(), 2);
+    let mut worker_source = source(origin, true);
+    worker_source.spec.connection["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"event_date","type":"string"}));
+    worker_source
+        .spec
+        .sync
+        .as_mut()
+        .unwrap()
+        .projection
+        .push("event_date".into());
     let worker_adapter = support::query_adapter::QueryTestAdapter(
-        CosmosAdapter::from_source(&source(origin, true), |_| Ok::<_, ()>(fictional_key()))
-            .unwrap(),
+        CosmosAdapter::from_source(&worker_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
     );
     let asset = munarium_matrix_types::parse_asset(
         r#"
@@ -287,9 +298,10 @@ spec:
   source: fictional-cosmos
   parameters:
     region: {type: string, required: true}
+    as_of: {type: date, required: true}
   statementByDialect:
-    cosmos: {inline: "SELECT c.id, c.units FROM orders c WHERE c.region = :region"}
-  reads: {tables: [orders], columns: [id, units, region]}
+    cosmos: {inline: "SELECT c.id, c.units FROM orders c WHERE c.region = :region AND c.event_date <= :as_of"}
+  reads: {tables: [orders], columns: [id, units, region, event_date]}
   result:
     columns:
       id: {type: string, key: true}
@@ -297,17 +309,21 @@ spec:
     columnOrder: [id, units]
   verifiedQuestions:
     - question: Orders in west
-      parameters: {region: west}
+      parameters: {region: west, as_of: "2100-01-01"}
       expect: {rows: 2}
 "#,
     )
     .unwrap();
+    assert!(asset
+        .validate()
+        .iter()
+        .all(|finding| !munarium_matrix_types::validate::is_error(finding)));
     let Asset::QueryContract(contract) = asset else {
         panic!("expected query contract")
     };
-    let intent: QueryIntent = serde_json::from_value(json!({
+    let mut intent: QueryIntent = serde_json::from_value(json!({
         "kind":"structured_query", "contract":"cosmos-capture@1",
-        "parameters":{"region":{"type":"string","value":"west"}},
+        "parameters":{"region":{"type":"string","value":"west"},"as_of":{"type":"date","value":chrono::Utc::now().date_naive().to_string()}},
         "authorization":{"tenant":"fixture","access_level":0,"compartments":[]},
         "limits":{"max_rows":10,"max_bytes":16384}
     }))
@@ -352,7 +368,7 @@ spec:
         Some(first_manifest.logical_result_hash.as_str())
     );
     let before_fingerprint = worker_adapter.introspect().await.unwrap().1.fingerprint;
-    let mut changed_source = source(origin, true);
+    let mut changed_source = worker_source;
     changed_source.spec.connection["columns"][4]["scale"] = json!(6);
     let changed_adapter = support::query_adapter::QueryTestAdapter(
         CosmosAdapter::from_source(&changed_source, |_| Ok::<_, ()>(fictional_key())).unwrap(),
@@ -369,7 +385,7 @@ spec:
         client,
         docs_url,
         "west",
-        &json!({"id":"capture-new","region":"west","units":7,"amount":0.125,"active":true}),
+        &json!({"id":"capture-new","region":"west","units":7,"amount":0.125,"active":true,"event_date":chrono::Utc::now().date_naive().to_string()}),
     )
     .await;
     let second = adapter
@@ -377,6 +393,8 @@ spec:
         .await
         .unwrap();
     assert_eq!(second.result.rows.len(), 3);
+    intent.parameters.get_mut("as_of").unwrap().value =
+        json!(chrono::Utc::now().date_naive().to_string());
     let (second_block, second_sealed) =
         execute_with_result(&worker_adapter, &server, &contract, &intent, &ctx)
             .await
