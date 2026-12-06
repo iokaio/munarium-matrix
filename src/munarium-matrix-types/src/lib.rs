@@ -18,7 +18,7 @@ pub mod validate;
 
 pub use assets::{
     ClaimMappingDoc, DataSourceDoc, DataViewDoc, Metadata, MetricViewDoc, QueryContractDoc,
-    API_VERSION,
+    QueryDocumentDoc, API_VERSION,
 };
 pub use contract::{
     ArtifactKind, EvidenceBlock, EvidenceManifest, ObservationBatch, QueryIntent, TypedValueDto,
@@ -35,6 +35,7 @@ pub enum Asset {
     DataSource(Box<DataSourceDoc>),
     DocumentSource(Box<DocumentSourceDoc>),
     QueryContract(Box<QueryContractDoc>),
+    QueryDocument(Box<QueryDocumentDoc>),
     ClaimMapping(Box<ClaimMappingDoc>),
     MetricView(Box<MetricViewDoc>),
     DataView(Box<DataViewDoc>),
@@ -46,6 +47,7 @@ impl Asset {
             Asset::DataSource(_) => "DataSource",
             Asset::DocumentSource(_) => "DocumentSource",
             Asset::QueryContract(_) => "QueryContract",
+            Asset::QueryDocument(_) => "QueryDocument",
             Asset::ClaimMapping(_) => "ClaimMapping",
             Asset::MetricView(_) => "MetricView",
             Asset::DataView(_) => "DataView",
@@ -57,6 +59,7 @@ impl Asset {
             Asset::DataSource(d) => &d.metadata,
             Asset::DocumentSource(d) => &d.metadata,
             Asset::QueryContract(d) => &d.metadata,
+            Asset::QueryDocument(d) => &d.metadata,
             Asset::ClaimMapping(d) => &d.metadata,
             Asset::MetricView(d) => &d.metadata,
             Asset::DataView(d) => &d.metadata,
@@ -72,6 +75,7 @@ impl Asset {
             Asset::DataSource(d) => validate::validate_data_source(d),
             Asset::DocumentSource(d) => validate::validate_document_source(d),
             Asset::QueryContract(d) => validate::validate_query_contract(d),
+            Asset::QueryDocument(d) => validate::validate_query_document(d),
             Asset::ClaimMapping(d) => validate::validate_claim_mapping(d),
             Asset::MetricView(d) => validate::validate_metric_view(d),
             Asset::DataView(d) => validate::validate_data_view(d),
@@ -85,7 +89,7 @@ pub enum ParseError {
     Yaml(#[from] serde_saphyr::Error),
     #[error("missing `kind`")]
     NoKind,
-    #[error("unknown kind '{0}' (expected DataSource, DocumentSource, QueryContract, ClaimMapping, MetricView or DataView)")]
+    #[error("unknown kind '{0}' (expected DataSource, DocumentSource, QueryContract, QueryDocument, ClaimMapping, MetricView or DataView)")]
     UnknownKind(String),
     #[error("DocumentSource did not parse")]
     DocumentSource,
@@ -130,6 +134,9 @@ pub fn parse_asset(yaml: &str) -> Result<Asset, ParseError> {
             from_yaml(yaml).map_err(|_| ParseError::DocumentSource)?,
         ))),
         "QueryContract" => Ok(Asset::QueryContract(Box::new(
+            from_yaml(yaml).map_err(typed)?,
+        ))),
+        "QueryDocument" => Ok(Asset::QueryDocument(Box::new(
             from_yaml(yaml).map_err(typed)?,
         ))),
         "ClaimMapping" => Ok(Asset::ClaimMapping(Box::new(
