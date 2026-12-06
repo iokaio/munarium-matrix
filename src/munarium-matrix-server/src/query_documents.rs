@@ -511,7 +511,10 @@ mod tests {
         let today = chrono::Utc::now().date_naive();
         let yesterday = today.pred_opt().unwrap();
         let first_sql = include_str!("../../../fixtures/query-documents/first-slice.sql")
-            .replace("VALUES (1, 'west')", &format!("VALUES ({account}, 'west')"))
+            .replace(
+                "VALUES (1, 'west', '2026-09-01')",
+                &format!("VALUES ({account}, 'west', '{yesterday}')"),
+            )
             .replace("VALUES (1, 1,", &format!("VALUES ({account}, {account},"))
             .replace("2026-09-30", &yesterday.to_string());
         sqlx::raw_sql(&first_sql).execute(&admin).await.unwrap();

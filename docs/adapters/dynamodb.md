@@ -172,6 +172,10 @@ eventual item reads; neither gives snapshot isolation across pages. The
 manifest records the consistency choice, execution times and no snapshot
 marker. DynamoDB offers no query time travel. Historical query-document
 backfills require the separately declared and reviewed history capability.
+Past-slice PartiQL queries must use one flat table scope, with its declared
+effective-time attribute directly bounded by the slice; subqueries and joins
+are refused. Match identifier case exactly. See the
+[historical-slice rules](../guides/query-documents.md#historical-slices).
 
 ### Query configuration reference
 

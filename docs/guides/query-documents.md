@@ -71,9 +71,27 @@ without parentheses around it, and bound the field at or before the slice:
 `field <= :slice`, `field < :slice`, `field = :slice`, `:slice >= field`,
 `:slice > field`, or `:slice = field`. The check refuses historical filters containing
 `OR` or `NOT`, multiple `WHERE` clauses, set operations, file-backed statements, and more complex comparisons; use an
-inline reviewed statement with a direct comparison. Before execution Matrix
-also checks that the selected compiled statement retains the field and a
-slice-bound Date parameter. The assertion covers the data *and*
+inline reviewed statement with a direct comparison. For a query over more than
+one table, use `history.effectiveTimeFields` instead: map each table name as it
+appears in the statement to its effective-time field, and declare every field
+in `reads.columns`. Every table reference must have its own direct bound,
+qualified by that reference's alias, in the top-level `WHERE` or that table's
+`JOIN ON`. The guard requires exact identifier case even for unquoted names.
+Self-joins need a bound for each alias. Outer joins are refused for past slices.
+Nested SELECTs, derived tables, common table expressions and subqueries are also
+refused. Single-table contracts can continue to use `effectiveTimeField`.
+For example:
+
+```yaml
+history:
+  preservesHistory: true
+  effectiveTimeFields: { events: effective_on, accounts: valid_from }
+```
+
+For that declaration, a joined statement can use
+`WHERE e.effective_on <= :as_of AND a.valid_from <= :as_of`, with `e` and `a`
+as the aliases of `events` and `accounts`. Before execution Matrix checks the
+same bounds on the selected compiled statement. The assertion covers the data *and*
 the reviewed query: they must reconstruct updates and deletions throughout the
 requested period. The declaration does not prove that retention or the query is
 correct. A current-state table filtered by `updated_at` cannot restore removed
@@ -154,7 +172,7 @@ job must still be checked for publication or a refusal.
 | `result_truncated` | Narrow the reviewed query or raise authorized limits and run a new document; incomplete results are not published. |
 | `policy_denied` or `policy_delegation_unavailable` | Check each declared source class and the document's access level and compartments. |
 | `not_covered` or `asset_invalid` | Check the pinned contract, date and typed bindings against the declaration. |
-| Upload or status remains pending | Check the worker and Server connectivity, then retry the same document version and slice. Matrix resumes the stored capture without re-executing its sources. |
+| Upload or status remains pending | Check the worker and Server connectivity, then retry the same document version and slice. Matrix publishes the stored immutable capture without re-executing its sources or re-evaluating later contract or authorization changes. There is no operator abandon action. |
 
 See the [refusal registry](../errors.md) for the complete vocabulary. A failed
 section prevents publication of the entire document. An unconfirmed upload can

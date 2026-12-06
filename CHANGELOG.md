@@ -30,7 +30,7 @@
 
 ### Fixed
 
-- Query-document backfills require an upper-bound slice predicate in the reviewed and compiled statements.
+- Query-document backfills require a slice bound for each source table in both the reviewed and compiled statements.
 - Pending query-document uploads resume their stored capture; active jobs for a slice are deduplicated.
 - Query-document rendering escapes Markdown, distinguishes nulls and orders rows deterministically (`query-documents@2`).
 - Probe, introspection and reconciliation apply the source's class restrictions.

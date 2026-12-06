@@ -3,8 +3,9 @@
 This fixture has an immutable account definition and append-only events. The
 first capture includes one event worth 10 USD; the second adds an event worth
 20 USD. The joined section reports the `west` region; the events section reads
-only event IDs and amounts. The account and events are fictional. The source
-reader cannot select `private_note`.
+only event IDs and amounts. Both joined tables have an `effective_on` field
+and are bounded by the requested slice. The account and events are fictional.
+The source reader cannot select `private_note`.
 
 The PostgreSQL integration test runs these source and SQL files with unique
 fixture IDs and dates relative to the test's UTC run date. It seals evidence

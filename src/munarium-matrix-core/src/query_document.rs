@@ -16,184 +16,336 @@ pub fn compiled_history_predicate(
     names: &[String],
     parameter_order: &[String],
 ) -> bool {
-    use sqlparser::dialect::GenericDialect;
-    use sqlparser::tokenizer::{Token, Tokenizer};
-
-    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
-        return false;
-    };
-    let mut question_index = 0;
-    let mut normalized = Vec::new();
-    for token in tokens {
-        match &token {
-            Token::Placeholder(value) if value == "?" => {
-                let Some(name) = parameter_order.get(question_index) else {
-                    return false;
-                };
-                question_index += 1;
-                normalized.push(format!(":{name}"));
-            }
-            Token::Placeholder(value) if value.starts_with('$') => {
-                let Some(index) = value[1..]
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| n.checked_sub(1))
-                else {
-                    return false;
-                };
-                let Some(name) = parameter_order.get(index) else {
-                    return false;
-                };
-                normalized.push(format!(":{name}"));
-            }
-            _ => normalized.push(token.to_string()),
-        }
-    }
-    history_predicate(&normalized.join(" "), field, names, true)
+    compiled_history_sources_compare_to_slice(
+        statement,
+        field,
+        &BTreeMap::new(),
+        names,
+        parameter_order,
+    )
 }
 
 /// Conservatively recognize a direct effective-time comparison in a reviewed
 /// statement. The ordinary dialect compiler must still accept the statement
 /// before it can execute. Strings and comments never count as identifiers.
 pub fn history_field_compares_to_slice(statement: &str, field: &str, names: &[String]) -> bool {
-    history_predicate(statement, field, names, false)
+    history_predicate(statement, field, &BTreeMap::new(), names, false)
 }
 
-fn history_predicate(statement: &str, field: &str, names: &[String], compiled: bool) -> bool {
+/// Check a reviewed statement against every declared source field.
+pub fn history_sources_compare_to_slice(
+    statement: &str,
+    field: &str,
+    fields: &BTreeMap<String, String>,
+    names: &[String],
+) -> bool {
+    history_predicate(statement, field, fields, names, false)
+}
+
+/// Apply the same source-scoped guard to the executable statement.
+pub fn compiled_history_sources_compare_to_slice(
+    statement: &str,
+    field: &str,
+    fields: &BTreeMap<String, String>,
+    names: &[String],
+    parameter_order: &[String],
+) -> bool {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::tokenizer::{Token, Tokenizer};
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
+        return false;
+    };
+    let mut index = 0;
+    let mut normalized = Vec::new();
+    for token in tokens {
+        let name = match &token {
+            Token::Placeholder(value) if value == "?" => {
+                let value = parameter_order.get(index);
+                index += 1;
+                value
+            }
+            Token::Placeholder(value) if value.starts_with('$') => value[1..]
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| parameter_order.get(n)),
+            _ => {
+                normalized.push(token.to_string());
+                continue;
+            }
+        };
+        let Some(name) = name else {
+            return false;
+        };
+        normalized.push(format!(":{name}"));
+    }
+    history_predicate(&normalized.join(" "), field, fields, names, true)
+}
 
+fn history_predicate(
+    statement: &str,
+    field: &str,
+    fields: &BTreeMap<String, String>,
+    names: &[String],
+    compiled: bool,
+) -> bool {
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
     let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
         return false;
     };
     let tokens: Vec<_> = tokens
         .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
         .collect();
-    let is_word = |token: &Token, name: &str| matches!(token, Token::Word(word) if (compiled || word.quote_style.is_none()) && word.value == name);
-    let keyword = |token: &Token, name: &str| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(name));
-    if tokens
-        .iter()
-        .filter(|token| keyword(token, "where"))
-        .count()
-        != 1
-        || tokens.iter().any(|token| {
-            ["union", "intersect", "except"]
-                .iter()
-                .any(|name| keyword(token, name))
+    let kw = |t: &Token, n: &str| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(n));
+    let word = |t: &Token| match t {
+        Token::Word(w) if compiled || w.quote_style.is_none() => Some(w.value.clone()),
+        _ => None,
+    };
+    // A single flat SELECT scope is required. Do not infer the scope of nested queries.
+    if tokens.iter().filter(|t| kw(t, "select")).count() != 1
+        || tokens.first().is_none_or(|t| !kw(t, "select"))
+        || tokens.iter().any(|t| {
+            [
+                "union",
+                "intersect",
+                "except",
+                "with",
+                "or",
+                "not",
+                "left",
+                "right",
+                "full",
+            ]
+            .iter()
+            .any(|n| kw(t, n))
         })
     {
         return false;
     }
-    let Some(start) = tokens.iter().position(|token| keyword(token, "where")) else {
+    let Some(from) = tokens.iter().position(|t| kw(t, "from")) else {
         return false;
     };
-    let tail = &tokens[start + 1..];
-    let end = tail
-        .iter()
-        .position(|token| {
-            ["group", "order", "limit", "having"]
-                .iter()
-                .any(|name| keyword(token, name))
-        })
-        .unwrap_or(tail.len());
-    let filter = &tail[..end];
-    if filter
-        .iter()
-        .any(|token| keyword(token, "or") || keyword(token, "not"))
-    {
+    if tokens.iter().filter(|t| kw(t, "from")).count() != 1 {
         return false;
     }
-    let parameter_len = |tokens: &[Token]| -> usize {
-        match tokens {
-            [Token::Colon | Token::AtSign, Token::Word(word), ..]
-                if names.iter().any(|name| name == &word.value) =>
-            {
-                2
+    let clause = |t: &Token| {
+        [
+            "where", "group", "order", "limit", "having", "offset", "fetch",
+        ]
+        .iter()
+        .any(|n| kw(t, n))
+    };
+    let from_end = tokens
+        .iter()
+        .enumerate()
+        .skip(from + 1)
+        .find(|(_, t)| clause(t))
+        .map_or(tokens.len(), |(i, _)| i);
+    let Some(where_start) = tokens.iter().position(|t| kw(t, "where")) else {
+        return false;
+    };
+    if tokens.iter().filter(|t| kw(t, "where")).count() != 1 {
+        return false;
+    }
+    let where_end = tokens
+        .iter()
+        .enumerate()
+        .skip(where_start + 1)
+        .find(|(_, t)| clause(t))
+        .map_or(tokens.len(), |(i, _)| i);
+    type SourceReference = (String, String, Option<(usize, usize)>);
+    let mut tables: Vec<SourceReference> = Vec::new();
+    let mut i = from + 1;
+    while i < from_end {
+        let Some(mut table) = tokens.get(i).and_then(word) else {
+            return false;
+        };
+        i += 1;
+        while i + 1 < from_end && matches!(tokens[i], Token::Period) {
+            let Some(part) = word(&tokens[i + 1]) else {
+                return false;
+            };
+            table.push('.');
+            table.push_str(&part);
+            i += 2;
+        }
+        let mut alias = table.rsplit('.').next().unwrap_or("").to_string();
+        if i < from_end && kw(&tokens[i], "as") {
+            i += 1;
+            let Some(a) = tokens.get(i).and_then(word) else {
+                return false;
+            };
+            alias = a;
+            i += 1;
+        } else if i < from_end
+            && !["join", "inner", "left", "right", "full", "cross", "on"]
+                .iter()
+                .any(|n| kw(&tokens[i], n))
+            && !matches!(tokens[i], Token::Comma)
+        {
+            let Some(a) = word(&tokens[i]) else {
+                return false;
+            };
+            alias = a;
+            i += 1;
+        }
+        if tables.iter().any(|(_, a, _)| a == &alias) {
+            return false;
+        }
+        tables.push((table, alias, None));
+        if i >= from_end {
+            break;
+        }
+        if kw(&tokens[i], "on") {
+            i += 1;
+            let start = i;
+            let mut depth = 0i32;
+            while i < from_end {
+                match tokens[i] {
+                    Token::LParen => depth += 1,
+                    Token::RParen => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+                if depth == 0
+                    && (matches!(tokens[i], Token::Comma)
+                        || ["join", "inner", "left", "right", "full", "cross"]
+                            .iter()
+                            .any(|n| kw(&tokens[i], n)))
+                {
+                    break;
+                }
+                i += 1;
             }
-            [Token::Placeholder(value), ..]
+            if depth != 0 {
+                return false;
+            }
+            tables.last_mut().unwrap().2 = Some((start, i));
+        }
+        if i == from_end {
+            break;
+        }
+        if matches!(tokens[i], Token::Comma) {
+            i += 1;
+        } else {
+            if ["inner", "left", "right", "full", "cross"]
+                .iter()
+                .any(|n| kw(&tokens[i], n))
+            {
+                i += 1;
+                if i < from_end && kw(&tokens[i], "outer") {
+                    i += 1;
+                }
+            }
+            if i >= from_end || !kw(&tokens[i], "join") {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    if tables.is_empty() || (tables.len() > 1 && fields.is_empty()) {
+        return false;
+    }
+    let param_len = |ts: &[Token]| -> usize {
+        match ts {
+            [Token::Colon | Token::AtSign, Token::Word(w), ..] if names.contains(&w.value) => 2,
+            [Token::Placeholder(v), ..]
                 if names
                     .iter()
-                    .any(|name| value == &format!(":{name}") || value == &format!("@{name}")) =>
+                    .any(|n| v == &format!(":{n}") || v == &format!("@{n}")) =>
             {
                 1
             }
-            [Token::Word(word), ..]
-                if word.quote_style.is_none()
-                    && names.iter().any(|name| word.value == format!("@{name}")) =>
+            [Token::Word(w), ..]
+                if w.quote_style.is_none() && names.iter().any(|n| w.value == format!("@{n}")) =>
             {
                 1
             }
             _ => 0,
         }
     };
-    let field_first = |token: &Token| matches!(token, Token::Eq | Token::Lt | Token::LtEq);
-    let parameter_first = |token: &Token| matches!(token, Token::Eq | Token::Gt | Token::GtEq);
-    let starts_conjunct = |start: usize| {
-        let mut depth = 0_i32;
-        for token in &filter[..start] {
-            match token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                _ => {}
+    let has_bound = |ts: &[Token], alias: &str, field: &str, qualified: bool| -> bool {
+        let mut depth = 0i32;
+        let mut start = 0;
+        for end in 0..=ts.len() {
+            if end < ts.len() {
+                match ts[end] {
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth -= 1,
+                    _ => {}
+                }
             }
             if depth < 0 {
                 return false;
             }
+            if end != ts.len() && !(depth == 0 && kw(&ts[end], "and")) {
+                continue;
+            }
+            let part = &ts[start..end];
+            start = end + 1;
+            let field_len = |p: &[Token]| -> usize {
+                if p.len() >= 3
+                    && word(&p[0]).as_deref() == Some(alias)
+                    && matches!(p[1], Token::Period)
+                    && word(&p[2]).as_deref() == Some(field)
+                {
+                    3
+                } else if !qualified && p.first().and_then(word).as_deref() == Some(field) {
+                    1
+                } else {
+                    0
+                }
+            };
+            let fl = field_len(part);
+            if fl > 0
+                && part
+                    .get(fl)
+                    .is_some_and(|t| matches!(t, Token::Eq | Token::Lt | Token::LtEq))
+                && param_len(&part[fl + 1..]) > 0
+                && fl + 1 + param_len(&part[fl + 1..]) == part.len()
+            {
+                return true;
+            }
+            let pl = param_len(part);
+            if pl > 0
+                && part
+                    .get(pl)
+                    .is_some_and(|t| matches!(t, Token::Eq | Token::Gt | Token::GtEq))
+                && field_len(&part[pl + 1..]) > 0
+                && pl + 1 + field_len(&part[pl + 1..]) == part.len()
+            {
+                return true;
+            }
         }
-        depth == 0 && (start == 0 || keyword(&filter[start - 1], "and"))
+        false
     };
-    let ends_conjunct = |end: usize| end == filter.len() || keyword(&filter[end], "and");
-    for (index, token) in filter.iter().enumerate() {
-        let field_start = if index >= 2
-            && matches!(filter[index - 1], Token::Period)
-            && matches!(filter[index - 2], Token::Word(_))
-        {
-            index - 2
+    for (table, alias, on) in &tables {
+        let Some(effective) = (if fields.is_empty() {
+            Some(field)
         } else {
-            index
+            fields.get(table).map(String::as_str)
+        }) else {
+            return false;
         };
-        let len = if index + 2 <= filter.len() {
-            parameter_len(&filter[index + 2..])
-        } else {
-            0
-        };
-        if is_word(token, field)
-            && (index == 0 || !matches!(filter[index - 1], Token::Colon | Token::AtSign))
-            && filter.get(index + 1).is_some_and(field_first)
-            && len > 0
-            && starts_conjunct(field_start)
-            && ends_conjunct(index + 2 + len)
+        let qualified = tables.len() > 1;
+        if !has_bound(
+            &tokens[where_start + 1..where_end],
+            alias,
+            effective,
+            qualified,
+        ) && !on
+            .is_some_and(|(start, end)| has_bound(&tokens[start..end], alias, effective, qualified))
         {
-            return true;
-        }
-        let len = parameter_len(&filter[index..]);
-        let field_index = index + len + 1;
-        let field_len = if filter
-            .get(field_index)
-            .is_some_and(|token| is_word(token, field))
-        {
-            1
-        } else if matches!(filter.get(field_index), Some(Token::Word(_)))
-            && matches!(filter.get(field_index + 1), Some(Token::Period))
-            && filter
-                .get(field_index + 2)
-                .is_some_and(|token| is_word(token, field))
-        {
-            3
-        } else {
-            0
-        };
-        if len > 0
-            && filter.get(index + len).is_some_and(parameter_first)
-            && field_len > 0
-            && starts_conjunct(index)
-            && ends_conjunct(field_index + field_len)
-        {
-            return true;
+            return false;
         }
     }
-    false
+    true
 }
 
 /// One section's result and provenance. The caller must supply the evidence ID
@@ -433,9 +585,9 @@ mod tests {
                 ("<", false),
             ] {
                 let raw =
-                    format!("SELECT value FROM records WHERE :as_of {operator} r.effective_at");
+                    format!("SELECT value FROM records r WHERE :as_of {operator} r.effective_at");
                 let compiled =
-                    format!("SELECT value FROM records WHERE {marker} {operator} r.effective_at");
+                    format!("SELECT value FROM records r WHERE {marker} {operator} r.effective_at");
                 assert_eq!(
                     super::history_field_compares_to_slice(&raw, "effective_at", &names),
                     allowed,
@@ -466,6 +618,78 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn history_requires_a_bound_for_every_source_and_one_flat_scope() {
+        let names = vec!["as_of".to_string()];
+        let fields = BTreeMap::from([("t".into(), "e".into()), ("other".into(), "e".into())]);
+        let good = [
+            "SELECT t.v FROM t JOIN other o ON t.id = o.id WHERE t.e <= :as_of AND o.e <= :as_of",
+            "SELECT t.v FROM t JOIN other o ON t.id = o.id AND o.e <= :as_of WHERE t.e <= :as_of",
+            "SELECT t.v FROM t, other o WHERE t.e <= :as_of AND o.e <= :as_of",
+        ];
+        let bad = [
+            "SELECT t.v FROM t JOIN other o ON t.id = o.id WHERE t.e <= :as_of",
+            "SELECT (SELECT max(x) FROM other) FROM t WHERE e <= :as_of",
+            "SELECT t.v FROM t, other o WHERE o.e <= :as_of",
+            "SELECT v FROM t WHERE e <= :as_of AND x IN (SELECT x FROM other)",
+            "WITH c AS (SELECT x FROM other) SELECT v FROM t WHERE e <= :as_of",
+            "SELECT v FROM (SELECT x FROM other) t WHERE e <= :as_of",
+            "SELECT v FROM t WHERE NOT e <= :as_of",
+            "SELECT v FROM t WHERE e BETWEEN :as_of AND :as_of",
+            "SELECT v FROM t WHERE CAST(e AS DATE) <= :as_of",
+            "SELECT v FROM t WHERE max(e) <= :as_of",
+            "SELECT v FROM t WHERE e <= '2020-01-01'",
+            "SELECT v FROM t WHERE e <= :other",
+            "SELECT v FROM t WHERE E <= :as_of",
+            "SELECT v FROM t WHERE e <= :as_of OR x = 1",
+            "SELECT t.v FROM t JOIN other o ON t.id=o.id WHERE t.e <= :as_of AND o.e >= :as_of",
+            "SELECT t.v FROM t JOIN other o ON t.id=o.id WHERE t.e <= :as_of AND wrong.e <= :as_of",
+            "SELECT t.v FROM t LEFT JOIN other o ON t.id=o.id AND o.e <= :as_of WHERE t.e <= :as_of",
+        ];
+        for sql in good {
+            assert!(
+                history_sources_compare_to_slice(sql, "e", &fields, &names),
+                "{sql}"
+            );
+            assert!(
+                compiled_history_sources_compare_to_slice(sql, "e", &fields, &names, &names),
+                "{sql}"
+            );
+        }
+        for sql in bad {
+            assert!(
+                !history_sources_compare_to_slice(sql, "e", &fields, &names),
+                "{sql}"
+            );
+            assert!(
+                !compiled_history_sources_compare_to_slice(sql, "e", &fields, &names, &names),
+                "{sql}"
+            );
+        }
+        assert!(!history_sources_compare_to_slice(
+            good[0],
+            "e",
+            &BTreeMap::new(),
+            &names
+        ));
+        for marker in ["$1", "?", "@as_of"] {
+            let bounded = format!("SELECT t.v FROM t JOIN other o ON t.id = o.id WHERE t.e <= {marker} AND o.e <= {marker}");
+            let unbounded =
+                format!("SELECT t.v FROM t JOIN other o ON t.id = o.id WHERE t.e <= {marker}");
+            let order = vec!["as_of".into(), "as_of".into()];
+            assert!(
+                compiled_history_sources_compare_to_slice(&bounded, "e", &fields, &names, &order),
+                "{bounded}"
+            );
+            assert!(
+                !compiled_history_sources_compare_to_slice(
+                    &unbounded, "e", &fields, &names, &order
+                ),
+                "{unbounded}"
+            );
+        }
+    }
+
     #[test]
     fn compiler_quoted_history_field_is_recognized() {
         assert!(super::compiled_history_predicate(

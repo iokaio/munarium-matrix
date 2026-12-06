@@ -113,8 +113,17 @@ pub fn prepare_section(
         ));
     }
     if slice < run_date {
+        let history = history.expect("past slices require history");
         let field = history
-            .and_then(|history| history.effective_time_field.as_deref())
+            .effective_time_field
+            .as_deref()
+            .or_else(|| {
+                history
+                    .effective_time_fields
+                    .values()
+                    .next()
+                    .map(String::as_str)
+            })
             .filter(|field| {
                 contract
                     .spec
@@ -129,6 +138,15 @@ pub fn prepare_section(
                     "past slices require an effectiveTimeField declared in reads.columns",
                 )
             })?;
+        if history.effective_time_fields.iter().any(|(table, field)| {
+            !contract.spec.reads.tables.contains(table)
+                || !contract.spec.reads.columns.contains(field)
+        }) {
+            return Err(Refusal::invalid(
+                "query_document_history_required",
+                "each effectiveTimeFields entry must name a declared table and column",
+            ));
+        }
         if slice_parameters.is_empty()
             || contract.spec.statement_by_dialect.is_empty()
             || contract
@@ -137,9 +155,10 @@ pub fn prepare_section(
                 .values()
                 .any(|statement| {
                     !statement.inline.as_ref().is_some_and(|sql| {
-                        munarium_matrix_core::query_document::history_field_compares_to_slice(
+                        munarium_matrix_core::query_document::history_sources_compare_to_slice(
                             sql,
                             field,
+                            &history.effective_time_fields,
                             &slice_parameters,
                         )
                     })
@@ -220,11 +239,20 @@ pub fn check_compiled_history(
     section: &QueryDocumentSectionSpec,
     dialect: &str,
 ) -> Result<(), Refusal> {
-    let field = contract
-        .spec
-        .history
-        .as_ref()
-        .and_then(|history| history.effective_time_field.as_deref())
+    let history =
+        contract.spec.history.as_ref().ok_or_else(|| {
+            Refusal::invalid("query_document_history_required", "history is missing")
+        })?;
+    let field = history
+        .effective_time_field
+        .as_deref()
+        .or_else(|| {
+            history
+                .effective_time_fields
+                .values()
+                .next()
+                .map(String::as_str)
+        })
         .ok_or_else(|| {
             Refusal::invalid(
                 "query_document_history_required",
@@ -242,9 +270,10 @@ pub fn check_compiled_history(
             && matches!(section.parameters.get(*name), Some(QueryDocumentBinding::Slice(binding)) if binding.slice)
     }).cloned().collect();
     if slice_names.is_empty()
-        || !munarium_matrix_core::query_document::compiled_history_predicate(
+        || !munarium_matrix_core::query_document::compiled_history_sources_compare_to_slice(
             &compiled.sql,
             field,
+            &history.effective_time_fields,
             &slice_names,
             &compiled.parameter_order,
         )
@@ -271,6 +300,46 @@ mod tests {
             let findings = asset.validate();
             assert!(munarium_matrix_types::is_valid(&findings), "{findings:?}");
         }
+    }
+
+    #[test]
+    fn joined_history_requires_every_declared_source_in_the_compiled_query() {
+        let Asset::QueryDocument(document) = munarium_matrix_types::parse_asset(include_str!(
+            "../../../fixtures/query-documents/document.yaml"
+        ))
+        .unwrap() else {
+            panic!("document")
+        };
+        let Asset::QueryContract(mut contract) = munarium_matrix_types::parse_asset(include_str!(
+            "../../../fixtures/query-documents/joined-contract.yaml"
+        ))
+        .unwrap() else {
+            panic!("contract")
+        };
+        let section = &document.spec.sections[0];
+        let slice = document.spec.slices.dates[0];
+        let run_date = slice.succ_opt().unwrap();
+        prepare_section(&document, section, &contract, "tenant", slice, run_date).unwrap();
+        check_compiled_history(&contract, section, "postgres").unwrap();
+        contract
+            .spec
+            .history
+            .as_mut()
+            .unwrap()
+            .effective_time_fields
+            .remove("query_document_accounts");
+        assert_eq!(
+            prepare_section(&document, section, &contract, "tenant", slice, run_date)
+                .unwrap_err()
+                .code,
+            "query_document_history_required"
+        );
+        assert_eq!(
+            check_compiled_history(&contract, section, "postgres")
+                .unwrap_err()
+                .code,
+            "query_document_history_required"
+        );
     }
 
     fn inputs() -> (QueryDocumentDoc, QueryContractDoc) {
@@ -340,6 +409,7 @@ mod tests {
         );
         contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
             preserves_history: true,
+            effective_time_fields: Default::default(),
             effective_time_field: Some("updated_at".into()),
         });
         assert!(prepare_section(
@@ -405,6 +475,7 @@ mod tests {
             .insert("as_of".into(), original);
         contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
             preserves_history: true,
+            effective_time_fields: Default::default(),
             effective_time_field: None,
         });
         assert_eq!(
@@ -566,6 +637,7 @@ mod tests {
         let (document, mut contract) = inputs();
         contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
             preserves_history: true,
+            effective_time_fields: Default::default(),
             effective_time_field: Some("updated_at".into()),
         });
         assert!(check_compiled_history(&contract, &document.spec.sections[0], "postgres").is_ok());
@@ -589,6 +661,7 @@ mod tests {
         let (document, mut contract) = inputs();
         contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
             preserves_history: true,
+            effective_time_fields: Default::default(),
             effective_time_field: Some("updated_at".into()),
         });
         for (dialect, statement) in [
@@ -688,6 +761,7 @@ mod tests {
         let (document, mut contract) = inputs();
         contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
             preserves_history: true,
+            effective_time_fields: Default::default(),
             effective_time_field: Some("updated_at".into()),
         });
         let statement = contract.spec.statement_by_dialect["postgres"].clone();
