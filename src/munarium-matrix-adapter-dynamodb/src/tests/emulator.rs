@@ -278,6 +278,42 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         .expect("complete paginated read");
     assert_eq!(first.result.rows.len(), 2);
     assert!(!first.result.truncated);
+    let mut class_source = source.clone();
+    class_source.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+    class_source.spec.authorization.classes[0].name = "low".into();
+    class_source.spec.authorization.classes[0].credential_ref = Some("env:LOW_CLASS".into());
+    let mut high_class = class_source.spec.authorization.classes[0].clone();
+    high_class.name = "high".into();
+    high_class.credential_ref = Some("env:HIGH_CLASS".into());
+    class_source.spec.authorization.classes.push(high_class);
+    let mut clients = Vec::new();
+    for (class, reference, access, secret) in [
+        ("low", "env:LOW_CLASS", "FixtureLowKey", "local-only-low"),
+        (
+            "high",
+            "env:HIGH_CLASS",
+            "FixtureHighKey",
+            "local-only-high",
+        ),
+    ] {
+        let class_config =
+            DynamoConfig::from_data_source_for_class(&class_source, class, reference).unwrap();
+        let credentials = json!({"accessKeyId": access, "secretAccessKey": secret}).to_string();
+        let client =
+            DynamoAdapter::new_for_class(class_config, class, reference, &credentials).unwrap();
+        let class_identity = EffectiveIdentity {
+            class: Some(class.into()),
+            credential_ref: Some(reference.into()),
+            principal: class.into(),
+        };
+        let result = client
+            .execute_with_schema(sql, &params, &class_identity, query_limits, &schema)
+            .await
+            .expect("class-bound DynamoDB Local query");
+        assert_eq!(result.result.rows.len(), 2);
+        clients.push(client);
+    }
+    assert!(!Arc::ptr_eq(&clients[0].transport, &clients[1].transport));
     let scan = "SELECT \"id\", \"version\", \"amount\" FROM \"Inventory\"";
     assert_eq!(
         adapter
