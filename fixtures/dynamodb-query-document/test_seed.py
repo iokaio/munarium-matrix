@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Safety checks for the fictional DynamoDB Local fixture."""
 
+import contextlib
+import io
 import unittest
+from unittest.mock import patch
 
+import change
 from seed import local_endpoint
 
 
@@ -17,6 +21,23 @@ class EndpointTests(unittest.TestCase):
         ):
             with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
                 local_endpoint(endpoint)
+
+    def test_change_rejects_nonloopback_before_making_a_request(self):
+        with patch("sys.argv", ["change.py", "--endpoint", "http://192.0.2.1:8000/"]):
+            with patch.object(change, "call") as call, contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    change.main()
+                call.assert_not_called()
+
+    def test_change_targets_the_disposable_fixture(self):
+        with patch("sys.argv", ["change.py", "--endpoint", "http://127.0.0.1:8000/"]):
+            with patch.object(change, "call") as call, contextlib.redirect_stdout(io.StringIO()):
+                change.main()
+        endpoint, target, body = call.call_args.args
+        self.assertEqual(endpoint, "http://127.0.0.1:8000/")
+        self.assertEqual(target, "DynamoDB_20120810.PutItem")
+        self.assertEqual(body["TableName"], "Inventory")
+        self.assertEqual(body["Item"]["id"], {"S": "customer-1"})
 
 
 if __name__ == "__main__":
