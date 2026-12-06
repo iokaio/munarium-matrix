@@ -278,6 +278,53 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         .expect("complete paginated read");
     assert_eq!(first.result.rows.len(), 2);
     assert!(!first.result.truncated);
+    let scan = "SELECT \"id\", \"version\", \"amount\" FROM \"Inventory\"";
+    assert_eq!(
+        adapter
+            .execute_with_schema(
+                scan,
+                &BoundParameters::default(),
+                &identity(),
+                query_limits,
+                &schema
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "not_covered"
+    );
+    let declared_scan = format!(
+        "{}{scan}",
+        munarium_matrix_core::partiql::ALLOW_SCAN_ANNOTATION
+    );
+    let scan_result = adapter
+        .execute_with_schema(
+            &declared_scan,
+            &BoundParameters::default(),
+            &identity(),
+            query_limits,
+            &schema,
+        )
+        .await
+        .expect("declared scan completes across pages");
+    assert_eq!(scan_result.result.rows.len(), 2);
+    assert_eq!(
+        adapter
+            .execute_with_schema(
+                &declared_scan,
+                &BoundParameters::default(),
+                &identity(),
+                Limits {
+                    max_rows: 1,
+                    ..query_limits
+                },
+                &schema,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "budget_exceeded"
+    );
     assert!(first
         .isolation
         .as_deref()
@@ -316,6 +363,28 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
     assert!(verified[0].ok, "{:?}", verified[0].failures);
     assert_eq!(server.evidence_count(), 1);
     assert!(verified[0].logical_result_hash.is_some());
+    let mut scan_contract = contract.clone();
+    scan_contract
+        .spec
+        .statement_by_dialect
+        .get_mut("dynamodb-partiql")
+        .unwrap()
+        .inline = Some(format!(
+        "{}SELECT id, version, amount FROM Inventory",
+        munarium_matrix_core::partiql::ALLOW_SCAN_ANNOTATION
+    ));
+    let (scan_verified, _) = munarium_matrix_workers::verify_with_fingerprint(
+        &adapter,
+        &server,
+        &scan_contract,
+        "fixture-tenant",
+        &context,
+    )
+    .await
+    .expect("declared scan is compiled and sealed");
+    assert!(scan_verified[0].ok, "{:?}", scan_verified[0].failures);
+    // Both statements returned the same cells; the mock deduplicates evidence.
+    assert_eq!(server.evidence_count(), 1);
     let limited = adapter
         .execute_with_schema(
             sql,

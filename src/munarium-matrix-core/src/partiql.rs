@@ -9,6 +9,10 @@
 use crate::{CompiledStatement, Refusal, Result};
 use std::collections::BTreeSet;
 
+/// Explicit reviewed opt-in to a budgeted full-table PartiQL scan. This
+/// Matrix annotation is removed before sending the statement to DynamoDB.
+pub const ALLOW_SCAN_ANNOTATION: &str = "/* matrix:allow-scan */ ";
+
 /// The exact, case-sensitive source names authorized for a statement.
 pub struct Scope<'a> {
     pub table: &'a str,
@@ -79,6 +83,10 @@ fn tokens(input: &str) -> Result<Vec<Token>> {
 
 /// Compile the supported subset to positional PartiQL placeholders.
 pub fn compile(statement: &str, scope: &Scope<'_>) -> Result<CompiledStatement> {
+    let (declared_scan, statement) = match statement.strip_prefix(ALLOW_SCAN_ANNOTATION) {
+        Some(statement) => (true, statement),
+        None => (false, statement),
+    };
     let tokens = tokens(statement)?;
     let mut position = 0;
     fn keyword(tokens: &[Token], position: &mut usize, expected: &str) -> Result<()> {
@@ -158,7 +166,7 @@ pub fn compile(statement: &str, scope: &Scope<'_>) -> Result<CompiledStatement> 
             keyword(&tokens, &mut position, "AND")?;
         }
     }
-    if !key_bounded && !scope.allow_scan {
+    if !scope.partition_key.is_empty() && !key_bounded && !(scope.allow_scan && declared_scan) {
         return Err(invalid("PartiQL scan is not declared"));
     }
     let projection = projection
@@ -169,6 +177,9 @@ pub fn compile(statement: &str, scope: &Scope<'_>) -> Result<CompiledStatement> 
     if !filters.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&filters.join(" AND "));
+    }
+    if declared_scan {
+        sql.insert_str(0, ALLOW_SCAN_ANNOTATION);
     }
     let plan = format!("{sql}\n{}", order.join("\n"));
     let plan_hash = crate::canon::hash_hex(plan.as_bytes());
@@ -203,6 +214,12 @@ mod tests {
         .unwrap();
         assert_eq!(compiled.sql, "SELECT \"customer\", \"balance\" FROM \"Accounts\" WHERE \"customer\" = ? AND \"customer\" = ?");
         assert_eq!(compiled.parameter_order, ["id", "id"]);
+        let annotated = compile(
+            &format!("{ALLOW_SCAN_ANNOTATION}SELECT customer, balance FROM Accounts WHERE customer = :id AND customer = :id"),
+            &scope,
+        )
+        .unwrap();
+        assert_ne!(compiled.plan_hash, annotated.plan_hash);
         let bounded = compile(
             "SELECT customer, balance FROM Accounts WHERE customer = :id AND balance <= :id",
             &scope,
@@ -246,6 +263,24 @@ mod tests {
             allow_scan: true,
             ..scope
         };
-        assert!(compile("SELECT balance FROM Accounts", &scan_scope).is_ok());
+        assert!(compile("SELECT balance FROM Accounts", &scan_scope).is_err());
+        let marked = format!("{ALLOW_SCAN_ANNOTATION}SELECT balance FROM Accounts");
+        assert_eq!(
+            compile(&marked, &scan_scope).unwrap().sql,
+            format!("{ALLOW_SCAN_ANNOTATION}SELECT \"balance\" FROM \"Accounts\"")
+        );
+        assert!(compile(&marked, &scope).is_err());
+        assert!(compile(
+            "/* matrix:allow-scan */ SELECT * FROM Accounts",
+            &scan_scope
+        )
+        .is_err());
+        for sql in [
+            "/* matrix:allow-scan */ SELECT balance FROM Accounts WHERE secret = :id",
+            "/* matrix:allow-scan */ SELECT balance FROM Accounts; DELETE FROM Accounts",
+            "/* matrix:allow-scan */ SELECT balance FROM Accounts WHERE balance = :id OR customer = :id",
+        ] {
+            assert!(compile(sql, &scan_scope).is_err(), "{sql}");
+        }
     }
 }

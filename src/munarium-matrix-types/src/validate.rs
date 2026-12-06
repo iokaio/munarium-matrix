@@ -924,8 +924,8 @@ pub fn compile_contract_statement(
         denied: &denied,
         parameters: &parameters,
         partition_key: "",
-        // Validation cannot identify a source's key. The adapter must refuse
-        // an unbounded statement using the verified source key before I/O.
+        // Validation cannot identify a source's key. The adapter verifies it
+        // before I/O, allowing an unbounded query only with the annotation.
         allow_scan: true,
     };
     munarium_matrix_core::partiql::compile(statement, &scope)
