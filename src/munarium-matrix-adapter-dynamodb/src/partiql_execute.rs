@@ -59,7 +59,7 @@ impl DynamoAdapter {
             denied: &denied,
             parameters: &names,
             partition_key: &self.config.key[0],
-            allow_scan: false,
+            allow_scan: true,
         };
         let compiled = munarium_matrix_core::partiql::compile(&named, &scope)?;
         if compiled.sql != statement {
@@ -73,7 +73,10 @@ impl DynamoAdapter {
             .map(|c| format!("\"{}\"", c.name))
             .collect::<Vec<_>>()
             .join(", ");
-        if !statement.starts_with(&format!("SELECT {names} FROM ")) {
+        let query = statement
+            .strip_prefix(munarium_matrix_core::partiql::ALLOW_SCAN_ANNOTATION)
+            .unwrap_or(statement);
+        if !query.starts_with(&format!("SELECT {names} FROM ")) {
             return Err(Refusal::schema_drift(
                 "DynamoDB query projection differs from its declared result",
             ));
@@ -120,7 +123,11 @@ impl DynamoAdapter {
             .iter()
             .map(crate::partiql_parameter)
             .collect::<Result<Vec<_>>>()?;
-        let mut request = json!({"Statement": statement, "ConsistentRead": self.config.consistent_read, "Limit": 1});
+        let query = statement
+            .strip_prefix(munarium_matrix_core::partiql::ALLOW_SCAN_ANNOTATION)
+            .unwrap_or(statement);
+        let mut request =
+            json!({"Statement": query, "ConsistentRead": self.config.consistent_read, "Limit": 1});
         if !values.is_empty() {
             request["Parameters"] = json!(values);
         }

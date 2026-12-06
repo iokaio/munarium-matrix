@@ -37,9 +37,10 @@ For image publication and signature verification, see the [image release guide](
 
 - Mode A materialization from [Azure Cosmos DB for NoSQL](docs/adapters/cosmos.md)
   and [DynamoDB](docs/adapters/dynamodb.md), plus [filesystem landing qualification](docs/guides/mode-a-materialize.md#materializing-a-filesystem-export).
-- [DynamoDB Mode B queries](docs/adapters/dynamodb.md#mode-b-queries) use reviewed,
-  partition-key-bounded PartiQL; local verification uses DynamoDB Local and a
-  mock Server. Live AWS and real Server qualification remain open.
+- [DynamoDB Mode B queries](docs/adapters/dynamodb.md#mode-b-queries) use reviewed
+  PartiQL with a partition key or an explicitly declared, budgeted scan. Local
+  verification uses DynamoDB Local and a mock Server. Live AWS and real Server
+  qualification remain open.
 - [Document sync and operator denials](docs/adapters/document-sources.md), with
   built-in [Dropbox](docs/adapters/dropbox.md), [Confluence Cloud](docs/adapters/confluence.md),
   and [Azure Blob, S3 and Google Cloud Storage](docs/adapters/document-object-stores.md)

@@ -132,11 +132,24 @@ Declare a reviewed statement under `statementByDialect.dynamodb-partiql`, with
 exactly one table in `reads.tables`. The current compiler accepts simple,
 case-sensitive ASCII identifiers, an explicit projection, and `=`, `<`, `<=`,
 `>` or `>=` comparisons joined by `AND`. Every value in a predicate must be a declared
-named parameter. The query must constrain the configured partition key by
-equality. Wildcards, joins, functions, ordering, aggregates, writes, scans and
-other PartiQL constructs are refused. Results must use the source projection's
+named parameter. By default the query must constrain the configured partition
+key by equality. A reviewed contract can opt into a budgeted full scan by
+starting its statement with the exact annotation `/* matrix:allow-scan */ `,
+including the space after it. Matrix checks that annotation as part of the
+reviewed plan and removes it before sending the statement to DynamoDB.
+Wildcards, joins, functions, ordering, aggregates, writes and other PartiQL
+constructs are refused. Results must use the source projection's
 declared names and types in the contract's column order. Compute totals with
 Matrix derivations over the sealed cells.
+
+For example, this statement opts into a scan of the table declared in
+`reads.tables` and is still subject to the contract's effective limits:
+
+```yaml
+statementByDialect:
+  dynamodb-partiql:
+    inline: '/* matrix:allow-scan */ SELECT id, version, amount FROM Inventory'
+```
 
 The fictional [customer balance contract](../../fixtures/assets/valid/contract.dynamodb-customer-balance.yaml)
 shows a date parameter and a `total_balance` derivation. Its verified question
@@ -175,7 +188,7 @@ shows a complete declaration.
 | `connection.allowMaxObservedWatermark` | `false` | Opts into Mode A non-timestamp watermark behavior; does not change query snapshots. |
 | `sync.entity.table`, `sync.entity.key` | Required | One configured table and one partition key, with an optional sort key. |
 | `sync.projection` | Required | Must match the ordered attribute declarations. The generated projection expression is limited to 4 KiB. |
-| `statementByDialect.dynamodb-partiql` | Required for DynamoDB queries | Use a reviewed inline statement in the supported subset. A file-backed declaration also requires a hash and a caller that loads its contents before execution. |
+| `statementByDialect.dynamodb-partiql` | Required for DynamoDB queries | Use a reviewed inline statement in the supported subset. Prefix `/* matrix:allow-scan */ ` only when a full scan is reviewed. A file-backed declaration also requires a hash and a caller that loads its contents before execution. |
 | `parameters` | Empty | Declare every named predicate parameter and its Matrix type; mark mandatory values `required: true`. Values are bound separately. |
 | `reads.tables`, `reads.columns` | Empty | Declare one table and every source attribute used in the statement, including filters. |
 | `result.columns`, `result.columnOrder` | Columns required; order defaults to sorted column names | Use the projected source names and types in statement order; identify rows with keys or a total order. Declare `columnOrder` when statement order differs from sorted names. |
@@ -189,7 +202,7 @@ shows a complete declaration.
 
 | Refusal | What to check |
 |---|---|
-| `not_covered` | Use one declared table, an explicit projection and supported comparisons; include partition-key equality and declare all parameters and attributes. Scans and writes are refused. |
+| `not_covered` | Use one declared table, an explicit projection and supported comparisons; include partition-key equality or explicitly declare a reviewed scan, and declare all parameters and attributes. Writes are refused. |
 | `policy_denied` | Remove the denied attribute from every clause, or review the policy and source scope before changing it. For an endpoint refusal, check the egress allowlist. |
 | `schema_drift` | Compare the table keys and the contract's result names, types and nullability with the source projection. Reverify after correcting the declaration. |
 | `partial_result` | The source did not provide a usable continuation. Retry the complete query; do not treat returned pages as a complete result. |
