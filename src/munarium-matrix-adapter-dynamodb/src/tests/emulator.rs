@@ -209,35 +209,44 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         "http://{}/",
         docker(&["port", &container.0, "8000/tcp"]).unwrap()
     );
-    let create = json!({
-        "TableName": "Inventory", "BillingMode": "PAY_PER_REQUEST",
-        "AttributeDefinitions": [{"AttributeName":"id","AttributeType":"S"}, {"AttributeName":"version","AttributeType":"N"}],
-        "KeySchema": [{"AttributeName":"id","KeyType":"HASH"}, {"AttributeName":"version","KeyType":"RANGE"}]
-    });
-    let mut created = false;
-    for _ in 0..40 {
-        if transport::seed_local(&endpoint, "DynamoDB_20120810.CreateTable", create.clone()).await {
-            created = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut seed = Command::new(if cfg!(windows) { "py" } else { "python3" });
+    seed.arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/dynamodb-query-document/seed.py"
+    ))
+    .args(["--endpoint", &endpoint])
+    .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        seed.creation_flags(0x08000000);
     }
-    assert!(created, "DynamoDB Local did not create the table");
-    for (version, amount) in [(1, 100), (2, 200)] {
-        assert!(transport::seed_local(&endpoint, "DynamoDB_20120810.PutItem", json!({
-            "TableName":"Inventory", "Item":{"id":{"S":"customer-1"}, "version":{"N":version.to_string()}, "amount":{"N":amount.to_string()}, "effective_at":{"S":"2026-01-15"}}
-        })).await);
-    }
-    let mut config = config();
-    config.source_id = "inventory".into();
-    config.emulator_endpoint = Some(endpoint.clone());
-    config.key = vec!["id".into(), "version".into()];
-    config.projection = vec![
-        attr("id", AttributeKind::S, ColumnType::String),
-        attr("version", AttributeKind::N, ColumnType::Int64),
-        attr("amount", AttributeKind::N, ColumnType::Int64),
-        attr("effective_at", AttributeKind::S, ColumnType::String),
-    ];
+    let seeded = seed
+        .output()
+        .expect("Python is required for the fictional fixture");
+    assert!(
+        seeded.status.success(),
+        "fixture setup failed: {}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let repeated = seed
+        .output()
+        .expect("Python is required for the fictional fixture");
+    assert!(
+        !repeated.status.success(),
+        "the fixture must not overwrite an existing table"
+    );
+    let source_yaml = include_str!("../../../../fixtures/dynamodb-query-document/source.yaml");
+    let munarium_matrix_types::Asset::DataSource(mut source) =
+        munarium_matrix_types::parse_asset(source_yaml).unwrap()
+    else {
+        panic!("expected a data source");
+    };
+    source
+        .spec
+        .connection
+        .insert("emulatorEndpoint".into(), json!(endpoint));
+    let config = DynamoConfig::from_data_source(&source).unwrap();
     let adapter = DynamoAdapter::new(config).unwrap();
     let schema = ResultSchema {
         columns: vec![

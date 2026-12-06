@@ -40,6 +40,9 @@ jobs:
           command -v pwsh
           python3 -m unittest discover -s tools -p test_validation.py
 
+      - name: DynamoDB Local fixture safety
+        run: python3 -B -m unittest discover -s fixtures/dynamodb-query-document -p test_seed.py
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -167,6 +170,9 @@ jobs:
 
       - name: unit tests
         run: cargo test --workspace --all-features
+
+      - name: DynamoDB Local PartiQL and verified evidence
+        run: cargo test -p munarium-matrix-adapter-dynamodb --lib dynamodb_local_executes_paginated_partiql_with_typed_results -- --ignored --nocapture
 
       - name: conformance (offline + postgres tiers)
         env:
