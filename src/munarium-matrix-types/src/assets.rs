@@ -329,6 +329,9 @@ pub struct QueryContractSpec {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Reviewed assertion that this contract can reconstruct historical slices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<QueryHistorySpec>,
     #[serde(default)]
     pub parameters: std::collections::BTreeMap<String, ParameterSpec>,
     pub statement_by_dialect: std::collections::BTreeMap<String, StatementSpec>,
@@ -355,6 +358,16 @@ pub struct QueryContractSpec {
     pub evidence: EvidencePolicy,
     #[serde(default)]
     pub verified_questions: Vec<VerifiedQuestion>,
+}
+
+/// Historical coverage is a property of the data and the reviewed query
+/// together, not proof supplied by the presence of a timestamp field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueryHistorySpec {
+    pub preserves_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_time_field: Option<String>,
 }
 
 /// What a contract's statement may read.
