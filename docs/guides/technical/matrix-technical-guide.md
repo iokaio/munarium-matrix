@@ -427,6 +427,11 @@ that is not sealed must be replayable.*
 
 ### 6.2 The durable sequence
 
+Binary document sources use a separate document-sync worker. The
+[folder connector](../../adapters/local-folder.md) reads version-pinned bytes
+from a confined mount and records document provenance and skips in Matrix. It
+does not seal the record-source count and coverage described below.
+
 The sync worker in
 [`sync.rs`](../../../src/munarium-matrix-workers/src/sync.rs) performs these
 steps per authorization class:

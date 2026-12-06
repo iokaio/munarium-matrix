@@ -1,5 +1,16 @@
 # Munarium Matrix — release notes
 
+## 1.5.2 — local folder documents (unreleased)
+
+- Add the [folder document source](docs/adapters/local-folder.md) for local and
+  mounted documents, with confined reads, content-hash versions, polling,
+  skip diagnostics and operator-reviewed deletion denials. A fictional
+  [Docker example](fixtures/local-folder/README.md) demonstrates sync and
+  Server retrieval. Cloud-synced files must be available offline.
+- Add folder asset helpers and document operations to the Matrix clients.
+  The service, image and client packages move to 1.5.2. The Server consumer
+  contract remains unchanged.
+
 ## 1.5.1 — maintenance release (unreleased)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed

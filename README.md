@@ -39,7 +39,7 @@ For image publication and signature verification, see the [image release guide](
   and [DynamoDB](docs/adapters/dynamodb.md), plus [filesystem landing qualification](docs/guides/mode-a-materialize.md#materializing-a-filesystem-export).
 - [Document sync and operator denials](docs/adapters/document-sources.md), with
   built-in [Dropbox](docs/adapters/dropbox.md), [Confluence Cloud](docs/adapters/confluence.md),
-  and [Azure Blob, S3 and Google Cloud Storage](docs/adapters/document-object-stores.md)
+  [local folders](docs/adapters/local-folder.md), and [Azure Blob, S3 and Google Cloud Storage](docs/adapters/document-object-stores.md)
   connectors. [Box](docs/adapters/box.md), [Google Drive](docs/adapters/gdrive.md),
   and [SharePoint Online and OneDrive](docs/adapters/msgraph.md) ship as unregistered libraries.
   Vendor-service validation remains open for the new cloud integrations.
