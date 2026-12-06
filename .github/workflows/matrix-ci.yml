@@ -180,6 +180,9 @@ jobs:
       - name: DynamoDB Local PartiQL and verified evidence
         run: cargo test -p munarium-matrix-adapter-dynamodb --lib dynamodb_local_executes_paginated_partiql_with_typed_results -- --ignored --nocapture
 
+      - name: Rust DynamoDB contract example
+        run: cargo test -p munarium-matrix-client --example dynamodb_contract
+
       - name: conformance (offline + postgres tiers)
         env:
           MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
