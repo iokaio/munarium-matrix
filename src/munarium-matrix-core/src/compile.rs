@@ -26,6 +26,8 @@ use sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 use std::collections::BTreeSet;
 
+pub mod cosmos;
+
 pub const COMPILER_VERSION: &str = "compiler@1";
 
 /// Aggregate and scalar functions a verified contract may call.
