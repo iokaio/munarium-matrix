@@ -54,6 +54,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for bad in ("inputs.publish && true || true", "inputs.publish == false", "!inputs.publish", "true && inputs.publish"):
             self.assertTrue(check(BASE.replace('if: inputs.publish', 'if: ' + bad), True))
 
+    def test_dockerhub_token_requires_protected_publish_job(self):
+        token = BASE.replace('      id-token: write', '      contents: read').replace(
+            '    runs-on:', '    env:\n      TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}\n    runs-on:')
+        self.assertEqual(check(token, True), [])
+        self.assertTrue(check(token.replace('    environment: release\n', ''), True))
+        self.assertTrue(check(token.replace('    if: inputs.publish\n', ''), True))
+        self.assertTrue(check(token.replace('    environment: release\n', ''), False))
+        self.assertTrue(check(token.replace('    if: inputs.publish\n', ''), False))
+
     def test_unpinned_and_duplicate(self):
         self.assertTrue(check(BASE.replace('0123456789abcdef0123456789abcdef01234567', 'v4'), True))
         with self.assertRaises(ValueError):

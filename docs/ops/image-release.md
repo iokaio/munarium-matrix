@@ -21,21 +21,21 @@ create tags, or write release notes.
 3. Configure the `release` environment with `@tylerje` as required reviewer,
    self-review allowed, a 10-minute wait timer, no administrator bypass and
    deployments restricted to `main`. Review the rules before enabling the first publish.
-4. Configure the Docker Hub OIDC connection to grant image push only to the
-   Matrix repository. Restrict the subject to this repository, this workflow on
-   `refs/heads/main`, and the `release` environment. GitHub's default subject
-   for an environment identifies the environment rather than the workflow and
-   branch; configure and verify a subject-claim template including the workflow
-   reference, and match the actual issued subject exactly in Docker. The
-   environment's `main` rule is an additional control. Account for immutable
-   repository identifiers if GitHub includes them. See [GitHub's OIDC
-   reference](https://docs.github.com/en/actions/reference/security/oidc) and
-   [Docker's ruleset guidance](https://docs.docker.com/security/authentication/oidc-connections/rulesets-claims/).
-5. Set the repository or `release` environment variable
-   `DOCKERHUB_OIDC_CONNECTIONID` to the Docker connection ID. Docker's
-   [setup guidance](https://docs.docker.com/security/authentication/oidc-connections/create-manage/)
-   describes the tokenless login. Do not add a Docker Hub token.
-6. Check the Docker Hub immutable-tag policy and README manually. Review the
+4. Create a Docker Hub organization access token limited to Image Push on
+   `iokaio/munarium-matrix`. Store it only as the `release` environment secret,
+   never as a repository secret. The first command prompts for the token;
+   the second prompts for the Docker Hub login name:
+
+   ```sh
+   gh secret set DOCKERHUB_TOKEN -R iokaio/munarium-matrix --env release
+   gh variable set DOCKERHUB_USERNAME -R iokaio/munarium-matrix
+   ```
+
+   Rotate the token by creating a replacement with the same scope, updating the
+   environment secret with the first command, and revoking the old token. When
+   `munarium-int` retires, remove its obsolete Docker Hub credentials and revoke
+   any token used only there; retain the Matrix environment token while needed.
+5. Check the Docker Hub immutable-tag policy and README manually. Review the
    workflow and the evidence produced by a rehearsal before the first publish.
 
 ## Rehearse and publish
@@ -48,13 +48,14 @@ images, and cuts the contract bundle. Review the uploaded source CI, contract,
 certification and release evidence, including each build's elapsed time, CLI peak
 memory and disk-use snapshots. A rehearsal queries the public registry
 anonymously and fails if the version tag already exists; it does not enter the
-`release` environment or perform an OIDC login. The first approved publish
+`release` environment or log in to Docker Hub. The first approved publish
 exercises that login.
 
 After the maintainer reviews that evidence, dispatch with `publish` enabled.
 The protected `release` job rechecks the archive and evidence, logs into Docker
-Hub with OIDC, and pushes the audited index as `sha-<full-revision>`. It signs
-and verifies the digest before creating `X.Y.Z` and moving `X.Y`. Select
+Hub with the environment token, and pushes the audited index as
+`sha-<full-revision>`. It signs and verifies the digest before creating
+`X.Y.Z` and moving `X.Y`. Select
 `move_latest` only when `latest` should also move. A retry can resume when an
 existing version or source tag already points to the audited digest; it refuses
 either tag if it points elsewhere. Native runners then verify the signature and
