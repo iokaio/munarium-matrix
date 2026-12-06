@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- Query-document captures check Date bindings and historical effective-time filters.
 - Mode B queries, DataView and MetricView reads, sync and reconcile use the authorization class's own credential.
 - Mode A sync refuses multiple authorization classes when separate destinations cannot be verified.
 - Bind query parameters in the order the statement uses them.

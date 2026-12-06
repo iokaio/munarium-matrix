@@ -109,8 +109,9 @@ pub async fn execute_document_section(
     caller: &Caller,
     name: &str,
     intent: &QueryIntent,
-    source_class: &str,
     document_class: &munarium_matrix_types::assets::QueryDocumentClass,
+    section: &munarium_matrix_types::assets::QueryDocumentSectionSpec,
+    historical: bool,
 ) -> Result<munarium_matrix_workers::query::Traced, Refusal> {
     if intent.authorization.tenant != caller.tenant || intent.kind != IntentKind::StructuredQuery {
         return Err(Refusal::policy_denied(
@@ -124,7 +125,7 @@ pub async fn execute_document_section(
         intent,
         None,
         "query-document",
-        Some((source_class, document_class)),
+        Some((&section.source_class, document_class, section, historical)),
         |_| {},
     )
     .await
@@ -139,7 +140,12 @@ async fn execute_structured_intent(
     intent: &QueryIntent,
     request_id: Option<String>,
     via: &'static str,
-    document_class: Option<(&str, &munarium_matrix_types::assets::QueryDocumentClass)>,
+    document_class: Option<(
+        &str,
+        &munarium_matrix_types::assets::QueryDocumentClass,
+        &munarium_matrix_types::assets::QueryDocumentSectionSpec,
+        bool,
+    )>,
     mut progress: impl FnMut(&'static str),
 ) -> Result<(munarium_matrix_workers::query::Traced, ExecuteReport), Refusal> {
     progress("loading");
@@ -148,7 +154,7 @@ async fn execute_structured_intent(
     let source =
         crate::runtime::load_data_source(state, &caller.tenant, &contract.spec.source).await?;
 
-    let class = if let Some((name, document)) = document_class {
+    let class = if let Some((name, document, _, _)) = document_class {
         munarium_matrix_workers::query_document::select_source_class(
             &source.spec.authorization,
             name,
@@ -161,6 +167,11 @@ async fn execute_structured_intent(
     };
     let wiring = crate::runtime::wire_for_class(state, source, &class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
+    if let Some((_, _, section, true)) = document_class {
+        munarium_matrix_workers::query_document::check_compiled_history(
+            &contract, section, &dialect,
+        )?;
+    }
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
 
     let ctx = munarium_matrix_workers::ExecuteContext {

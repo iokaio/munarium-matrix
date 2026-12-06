@@ -182,8 +182,9 @@ pub async fn execute_slice(
             caller,
             &section.contract,
             &intent,
-            &section.source_class,
             &document.spec.authorization_class,
+            section,
+            slice < run_date,
         )
         .await?;
         match &traced.block {

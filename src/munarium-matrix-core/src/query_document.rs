@@ -8,6 +8,147 @@ use std::fmt::Write;
 
 pub const QUERY_DOCUMENT_RENDER_VERSION: &str = "query-documents@1";
 
+/// Check an identifier in the compiler's executable statement, excluding
+/// comments, string literals and parameter names.
+pub fn compiled_history_field_is_referenced(statement: &str, field: &str) -> bool {
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
+        return false;
+    };
+    let mut previous = None;
+    for token in tokens {
+        if matches!(token, Token::Whitespace(_)) {
+            continue;
+        }
+        if matches!(&token, Token::Word(word) if word.value == field)
+            && !matches!(previous, Some(Token::Colon | Token::AtSign))
+        {
+            return true;
+        }
+        previous = Some(token);
+    }
+    false
+}
+
+/// Conservatively recognize a direct effective-time comparison in a reviewed
+/// statement. The ordinary dialect compiler must still accept the statement
+/// before it can execute. Strings and comments never count as identifiers.
+pub fn history_field_compares_to_slice(statement: &str, field: &str, names: &[String]) -> bool {
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
+        return false;
+    };
+    let tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    let is_word = |token: &Token, name: &str| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value == name);
+    let keyword = |token: &Token, name: &str| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(name));
+    let Some(start) = tokens.iter().position(|token| keyword(token, "where")) else {
+        return false;
+    };
+    let tail = &tokens[start + 1..];
+    let end = tail
+        .iter()
+        .position(|token| {
+            ["group", "order", "limit", "having"]
+                .iter()
+                .any(|name| keyword(token, name))
+        })
+        .unwrap_or(tail.len());
+    let filter = &tail[..end];
+    if filter
+        .iter()
+        .any(|token| keyword(token, "or") || keyword(token, "not"))
+    {
+        return false;
+    }
+    let parameter_len = |tokens: &[Token]| -> usize {
+        match tokens {
+            [Token::Colon | Token::AtSign, Token::Word(word), ..]
+                if names.iter().any(|name| name == &word.value) =>
+            {
+                2
+            }
+            [Token::Placeholder(value), ..]
+                if names
+                    .iter()
+                    .any(|name| value == &format!(":{name}") || value == &format!("@{name}")) =>
+            {
+                1
+            }
+            [Token::Word(word), ..]
+                if word.quote_style.is_none()
+                    && names.iter().any(|name| word.value == format!("@{name}")) =>
+            {
+                1
+            }
+            _ => 0,
+        }
+    };
+    let comparison = |token: &Token| {
+        matches!(
+            token,
+            Token::Eq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
+        )
+    };
+    let starts_conjunct = |start: usize| {
+        let mut depth = 0_i32;
+        for token in &filter[..start] {
+            match token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+        depth == 0 && (start == 0 || keyword(&filter[start - 1], "and"))
+    };
+    let ends_conjunct = |end: usize| end == filter.len() || keyword(&filter[end], "and");
+    for (index, token) in filter.iter().enumerate() {
+        let field_start = if index >= 2
+            && matches!(filter[index - 1], Token::Period)
+            && matches!(filter[index - 2], Token::Word(_))
+        {
+            index - 2
+        } else {
+            index
+        };
+        let len = if index + 2 <= filter.len() {
+            parameter_len(&filter[index + 2..])
+        } else {
+            0
+        };
+        if is_word(token, field)
+            && (index == 0 || !matches!(filter[index - 1], Token::Colon | Token::AtSign))
+            && filter.get(index + 1).is_some_and(comparison)
+            && len > 0
+            && starts_conjunct(field_start)
+            && ends_conjunct(index + 2 + len)
+        {
+            return true;
+        }
+        let len = parameter_len(&filter[index..]);
+        if len > 0
+            && filter.get(index + len).is_some_and(comparison)
+            && filter
+                .get(index + len + 1)
+                .is_some_and(|token| is_word(token, field))
+            && starts_conjunct(index)
+            && ends_conjunct(index + len + 2)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// One section's result and provenance. The caller must supply the evidence ID
 /// and snapshot of the same execution that produced `result`.
 pub struct QueryDocumentSection<'a> {

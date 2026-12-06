@@ -67,7 +67,7 @@ pub struct Traced {
 }
 
 /// The statement text for a dialect, resolved from the contract.
-fn statement_for(contract: &QueryContractDoc, dialect: &str) -> Result<String, Refusal> {
+pub(crate) fn statement_for(contract: &QueryContractDoc, dialect: &str) -> Result<String, Refusal> {
     let spec = contract
         .spec
         .statement_by_dialect
