@@ -634,6 +634,7 @@ mod tests {
         // even one pinned contract lacks the required history declaration.
         let current_only_yaml =
             include_str!("../../../fixtures/query-documents/events-contract.yaml")
+                .replace("\r\n", "\n")
                 .replace("query-document-events", "query-document-current-events")
                 .replace(
                     "  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: effective_on } }\n",
@@ -709,6 +710,7 @@ mod tests {
             ),
         ] {
             let yaml = include_str!("../../../fixtures/query-documents/events-contract.yaml")
+                .replace("\r\n", "\n")
                 .replace("query-document-events", name)
                 .replace(
                     "  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: effective_on } }\n",
