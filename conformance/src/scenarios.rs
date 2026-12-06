@@ -3676,12 +3676,7 @@ mod mysql {
         .expect("the MySQL contract compiles");
         assert_eq!(compiled.parameter_order, ["region"]);
         let out = a
-            .execute(
-                &compiled.sql,
-                &params,
-                &identity(),
-                limits(),
-            )
+            .execute(&compiled.sql, &params, &identity(), limits())
             .await
             .expect("the parameterised statement runs");
         assert_eq!(out.result.rows.len(), 1);
@@ -3950,12 +3945,7 @@ mod sqlserver {
         .expect("the SQL Server contract compiles");
         assert_eq!(compiled.parameter_order, ["region"]);
         let out = a
-            .execute(
-                &compiled.sql,
-                &params,
-                &identity(),
-                limits(),
-            )
+            .execute(&compiled.sql, &params, &identity(), limits())
             .await
             .expect("the parameterised statement runs");
         assert_eq!(out.result.rows.len(), 1);
