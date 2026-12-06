@@ -1810,6 +1810,47 @@ async fn mode_b_egress_identity_and_posture_refuse_before_remote_reads() {
 }
 
 #[tokio::test]
+async fn mode_b_class_credentials_never_fall_back_to_the_ambient_client() {
+    use munarium_matrix_core::result::{ResultSchema, RowIdRule};
+
+    // No fake requests are installed: either class must be refused before
+    // DescribeTable or ExecuteStatement can reach the ambient transport.
+    let fake = Fake::new(vec![]).await;
+    let adapter = fake.adapter(config());
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let parameters = BoundParameters {
+        positional: vec![Value::String("customer-1".into())],
+        index: [("customer".into(), 0)].into_iter().collect(),
+    };
+    for (class, reference) in [
+        ("low", "env:FICTIONAL_LOW_READER"),
+        ("high", "env:FICTIONAL_HIGH_READER"),
+    ] {
+        let principal = EffectiveIdentity {
+            class: Some(class.into()),
+            credential_ref: Some(reference.into()),
+            principal: class.into(),
+        };
+        let refusal = adapter
+            .execute_with_schema(
+                "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?",
+                &parameters,
+                &principal,
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "policy_delegation_unavailable");
+    }
+    fake.complete();
+}
+
+#[tokio::test]
 async fn describe_table_must_match_the_declared_table_and_key_shape() {
     let mut other_table = description();
     other_table["Table"]["TableName"] = json!("OtherTable");
