@@ -583,6 +583,34 @@ mod tests {
     }
 
     #[test]
+    fn compiled_sql_dialects_require_the_slice_binding() {
+        let (document, mut contract) = inputs();
+        contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
+            preserves_history: true,
+            effective_time_field: Some("updated_at".into()),
+        });
+        let statement = contract.spec.statement_by_dialect["postgres"].clone();
+        for dialect in ["postgres", "mysql", "sqlserver", "generic", "databricks"] {
+            contract.spec.statement_by_dialect.clear();
+            contract
+                .spec
+                .statement_by_dialect
+                .insert(dialect.into(), statement.clone());
+            check_compiled_history(&contract, &document.spec.sections[0], dialect)
+                .unwrap_or_else(|refusal| panic!("{dialect}: {refusal:?}"));
+            let mut unbound = document.spec.sections[0].clone();
+            unbound.parameters.remove("as_of");
+            assert_eq!(
+                check_compiled_history(&contract, &unbound, dialect)
+                    .unwrap_err()
+                    .code,
+                "query_document_history_required",
+                "{dialect}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_unlisted_slice_or_wrong_contract() {
         let (document, mut contract) = inputs();
         let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
