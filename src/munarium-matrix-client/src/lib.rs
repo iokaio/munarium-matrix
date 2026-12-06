@@ -9,6 +9,8 @@
 
 use munarium_matrix_types::dto::*;
 
+pub mod folder;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("transport: {0}")]
