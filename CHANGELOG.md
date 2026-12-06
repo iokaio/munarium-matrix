@@ -4,6 +4,11 @@
 
 ### Added
 
+- Add the Cosmos SQL contract compiler and a
+  [runnable emulator capture fixture](fixtures/cosmos-query/README.md). The
+  compiler and adapter check partition predicates; the adapter refuses
+  cross-partition aggregation and ordering, and refuses partition-bound
+  aggregates that need continuation or distribution. Cosmos Mode B uses class-bound credentials and the shared backfill guard.
 - Add DynamoDB PartiQL query contracts with key-bounded reads and explicitly
   declared, budgeted scans. DynamoDB Local covers
   typed paginated reads and verified questions sealed through a mock Server.

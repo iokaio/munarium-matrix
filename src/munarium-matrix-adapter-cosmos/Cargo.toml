@@ -23,3 +23,5 @@ tokio = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 axum.workspace = true
+munarium-matrix-server-client.workspace = true
+munarium-matrix-workers.workspace = true

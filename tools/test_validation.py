@@ -116,6 +116,27 @@ Add-ValidationStep 'tests' {{ Invoke-MatrixTests @('test') }}
         receipt = self.summary_fixture("test result: ok. 12 passed; 0 failed; 3 ignored;", 0)
         self.assertEqual(receipt["steps"][0]["test_summary"], {"passed": 12, "failed": 0, "ignored": 3})
 
+    def test_postgres_preflight_inspects_the_exact_digest(self):
+        image = "fictional/image:tag@sha256:" + "b" * 64
+        for status, output, exit_code, reason in [
+            (0, "sha256:" + "a" * 64, 0, "completed"),
+            (1, "", 3, "missing_image"),
+            (0, "not-an-image-id", 1, "malformed_output"),
+        ]:
+            with self.subTest(status=status, output=output):
+                receipt = self.run_fixture(f"""
+function Invoke-ValidationCommand {{
+    param($Executable, $Arguments, [switch]$Capture)
+    if ($Executable -ne 'docker' -or $Arguments[0] -ne 'image' -or
+        $Arguments[1] -ne 'inspect' -or $Arguments[2] -ne '{image}' -or
+        $Arguments[3] -ne '--format' -or $Arguments[4] -ne '{{{{.Id}}}}' -or
+        -not $Capture) {{ throw 'wrong image check' }}
+    if ({status} -ne 0) {{ throw 'missing image' }}
+    if ('{output}') {{ return '{output}' }}
+}}
+Add-ValidationStep 'image' {{ Assert-MatrixValidationImage '{image}' }}
+""", exit_code)
+                self.assertEqual(receipt["steps"][0]["reason"], reason)
     def test_pinned_index_digest_is_checked_against_repository_digests(self):
         self.run_fixture("""
 Add-ValidationStep 'digest' {

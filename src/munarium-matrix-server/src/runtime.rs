@@ -466,6 +466,13 @@ async fn open_adapter_for_class(
     source: &DataSourceDoc,
     class: &munarium_matrix_workers::ResolvedClass,
 ) -> Result<Box<dyn SourceAdapter>, Refusal> {
+    if source.spec.adapter == AdapterKind::Cosmos {
+        return Ok(Box::new(open_cosmos_for_class(
+            source,
+            class,
+            crate::config::resolve_secret,
+        )?));
+    }
     if source.spec.adapter == AdapterKind::Dynamodb {
         if let Some(reference) = class.credential_ref.as_deref() {
             require_dynamodb_tenant(&state.config.auth)?;
@@ -486,6 +493,22 @@ async fn open_adapter_for_class(
     }
     let connection_source = source_for_class(source, class)?;
     open_adapter(state, &connection_source).await
+}
+
+fn open_cosmos_for_class<E>(
+    source: &DataSourceDoc,
+    class: &munarium_matrix_workers::ResolvedClass,
+    resolve_secret: impl FnOnce(&str) -> std::result::Result<String, E>,
+) -> Result<munarium_matrix_adapter_cosmos::CosmosAdapter, Refusal> {
+    let reference = class.credential_ref.as_deref().ok_or_else(|| {
+        Refusal::policy_delegation_unavailable("Cosmos DB query class has no credential")
+    })?;
+    munarium_matrix_adapter_cosmos::CosmosAdapter::from_source_for_class(
+        source,
+        &class.name,
+        reference,
+        resolve_secret,
+    )
 }
 
 fn source_for_class(
@@ -594,7 +617,64 @@ mod tests {
     }
 
     #[test]
-    fn class_credentials_are_refused_for_other_adapters() {
+    fn cosmos_query_clients_resolve_only_the_selected_class_credential() {
+        use munarium_matrix_types::assets::{AuthorizationClassSpec, AuthorizationStrategy};
+        use munarium_matrix_workers::ResolvedClass;
+        let Asset::DataSource(source) = munarium_matrix_types::parse_asset(include_str!(
+            "../../../fixtures/assets/valid/cosmos.yaml"
+        ))
+        .unwrap() else {
+            panic!("expected Cosmos source")
+        };
+        let mut source = *source;
+        source.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+        source.spec.authorization.max_authorization_classes = 2;
+        source.spec.credential_ref = Some("fixture:source-wide".into());
+        source.spec.authorization.classes = [("alpha", "fixture:alpha"), ("beta", "fixture:beta")]
+            .into_iter()
+            .map(|(name, reference)| AuthorizationClassSpec {
+                name: name.into(),
+                access_level: 0,
+                compartments: vec![],
+                credential_ref: Some(reference.into()),
+            })
+            .collect();
+        for (name, reference) in [("alpha", "fixture:alpha"), ("beta", "fixture:beta")] {
+            let class = ResolvedClass {
+                name: name.into(),
+                access_level: 0,
+                compartments: vec![],
+                credential_ref: Some(reference.into()),
+            };
+            open_cosmos_for_class(&source, &class, |selected| {
+                assert_eq!(selected, reference);
+                Ok::<_, ()>(format!("fictional-token-{name}"))
+            })
+            .unwrap();
+        }
+        let missing = ResolvedClass {
+            name: "alpha".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: None,
+        };
+        let refusal = open_cosmos_for_class(&source, &missing, |_| -> Result<String, ()> {
+            panic!("must not fall back")
+        })
+        .unwrap_err();
+        assert_eq!(refusal.code, "policy_delegation_unavailable");
+        let unresolved = ResolvedClass {
+            credential_ref: Some("fixture:alpha".into()),
+            ..missing
+        };
+        let refusal =
+            open_cosmos_for_class(&source, &unresolved, |_| -> Result<String, ()> { Err(()) })
+                .unwrap_err();
+        assert_eq!(refusal.code, "credential_unresolved");
+    }
+
+    #[test]
+    fn sql_credential_override_refuses_non_sql_adapters() {
         let class = munarium_matrix_workers::ResolvedClass {
             name: "fixture".into(),
             access_level: 0,

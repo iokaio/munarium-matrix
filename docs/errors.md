@@ -62,7 +62,7 @@ listed here.
 
 | Code | Class | Meaning, and what to do |
 |---|---|---|
-| `not_covered` | not_covered | The generic form. A contract, view or collection cannot answer this. |
+| `not_covered` | not_covered | The generic form. A contract, view or collection cannot answer this. For Cosmos, cross-partition aggregation is not supported; pin every partition-key component in the query or derive a total over the sealed cells. Cross-partition `ORDER BY` is also unsupported by the direct gateway path. |
 | `contract_not_found` | not_covered | No asset by that name in this tenant's registry. Check `mxctl list`. |
 | `adapter_not_available` | not_covered | This build has no registered adapter or document connector for the kind named by the asset. See the [adapter support matrix](adapters/build-matrix.md) and [document connector registration](adapters/document-sources.md#registration-in-15). |
 | `policy_denied` | denied | The authorization class does not permit this read. |
@@ -87,7 +87,7 @@ listed here.
 | `budget_exceeded` | exhausted | `budgetPerHour` is spent for this source. `retry_after_seconds` says when. |
 | `rate_limited` | exhausted | The engine pushed back. |
 | `result_too_large` | exhausted | A result exceeds its row or byte budget, or a document-source cursor exceeds 65,536 UTF-8 bytes. |
-| `result_truncated` | incomplete | Rows came back, and they are not all of them. **Never equal to a complete result** — the logical hash differs by construction. |
+| `result_truncated` | incomplete | Rows came back, and they are not all of them. **Never equal to a complete result** — the logical hash differs by construction. Cosmos also refuses an aggregate when direct execution reports continuation or distribution; narrow the partition query or derive a total over sealed cells. |
 | `partial_result` | incomplete | Some part of a multi-part read did not complete. |
 | `statement_refused` | invalid | The compiler's allowlist walk refused the statement. |
 | `schema_drift` | invalid | The source's schema is not the one the contract was verified against. Spends budget: the ENGINE rejected it, so the source was reached. |

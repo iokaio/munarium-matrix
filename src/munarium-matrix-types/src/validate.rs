@@ -893,6 +893,23 @@ pub fn compile_scope(
     .deny(&spec.policy.denied_columns)
 }
 
+/// Cosmos property access is scoped exclusively to the contract's `reads`.
+/// Result aliases and parameter names do not declare source properties.
+pub fn compile_scope_for_dialect(
+    spec: &crate::assets::QueryContractSpec,
+    dialect: &str,
+) -> munarium_matrix_core::compile::CompileScope {
+    if dialect != "cosmos" {
+        return compile_scope(spec);
+    }
+    munarium_matrix_core::compile::CompileScope::new_case_sensitive(
+        &spec.reads.tables,
+        &spec.reads.columns,
+        &spec.parameters.keys().cloned().collect::<Vec<_>>(),
+    )
+    .deny(&spec.policy.denied_columns)
+}
+
 /// Compile a reviewed contract using the same rules at apply and execution.
 /// DynamoDB verifies the actual partition key against DescribeTable in the
 /// adapter, where the configured source and its key are available.
@@ -902,7 +919,11 @@ pub fn compile_contract_statement(
     dialect: &str,
 ) -> Result<munarium_matrix_core::CompiledStatement, munarium_matrix_core::Refusal> {
     if dialect != "dynamodb-partiql" {
-        return munarium_matrix_core::compile(statement, dialect, &compile_scope(spec));
+        return munarium_matrix_core::compile(
+            statement,
+            dialect,
+            &compile_scope_for_dialect(spec, dialect),
+        );
     }
     if spec.reads.tables.len() != 1 {
         return Err(munarium_matrix_core::Refusal::not_covered(
@@ -1004,10 +1025,14 @@ pub fn validate_query_contract(doc: &QueryContractDoc) -> Vec<Finding> {
             f.push(Finding::new(
                 "contract.statement-not-compilable",
                 &format!("spec.statementByDialect.{dialect}"),
-                format!(
-                    "{e}. Columns the statement reads that are not result columns must be \
-                     declared in `spec.reads.columns`, and tables in `spec.reads.tables`."
-                ),
+                if dialect == "cosmos" {
+                    format!("{e}. Declare the container in `spec.reads.tables` and all source properties in `spec.reads.columns`.")
+                } else {
+                    format!(
+                        "{e}. Columns the statement reads that are not result columns must be \
+                         declared in `spec.reads.columns`, and tables in `spec.reads.tables`."
+                    )
+                },
             ));
         }
     }

@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod projection;
+mod query;
 mod transport;
 mod watermark;
 
@@ -19,7 +20,7 @@ use munarium_matrix_adapter::{
 };
 use munarium_matrix_core::checkpoint::{Checkpoint, DeleteSemantics, SyncMode};
 use munarium_matrix_core::{Column, ColumnType, Refusal, RenderSpec, Value};
-use munarium_matrix_types::assets::{AuthorizationStrategy, DataSourceDoc};
+use munarium_matrix_types::assets::{AdapterKind, AuthorizationStrategy, DataSourceDoc};
 use munarium_matrix_types::contract::ChangeKind;
 use reqwest::header::HeaderValue;
 use reqwest::{redirect, Client, Url};
@@ -30,8 +31,7 @@ use projection::{attribute_error, Attribute};
 use transport::{Auth, AuthMode, Authorization, Query, Transport};
 use watermark::Position;
 
-const QUERY_REFUSAL: &str =
-    "Cosmos DB only materializes a declared projection; it has no Matrix query-contract compiler";
+const QUERY_REFUSAL: &str = "Cosmos DB query execution requires a declared result schema";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Deserialize)]
@@ -41,9 +41,19 @@ struct Connection {
     database: String,
     #[serde(default)]
     auth: AuthMode,
+    #[serde(default)]
+    query_consistency: QueryConsistency,
     emulator_endpoint: Option<String>,
     partition_key: Option<Vec<serde_json::Value>>,
     columns: Vec<Attribute>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum QueryConsistency {
+    #[default]
+    Session,
+    Strong,
 }
 
 #[derive(Deserialize)]
@@ -70,7 +80,14 @@ pub struct CosmosAdapter {
     keys: Vec<String>,
     columns: Vec<Column>,
     partition_arity: Option<usize>,
+    query_consistency: QueryConsistency,
+    class_binding: Option<ClassBinding>,
     transport: Transport,
+}
+
+struct ClassBinding {
+    class: String,
+    credential_ref: String,
 }
 
 impl std::fmt::Debug for CosmosAdapter {
@@ -86,16 +103,86 @@ impl CosmosAdapter {
         source: &DataSourceDoc,
         resolve_secret: impl FnOnce(&str) -> std::result::Result<String, E>,
     ) -> Result<Self> {
+        Self::from_source_inner(source, resolve_secret, None)
+    }
+
+    /// Open a fresh query client for exactly one declared authorization class.
+    /// Azure class credentials resolve to an access token; emulator credentials
+    /// resolve to an account key. A missing credential never falls back to the
+    /// source-wide identity.
+    pub fn from_source_for_class<E>(
+        source: &DataSourceDoc,
+        class: &str,
+        credential_ref: &str,
+        resolve_secret: impl FnOnce(&str) -> std::result::Result<String, E>,
+    ) -> Result<Self> {
+        if source.spec.authorization.classes.len()
+            > source.spec.authorization.max_authorization_classes
+        {
+            return Err(Refusal::too_many_classes(
+                source.spec.authorization.classes.len(),
+                source.spec.authorization.max_authorization_classes,
+            ));
+        }
+        let mut matches = source
+            .spec
+            .authorization
+            .classes
+            .iter()
+            .filter(|candidate| candidate.name == class);
+        if source.spec.adapter != AdapterKind::Cosmos
+            || class.trim().is_empty()
+            || credential_ref.trim().is_empty()
+            || !matches!(
+                source.spec.authorization.strategy,
+                AuthorizationStrategy::SourceNative | AuthorizationStrategy::PerClassPrincipals
+            )
+            || (source.spec.authorization.strategy == AuthorizationStrategy::SourceNative
+                && source.spec.authorization.classes.len() != 1)
+            || matches
+                .next()
+                .and_then(|candidate| candidate.credential_ref.as_deref())
+                != Some(credential_ref)
+            || matches.next().is_some()
+        {
+            return Err(Refusal::policy_delegation_unavailable(
+                "Cosmos DB class credential is not declared by the source",
+            ));
+        }
+        let mut selected = source.clone();
+        selected.spec.authorization.strategy = AuthorizationStrategy::SourceNative;
+        selected.spec.authorization.classes.clear();
+        selected.spec.credential_ref = Some(credential_ref.to_owned());
+        Self::from_source_inner(
+            &selected,
+            resolve_secret,
+            Some(ClassBinding {
+                class: class.to_owned(),
+                credential_ref: credential_ref.to_owned(),
+            }),
+        )
+    }
+
+    fn from_source_inner<E>(
+        source: &DataSourceDoc,
+        resolve_secret: impl FnOnce(&str) -> std::result::Result<String, E>,
+        class_binding: Option<ClassBinding>,
+    ) -> Result<Self> {
         let spec = &source.spec;
         let sync = spec.sync.as_ref().ok_or_else(|| {
             Refusal::not_covered("Cosmos DB requires a sync declaration for Mode A")
         })?;
         if spec.authorization.strategy != AuthorizationStrategy::SourceNative
-            || !spec.authorization.classes.is_empty()
+            || spec.authorization.classes.len() > 1
+            || spec
+                .authorization
+                .classes
+                .iter()
+                .any(|class| class.credential_ref.is_some())
             || spec.role.must_be.subject_to_row_security
         {
             return Err(Refusal::policy_delegation_unavailable(
-                "Cosmos DB uses one deployment identity and container RBAC; it cannot enforce Matrix row or per-class policies",
+                "Cosmos DB uses one deployment identity and at most one class without a class credential; row security is unavailable",
             ));
         }
         if spec.snapshot.is_some() {
@@ -149,6 +236,14 @@ impl CosmosAdapter {
                     "the Cosmos DB emulator needs a credentialRef",
                 ));
             }
+            (_, Some(reference)) if class_binding.is_some() => {
+                key = Some(resolve_secret(reference).map_err(|_| {
+                    Refusal::invalid(
+                        "credential_unresolved",
+                        "could not resolve the Cosmos DB class credential",
+                    )
+                })?);
+            }
             (_, Some(_)) => {
                 return Err(Refusal::not_covered(
                     "Cosmos DB Entra modes use deployment identity without credentialRef",
@@ -156,7 +251,11 @@ impl CosmosAdapter {
             }
             (_, None) => {}
         }
-        let auth = Auth::new(connection.auth, &spec.egress.allow_hosts, key.as_deref())?;
+        let auth = if class_binding.is_some() && !matches!(connection.auth, AuthMode::EmulatorKey) {
+            Auth::class_token(key.as_deref().expect("class credential was resolved"))?
+        } else {
+            Auth::new(connection.auth, &spec.egress.allow_hosts, key.as_deref())?
+        };
         let container_link = format!("dbs/{}/colls/{}", connection.database, sync.entity.table);
         origin.set_path(&format!("/{container_link}/"));
 
@@ -228,6 +327,8 @@ impl CosmosAdapter {
             keys: keys.clone(),
             columns,
             partition_arity,
+            query_consistency: connection.query_consistency,
+            class_binding,
             transport: Transport {
                 client,
                 auth,
@@ -239,16 +340,7 @@ impl CosmosAdapter {
     }
 
     async fn check_partition_scope(&self, auth: &Authorization) -> Result<()> {
-        let bytes = self.transport.metadata(auth).await?;
-        let metadata: ContainerMetadata = serde_json::from_slice(&bytes).map_err(|_| {
-            Refusal::source_unavailable("Cosmos DB returned malformed container metadata")
-        })?;
-        let paths = metadata.partition_key.paths;
-        if metadata.id != self.entity || paths.is_empty() || paths.len() > 3 {
-            return Err(Refusal::not_covered(
-                "Cosmos DB container or partition definition is unsupported",
-            ));
-        }
+        let paths = self.partition_paths(auth).await?;
         if let Some(arity) = self.partition_arity {
             if arity != paths.len() {
                 return Err(Refusal::not_covered(
@@ -266,6 +358,20 @@ impl CosmosAdapter {
             }
         }
         Ok(())
+    }
+
+    async fn partition_paths(&self, auth: &Authorization) -> Result<Vec<String>> {
+        let bytes = self.transport.metadata(auth).await?;
+        let metadata: ContainerMetadata = serde_json::from_slice(&bytes).map_err(|_| {
+            Refusal::source_unavailable("Cosmos DB returned malformed container metadata")
+        })?;
+        let paths = metadata.partition_key.paths;
+        if metadata.id != self.entity || paths.is_empty() || paths.len() > 3 {
+            return Err(Refusal::not_covered(
+                "Cosmos DB container or partition definition is unsupported",
+            ));
+        }
+        Ok(paths)
     }
 
     fn row_key(&self, cells: &[Value]) -> Result<String> {
@@ -328,6 +434,8 @@ impl CosmosAdapter {
             query: format!("SELECT {fields} FROM c"),
             parameters: vec![],
             composite_index: None,
+            consistency: None,
+            optimistic_direct: false,
         };
         if let Some(position) = &position {
             position.apply(&mut query);
@@ -453,7 +561,8 @@ impl SourceAdapter for CosmosAdapter {
         Capabilities {
             sync_modes: vec![SyncMode::Snapshot, SyncMode::Watermark],
             policy_strategies: vec![PolicyStrategy::SourceNative],
-            // QUERY_REFUSAL describes why query contracts are unavailable.
+            query_contracts: true,
+            dialect: Some("cosmos".into()),
             ..Capabilities::minimal("sealed_result")
         }
     }
@@ -517,9 +626,9 @@ impl SourceAdapter for CosmosAdapter {
                 "read is outside the declared Cosmos DB entity or projection",
             ));
         }
-        if identity.credential_ref.is_some() {
+        if self.class_binding.is_some() || identity.credential_ref.is_some() {
             return Err(Refusal::policy_delegation_unavailable(
-                "Cosmos DB does not substitute a per-call credential for its configured identity",
+                "Cosmos DB sync requires its source-native identity",
             ));
         }
         let watermark = validate_watermark(read, projection)?;
@@ -549,6 +658,35 @@ impl SourceAdapter for CosmosAdapter {
         _limits: Limits,
     ) -> Result<ExecutedResult> {
         Err(Refusal::not_covered(QUERY_REFUSAL))
+    }
+
+    async fn execute_with_schema(
+        &self,
+        statement: &str,
+        parameters: &BoundParameters,
+        identity: &EffectiveIdentity,
+        limits: Limits,
+        schema: &munarium_matrix_core::ResultSchema,
+    ) -> Result<ExecutedResult> {
+        match (
+            &self.class_binding,
+            identity.class.as_deref(),
+            identity.credential_ref.as_deref(),
+        ) {
+            (Some(binding), Some(class), Some(reference))
+                if class == binding.class && reference == binding.credential_ref => {}
+            _ => {
+                return Err(Refusal::policy_delegation_unavailable(
+                    "Cosmos DB query identity does not match its class-bound client",
+                ))
+            }
+        }
+        tokio::time::timeout(
+            Duration::from_millis(limits.timeout_ms),
+            self.execute_query(statement, parameters, limits, schema),
+        )
+        .await
+        .map_err(|_| timeout())?
     }
 }
 

@@ -22,15 +22,16 @@ silently substitutes a different adapter: it refuses, by name.
 | **[landing](#landing)** | manifest + snapshot, over `file` and Azure Blob (`store: az`, managed identity) | `not_covered` | `sealed_result` | filesystem adapter/worker scenarios and a Server 1.4.0 fixture test. Earlier Azure managed-identity coverage predates 1.5. |
 | **mysql** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `mysql` tier |
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
-| [**cosmos**](cosmos.md) | snapshot + watermark, deletion detection unavailable | `not_covered` — declared projections only | `sealed_result` | Axum fake and Linux vNext emulator (AMD64). Live service testing pending. |
+| [**cosmos**](cosmos.md) | snapshot + watermark, deletion detection unavailable | [Cosmos SQL](cosmos.md) — partition-bound aggregates and cross-partition projections | `sealed_result` | Axum fake and Linux vNext emulator (AMD64). Live service testing pending. |
 | [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | [PartiQL SELECT](dynamodb.md#mode-b-queries); key-bounded or explicitly declared, budgeted scan | `sealed_result` | Axum protocol tests, DynamoDB Local and a local Server search fixture. Live AWS qualification pending. |
 | **[Document sources](document-sources.md)** | Version-pinned binary sync when a connector is registered | — | Resume by cursor and Server path plus content hash | Foundation transport fakes and opt-in PostgreSQL worker tests. See local and live validation by connector. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
 Class-specific credentials open a separate connection for PostgreSQL, MySQL and
-SQL Server. PostgreSQL CDC requires source-native credentials; it refuses a
-class-specific credential. Landing, Cosmos DB, DynamoDB and registered Enterprise
-adapters currently refuse class-specific credential binding. Probe and
+SQL Server. Cosmos DB and DynamoDB support class-specific credentials for Mode B;
+their Mode A reads use the source identity. PostgreSQL CDC requires source-native
+credentials; it refuses a class-specific credential. Landing and registered
+Enterprise adapters refuse class-specific credential binding. Probe and
 introspection describe the DataSource principal. Mode A refuses multi-class
 sources because this release cannot verify distinct destinations; see the
 [Mode A guide](../guides/mode-a-materialize.md).
@@ -47,7 +48,8 @@ again after checking the source declaration.
 Query documents use each section’s Mode B contract path. Their PostgreSQL
 worker test covers joined tables and two slices against a Server test double.
 A separate local Server 1.5.2 and Lens CPU 1.5.2 run indexed and searched
-both paths. Other adapters have not been qualified for this feature.
+both paths. A separate DynamoDB Local fixture exercised Server search; live
+AWS and Cosmos service qualification remain pending.
 See the [query-document guide](../guides/query-documents.md).
 
 The [document connector matrix](document-sources.md#connector-coverage) lists

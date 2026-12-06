@@ -206,6 +206,11 @@ here as a silent field drop.
 
 ## Versioning
 
+The [Cosmos capture contract](../../fixtures/cosmos-query/contract.yaml) is an
+example of the YAML accepted by `ApplyAsync`; the client forwards it unchanged.
+Its [emulator fixture](../../fixtures/cosmos-query/README.md) exercises the
+class-bound adapter through the query worker.
+
 This package targets Matrix `1.5.2` (`MatrixClient.TargetVersion`) and supports
 the existing client operations on Matrix 1.5 and 1.0. Validating or applying
 `DocumentSource` and `DataSource` assets with `cosmos` or `dynamodb` requires
