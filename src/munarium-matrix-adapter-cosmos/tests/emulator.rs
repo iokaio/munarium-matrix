@@ -313,6 +313,16 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .unwrap();
     assert!(all.result.rows.len() >= 4);
 
+    for units in 100..112 {
+        insert_fixture(
+            client,
+            docs_url,
+            "west",
+            &json!({"id":format!("group-{units}"),"region":"west","units":units,"amount":0.125,"active":true}),
+        )
+        .await;
+    }
+
     // A GROUP BY response cannot be assumed complete merely because the REST
     // gateway omitted a continuation. Observe the pinned emulator separately;
     // the adapter continues to refuse grouped queries until completeness is
@@ -323,7 +333,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
         .header("x-ms-max-item-count", "1")
         .header("content-type", "application/query+json")
-        .json(&json!({"query":"SELECT c.units, COUNT(1) AS n FROM orders c GROUP BY c.units","parameters":[]}))
+        .json(&json!({"query":"SELECT c.units, COUNT(1) AS n FROM orders c WHERE c.region = @region GROUP BY c.units","parameters":[{"name":"@region","value":"west"}]}))
         .send().await.unwrap();
     let grouped_status = grouped.status();
     let continuation = grouped
@@ -337,7 +347,14 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .map(Vec::len);
     println!("GROUP BY gateway probe: status={grouped_status}, groups={groups:?}, continuation={continuation}");
     assert_eq!(grouped_status, StatusCode::OK);
-    assert_eq!(groups, Some(2));
+    assert_eq!(groups, Some(14));
+    let total: u64 = body["Documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["n"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 15);
     assert!(!continuation);
     let grouped_schema = ResultSchema {
         columns: vec![
