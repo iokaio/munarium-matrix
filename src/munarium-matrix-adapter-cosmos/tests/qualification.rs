@@ -368,6 +368,44 @@ async fn schema_aware_queries_bind_values_and_read_every_page() {
 }
 
 #[tokio::test]
+async fn query_as_of_date_is_bound_as_a_parameter() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule, Value as Cell};
+    let fixture = Fixture::open(vec![Reply::page(&[r#"{"id":"a"}"#], None)]).await;
+    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
+        Ok::<_, ()>(fictional_key())
+    })
+    .unwrap();
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let parameters = BoundParameters {
+        positional: vec![Cell::Date(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+        )],
+        index: [("as_of".into(), 0)].into_iter().collect(),
+    };
+    adapter
+        .execute_with_schema(
+            "SELECT c.id FROM orders c WHERE c.region <= @as_of",
+            &parameters,
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    let requests = fixture.requests();
+    assert_eq!(
+        requests[0].body["query"],
+        "SELECT c.id FROM orders c WHERE c.region <= @as_of"
+    );
+    assert_eq!(requests[0].body["parameters"][0]["name"], "@as_of");
+    assert_eq!(requests[0].body["parameters"][0]["value"], "2026-12-06");
+}
+
+#[tokio::test]
 async fn schema_aware_queries_refuse_partial_or_ambiguous_results() {
     use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
     let schema = ResultSchema {
