@@ -626,6 +626,32 @@ mod tests {
     }
 
     #[test]
+    fn every_aggregate_requires_the_actual_partition_key() {
+        let columns = ["region".into(), "amount".into(), "tenant".into()];
+        let names = ["tenant".into()];
+        let keys = ["tenant".into()];
+        for function in ["SUM", "COUNT", "MIN", "MAX", "AVG"] {
+            let pinned = format!(
+                "SELECT {function}(c.amount) AS total FROM orders c WHERE c.tenant = @tenant"
+            );
+            assert!(
+                validate_bound_partition(&pinned, "orders", &columns, &names, &keys, false)
+                    .unwrap()
+            );
+            let wrong_key = format!(
+                "SELECT {function}(c.amount) AS total FROM orders c WHERE c.region = 'west'"
+            );
+            let err =
+                validate_bound_partition(&wrong_key, "orders", &columns, &names, &keys, false)
+                    .unwrap_err();
+            assert_eq!(err.code, "not_covered", "{function}");
+            assert!(err
+                .message
+                .contains("cross-partition aggregation is not supported"));
+        }
+    }
+
+    #[test]
     fn cosmos_source_names_are_case_sensitive_but_denials_are_conservative() {
         let scope = CompileScope::new_case_sensitive(
             &["Orders".into()],
