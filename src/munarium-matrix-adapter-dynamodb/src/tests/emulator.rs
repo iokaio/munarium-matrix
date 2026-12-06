@@ -266,6 +266,56 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         .as_deref()
         .unwrap()
         .contains("no snapshot isolation"));
+    let yaml = r#"
+apiVersion: munarium.ioka.io/v1
+kind: QueryContract
+metadata: { name: customer-balances, version: 1 }
+spec:
+  source: fictional
+  parameters:
+    customer: { type: string, required: true }
+    through: { type: int64, required: true }
+  statementByDialect:
+    dynamodb-partiql:
+      inline: 'SELECT id, version, amount FROM Inventory WHERE id = :customer AND version <= :through'
+  reads:
+    tables: [Inventory]
+    columns: [id, version, amount]
+  result:
+    columns:
+      id: { type: string, key: true }
+      version: { type: int64, key: true }
+      amount: { type: int64 }
+    columnOrder: [id, version, amount]
+  verifiedQuestions:
+    - question: customer balances
+      parameters: { customer: customer-1, through: 2 }
+      expect: { rows: 2 }
+"#;
+    let munarium_matrix_types::Asset::QueryContract(contract) =
+        munarium_matrix_types::parse_asset(yaml).unwrap()
+    else {
+        panic!("expected a query contract");
+    };
+    let server = munarium_matrix_server_client::MockServer::new();
+    let domains = std::collections::BTreeMap::new();
+    let principal = identity();
+    let context = munarium_matrix_workers::ExecuteContext {
+        source_id: "fictional",
+        source_version: 1,
+        dialect: "dynamodb-partiql",
+        pinned_domains: &domains,
+        identity: &principal,
+        authorization_class: munarium_matrix_core::AuthorizationClass::default(),
+        source_limits: query_limits,
+    };
+    let verified =
+        munarium_matrix_workers::verify(&adapter, &server, &contract, "fixture-tenant", &context)
+            .await;
+    assert_eq!(verified.len(), 1);
+    assert!(verified[0].ok, "{:?}", verified[0].failures);
+    assert_eq!(server.evidence_count(), 1);
+    assert!(verified[0].logical_result_hash.is_some());
     let limited = adapter
         .execute_with_schema(
             sql,
