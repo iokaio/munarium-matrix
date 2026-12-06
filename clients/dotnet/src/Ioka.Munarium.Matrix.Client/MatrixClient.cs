@@ -48,12 +48,8 @@ public sealed record MatrixClientOptions
 /// <remarks>
 /// <para>
 /// <b>REST only — there is no gRPC transport here.</b> Matrix's gRPC plane
-/// serves <c>Execute</c> alone, and <c>Execute</c> is service-to-service: the
-/// munarium-server calls it while answering a turn, so that the evidence an
-/// answer cites is sealed by the same process that ran the query. An
-/// application is on the other side of the server, asking for an answer. If
-/// that ever changes, this client grows a transport rather than acquiring a
-/// sibling.
+/// also serves query execution and query-document control. This client uses
+/// the REST control API.
 /// </para>
 /// <para>
 /// Three absences, each a decision rather than a missing feature.
@@ -166,6 +162,24 @@ public sealed class MatrixClient : IDisposable
         SendAsync(
             HttpMethod.Post, "/v1/assets", Yaml(yaml),
             MatrixJsonContext.Default.ApplyOutcome, ct);
+
+    /// <summary>Apply a typed query-document declaration.</summary>
+    public Task<ApplyOutcome> ApplyQueryDocumentAsync(QueryDocument document, CancellationToken ct = default) =>
+        ApplyAsync(JsonSerializer.Serialize(document, MatrixJsonContext.Default.QueryDocument), ct);
+
+    /// <summary>Queue a declared date; completion is reported separately.</summary>
+    public Task<JobAccepted> RunQueryDocumentAsync(string name, DateOnly slice, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Post, $"/v1/query-documents/{Seg(name)}/runs",
+            Json(new QueryDocumentRun { Slice = slice }, MatrixJsonContext.Default.QueryDocumentRun),
+            MatrixJsonContext.Default.JobAccepted, ct);
+
+    /// <summary>List slice jobs, publication state and typed refusals.</summary>
+    public async Task<IReadOnlyList<QueryDocumentSlice>> QueryDocumentSlicesAsync(string name, CancellationToken ct = default)
+    {
+        var page = await SendAsync(HttpMethod.Get, $"/v1/query-documents/{Seg(name)}/slices", null,
+            MatrixJsonContext.Default.QueryDocumentSliceList, ct).ConfigureAwait(false);
+        return page.Slices;
+    }
 
     /// <summary>Matrix's own findings, from the same validators
     /// <c>mxctl validate</c> uses, without applying anything.</summary>

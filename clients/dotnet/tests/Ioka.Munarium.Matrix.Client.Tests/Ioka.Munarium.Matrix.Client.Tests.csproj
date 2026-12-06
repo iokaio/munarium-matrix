@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Ioka.Munarium.Matrix.Client\Ioka.Munarium.Matrix.Client.csproj" />
+    <Compile Include="..\..\examples\QueryDocumentExample.cs" Link="QueryDocumentExample.cs" />
   </ItemGroup>
 
 </Project>

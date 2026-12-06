@@ -64,6 +64,15 @@ if (outcome.Failed > 0)
 }
 ```
 
+### Query documents
+
+The [query-document example](examples/QueryDocumentExample.cs) declares two
+sections, queues a date and reads slice status. Apply its referenced contracts
+and configure their source first. `ApplyQueryDocumentAsync`,
+`RunQueryDocumentAsync` and `QueryDocumentSlicesAsync` expose the same workflow
+to applications. A queued job is not yet a published document; check its status
+for completion or a refusal.
+
 ### Async only
 
 Every call returns a `Task<T>` and takes a `CancellationToken`. There is no
