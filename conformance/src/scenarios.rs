@@ -80,6 +80,102 @@ mod offline {
         assert_eq!(error.code, "policy_delegation_unavailable");
     }
 
+    #[test]
+    fn query_document_each_section_requires_history_for_backfill() {
+        use munarium_matrix_types::Asset;
+        use munarium_matrix_workers::query_document::prepare_section;
+
+        let Asset::QueryDocument(document) = munarium_matrix_types::parse_asset(include_str!(
+            "../../fixtures/query-documents/document.yaml"
+        ))
+        .unwrap() else {
+            panic!("query document fixture")
+        };
+        let Asset::QueryContract(historical) = munarium_matrix_types::parse_asset(include_str!(
+            "../../fixtures/query-documents/joined-contract.yaml"
+        ))
+        .unwrap() else {
+            panic!("historical contract fixture")
+        };
+        let Asset::QueryContract(mut current_only) = munarium_matrix_types::parse_asset(
+            include_str!("../../fixtures/query-documents/events-contract.yaml"),
+        )
+        .unwrap() else {
+            panic!("current-state contract fixture")
+        };
+        current_only.spec.history = None;
+        let slice = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let run_date = chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        assert!(prepare_section(
+            &document,
+            &document.spec.sections[0],
+            &historical,
+            "fixture",
+            slice,
+            run_date,
+        )
+        .is_ok());
+        assert_eq!(
+            prepare_section(
+                &document,
+                &document.spec.sections[1],
+                &current_only,
+                "fixture",
+                slice,
+                run_date,
+            )
+            .unwrap_err()
+            .code,
+            "query_document_history_required"
+        );
+    }
+
+    #[test]
+    fn query_document_refuses_incomplete_or_denied_sections() {
+        use munarium_matrix_core::query_document::{
+            render_query_document, QueryDocumentRenderError, QueryDocumentSection,
+        };
+        let slice = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let parameters = std::collections::BTreeMap::new();
+        let captured = chrono::DateTime::parse_from_rfc3339("2026-09-30T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let render = |result: &TypedResult, complete: bool| {
+            render_query_document(
+                "reports/fictional",
+                "pipeline",
+                slice,
+                &[QueryDocumentSection {
+                    title: "joined",
+                    description: "Fictional amount by region",
+                    parameters: &parameters,
+                    result,
+                    complete,
+                    derivations: &[],
+                    evidence_id: "ev-fixture",
+                    snapshot: "fixture-snapshot",
+                    captured_at: captured,
+                }],
+            )
+        };
+        let mut result = table(vec![row("west", "10.00")], false);
+        assert_eq!(
+            render(&result, false).unwrap_err(),
+            QueryDocumentRenderError::Truncated
+        );
+        result.truncated = true;
+        assert_eq!(
+            render(&result, true).unwrap_err(),
+            QueryDocumentRenderError::Truncated
+        );
+        result.truncated = false;
+        result.denied_columns.push("region".into());
+        assert_eq!(
+            render(&result, true).unwrap_err(),
+            QueryDocumentRenderError::DeniedColumn
+        );
+    }
+
     fn table(rows: Vec<Row>, truncated: bool) -> TypedResult {
         TypedResult {
             schema: ResultSchema {
