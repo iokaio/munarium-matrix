@@ -375,6 +375,42 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .await
         .unwrap_err();
     assert_eq!(refusal.code, "not_covered");
+
+    // Probe a grouped response larger than the gateway's usual page size.
+    for index in 0..125 {
+        let bucket = format!("{index:03}{}", "x".repeat(36_000));
+        insert_fixture(
+            client,
+            docs_url,
+            "west",
+            &json!({"id":format!("large-group-{index}"),"region":"west","bucket":bucket}),
+        )
+        .await;
+    }
+    let large = client
+        .post(docs_url)
+        .header("x-ms-version", "2018-12-31")
+        .header("x-ms-documentdb-isquery", "true")
+        .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
+        .header("x-ms-max-item-count", "1")
+        .header("content-type", "application/query+json")
+        .json(&json!({"query":"SELECT c.bucket, COUNT(1) AS n FROM orders c WHERE c.region = @region GROUP BY c.bucket","parameters":[{"name":"@region","value":"west"}]}))
+        .send()
+        .await
+        .unwrap();
+    let large_status = large.status();
+    let large_continuation = large
+        .headers()
+        .get("x-ms-continuation")
+        .is_some_and(|v| !v.is_empty());
+    assert_eq!(large_status, StatusCode::OK);
+    let large_body: Value = large.json().await.unwrap();
+    let large_groups = large_body["Documents"].as_array().unwrap().len();
+    println!(
+        "Large GROUP BY gateway probe: groups={large_groups}, continuation={large_continuation}"
+    );
+    assert_eq!(large_groups, 126); // 125 buckets and the undefined bucket.
+    assert!(!large_continuation);
 }
 
 async fn insert_fixture(client: &Client, docs_url: &str, partition: &str, document: &Value) {
