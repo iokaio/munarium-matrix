@@ -203,13 +203,20 @@ impl FolderRoot {
 
     /// Read a regular file through the pinned capability and detect changes.
     pub fn read_bounded(&self, path: &str, limit: u64) -> Result<Vec<u8>> {
-        let path = relative(path)?;
+        let checked_path = relative(path)?;
+        if temporary(path) {
+            return Err(DocError::Temporary);
+        }
+        let path = checked_path;
         let before = self
             .directory
             .symlink_metadata(path)
             .map_err(|_| DocError::Unavailable)?;
         if !before.is_file() {
             return Err(DocError::OutOfScope);
+        }
+        if before.len() == 0 {
+            return Err(DocError::Empty);
         }
         if before.len() > limit {
             return Err(DocError::TooLarge);
@@ -317,6 +324,20 @@ mod tests {
             Some(DocError::UnsupportedMedia)
         );
         assert_eq!(skip_reason(&entry("notes.md", 1), 100), None);
+    }
+
+    #[test]
+    fn empty_and_partial_files_are_not_opened_for_content() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("source")).unwrap();
+        std::fs::write(temp.path().join("source/empty.md"), []).unwrap();
+        std::fs::write(temp.path().join("source/waiting.md.part"), b"partial").unwrap();
+        let root = FolderRoot::open(temp.path(), "source").unwrap();
+        assert_eq!(root.read_bounded("empty.md", 100), Err(DocError::Empty));
+        assert_eq!(
+            root.read_bounded("waiting.md.part", 100),
+            Err(DocError::Temporary)
+        );
     }
 
     #[test]
