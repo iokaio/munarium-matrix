@@ -769,6 +769,23 @@ pub fn compile_scope(
     .deny(&spec.policy.denied_columns)
 }
 
+/// Cosmos property access is scoped exclusively to the contract's `reads`.
+/// Result aliases and parameter names do not declare source properties.
+pub fn compile_scope_for_dialect(
+    spec: &crate::assets::QueryContractSpec,
+    dialect: &str,
+) -> munarium_matrix_core::compile::CompileScope {
+    if dialect != "cosmos" {
+        return compile_scope(spec);
+    }
+    munarium_matrix_core::compile::CompileScope::new(
+        &spec.reads.tables,
+        &spec.reads.columns,
+        &spec.parameters.keys().cloned().collect::<Vec<_>>(),
+    )
+    .deny(&spec.policy.denied_columns)
+}
+
 pub fn contract_schema(spec: &QueryContractSpec) -> ResultSchema {
     let order: Vec<String> = if spec.result.column_order.is_empty() {
         spec.result.columns.keys().cloned().collect()
@@ -838,14 +855,22 @@ pub fn validate_query_contract(doc: &QueryContractDoc) -> Vec<Finding> {
         let Some(sql) = st.inline.as_deref() else {
             continue;
         };
-        if let Err(e) = munarium_matrix_core::compile::compile(sql, dialect, &compile_scope(spec)) {
+        if let Err(e) = munarium_matrix_core::compile::compile(
+            sql,
+            dialect,
+            &compile_scope_for_dialect(spec, dialect),
+        ) {
             f.push(Finding::new(
                 "contract.statement-not-compilable",
                 &format!("spec.statementByDialect.{dialect}"),
-                format!(
-                    "{e}. Columns the statement reads that are not result columns must be \
-                     declared in `spec.reads.columns`, and tables in `spec.reads.tables`."
-                ),
+                if dialect == "cosmos" {
+                    format!("{e}. Declare the container in `spec.reads.tables` and all source properties in `spec.reads.columns`.")
+                } else {
+                    format!(
+                        "{e}. Columns the statement reads that are not result columns must be \
+                         declared in `spec.reads.columns`, and tables in `spec.reads.tables`."
+                    )
+                },
             ));
         }
     }

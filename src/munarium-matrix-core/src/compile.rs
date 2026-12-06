@@ -178,6 +178,9 @@ fn rewrite_parameters(sql: &str, declared: &[String]) -> Result<(String, Vec<Str
 
 /// Compile a contract statement.
 pub fn compile(sql: &str, dialect: &str, scope: &CompileScope) -> Result<CompiledStatement> {
+    if dialect == "cosmos" {
+        return cosmos::compile(sql, scope);
+    }
     let (rewritten, parameter_order) = rewrite_parameters(sql, &scope.parameters)?;
     let d = dialect_for(dialect)?;
     let statements = Parser::parse_sql(d.as_ref(), &rewritten)

@@ -245,6 +245,30 @@ spec:
     }
 
     #[test]
+    fn cosmos_reads_only_declared_source_properties() {
+        let cosmos = CONTRACT.replace(
+            "postgres: { inline: \"SELECT region, SUM(amount) AS pipeline_amount FROM opportunities GROUP BY region\" }",
+            "cosmos: { inline: \"SELECT c.region, SUM(c.amount) AS pipeline_amount FROM opportunities c GROUP BY c.region\" }",
+        );
+        let valid = parse_asset(&cosmos).unwrap();
+        let findings = valid.validate();
+        assert!(!findings.iter().any(validate::is_error), "{findings:?}");
+
+        // A result alias and a parameter name are not declarations to read
+        // identically named source properties.
+        for name in ["pipeline_amount", "as_of"] {
+            let changed = cosmos.replace("SUM(c.amount)", &format!("SUM(c.{name})"));
+            let findings = parse_asset(&changed).unwrap().validate();
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.code == "contract.statement-not-compilable"),
+                "{name}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
     fn kind_is_read_by_parsing_not_by_grepping() {
         // A description that MENTIONS another kind must not reroute the parse.
         let yaml = CONTRACT.replace(

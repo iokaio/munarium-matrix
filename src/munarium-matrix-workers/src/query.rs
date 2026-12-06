@@ -181,7 +181,8 @@ pub async fn execute_traced(
 
     // --- 2. Compile: parse, allowlist-walk, rewrite to placeholders.
     let declared = contract_schema(&contract.spec);
-    let scope = munarium_matrix_types::validate::compile_scope(&contract.spec);
+    let scope =
+        munarium_matrix_types::validate::compile_scope_for_dialect(&contract.spec, ctx.dialect);
 
     let statement = statement_for(contract, ctx.dialect)?;
     let compiled = compile(&statement, ctx.dialect, &scope)?;

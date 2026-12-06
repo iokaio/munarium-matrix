@@ -9,9 +9,13 @@ use sqlparser::ast::{
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
-/// Compile a single-container query. This is not wired into contract execution
-/// until the adapter can enforce the declared source and decode its results.
+/// Compile a single-container query against the declared source properties.
 pub fn compile(sql: &str, scope: &CompileScope) -> Result<CompiledStatement> {
+    if scope.tables.len() != 1 {
+        return Err(refuse(
+            "Cosmos contracts must declare exactly one container",
+        ));
+    }
     let (sql, order) = parameters(sql, &scope.parameters)?;
     let statements = Parser::parse_sql(&GenericDialect {}, &sql)
         .map_err(|e| refuse(format!("Cosmos statement did not parse: {e}")))?;
@@ -330,5 +334,12 @@ mod tests {
         .unwrap();
         assert!(compiled.sql.contains("'$1:as_of'"));
         assert!(compiled.sql.contains("@as_of"));
+    }
+
+    #[test]
+    fn refuses_contracts_with_multiple_declared_containers() {
+        let mut scope = scope();
+        scope.tables.insert("other".into());
+        assert!(compile("SELECT c.region FROM orders c", &scope).is_err());
     }
 }
