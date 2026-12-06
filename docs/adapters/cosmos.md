@@ -1,6 +1,6 @@
 # Azure Cosmos DB for NoSQL
 
-The Cosmos adapter materializes declared fields from one NoSQL container. Mode A supports a full read or an incremental watermark. Mode B returns `not_covered` because Matrix has no Cosmos query-contract compiler.
+The Cosmos adapter materializes declared fields from one NoSQL container. Mode A supports a full read or an incremental watermark. Mode B query-contract execution is not enabled and returns `not_covered`.
 
 The adapter uses Cosmos DB REST with Matrix's existing HTTP stack. This keeps the JSON numeric text available to the decoder and avoids adding the Rust SDK and its native Cosmos driver. [Rust SDK general availability](https://devblogs.microsoft.com/cosmosdb/announcing-the-general-availability-of-the-azure-cosmos-db-sdk-for-rust/)
 
@@ -15,6 +15,8 @@ Set `connection.partitionKey` to the full JSON array of values for one logical p
 If Cosmos reports that a composite index is missing, Matrix returns `not_covered` with the required paths and sort directions. The pinned Linux vNext emulator returned items missing either property of a composite ordering. Matrix refused each missing attribute by name on both initial and resumed reads. Cosmos documents that missing composite paths have undefined index entries. [Composite indexing policies](https://learn.microsoft.com/en-us/cosmos-db/indexing-policies#composite-indexes)
 
 Matrix decodes exact decimals from JSON text and refuses numbers outside the declared scale or decimal range. Cosmos documents binary64 precision for numeric properties. Matrix preserves the digits it receives. Use a declared string when the source stores exact digits as text.
+
+The [monthly orders contract](../../fixtures/assets/valid/contract.cosmos-monthly-orders.yaml) validates with the compiler; execution is disabled in this build. It binds an inclusive `month_start` and an exclusive `as_of`. Capturing a past slice requires a history-preserving source and declaration; filtering current items by date does not recreate a past database state.
 
 This source configuration reads one logical partition with the system watermark.
 

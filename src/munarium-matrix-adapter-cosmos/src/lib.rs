@@ -32,7 +32,7 @@ use transport::{Auth, AuthMode, Authorization, Query, Transport};
 use watermark::Position;
 
 const QUERY_REFUSAL: &str =
-    "Cosmos DB only materializes a declared projection; it has no Matrix query-contract compiler";
+    "Cosmos DB query-contract execution is not enabled";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Deserialize)]

@@ -69,6 +69,10 @@ declaring neither key columns nor a total ordering has no stable identity, and
 **`deniedColumns` is refused in every clause**, not just the projection — a
 column you cannot return is also a column you cannot filter on.
 
+The [Cosmos monthly orders contract](../../fixtures/assets/valid/contract.cosmos-monthly-orders.yaml)
+shows a `cosmos` statement and a date range. It validates as a compiler example;
+Cosmos Mode B execution is not enabled in this build.
+
 ## Verified questions are the regression suite
 
 ```
