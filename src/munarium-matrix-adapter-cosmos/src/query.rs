@@ -62,6 +62,11 @@ impl CosmosAdapter {
                 "Cosmos DB query needs positive row and byte limits",
             ));
         }
+        if self.partition_arity.is_none() {
+            return Err(Refusal::not_covered(
+                "Cosmos query contracts require one configured logical partition",
+            ));
+        }
         schema
             .validate()
             .map_err(|e| Refusal::not_covered(e.to_string()))?;
@@ -133,6 +138,11 @@ impl CosmosAdapter {
                     remaining_bytes,
                 )
                 .await?;
+            if page.session.is_none() {
+                return Err(Refusal::partial_result(
+                    "Cosmos DB did not return a session token for the query page",
+                ));
+            }
             remaining_bytes -= page.bytes.len() as u64;
             let docs: QueryDocuments = serde_json::from_slice(&page.bytes).map_err(|_| {
                 Refusal::source_unavailable("Cosmos DB returned a malformed query page")

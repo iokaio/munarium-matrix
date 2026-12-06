@@ -409,7 +409,11 @@ impl Transport {
             .get("x-ms-continuation")
             .filter(|value| !value.is_empty())
             .map(sensitive);
-        let session = response.headers().get("x-ms-session-token").map(sensitive);
+        let session = response
+            .headers()
+            .get("x-ms-session-token")
+            .filter(|value| !value.is_empty())
+            .map(sensitive);
         Ok(Page {
             bytes: limited_body(response, max_bytes).await?,
             continuation,

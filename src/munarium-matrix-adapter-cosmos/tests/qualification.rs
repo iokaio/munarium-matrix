@@ -2,6 +2,7 @@
 mod support;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,7 @@ impl Reply {
 struct FixtureState {
     transcript: Arc<Mutex<(VecDeque<Reply>, Vec<Request>)>>,
     metadata: Value,
+    omit_session: Arc<AtomicBool>,
 }
 
 struct Request {
@@ -105,7 +107,9 @@ async fn query(
     )
         .into_response();
     let headers = response.headers_mut();
-    headers.insert("x-ms-session-token", SESSION_TOKEN.parse().unwrap());
+    if !state.omit_session.load(Ordering::Relaxed) {
+        headers.insert("x-ms-session-token", SESSION_TOKEN.parse().unwrap());
+    }
     if let Some(continuation) = reply.continuation {
         headers.insert("x-ms-continuation", continuation.parse().unwrap());
     }
@@ -134,6 +138,7 @@ impl Fixture {
         let state = FixtureState {
             transcript: Arc::new(Mutex::new((replies.into(), vec![]))),
             metadata: metadata_response,
+            omit_session: Arc::new(AtomicBool::new(false)),
         };
         let path = format!("/dbs/{DATABASE}/colls/{CONTAINER}");
         let app = Router::new()
@@ -266,6 +271,52 @@ async fn schema_aware_queries_refuse_partial_or_ambiguous_results() {
         assert_eq!(error.code, expected);
         fixture.requests();
     }
+}
+
+#[tokio::test]
+async fn schema_aware_queries_require_a_partition_and_session_token() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let unpartitioned = Fixture::open(vec![]).await;
+    let adapter = CosmosAdapter::from_source(&source(&unpartitioned.origin, false), |_| {
+        Ok::<_, ()>(fictional_key())
+    })
+    .unwrap();
+    let refusal = adapter
+        .execute_with_schema(
+            "SELECT c.id FROM orders c",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "not_covered");
+    unpartitioned.requests();
+
+    let fixture = Fixture::open(vec![Reply::page(&[r#"{"id":"a"}"#], None)]).await;
+    fixture.state.omit_session.store(true, Ordering::Relaxed);
+    let adapter = CosmosAdapter::from_source(&source(&fixture.origin, true), |_| {
+        Ok::<_, ()>(fictional_key())
+    })
+    .unwrap();
+    let refusal = adapter
+        .execute_with_schema(
+            "SELECT c.id FROM orders c",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "partial_result");
+    fixture.requests();
 }
 
 #[tokio::test]
