@@ -31,8 +31,7 @@ use projection::{attribute_error, Attribute};
 use transport::{Auth, AuthMode, Authorization, Query, Transport};
 use watermark::Position;
 
-const QUERY_REFUSAL: &str =
-    "Cosmos DB query-contract execution is not enabled";
+const QUERY_REFUSAL: &str = "Cosmos DB query-contract execution is not enabled";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Deserialize)]
@@ -42,9 +41,19 @@ struct Connection {
     database: String,
     #[serde(default)]
     auth: AuthMode,
+    #[serde(default)]
+    query_consistency: QueryConsistency,
     emulator_endpoint: Option<String>,
     partition_key: Option<Vec<serde_json::Value>>,
     columns: Vec<Attribute>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum QueryConsistency {
+    #[default]
+    Session,
+    Strong,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +80,7 @@ pub struct CosmosAdapter {
     keys: Vec<String>,
     columns: Vec<Column>,
     partition_arity: Option<usize>,
+    query_consistency: QueryConsistency,
     transport: Transport,
 }
 
@@ -229,6 +239,7 @@ impl CosmosAdapter {
             keys: keys.clone(),
             columns,
             partition_arity,
+            query_consistency: connection.query_consistency,
             transport: Transport {
                 client,
                 auth,
@@ -329,7 +340,7 @@ impl CosmosAdapter {
             query: format!("SELECT {fields} FROM c"),
             parameters: vec![],
             composite_index: None,
-            session_consistency: false,
+            consistency: None,
         };
         if let Some(position) = &position {
             position.apply(&mut query);

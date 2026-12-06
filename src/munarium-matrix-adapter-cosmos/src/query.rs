@@ -14,7 +14,7 @@ use serde::{de::MapAccess, Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 use crate::transport::{Parameter, Query};
-use crate::{projection, CosmosAdapter};
+use crate::{projection, CosmosAdapter, QueryConsistency};
 
 #[derive(Deserialize)]
 struct QueryDocuments {
@@ -111,7 +111,10 @@ impl CosmosAdapter {
             query: statement.into(),
             parameters: bound,
             composite_index: None,
-            session_consistency: true,
+            consistency: Some(match self.query_consistency {
+                QueryConsistency::Session => "Session",
+                QueryConsistency::Strong => "Strong",
+            }),
         };
         let started_at = Utc::now();
         let auth = self
@@ -138,7 +141,7 @@ impl CosmosAdapter {
                     remaining_bytes,
                 )
                 .await?;
-            if page.session.is_none() {
+            if self.query_consistency == QueryConsistency::Session && page.session.is_none() {
                 return Err(Refusal::partial_result(
                     "Cosmos DB did not return a session token for the query page",
                 ));
@@ -178,7 +181,9 @@ impl CosmosAdapter {
                 ));
             }
             continuation = Some(next);
-            session = page.session.or(session);
+            if self.query_consistency == QueryConsistency::Session {
+                session = page.session.or(session);
+            }
         }
         Ok(ExecutedResult {
             result: TypedResult {
@@ -189,7 +194,13 @@ impl CosmosAdapter {
                 authorization_class: AuthorizationClass::default(),
             },
             snapshot_marker: None,
-            isolation: Some("session consistency; no snapshot isolation".into()),
+            isolation: Some(
+                match self.query_consistency {
+                    QueryConsistency::Session => "session consistency; no snapshot isolation",
+                    QueryConsistency::Strong => "strong consistency; no snapshot isolation",
+                }
+                .into(),
+            ),
             engine: Some("Azure Cosmos DB for NoSQL".into()),
             statement_id: None,
             started_at,

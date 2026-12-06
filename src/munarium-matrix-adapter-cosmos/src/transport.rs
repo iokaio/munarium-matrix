@@ -371,7 +371,7 @@ pub(crate) struct Query {
     #[serde(skip)]
     pub(crate) composite_index: Option<String>,
     #[serde(skip)]
-    pub(crate) session_consistency: bool,
+    pub(crate) consistency: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -460,8 +460,8 @@ impl Transport {
                     .header("x-ms-max-item-count", count)
                     .header(CONTENT_TYPE, "application/query+json")
                     .json(query);
-                if query.session_consistency {
-                    request = request.header("x-ms-consistency-level", "Session");
+                if let Some(consistency) = query.consistency {
+                    request = request.header("x-ms-consistency-level", consistency);
                 }
                 if let Some(key) = &self.partition_key {
                     request = request.header("x-ms-documentdb-partitionkey", key);
@@ -575,7 +575,7 @@ mod tests {
                 value: hostile.into(),
             }],
             composite_index: None,
-            session_consistency: false,
+            consistency: None,
         };
         let body = serde_json::to_value(&query).unwrap();
         assert_eq!(body["query"], query.query);

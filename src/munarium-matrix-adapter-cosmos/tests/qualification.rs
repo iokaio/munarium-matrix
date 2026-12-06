@@ -508,6 +508,46 @@ async fn schema_aware_queries_require_a_partition_and_session_token() {
 }
 
 #[tokio::test]
+async fn schema_aware_queries_report_configured_strong_consistency() {
+    use munarium_matrix_core::{Column, ColumnType, ResultSchema, RowIdRule};
+    let fixture = Fixture::open(vec![Reply::page(&[r#"{"id":"a"}"#], None)]).await;
+    fixture.state.omit_session.store(true, Ordering::Relaxed);
+    let mut declaration = source(&fixture.origin, true);
+    declaration
+        .spec
+        .connection
+        .insert("queryConsistency".into(), json!("strong"));
+    let adapter =
+        CosmosAdapter::from_source(&declaration, |_| Ok::<_, ()>(fictional_key())).unwrap();
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let result = adapter
+        .execute_with_schema(
+            "SELECT c.id FROM orders c",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.isolation.as_deref(),
+        Some("strong consistency; no snapshot isolation")
+    );
+    let requests = fixture.requests();
+    assert_eq!(requests[0].header("x-ms-consistency-level"), Some("Strong"));
+    declaration
+        .spec
+        .connection
+        .insert("queryConsistency".into(), json!("eventual"));
+    assert!(CosmosAdapter::from_source(&declaration, |_| Ok::<_, ()>(fictional_key())).is_err());
+}
+
+#[tokio::test]
 async fn rejects_policy_delegation_and_discloses_unsupported_sync_declarations() {
     let fixture = Fixture::open(vec![]).await;
     let valid = source(&fixture.origin, true);
