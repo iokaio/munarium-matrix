@@ -136,6 +136,27 @@ fn compile_for_source(
             expression(&item.expr, binding, scope, source_columns)?;
         }
     }
+    let grouped =
+        matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if !exprs.is_empty());
+    let aggregate = select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            has_aggregate(expr)
+        }
+        _ => false,
+    }) || query
+        .order_by
+        .as_ref()
+        .is_some_and(|order| order.exprs.iter().any(|item| has_aggregate(&item.expr)));
+    if (grouped || aggregate)
+        && !scope.columns.iter().any(|key| {
+            select
+                .selection
+                .as_ref()
+                .is_some_and(|expr| pins_key(expr, binding, key))
+        })
+    {
+        return Err(refuse("cross-partition aggregation is not supported"));
+    }
     let canonical = statements[0].to_string();
     // Only the compiler introduces positional placeholders; the lexer below
     // rejects caller-supplied '$' and '@' outside string literals.
@@ -479,7 +500,7 @@ mod tests {
 
     #[test]
     fn accepts_a_parameterized_grouped_query() {
-        let sql = "SELECT c.region, SUM(c.amount) AS total FROM orders c WHERE c.created <= :as_of GROUP BY c.region ORDER BY c.region";
+        let sql = "SELECT c.region, SUM(c.amount) AS total FROM orders c WHERE c.region = 'west' AND c.created <= :as_of GROUP BY c.region ORDER BY c.region";
         let compiled = compile(sql, &scope()).unwrap();
         assert!(compiled.sql.contains("@as_of"));
         assert_eq!(compiled.parameter_order, ["as_of"]);
@@ -566,6 +587,13 @@ mod tests {
         assert!(err
             .message
             .contains("cross-partition aggregation is not supported"));
+        let unbounded =
+            compile("SELECT SUM(c.amount) AS total FROM orders c", &scope()).unwrap_err();
+        assert_eq!(unbounded.code, "not_covered");
+        assert!(unbounded
+            .message
+            .contains("cross-partition aggregation is not supported"));
+        assert!(compile("SELECT SUM(c.amount) AS total FROM orders c WHERE c.region = 'west' OR c.created = :as_of", &scope()).is_err());
     }
 
     #[test]
