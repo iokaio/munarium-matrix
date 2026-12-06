@@ -27,6 +27,7 @@ pub mod checkpoint;
 pub mod compile;
 pub mod derivation;
 pub mod planner;
+pub mod query_document;
 pub mod refusal;
 pub mod render;
 pub mod result;
