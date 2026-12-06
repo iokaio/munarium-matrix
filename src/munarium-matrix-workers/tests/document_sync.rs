@@ -596,8 +596,25 @@ spec:
     assert!(denials
         .iter()
         .any(|event| event.item_id == "a.txt" && event.reason == "deleted"));
+    std::fs::rename(folder.join("b.txt"), folder.join("renamed.txt")).unwrap();
+    // Reopen the connector to exercise durable state rather than process memory.
+    let reopened = FolderDocumentSource::from_asset(&doc, directory.path().to_owned()).unwrap();
+    run_document_sync(&store, &key, &reopened, &doc.spec, &clients, &cancel)
+        .await
+        .unwrap();
+    let mut page = store.begin_document_page(&key).await.unwrap();
+    assert!(!page.item("b.txt").await.unwrap().unwrap().present);
+    assert!(page.item("renamed.txt").await.unwrap().unwrap().present);
+    drop(page);
+    let denials = store
+        .list_document_denials(&key.tenant, "", 100)
+        .await
+        .unwrap();
+    assert!(denials
+        .iter()
+        .any(|event| event.item_id == "b.txt" && event.reason == "deleted"));
     let before = server.document_count();
-    run_document_sync(&store, &key, &source, &doc.spec, &clients, &cancel)
+    run_document_sync(&store, &key, &reopened, &doc.spec, &clients, &cancel)
         .await
         .unwrap();
     assert_eq!(server.document_count(), before);
