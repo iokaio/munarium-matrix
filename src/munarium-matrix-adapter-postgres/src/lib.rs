@@ -405,7 +405,7 @@ impl SourceAdapter for PostgresAdapter {
         projection: &[String],
         checkpoint: &Checkpoint,
         read: ReadMode<'_>,
-        _identity: &EffectiveIdentity,
+        identity: &EffectiveIdentity,
         limits: Limits,
     ) -> Result<RecordBatch> {
         let mode = read.mode;
@@ -420,6 +420,12 @@ impl SourceAdapter for PostgresAdapter {
         }
 
         if mode == SyncMode::Cdc {
+            if identity.credential_ref.is_some() {
+                return Err(Refusal::invalid(
+                    "cdc_class_credentials_not_supported",
+                    "PostgreSQL CDC does not support class-specific credentials",
+                ));
+            }
             return self.read_cdc(entity, projection, checkpoint, limits).await;
         }
 
@@ -831,6 +837,34 @@ fn classify_pg_error(e: &sqlx::Error) -> Refusal {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn cdc_refuses_class_specific_credentials_before_connecting() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://fixture@127.0.0.1/fixture")
+            .unwrap();
+        let adapter = super::PostgresAdapter::from_pool("fixture", pool, "public", "fixture");
+        let identity = munarium_matrix_adapter::EffectiveIdentity {
+            class: Some("class".into()),
+            credential_ref: Some("env:CLASS".into()),
+            principal: "fixture".into(),
+        };
+        let error = adapter
+            .read_batch(
+                "records",
+                &["id".into()],
+                &Checkpoint::start("fixture", "records", "1"),
+                ReadMode::of(SyncMode::Cdc),
+                &identity,
+                Limits {
+                    max_rows: 10,
+                    max_bytes: 1024,
+                    timeout_ms: 1000,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "cdc_class_credentials_not_supported");
+    }
     #[test]
     fn configured_cdc_names_replace_the_convention_one_at_a_time() {
         let base = super::cdc_objects("crm");

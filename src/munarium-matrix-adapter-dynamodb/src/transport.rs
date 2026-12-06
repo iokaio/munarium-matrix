@@ -34,6 +34,16 @@ const RETRIES: u32 = 3;
 const MAX_RETRY_TOKENS: u32 = 500;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(25);
 
+fn require_emulator_opt_in(test_build: bool, flag: Option<&str>) -> Result<()> {
+    if test_build || flag == Some("1") {
+        Ok(())
+    } else {
+        Err(Refusal::policy_denied(
+            "DynamoDB Local requires MUNARIUM_MATRIX_DYNAMODB_LOCAL=1 for development or testing",
+        ))
+    }
+}
+
 // Credential-bearing structures intentionally do not implement Debug or Display.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Credentials {
@@ -61,7 +71,6 @@ impl Credentials {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn local() -> Self {
         Self::new(
             "FictionalLocalKey".into(),
@@ -69,6 +78,23 @@ impl Credentials {
             None,
         )
         .unwrap()
+    }
+
+    fn from_class_secret(secret: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct ClassSecret {
+            access_key_id: String,
+            secret_access_key: String,
+            #[serde(default)]
+            session_token: Option<String>,
+        }
+        let value: ClassSecret = serde_json::from_str(secret).map_err(|_| credential_error())?;
+        Self::new(
+            value.access_key_id,
+            value.secret_access_key,
+            value.session_token,
+        )
     }
 }
 
@@ -319,12 +345,15 @@ pub(crate) struct Transport {
     client: Client,
     provider: Result<Provider>,
     retry_quota: AtomicU32,
+    emulator: bool,
+    class_bound: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
     Describe,
     Scan,
+    ExecuteStatement,
 }
 
 #[derive(Debug)]
@@ -355,6 +384,7 @@ impl Operation {
         match self {
             Self::Describe => "DynamoDB_20120810.DescribeTable",
             Self::Scan => "DynamoDB_20120810.Scan",
+            Self::ExecuteStatement => "DynamoDB_20120810.ExecuteStatement",
         }
     }
 }
@@ -392,7 +422,64 @@ impl Transport {
             })?,
             provider,
             retry_quota: AtomicU32::new(MAX_RETRY_TOKENS),
+            emulator: false,
+            class_bound: false,
         })
+    }
+
+    /// DynamoDB Local uses fictional credentials and cannot reach a non-loopback host.
+    pub(crate) fn emulator(region: &str, raw: &str, egress: &EgressSpec) -> Result<Self> {
+        let flag = std::env::var("MUNARIUM_MATRIX_DYNAMODB_LOCAL").ok();
+        require_emulator_opt_in(cfg!(test), flag.as_deref())?;
+        let url = Url::parse(raw)
+            .map_err(|_| Refusal::policy_denied("invalid DynamoDB Local endpoint"))?;
+        let host = check_endpoint_host(&url, egress)?;
+        if !raw.starts_with("http://127.0.0.1:")
+            || !egress.allow_private_ranges
+            || host != "127.0.0.1"
+            || url.scheme() != "http"
+            || url.port().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+        {
+            return Err(Refusal::policy_denied(
+                "DynamoDB Local requires an allowlisted loopback HTTP origin with a port",
+            ));
+        }
+        let mut transport = Self::new(
+            region,
+            url,
+            egress,
+            Ok(Provider::Static(Credentials::local())),
+        )?;
+        transport.emulator = true;
+        Ok(transport)
+    }
+
+    /// A class gets a separate client, credential provider and retry quota.
+    pub(crate) fn for_class(
+        region: &str,
+        fips: bool,
+        emulator_endpoint: Option<&str>,
+        egress: &EgressSpec,
+        secret: &str,
+    ) -> Result<Self> {
+        let credentials = Credentials::from_class_secret(secret)?;
+        let mut transport = if let Some(endpoint) = emulator_endpoint {
+            if fips {
+                return Err(Refusal::not_covered(
+                    "DynamoDB Local cannot use the AWS FIPS endpoint",
+                ));
+            }
+            let mut transport = Self::emulator(region, endpoint, egress)?;
+            transport.provider = Ok(Provider::Static(credentials));
+            transport
+        } else {
+            let url = aws_endpoint("dynamodb", region, fips, egress)?;
+            Self::new(region, url, egress, Ok(Provider::Static(credentials)))?
+        };
+        transport.class_bound = true;
+        Ok(transport)
     }
 
     #[cfg(test)]
@@ -408,6 +495,12 @@ impl Transport {
     }
 
     pub(crate) fn principal(&self) -> &'static str {
+        if self.class_bound {
+            return "dynamodb-class-credential";
+        }
+        if self.emulator {
+            return "dynamodb-local";
+        }
         match self.provider {
             Ok(Provider::Static(_)) => "aws-environment",
             Ok(Provider::Web(_)) => "aws-web-identity",
@@ -1019,6 +1112,43 @@ mod tests {
         routing::{get, post},
         Json, Router,
     };
+
+    #[test]
+    fn emulator_requires_explicit_development_opt_in() {
+        assert_eq!(
+            require_emulator_opt_in(false, None).unwrap_err().code,
+            "policy_denied"
+        );
+        assert!(require_emulator_opt_in(false, Some("true")).is_err());
+        assert!(require_emulator_opt_in(false, Some("1")).is_ok());
+        assert!(require_emulator_opt_in(true, None).is_ok());
+    }
+
+    #[test]
+    fn class_secret_accepts_a_session_token_without_exposing_it() {
+        let secret = serde_json::json!({
+            "accessKeyId": "FixtureSessionKey",
+            "secretAccessKey": "local-only-session",
+            "sessionToken": "fictional-session-token"
+        })
+        .to_string();
+        let credentials = Credentials::from_class_secret(&secret).unwrap();
+        let headers = signed_headers(
+            "127.0.0.1:8000",
+            "us-east-1",
+            Operation::ExecuteStatement.target(),
+            b"{}",
+            &credentials,
+        )
+        .unwrap();
+        assert!(headers["authorization"].is_sensitive());
+        assert!(headers["x-amz-security-token"].is_sensitive());
+        assert_eq!(headers["x-amz-security-token"], "fictional-session-token");
+        assert!(Credentials::from_class_secret(
+            r#"{"accessKeyId":"FixtureKey","secretAccessKey":"local-only","unexpected":true}"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn regional_endpoints_match_supported_partitions_and_fips_variants() {

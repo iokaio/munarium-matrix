@@ -16,12 +16,36 @@
 
 using System.Net;
 using System.Reflection;
+using System.Text.Json;
+using Ioka.Munarium.Matrix.Client.Examples;
 using Xunit;
 
 namespace Ioka.Munarium.Matrix.Client.Tests;
 
 public class ConformanceTests
 {
+    [Fact]
+    public async Task QueryDocumentExampleUsesTypedControlRoutes()
+    {
+        var (client, stub) = Stub.Over(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/v1/assets" => Stub.Ok("""{"asset_ref":"fictional-pipeline-dotnet@1","kind":"QueryDocument","unchanged":false}"""),
+            "/v1/query-documents/fictional-pipeline-dotnet/runs" => Stub.Ok("""{"accepted":1,"jobs":["sjb-1"],"detail":"queued"}"""),
+            "/v1/query-documents/fictional-pipeline-dotnet/slices" => Stub.Ok("""{"slices":[{"slice":"2026-09-30","job_id":"sjb-1","state":"failed","refusal":{"class":"invalid","code":"query_document_slice_changed","message":"changed"},"path":"reports/report.md","published":true}]}"""),
+            _ => throw new InvalidOperationException("unexpected route"),
+        });
+        using var _ = client;
+        await QueryDocumentExample.RunAsync(client);
+        using var asset = JsonDocument.Parse(stub.Bodies[0]);
+        Assert.Equal("QueryDocument", asset.RootElement.GetProperty("kind").GetString());
+        Assert.Equal(2, asset.RootElement.GetProperty("spec").GetProperty("sections").GetArrayLength());
+        Assert.True(asset.RootElement.GetProperty("spec").GetProperty("sections")[0].GetProperty("parameters").GetProperty("as_of").GetProperty("slice").GetBoolean());
+        using var run = JsonDocument.Parse(stub.Bodies[1]);
+        Assert.Equal("2026-09-30", run.RootElement.GetProperty("slice").GetString());
+        var status = await client.QueryDocumentSlicesAsync("fictional-pipeline-dotnet");
+        Assert.True(status[0].Published);
+        Assert.Equal("query_document_slice_changed", status[0].Refusal!.Code);
+    }
     [Fact]
     public async Task VersionReportsLockstepFromTheServicesOwnWord()
     {
@@ -70,6 +94,19 @@ public class ConformanceTests
         // Re-applying identical bytes is ordinary GitOps, not an error.
         Assert.True(outcome.Unchanged);
         Assert.Contains("kind: DataSource", stub.Bodies[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CosmosContractYamlIsForwardedUnchanged()
+    {
+        const string contract = "kind: QueryContract\nspec:\n  parameters:\n    tenant: {type: string}\n    as_of: {type: date}\n  statementByDialect:\n    cosmos:\n      inline: \"SELECT c.region, SUM(c.amount) AS total FROM orders c WHERE c.tenant = :tenant AND c.ordered_on < :as_of GROUP BY c.region\"\n";
+        var (client, stub) = Stub.Over(_ => Stub.Ok("""
+            {"asset_ref":"orders@1","kind":"QueryContract","unchanged":false,"findings":[]}
+            """));
+        using var _ = client;
+        var outcome = await client.ApplyAsync(contract);
+        Assert.Equal("orders@1", outcome.AssetRef);
+        Assert.Equal(contract, stub.Bodies[0]);
     }
 
     [Fact]
@@ -367,11 +404,22 @@ public class ConformanceTests
                 .Append(t.Name))
             .Where(name =>
                 name.Contains("sql", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("query", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("statement", StringComparison.OrdinalIgnoreCase))
+                || name.Contains("statement", StringComparison.OrdinalIgnoreCase)
+                || (name.Contains("query", StringComparison.OrdinalIgnoreCase)
+                    && !name.Contains("QueryDocument", StringComparison.Ordinal)))
             .ToList();
 
         Assert.Empty(offenders);
+        // QueryDocument is a declared asset, so its name is legitimate; the
+        // surface must still expose no free-form query input parameter.
+        var freeFormParameters = typeof(MatrixClient).GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .SelectMany(method => method.GetParameters())
+            .Where(parameter => parameter.Name is not null &&
+                (parameter.Name.Equals("query", StringComparison.OrdinalIgnoreCase)
+                || parameter.Name.Contains("sql", StringComparison.OrdinalIgnoreCase)
+                || parameter.Name.Contains("statement", StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        Assert.Empty(freeFormParameters);
     }
 
     [Fact]

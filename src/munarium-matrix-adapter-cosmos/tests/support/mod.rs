@@ -5,6 +5,43 @@ use munarium_matrix_core::checkpoint::Checkpoint;
 use munarium_matrix_types::assets::DataSourceDoc;
 use serde_json::json;
 
+pub const QUERY_CLASS: &str = "restricted";
+pub const QUERY_CREDENTIAL: &str = "fixture:cosmos-class";
+
+pub fn query_source(mut source: DataSourceDoc) -> DataSourceDoc {
+    source.spec.authorization.strategy =
+        munarium_matrix_types::assets::AuthorizationStrategy::PerClassPrincipals;
+    source.spec.authorization.classes =
+        vec![munarium_matrix_types::assets::AuthorizationClassSpec {
+            name: QUERY_CLASS.into(),
+            access_level: 2,
+            compartments: vec!["sales".into()],
+            credential_ref: Some(QUERY_CREDENTIAL.into()),
+        }];
+    source
+}
+
+pub fn query_client(
+    source: &DataSourceDoc,
+) -> Result<munarium_matrix_adapter_cosmos::CosmosAdapter, Box<munarium_matrix_core::Refusal>> {
+    let source = query_source(source.clone());
+    munarium_matrix_adapter_cosmos::CosmosAdapter::from_source_for_class(
+        &source,
+        QUERY_CLASS,
+        QUERY_CREDENTIAL,
+        |_| Ok::<_, ()>(fictional_key()),
+    )
+    .map_err(Box::new)
+}
+
+pub fn query_identity() -> EffectiveIdentity {
+    EffectiveIdentity {
+        class: Some(QUERY_CLASS.into()),
+        credential_ref: Some(QUERY_CREDENTIAL.into()),
+        principal: "fictional-class".into(),
+    }
+}
+
 pub const CONTAINER: &str = "orders";
 pub const DATABASE: &str = "matrix_fixture";
 pub const COLUMNS: [&str; 6] = ["id", "region", "_ts", "units", "amount", "active"];

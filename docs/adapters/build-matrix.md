@@ -22,14 +22,47 @@ silently substitutes a different adapter: it refuses, by name.
 | **[landing](#landing)** | manifest + snapshot, over `file` and Azure Blob (`store: az`, managed identity) | `not_covered` | `sealed_result` | filesystem adapter/worker scenarios and a Server 1.4.0 fixture test. Earlier Azure managed-identity coverage predates 1.5. |
 | **mysql** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `mysql` tier |
 | **sqlserver** | snapshot + watermark | yes | `sealed_result` | compose, 7/7 in the `sqlserver` tier |
-| [**cosmos**](cosmos.md) | snapshot + watermark, deletion detection unavailable | `not_covered` — declared projections only | `sealed_result` | Axum fake and Linux vNext emulator (AMD64). Live service testing pending. |
-| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | `not_covered` | `sealed_result` | Axum protocol tests and DynamoDB Local 3.3.2 on amd64. Live service and worker coverage testing pending. |
+| [**cosmos**](cosmos.md) | snapshot + watermark, deletion detection unavailable | [Cosmos SQL](cosmos.md) — partition-bound aggregates and cross-partition projections | `sealed_result` | Axum fake and Linux vNext emulator (AMD64). Live service testing pending. |
+| [**dynamodb**](dynamodb.md) | snapshot + watermark Scan | [PartiQL SELECT](dynamodb.md#mode-b-queries); key-bounded or explicitly declared, budgeted scan | `sealed_result` | Axum protocol tests, DynamoDB Local and a local Server search fixture. Live AWS qualification pending. |
 | **[Document sources](document-sources.md)** | Version-pinned binary sync when a connector is registered | — | Resume by cursor and Server path plus content hash | Foundation transport fakes and opt-in PostgreSQL worker tests. See local and live validation by connector. |
 | *Enterprise adapters* — databricks, snowflake, bigquery, cube, dbt | — | — | — | **not in this repository**; registered through `adapters::AdapterRegistry`, and refused by a core build as `adapter_not_available` |
 
+Class-specific credentials open a separate connection for PostgreSQL, MySQL and
+SQL Server. Cosmos DB and DynamoDB support class-specific credentials for Mode B;
+their Mode A reads use the source identity. PostgreSQL CDC requires source-native
+credentials; it refuses a class-specific credential. Landing and registered
+Enterprise adapters refuse class-specific credential binding. Probe and
+introspection describe the DataSource principal. Mode A refuses multi-class
+sources because this release cannot verify distinct destinations; see the
+[Mode A guide](../guides/mode-a-materialize.md).
+
+Sync checkpoints and schema fingerprints are stored per source version and
+authorization class. On upgrade, Matrix copies a legacy checkpoint when its
+source version declares one class whose credential matches the former source
+principal. It copies a legacy fingerprint only when the source has one stored
+version. State whose class or version cannot be established remains in the
+legacy tables; the class starts with no checkpoint or fingerprint. Legacy
+reconcile jobs without an identifiable class are refused and can be submitted
+again after checking the source declaration.
+
+Query documents use each section’s Mode B contract path. Their PostgreSQL
+worker test covers joined tables and two slices against a Server test double.
+A separate local Server 1.5.2 and Lens CPU 1.5.2 run indexed and searched
+both paths. A separate DynamoDB Local fixture exercised Server search; live
+AWS and Cosmos service qualification remain pending.
+See the [query-document guide](../guides/query-documents.md).
+
 The [document connector matrix](document-sources.md#connector-coverage) lists
-change detection, ACL coverage, registration and validation for all nine
+change detection, ACL coverage, registration and validation for all ten
 connectors.
+
+The registered [folder source](local-folder.md) reads a read-only mounted
+directory, uses content hashes for versions and requires a Server class for
+the entire source. The fictional Docker example exercises sync and retrieval
+against a local Server; cloud-synced files must be available offline.
+
+The [DynamoDB query-document guide](../guides/dynamodb-query-documents.md)
+describes the separately run Server search fixture and its integration status.
 
 **What an Enterprise adapter must satisfy** is a specification, not an
 inventory of runs: exact decimals survive the wire at their declared scale; a

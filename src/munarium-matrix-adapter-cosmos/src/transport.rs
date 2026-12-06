@@ -76,6 +76,7 @@ pub(crate) enum AuthMode {
 
 // Neither this type nor the transport prints credential material.
 pub(crate) enum Auth {
+    ClassToken(String),
     ManagedIdentity {
         endpoint: Url,
         platform_header: Option<HeaderValue>,
@@ -107,6 +108,17 @@ pub(crate) fn allow_host(allow_hosts: &[String], endpoint: &Url) -> Result<()> {
 }
 
 impl Auth {
+    pub(crate) fn class_token(token: &str) -> Result<Self> {
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err(credential("invalid Cosmos DB class access token"));
+        }
+        Ok(Self::ClassToken(token.to_owned()))
+    }
+
     pub(crate) fn new(
         mode: AuthMode,
         allow_hosts: &[String],
@@ -203,6 +215,7 @@ impl Auth {
 
     pub(crate) async fn authorize(&self, client: &Client) -> Result<Authorization> {
         let request = match self {
+            Self::ClassToken(token) => return Ok(Authorization::Aad(token.clone())),
             Self::ManagedIdentity {
                 endpoint,
                 platform_header,
@@ -370,11 +383,15 @@ pub(crate) struct Query {
     pub(crate) parameters: Vec<Parameter>,
     #[serde(skip)]
     pub(crate) composite_index: Option<String>,
+    #[serde(skip)]
+    pub(crate) consistency: Option<&'static str>,
+    #[serde(skip)]
+    pub(crate) optimistic_direct: bool,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Parameter {
-    pub(crate) name: &'static str,
+    pub(crate) name: String,
     pub(crate) value: serde_json::Value,
 }
 
@@ -382,6 +399,7 @@ pub(crate) struct Page {
     pub(crate) bytes: Vec<u8>,
     pub(crate) continuation: Option<HeaderValue>,
     pub(crate) session: Option<HeaderValue>,
+    pub(crate) requires_distribution: bool,
 }
 
 impl Transport {
@@ -407,11 +425,29 @@ impl Transport {
             .get("x-ms-continuation")
             .filter(|value| !value.is_empty())
             .map(sensitive);
-        let session = response.headers().get("x-ms-session-token").map(sensitive);
+        let session = response
+            .headers()
+            .get("x-ms-session-token")
+            .filter(|value| !value.is_empty())
+            .map(sensitive);
+        let requires_distribution = match response
+            .headers()
+            .get("x-ms-cosmos-query-requiresdistribution")
+        {
+            None => false,
+            Some(value) if value.as_bytes().eq_ignore_ascii_case(b"true") => true,
+            Some(value) if value.as_bytes().eq_ignore_ascii_case(b"false") => false,
+            Some(_) => {
+                return Err(Refusal::partial_result(
+                    "Cosmos DB returned an invalid query distribution marker",
+                ))
+            }
+        };
         Ok(Page {
             bytes: limited_body(response, max_bytes).await?,
             continuation,
             session,
+            requires_distribution,
         })
     }
 
@@ -454,6 +490,14 @@ impl Transport {
                     .header("x-ms-max-item-count", count)
                     .header(CONTENT_TYPE, "application/query+json")
                     .json(query);
+                if let Some(consistency) = query.consistency {
+                    request = request.header("x-ms-consistency-level", consistency);
+                }
+                if query.optimistic_direct {
+                    request = request
+                        .header("x-ms-documentdb-query-iscontinuationexpected", "false")
+                        .header("x-ms-cosmos-query-optimisticdirectexecute", "true");
+                }
                 if let Some(key) = &self.partition_key {
                     request = request.header("x-ms-documentdb-partitionkey", key);
                 } else {
@@ -553,6 +597,43 @@ async fn limited_body(mut response: Response, limit: u64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn class_access_tokens_remain_bound_to_their_own_auth_state() {
+        let client = Client::new();
+        let a = Auth::class_token("fictional-token-a").unwrap();
+        let b = Auth::class_token("fictional-token-b").unwrap();
+        assert!(
+            matches!(a.authorize(&client).await.unwrap(), Authorization::Aad(value) if value == "fictional-token-a")
+        );
+        assert!(
+            matches!(b.authorize(&client).await.unwrap(), Authorization::Aad(value) if value == "fictional-token-b")
+        );
+        assert!(Auth::class_token("").is_err());
+        assert!(Auth::class_token("line\nbreak").is_err());
+    }
+
+    #[test]
+    fn dynamic_query_parameter_stays_out_of_statement_text() {
+        let hostile = "' OR true; DELETE FROM c --";
+        let parameter_name = "customer";
+        let name = format!("@{parameter_name}");
+        let query = Query {
+            query: "SELECT c.id FROM c WHERE c.customer = @customer".into(),
+            parameters: vec![Parameter {
+                name,
+                value: hostile.into(),
+            }],
+            composite_index: None,
+            consistency: None,
+            optimistic_direct: false,
+        };
+        let body = serde_json::to_value(&query).unwrap();
+        assert_eq!(body["query"], query.query);
+        assert!(!body["query"].as_str().unwrap().contains(hostile));
+        assert_eq!(body["parameters"][0]["name"], "@customer");
+        assert_eq!(body["parameters"][0]["value"], hostile);
+    }
 
     #[test]
     fn identity_requests_use_the_cosmos_audience_and_federated_assertion() {

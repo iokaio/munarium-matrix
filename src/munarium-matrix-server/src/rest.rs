@@ -408,6 +408,21 @@ async fn get_contract(
 ) -> ApiResult<Response> {
     get_kind(&state, &headers, "QueryContract", &name).await
 }
+async fn list_query_documents(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AssetListResponse>> {
+    list_kind(&state, &headers, "QueryDocument", &q).await
+}
+
+async fn get_query_document(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    get_kind(&state, &headers, "QueryDocument", &name).await
+}
 async fn list_metric_views(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ListQuery>,
@@ -694,18 +709,18 @@ async fn verify_semantic_view(
 
     let doc = crate::runtime::load_semantic_view(&state, &caller.tenant, &name, Some(kind)).await?;
     let view = doc.as_view();
-    let wiring = crate::runtime::wire(&state, &caller.tenant, view.source()).await?;
-
-    let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
+    let source = crate::runtime::load_data_source(&state, &caller.tenant, view.source()).await?;
+    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     let class = classes
         .iter()
         .max_by_key(|c| c.access_level)
         .ok_or_else(|| {
             Refusal::policy_delegation_unavailable(format!(
                 "source '{}' resolved no authorization class",
-                wiring.source.metadata.name
+                source.metadata.name
             ))
         })?;
+    let wiring = crate::runtime::wire_for_class(&state, source, class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = std::collections::BTreeMap::new();
 
@@ -818,9 +833,9 @@ pub(crate) async fn op_verify_contract(
     via: &str,
 ) -> ApiResult<VerifyResponse> {
     let contract = crate::runtime::load_contract(state, &caller.tenant, name).await?;
-    let wiring = crate::runtime::wire(state, &caller.tenant, &contract.spec.source).await?;
-
-    let classes = munarium_matrix_workers::resolve_classes(&wiring.source.spec.authorization)?;
+    let source =
+        crate::runtime::load_data_source(state, &caller.tenant, &contract.spec.source).await?;
+    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     // Verification runs as the source's OWN most-privileged class: it is an
     // operator action about whether the contract still computes what it said,
     // not a customer read.
@@ -830,9 +845,10 @@ pub(crate) async fn op_verify_contract(
         .ok_or_else(|| {
             Refusal::policy_delegation_unavailable(format!(
                 "source '{}' resolved no authorization class",
-                wiring.source.metadata.name
+                source.metadata.name
             ))
         })?;
+    let wiring = crate::runtime::wire_for_class(state, source, class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
 
@@ -857,15 +873,32 @@ pub(crate) async fn op_verify_contract(
         },
     };
 
-    let outcomes = munarium_matrix_workers::verify(
+    let (outcomes, fingerprint) = munarium_matrix_workers::verify_with_fingerprint(
         wiring.adapter.as_ref(),
         wiring.server.as_ref(),
         &contract,
         &caller.tenant,
         &ctx,
     )
-    .await;
+    .await?;
+    let scoped_fingerprint = crate::execute::class_scoped_fingerprint(&fingerprint, &ctx);
     let failed = outcomes.iter().filter(|o| !o.ok).count();
+    let passed = outcomes.len() - failed;
+    state
+        .store
+        .record_metric_verification(
+            &caller.tenant,
+            &munarium_matrix_store::MetricVerificationRecord {
+                kind: "QueryContract",
+                view_name: &contract.metadata.name,
+                view_version: contract.metadata.version,
+                fingerprint: &scoped_fingerprint,
+                passed,
+                failed,
+            },
+        )
+        .await
+        .map_err(|e| Refusal::source_unavailable(format!("verification store: {e}")))?;
     journal_outcome(
         state,
         caller,
@@ -879,9 +912,9 @@ pub(crate) async fn op_verify_contract(
     .await;
     Ok(VerifyResponse {
         contract: contract.metadata.asset_ref(),
-        passed: outcomes.len() - failed,
+        passed,
         failed,
-        fingerprint: None,
+        fingerprint: Some(fingerprint),
         questions: outcomes
             .into_iter()
             .map(|o| VerifiedQuestionResult {
@@ -932,7 +965,9 @@ pub(crate) async fn op_probe(
 ) -> ApiResult<ProbeResponse> {
     let name = name.to_string();
     // Load first, so a typo is a 404 rather than a connection attempt.
-    let wiring = crate::runtime::wire(state, &caller.tenant, &name).await?;
+    let source = crate::runtime::load_data_source(state, &caller.tenant, &name).await?;
+    crate::runtime::require_unclassified_source(&source)?;
+    let wiring = crate::runtime::wire_source(state, source).await?;
     let started = std::time::Instant::now();
     let result = wiring.adapter.probe().await;
     let elapsed = started.elapsed().as_millis() as u64;
@@ -1000,7 +1035,9 @@ pub(crate) async fn op_introspect(
     via: &str,
 ) -> ApiResult<IntrospectResponse> {
     let name = name.to_string();
-    let wiring = crate::runtime::wire(state, &caller.tenant, &name).await?;
+    let source = crate::runtime::load_data_source(state, &caller.tenant, &name).await?;
+    crate::runtime::require_unclassified_source(&source)?;
+    let wiring = crate::runtime::wire_source(state, source).await?;
     let (posture, fingerprint) = wiring.adapter.introspect().await?;
 
     // Each posture check is reported individually. A single boolean would hide
@@ -1100,9 +1137,7 @@ pub(crate) async fn op_enqueue_sync(
         ))
     })?;
 
-    // One job per authorization class: a collection carries exactly one class,
-    // so a multi-class source needs one run each. Fanning out here rather than
-    // inside the worker keeps each job independently retryable.
+    crate::roles::require_single_sync_destination(&source.spec.authorization)?;
     let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     let mut jobs = Vec::new();
     for class in &classes {
@@ -1173,7 +1208,9 @@ async fn planner_ask(
         }
     };
 
-    let wiring = crate::runtime::wire(&state, &caller.tenant, &name).await?;
+    let source = crate::runtime::load_data_source(&state, &caller.tenant, &name).await?;
+    crate::runtime::require_unclassified_source(&source)?;
+    let wiring = crate::runtime::wire_source(&state, source).await?;
     // The spec comes from the APPLIED asset, never from the request: a caller
     // naming its own space or its own allowlist would be choosing what it is
     // allowed to do.
@@ -1313,8 +1350,19 @@ pub(crate) async fn op_enqueue_mapping(
 ) -> ApiResult<JobAccepted> {
     // Parse it now: a mapping that does not load is an operator error worth
     // reporting at submit time.
-    crate::runtime::load_asset(state, &caller.tenant, "ClaimMapping", name).await?;
-    let job = state.store.enqueue_mapping(&caller.tenant, name).await?;
+    let mapping = load_mapping(state, &caller.tenant, name).await?;
+    let source =
+        crate::runtime::load_data_source(state, &caller.tenant, &mapping.spec.source).await?;
+    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
+    let mut jobs = Vec::with_capacity(classes.len());
+    for class in &classes {
+        jobs.push(
+            state
+                .store
+                .enqueue_mapping(&caller.tenant, name, &class.name)
+                .await?,
+        );
+    }
     journal_outcome(
         state,
         caller,
@@ -1322,13 +1370,13 @@ pub(crate) async fn op_enqueue_mapping(
             .asset(name)
             .request(request_id)
             .via(via)
-            .rows(1),
+            .rows(jobs.len()),
     )
     .await;
     Ok(JobAccepted {
-        accepted: 1,
-        jobs: vec![job],
-        detail: format!("queued a reconcile pass for mapping '{name}'"),
+        accepted: jobs.len(),
+        jobs,
+        detail: format!("queued reconcile passes for mapping '{name}'"),
     })
 }
 
@@ -1684,7 +1732,7 @@ async fn rollback_mapping(
     }
     let mapping = load_mapping(&state, &caller.tenant, &name).await?;
     let mapping_ref = mapping.metadata.asset_ref();
-    let wiring = crate::runtime::wire(&state, &caller.tenant, &mapping.spec.source).await?;
+    let server = crate::runtime::open_server_client(&state)?;
     let rows = state
         .store
         .proposals_for_mapping(&caller.tenant, &mapping_ref)
@@ -1696,10 +1744,10 @@ async fn rollback_mapping(
         .collect();
     let ledger = crate::proposals::StoreLedger { state: &state };
     let out = munarium_matrix_workers::rollback(
-        wiring.server.as_ref(),
+        server.as_ref(),
         &munarium_matrix_workers::RollbackRequest {
             tenant: &caller.tenant,
-            source_id: &wiring.source.metadata.name,
+            source_id: &mapping.spec.source,
             mapping_ref: &mapping_ref,
             decision_id: &req.decision_id,
             proposals: &records,
@@ -1767,6 +1815,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 get(crate::document_sources::item_status),
             )
             .route(
+                "/v1/document-sources/{name}/skips",
+                get(crate::document_sources::list_skips),
+            )
+            .route(
                 "/v1/document-sources/{name}/sync",
                 post(crate::document_sources::enqueue),
             )
@@ -1784,6 +1836,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             )
             .route("/v1/contracts", get(list_contracts).post(apply_asset))
             .route("/v1/contracts/{name}", get(get_contract))
+            .route(
+                "/v1/query-documents",
+                get(list_query_documents).post(apply_asset),
+            )
+            .route("/v1/query-documents/{name}", get(get_query_document))
+            .route(
+                "/v1/query-documents/{name}/runs",
+                post(crate::query_documents::enqueue_http),
+            )
+            .route(
+                "/v1/query-documents/{name}/slices",
+                get(crate::query_documents::list_slices_http),
+            )
             .route("/v1/metricviews", get(list_metric_views).post(apply_asset))
             .route("/v1/metricviews/{name}", get(get_metric_view))
             .route("/v1/dataviews", get(list_data_views).post(apply_asset))
@@ -2012,7 +2077,30 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "{role:?} must not schedule work"
             );
+            let resp = router(state_with_role(role))
+                .oneshot(
+                    axum::http::Request::post("/v1/query-documents/report/runs")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"slice":"2026-10-31"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "{role:?} must not schedule query documents"
+            );
         }
+        let resp = router(state_with_role(Role::Control))
+            .oneshot(
+                axum::http::Request::get("/v1/query-documents/report/runs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     /// The planner route is a CONTROL-plane act: it configures nothing and

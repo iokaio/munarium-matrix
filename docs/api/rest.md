@@ -12,7 +12,7 @@ cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi > docs/a
 ```
 
 Ops (`/metrics`, liveness) is on **9190**, its own listener.
-[gRPC](grpc.md) is on **50151** and serves `Execute` alone.
+[gRPC](grpc.md) is on **50151**; it serves query execution and query-document control operations.
 
 ## Shape
 
@@ -48,13 +48,23 @@ idempotent by `name@version`, and re-applying identical bytes answers
 | `GET/POST /v1/{datasources,contracts,metricviews,dataviews,mappings}` | List (`?all_versions=true` for history) and apply. |
 | `GET /v1/{kind}/{name}` | The applied YAML, **verbatim** — the bytes Matrix stored, not a re-serialisation of a parse. |
 
+## Query documents
+
+Apply a declaration through `POST /v1/assets` or `POST /v1/query-documents`.
+List declarations with `GET /v1/query-documents` and retrieve one with
+`GET /v1/query-documents/{name}`. An `rw` caller queues a slice with
+`POST /v1/query-documents/{name}/runs` and JSON `{ "slice": "YYYY-MM-DD" }`.
+`GET /v1/query-documents/{name}/slices` reports each declared date, the latest
+job and publication status. See the [query-document guide](../guides/query-documents.md)
+for history, authorization and immutable-path limits.
+
 ## Sources — `control`
 
 | Route | |
 |---|---|
-| `POST /v1/datasources/{name}/probe` | Reachable, right now? A refusal is an **answer** here — `reachable: false` with a typed reason — not a 5xx. |
-| `POST /v1/datasources/{name}/introspect` | Prove the role posture and read the schema as the **effective principal** sees it. Refuses a superuser, an owner, or a role holding DML: the posture is read from the catalog, never taken on trust from the asset. |
-| `POST /v1/datasources/{name}/sync` | **Enqueue** a materialization run — one job per authorization class. A sync takes minutes and must survive the caller hanging up. |
+| `POST /v1/datasources/{name}/probe` | Check reachability using the DataSource principal. A refusal is an **answer** here — `reachable: false` with a typed reason — not a 5xx. |
+| `POST /v1/datasources/{name}/introspect` | Prove the role posture and read the schema as the DataSource principal sees it. Refuses a superuser, an owner, or a role holding DML: the posture is read from the catalog, never taken on trust from the asset. |
+| `POST /v1/datasources/{name}/sync` | **Enqueue** a materialization run for a single-class source. Multi-class sources are refused when distinct destinations cannot be verified. |
 | `POST /v1/datasources/{name}/planner/ask` | Ask a [conversational planner](planner.md). Executes nothing. |
 
 `/healthdata` reports **registration, not connectivity**. Probing every source
@@ -75,6 +85,7 @@ rejects a queued asset version that has been superseded before execution.
 | `GET /v1/document-sources/{name}` | Any authenticated role | `200` with the stored YAML as `text/yaml; charset=utf-8`, or `404` when absent. |
 | `POST /v1/document-sources/{name}/sync` | `rw` | No body. `202` with `JobAccepted` (`accepted: 1`, one job ID in `jobs`, and `detail`). Returns `404` for a missing asset or `422` with `adapter_not_available` for an unregistered connector. |
 | `GET /v1/document-sources/{name}/status` | `mgmt` | Pass the URL-encoded vendor item ID as `?itemId=…`. `200` with `DocumentSourceItemStatus` for the last committed, still-bound upload in the asset's scope. Missing sources, missing uploads and retired uploads return `404`. |
+| `GET /v1/document-sources/{name}/skips` | `mgmt` | `200` with observed skipped items and reasons. Pass `limit` (default 100, clamped to 1–100) and the previous page's `next` as `after`. An incomplete scan preserves earlier entries; a completed scan removes entries it did not observe. |
 | `POST /v1/document-sources/{name}/reset-pass` | `mgmt` | No body. `200` with `assetRef` and boolean `reset`, or `404` when the asset is missing. Clears an active enumeration and its cursor. `reset: false` leaves an existing completed checkpoint in place. |
 | `GET /v1/document-denials` | `mgmt` | `200` with `PendingDocumentDenials`. Pass `limit` (default 100, clamped to 1–100) and use the previous page's `next` as `after`. IDs sort ascending. Start again without `after` to pick up events added during a paginated sweep. |
 | `POST /v1/document-denials/{id}/acknowledge` | `mgmt` | No body. `200` with `id` and `acknowledged: true`, including repeat calls. An invalid ID or an event absent from the tenant returns `404`. Acknowledge after confirming the separate Server denial. |
@@ -127,7 +138,7 @@ server-side turn with the execute it triggered.
 
 | Route | |
 |---|---|
-| `POST /v1/mappings/{name}/run` | Enqueue a pass. |
+| `POST /v1/mappings/{name}/run` | Enqueue one pass for each source authorization class. |
 | `GET /v1/mappings/{name}/promotion` | Mode, state, the two gates with their minimums, and the latest run. |
 | `GET /v1/mappings/{name}/gate-history` | The gates over time — the monitoring surface for the thresholds. |
 | `POST /v1/mappings/{name}/promote` \| `/demote` | Every gate is checked **at the moment of the decision**, against the latest completed run — not at reconcile time, where a slipping number would silently turn writes off and on. A decision id is required. |

@@ -378,6 +378,21 @@ pub struct JobAccepted {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct QueryDocumentSliceStatus {
+    pub slice: String,
+    pub job_id: Option<String>,
+    pub state: String,
+    pub refusal: Option<serde_json::Value>,
+    pub path: Option<String>,
+    pub published: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct QueryDocumentSlices {
+    pub slices: Vec<QueryDocumentSliceStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingDocumentDenial {
     pub id: String,
@@ -392,6 +407,21 @@ pub struct PendingDocumentDenial {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PendingDocumentDenials {
     pub events: Vec<PendingDocumentDenial>,
+    pub next: Option<String>,
+}
+
+/// A currently skipped item observed during document-source enumeration.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSkipStatus {
+    pub item_id: String,
+    pub reason: String,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct DocumentSkipPage {
+    pub items: Vec<DocumentSkipStatus>,
     pub next: Option<String>,
 }
 

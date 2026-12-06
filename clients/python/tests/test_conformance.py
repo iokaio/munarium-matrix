@@ -88,6 +88,25 @@ def test_apply_posts_yaml_as_yaml_and_reports_unchanged():
     assert outcome.unchanged
 
 
+def test_cosmos_contract_yaml_is_forwarded_unchanged():
+    contract = (
+        "kind: QueryContract\nspec:\n  parameters:\n    tenant: {type: string}\n"
+        "    as_of: {type: date}\n"
+        "  statementByDialect:\n    cosmos:\n"
+        '      inline: "SELECT c.region, SUM(c.amount) AS total FROM orders c '
+        'WHERE c.tenant = :tenant AND c.ordered_on < :as_of GROUP BY c.region"\n'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.content == contract.encode()
+        return httpx.Response(
+            200,
+            json={"asset_ref": "orders@1", "kind": "QueryContract", "unchanged": False},
+        )
+
+    assert client_over(handler).apply(contract).asset_ref == "orders@1"
+
+
 def test_a_refusal_surfaces_its_class_and_code_rather_than_prose():
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(

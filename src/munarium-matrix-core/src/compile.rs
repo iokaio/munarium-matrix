@@ -26,6 +26,8 @@ use sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 use std::collections::BTreeSet;
 
+pub mod cosmos;
+
 pub const COMPILER_VERSION: &str = "compiler@1";
 
 /// Aggregate and scalar functions a verified contract may call.
@@ -93,6 +95,19 @@ impl CompileScope {
         self.denied_columns = columns.iter().map(|c| c.to_lowercase()).collect();
         self
     }
+
+    /// Preserve source identifier case for engines whose property names are
+    /// case-sensitive. Denied names remain case-insensitive and conservative.
+    pub fn new_case_sensitive(
+        tables: &[String],
+        columns: &[String],
+        parameters: &[String],
+    ) -> Self {
+        let mut scope = Self::new(tables, columns, parameters);
+        scope.tables = tables.iter().cloned().collect();
+        scope.columns = columns.iter().cloned().collect();
+        scope
+    }
 }
 
 /// A statement that survived the walk.
@@ -116,9 +131,11 @@ fn refuse(what: impl Into<String>) -> Refusal {
 fn dialect_for(name: &str) -> Result<Box<dyn Dialect>> {
     match name.to_lowercase().as_str() {
         "postgres" | "postgresql" => Ok(Box::new(PostgreSqlDialect {})),
-        // Databricks SQL is close enough to ANSI for the shapes a verified
-        // contract uses; the adapter's own limits do the rest.
-        "databricks" | "generic" | "ansi" => Ok(Box::new(GenericDialect {})),
+        // These engines use the generic parser for the allowlisted statement
+        // shapes; adapters translate positional placeholders for their drivers.
+        "databricks" | "generic" | "ansi" | "mysql" | "sqlserver" => {
+            Ok(Box::new(GenericDialect {}))
+        }
         other => Err(refuse(format!("no parser for dialect '{other}'"))),
     }
 }
@@ -176,6 +193,9 @@ fn rewrite_parameters(sql: &str, declared: &[String]) -> Result<(String, Vec<Str
 
 /// Compile a contract statement.
 pub fn compile(sql: &str, dialect: &str, scope: &CompileScope) -> Result<CompiledStatement> {
+    if dialect == "cosmos" {
+        return cosmos::compile(sql, scope);
+    }
     let (rewritten, parameter_order) = rewrite_parameters(sql, &scope.parameters)?;
     let d = dialect_for(dialect)?;
     let statements = Parser::parse_sql(d.as_ref(), &rewritten)
@@ -763,5 +783,20 @@ mod tests {
     #[test]
     fn an_unknown_dialect_is_refused_rather_than_guessed() {
         assert!(compile(GOOD, "oracle", &scope()).is_err());
+    }
+
+    #[test]
+    fn sql_adapter_dialects_compile_qualified_tables_and_bind_parameters() {
+        for (dialect, table) in [
+            ("mysql", "crm.opportunities"),
+            ("sqlserver", "dbo.opportunities"),
+        ] {
+            let scope = CompileScope::new(&[table.into()], &["region".into()], &["region".into()]);
+            let sql = format!("SELECT COUNT(*) AS n FROM {table} WHERE region = :region");
+            let compiled = compile(&sql, dialect, &scope)
+                .unwrap_or_else(|error| panic!("{dialect}: {error:?}"));
+            assert_eq!(compiled.parameter_order, ["region"]);
+            assert!(compiled.sql.contains("$1"), "{dialect}");
+        }
     }
 }

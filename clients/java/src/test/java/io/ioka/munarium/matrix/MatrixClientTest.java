@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
+import java.time.LocalDate;
+import io.ioka.munarium.matrix.examples.QueryDocumentExample;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -24,6 +26,50 @@ import org.junit.jupiter.api.Test;
  * assert only that the client reads what the service says.
  */
 class MatrixClientTest {
+
+    @Test
+    void queryDocumentExampleAndAsyncTwinUseTheControlRoutes() throws Exception {
+        try (var stub = new StubMatrix(request -> {
+            if (request.path().equals("/v1/assets")) {
+                assertEquals("text/yaml", request.headers().get("content-type"));
+                try {
+                    var body = MatrixJson.MAPPER.readTree(request.body());
+                    assertEquals("QueryDocument", body.path("kind").asText());
+                    assertEquals("munarium.ioka.io/v1", body.path("apiVersion").asText());
+                    assertTrue(body.path("spec").has("outputPrefix"));
+                    assertTrue(body.path("spec").path("authorizationClass").has("accessLevel"));
+                    assertTrue(body.path("spec").path("sections").get(0).has("sourceClass"));
+                    assertEquals(2, body.path("spec").path("sections").size());
+                    assertTrue(body.path("spec").path("sections").get(0).path("parameters").path("as_of").path("slice").asBoolean());
+                } catch (java.io.IOException e) {
+                    throw new AssertionError(e);
+                }
+                return StubMatrix.Reply.json(200, "{\"asset_ref\":\"fictional-pipeline-java@1\",\"kind\":\"QueryDocument\",\"unchanged\":false}");
+            }
+            if (request.path().endsWith("/runs")) {
+                assertEquals("POST", request.method());
+                assertTrue(request.body().contains("2026-09-30"));
+                return StubMatrix.Reply.json(200, "{\"accepted\":1,\"jobs\":[\"sjb-1\"],\"detail\":\"queued\"}");
+            }
+            assertEquals("/v1/query-documents/fictional-pipeline-java/slices", request.path());
+            return StubMatrix.Reply.json(200, """
+                    {"slices":[{"slice":"2026-09-30","job_id":"sjb-1","state":"failed",
+                    "refusal":{"class":"invalid","code":"query_document_slice_changed","message":"changed"},
+                    "path":"reports/report.md","published":true}]}
+                    """);
+        }); var mx = stub.client()) {
+            QueryDocumentExample.run(mx);
+            QueryDocumentSlice status = mx.queryDocumentSlices("fictional-pipeline-java").get(0);
+            assertEquals(LocalDate.of(2026, 9, 30), status.date());
+            assertTrue(status.published());
+            assertEquals("query_document_slice_changed", status.refusal().code());
+            try (var async = AsyncMatrixClient.of(stub.url(), "t")) {
+                assertEquals("QueryDocument", async.applyQueryDocument(QueryDocumentExample.declaration()).join().kind());
+                assertEquals(List.of("sjb-1"), async.runQueryDocument("fictional-pipeline-java", LocalDate.of(2026, 9, 30)).join().jobs());
+                assertTrue(async.queryDocumentSlices("fictional-pipeline-java").join().get(0).published());
+            }
+        }
+    }
 
     @Test
     void versionReportsLockstepFromTheServicesOwnWord() throws Exception {
@@ -67,6 +113,17 @@ class MatrixClientTest {
             assertEquals("crm@2", outcome.assetRef());
             // Re-applying identical bytes is ordinary GitOps, not an error.
             assertTrue(outcome.unchanged());
+        }
+    }
+
+    @Test
+    void cosmosContractYamlIsForwardedUnchanged() throws Exception {
+        String contract = "kind: QueryContract\nspec:\n  parameters:\n    tenant: {type: string}\n    as_of: {type: date}\n  statementByDialect:\n    cosmos:\n      inline: \"SELECT c.region, SUM(c.amount) AS total FROM orders c WHERE c.tenant = :tenant AND c.ordered_on < :as_of GROUP BY c.region\"\n";
+        try (var stub = new StubMatrix(request -> {
+            assertEquals(contract, request.body());
+            return StubMatrix.Reply.json(200, "{\"asset_ref\":\"orders@1\",\"kind\":\"QueryContract\",\"unchanged\":false}");
+        }); var mx = stub.client()) {
+            assertEquals("orders@1", mx.apply(contract).assetRef());
         }
     }
 

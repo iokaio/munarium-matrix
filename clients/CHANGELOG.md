@@ -4,7 +4,15 @@ The Python, .NET and Java clients for Munarium Matrix. Releases before 1.5.0
 were cut from `iokaio/munarium`, where these clients lived beside the Server
 clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
-## 1.5.1 — maintenance release (unreleased)
+## 1.5.2 — folder sources and query documents (unreleased)
+
+Python, .NET and Java add typed folder asset builders and document sync,
+status, skip, denial, acknowledgement and reset operations. The Rust client
+adds folder asset authoring and item and skip status calls. Folder governance
+uses a Server-configured class rather than filesystem ACLs.
+Python, .NET and Java also add typed query-document declaration, run and slice-status helpers.
+
+## 1.5.1 — maintenance release
 
 The Python, .NET and Java packages align with Matrix 1.5.1. Their API and
 supported Matrix minors are unchanged.

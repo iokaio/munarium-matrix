@@ -13,6 +13,7 @@ use crate::{MatrixStore, Result, StoreError};
 /// asset row, named so the two read paths below agree on its shape by
 /// construction rather than by matching tuple arity at a glance.
 type AssetRow = (String, String, i32, String, String, Option<String>, String);
+type SourceVersions = std::collections::BTreeMap<(String, String), Vec<(i32, Option<String>)>>;
 use munarium_matrix_types::{
     document_sources::{confluence, DocumentConnector},
     parse_asset, Asset, DocumentSourceDoc,
@@ -72,7 +73,7 @@ pub fn confluence_grant_id(asset: &DocumentSourceDoc) -> Option<String> {
 /// The source an asset belongs to, denormalized for listing and joins.
 fn source_of(asset: &Asset) -> Option<String> {
     match asset {
-        Asset::DataSource(_) | Asset::DocumentSource(_) => None,
+        Asset::DataSource(_) | Asset::DocumentSource(_) | Asset::QueryDocument(_) => None,
         Asset::QueryContract(c) => Some(c.spec.source.clone()),
         Asset::ClaimMapping(m) => Some(m.spec.source.clone()),
         Asset::MetricView(m) => Some(m.spec.source.clone()),
@@ -81,6 +82,99 @@ fn source_of(asset: &Asset) -> Option<String> {
 }
 
 impl MatrixStore {
+    /// Copy legacy state when the source version identifies one matching principal.
+    pub(crate) async fn backfill_class_state(&self) -> Result<()> {
+        use munarium_matrix_types::assets::AuthorizationStrategy;
+        use std::collections::BTreeMap;
+        let rows: Vec<(String, String, i32, String)> = sqlx::query_as(
+            "SELECT tenant_id, name, version, yaml FROM matrix.assets WHERE kind = 'DataSource' ORDER BY tenant_id, name, version",
+        ).fetch_all(self.pool()).await?;
+        let mut sources: SourceVersions = BTreeMap::new();
+        for (tenant, name, version, yaml) in rows {
+            let class = match parse_asset(&yaml) {
+                Ok(Asset::DataSource(source)) => {
+                    let auth = &source.spec.authorization;
+                    match (auth.strategy, auth.classes.as_slice()) {
+                        (AuthorizationStrategy::SourceNative, []) => {
+                            Some("source-native".to_string())
+                        }
+                        (AuthorizationStrategy::SourceNative, [class])
+                            if class.credential_ref.is_none()
+                                || class.credential_ref == source.spec.credential_ref =>
+                        {
+                            Some(class.name.clone())
+                        }
+                        (AuthorizationStrategy::PerClassPrincipals, [class])
+                            if class.credential_ref.is_some()
+                                && class.credential_ref == source.spec.credential_ref =>
+                        {
+                            Some(class.name.clone())
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            sources
+                .entry((tenant, name))
+                .or_default()
+                .push((version, class));
+        }
+        let mappings: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT tenant_id, name, yaml FROM matrix.assets WHERE kind = 'ClaimMapping' ORDER BY tenant_id, name, version",
+        ).fetch_all(self.pool()).await?;
+        let mut mapping_sources: BTreeMap<(String, String), Vec<Option<String>>> = BTreeMap::new();
+        for (tenant, name, yaml) in mappings {
+            let source = match parse_asset(&yaml) {
+                Ok(Asset::ClaimMapping(mapping)) => Some(mapping.spec.source.clone()),
+                _ => None,
+            };
+            mapping_sources
+                .entry((tenant, name))
+                .or_default()
+                .push(source);
+        }
+        for ((tenant, mapping), declared) in mapping_sources {
+            let [Some(source)] = declared.as_slice() else {
+                continue;
+            };
+            let Some([(_, Some(class))]) = sources
+                .get(&(tenant.clone(), source.clone()))
+                .map(Vec::as_slice)
+            else {
+                continue;
+            };
+            let mut tx = self.pool().begin().await?;
+            sqlx::query("UPDATE matrix.mapping_jobs SET class_name=$3 WHERE tenant_id=$1 AND mapping_name=$2 AND class_name IS NULL")
+                .bind(&tenant).bind(&mapping).bind(class).execute(&mut *tx).await?;
+            sqlx::query("UPDATE matrix.mapping_runs SET class_name=$3 WHERE tenant_id=$1 AND mapping_name=$2 AND class_name IS NULL")
+                .bind(&tenant).bind(&mapping).bind(class).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
+        for ((tenant, source), versions) in sources {
+            let fingerprint_unambiguous = versions.len() == 1;
+            for (version, class) in versions {
+                let Some(class) = class else { continue };
+                let version = version.to_string();
+                let mut tx = self.pool().begin().await?;
+                let marker = sqlx::query("INSERT INTO matrix.class_state_backfilled (tenant_id, source_name, version) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+                    .bind(&tenant).bind(&source).bind(&version).execute(&mut *tx).await?;
+                if marker.rows_affected() == 1 {
+                    sqlx::query("INSERT INTO matrix.class_sync_checkpoints (tenant_id, source_name, entity, version, class_name, watermark, tie_break, event_position, schema_fingerprint, updated_at) SELECT tenant_id, source_name, entity, version, $4, watermark, tie_break, event_position, schema_fingerprint, updated_at FROM matrix.sync_checkpoints WHERE tenant_id=$1 AND source_name=$2 AND version=$3 ON CONFLICT DO NOTHING")
+                        .bind(&tenant).bind(&source).bind(&version).bind(&class).execute(&mut *tx).await?;
+                    if fingerprint_unambiguous {
+                        sqlx::query("UPDATE matrix.sync_runs SET class_name=$3, source_version=$4 WHERE tenant_id=$1 AND source_name=$2 AND class_name IS NULL")
+                            .bind(&tenant).bind(&source).bind(&class).bind(&version).execute(&mut *tx).await?;
+                        sqlx::query("INSERT INTO matrix.class_schema_fingerprints (tenant_id, source_name, entity, version, class_name, fingerprint, columns_json, observed_at) SELECT tenant_id, source_name, entity, $3, $4, fingerprint, columns_json, observed_at FROM matrix.schema_fingerprints WHERE tenant_id=$1 AND source_name=$2 ON CONFLICT DO NOTHING")
+                            .bind(&tenant).bind(&source).bind(&version).bind(&class).execute(&mut *tx).await?;
+                    }
+                }
+                tx.commit().await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Apply one asset. Idempotent for identical bytes; a conflict otherwise.
     pub async fn apply_asset(
         &self,
@@ -223,6 +317,37 @@ impl MatrixStore {
                         "cannot change the encryption key of a retained Confluence grant; apply a new identity and re-bootstrap".into(),
                     ));
                 }
+            }
+        }
+
+        if let Asset::DocumentSource(source) = asset {
+            if source.spec.connector == DocumentConnector::Folder {
+                sqlx::query(
+                    "INSERT INTO matrix.folder_poll_schedules (tenant_id, source_name, asset_version)
+                     SELECT $1, $2, $3 WHERE NOT EXISTS (
+                         SELECT 1 FROM matrix.assets
+                          WHERE tenant_id = $1 AND kind = 'DocumentSource'
+                            AND name = $2 AND version > $3
+                     )
+                     ON CONFLICT (tenant_id, source_name) DO UPDATE
+                        SET asset_version = EXCLUDED.asset_version, next_poll_at = now()
+                      WHERE matrix.folder_poll_schedules.asset_version < EXCLUDED.asset_version",
+                )
+                .bind(tenant)
+                .bind(&meta.name)
+                .bind(meta.version as i32)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "DELETE FROM matrix.folder_poll_schedules
+                      WHERE tenant_id = $1 AND source_name = $2 AND asset_version <= $3",
+                )
+                .bind(tenant)
+                .bind(&meta.name)
+                .bind(meta.version as i32)
+                .execute(&mut *tx)
+                .await?;
             }
         }
 
@@ -380,19 +505,22 @@ impl MatrixStore {
     }
 
     /// Record the observed schema fingerprint for an entity.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_fingerprint(
         &self,
         tenant: &str,
         source: &str,
         entity: &str,
+        version: &str,
+        class: &str,
         fingerprint: &str,
         columns: &serde_json::Value,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO matrix.schema_fingerprints
-               (tenant_id, source_name, entity, fingerprint, columns_json)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (tenant_id, source_name, entity)
+            "INSERT INTO matrix.class_schema_fingerprints
+               (tenant_id, source_name, entity, fingerprint, columns_json, version, class_name)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (tenant_id, source_name, entity, version, class_name)
              DO UPDATE SET fingerprint = EXCLUDED.fingerprint,
                            columns_json = EXCLUDED.columns_json,
                            observed_at = now()",
@@ -402,6 +530,8 @@ impl MatrixStore {
         .bind(entity)
         .bind(fingerprint)
         .bind(columns)
+        .bind(version)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -412,14 +542,18 @@ impl MatrixStore {
         tenant: &str,
         source: &str,
         entity: &str,
+        version: &str,
+        class: &str,
     ) -> Result<Option<String>> {
         let row: Option<(String,)> = sqlx::query_as(
-            "SELECT fingerprint FROM matrix.schema_fingerprints
-              WHERE tenant_id = $1 AND source_name = $2 AND entity = $3",
+            "SELECT fingerprint FROM matrix.class_schema_fingerprints
+              WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4 AND class_name = $5",
         )
         .bind(tenant)
         .bind(source)
         .bind(entity)
+        .bind(version)
+        .bind(class)
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(|(f,)| f))

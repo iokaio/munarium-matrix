@@ -447,6 +447,97 @@ pub struct Wiring {
     pub source: DataSourceDoc,
 }
 
+pub async fn wire_for_class(
+    state: &Arc<AppState>,
+    source: DataSourceDoc,
+    class: &munarium_matrix_workers::ResolvedClass,
+) -> Result<Wiring, Refusal> {
+    let server = open_server_client(state)?;
+    let adapter = open_adapter_for_class(state, &source, class).await?;
+    Ok(Wiring {
+        adapter,
+        server,
+        source,
+    })
+}
+
+async fn open_adapter_for_class(
+    state: &AppState,
+    source: &DataSourceDoc,
+    class: &munarium_matrix_workers::ResolvedClass,
+) -> Result<Box<dyn SourceAdapter>, Refusal> {
+    if source.spec.adapter == AdapterKind::Cosmos {
+        return Ok(Box::new(open_cosmos_for_class(
+            source,
+            class,
+            crate::config::resolve_secret,
+        )?));
+    }
+    if source.spec.adapter == AdapterKind::Dynamodb {
+        if let Some(reference) = class.credential_ref.as_deref() {
+            require_dynamodb_tenant(&state.config.auth)?;
+            let config = DynamoConfig::from_data_source_for_class(source, &class.name, reference)?;
+            let secret = crate::config::resolve_secret(reference).map_err(|_| {
+                Refusal::invalid(
+                    "credential_unresolved",
+                    "DynamoDB class credential could not be resolved",
+                )
+            })?;
+            return Ok(Box::new(DynamoAdapter::new_for_class(
+                config,
+                &class.name,
+                reference,
+                &secret,
+            )?));
+        }
+    }
+    let connection_source = source_for_class(source, class)?;
+    open_adapter(state, &connection_source).await
+}
+
+fn open_cosmos_for_class<E>(
+    source: &DataSourceDoc,
+    class: &munarium_matrix_workers::ResolvedClass,
+    resolve_secret: impl FnOnce(&str) -> std::result::Result<String, E>,
+) -> Result<munarium_matrix_adapter_cosmos::CosmosAdapter, Refusal> {
+    let reference = class.credential_ref.as_deref().ok_or_else(|| {
+        Refusal::policy_delegation_unavailable("Cosmos DB query class has no credential")
+    })?;
+    munarium_matrix_adapter_cosmos::CosmosAdapter::from_source_for_class(
+        source,
+        &class.name,
+        reference,
+        resolve_secret,
+    )
+}
+
+fn source_for_class(
+    source: &DataSourceDoc,
+    class: &munarium_matrix_workers::ResolvedClass,
+) -> Result<DataSourceDoc, Refusal> {
+    let mut connection_source = source.clone();
+    if let Some(reference) = &class.credential_ref {
+        match source.spec.adapter {
+            AdapterKind::Postgres | AdapterKind::Mysql | AdapterKind::Sqlserver => {
+                connection_source.spec.credential_ref = Some(reference.clone());
+            }
+            _ => {
+                return Err(Refusal::policy_delegation_unavailable(
+                    "this adapter cannot bind a class-specific credential",
+                ))
+            }
+        }
+    } else if matches!(
+        source.spec.authorization.strategy,
+        munarium_matrix_types::assets::AuthorizationStrategy::PerClassPrincipals
+    ) {
+        return Err(Refusal::policy_delegation_unavailable(
+            "class has no principal to read under",
+        ));
+    }
+    Ok(connection_source)
+}
+
 /// The planner surface a source declares, if any.
 ///
 /// Read out of `spec.connection`, which is adapter-owned by design: Genie is a
@@ -471,6 +562,10 @@ pub async fn wire(
     source_name: &str,
 ) -> Result<Wiring, Refusal> {
     let source = load_data_source(state, tenant, source_name).await?;
+    wire_source(state, source).await
+}
+
+pub async fn wire_source(state: &Arc<AppState>, source: DataSourceDoc) -> Result<Wiring, Refusal> {
     // Server first: it is the cheap check, and failing it after opening a
     // source pool would mean paying for a connection we cannot use.
     let server = open_server_client(state)?;
@@ -482,9 +577,384 @@ pub async fn wire(
     })
 }
 
+pub fn require_unclassified_source(source: &DataSourceDoc) -> Result<(), Refusal> {
+    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
+    if classes.iter().any(|class| class.credential_ref.is_some()) {
+        return Err(Refusal::policy_delegation_unavailable(
+            "this operation cannot select a class-specific credential",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_credentials_are_selected_for_each_sql_adapter() {
+        let class = munarium_matrix_workers::ResolvedClass {
+            name: "fixture".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: Some("env:CLASS_FIXTURE".into()),
+        };
+        for adapter in [
+            AdapterKind::Postgres,
+            AdapterKind::Mysql,
+            AdapterKind::Sqlserver,
+        ] {
+            let mut source = doc(&["db.example.com"]);
+            source.spec.adapter = adapter;
+            let selected = source_for_class(&source, &class).unwrap();
+            assert_eq!(
+                selected.spec.credential_ref.as_deref(),
+                Some("env:CLASS_FIXTURE"),
+                "{adapter:?}"
+            );
+            assert_eq!(source.spec.credential_ref.as_deref(), Some("matrix-crm"));
+        }
+    }
+
+    #[test]
+    fn cosmos_query_clients_resolve_only_the_selected_class_credential() {
+        use munarium_matrix_types::assets::{AuthorizationClassSpec, AuthorizationStrategy};
+        use munarium_matrix_workers::ResolvedClass;
+        let Asset::DataSource(source) = munarium_matrix_types::parse_asset(include_str!(
+            "../../../fixtures/assets/valid/cosmos.yaml"
+        ))
+        .unwrap() else {
+            panic!("expected Cosmos source")
+        };
+        let mut source = *source;
+        source.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+        source.spec.authorization.max_authorization_classes = 2;
+        source.spec.credential_ref = Some("fixture:source-wide".into());
+        source.spec.authorization.classes = [("alpha", "fixture:alpha"), ("beta", "fixture:beta")]
+            .into_iter()
+            .map(|(name, reference)| AuthorizationClassSpec {
+                name: name.into(),
+                access_level: 0,
+                compartments: vec![],
+                credential_ref: Some(reference.into()),
+            })
+            .collect();
+        for (name, reference) in [("alpha", "fixture:alpha"), ("beta", "fixture:beta")] {
+            let class = ResolvedClass {
+                name: name.into(),
+                access_level: 0,
+                compartments: vec![],
+                credential_ref: Some(reference.into()),
+            };
+            open_cosmos_for_class(&source, &class, |selected| {
+                assert_eq!(selected, reference);
+                Ok::<_, ()>(format!("fictional-token-{name}"))
+            })
+            .unwrap();
+        }
+        // Every class-bound client construction resolves the current token.
+        // The execution paths call this constructor for each wiring operation.
+        let same_class = ResolvedClass {
+            name: "alpha".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: Some("fixture:alpha".into()),
+        };
+        let mut resolutions = 0;
+        for _ in 0..2 {
+            open_cosmos_for_class(&source, &same_class, |reference| {
+                assert_eq!(reference, "fixture:alpha");
+                resolutions += 1;
+                Ok::<_, ()>(format!("fictional-token-{resolutions}"))
+            })
+            .unwrap();
+        }
+        assert_eq!(resolutions, 2);
+        let missing = ResolvedClass {
+            name: "alpha".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: None,
+        };
+        let refusal = open_cosmos_for_class(&source, &missing, |_| -> Result<String, ()> {
+            panic!("must not fall back")
+        })
+        .unwrap_err();
+        assert_eq!(refusal.code, "policy_delegation_unavailable");
+        let unresolved = ResolvedClass {
+            credential_ref: Some("fixture:alpha".into()),
+            ..missing
+        };
+        let refusal =
+            open_cosmos_for_class(&source, &unresolved, |_| -> Result<String, ()> { Err(()) })
+                .unwrap_err();
+        assert_eq!(refusal.code, "credential_unresolved");
+    }
+
+    #[test]
+    fn sql_credential_override_refuses_non_sql_adapters() {
+        let class = munarium_matrix_workers::ResolvedClass {
+            name: "fixture".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: Some("env:CLASS_FIXTURE".into()),
+        };
+        for adapter in [
+            AdapterKind::Landing,
+            AdapterKind::Cosmos,
+            AdapterKind::Dynamodb,
+            AdapterKind::Databricks,
+            AdapterKind::Snowflake,
+            AdapterKind::Bigquery,
+            AdapterKind::Cube,
+            AdapterKind::Dbt,
+        ] {
+            let mut source = doc(&["db.example.com"]);
+            source.spec.adapter = adapter;
+            assert_eq!(
+                source_for_class(&source, &class).unwrap_err().code,
+                "policy_delegation_unavailable",
+                "{adapter:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn class_credential_is_required_for_per_class_strategy() {
+        let mut source = doc(&["db.example.com"]);
+        let class = munarium_matrix_workers::ResolvedClass {
+            name: "fixture".into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: None,
+        };
+        let selected = source_for_class(&source, &class).unwrap();
+        assert_eq!(selected.spec.credential_ref, source.spec.credential_ref);
+        source.spec.authorization.strategy =
+            munarium_matrix_types::assets::AuthorizationStrategy::PerClassPrincipals;
+        assert_eq!(
+            source_for_class(&source, &class).unwrap_err().code,
+            "policy_delegation_unavailable"
+        );
+    }
+
+    #[test]
+    fn unclassified_execution_requires_a_source_native_identity() {
+        let mut source = doc(&["db.example.com"]);
+        assert!(require_unclassified_source(&source).is_ok());
+        source.spec.authorization.classes.push(
+            munarium_matrix_types::assets::AuthorizationClassSpec {
+                name: "fixture".into(),
+                access_level: 0,
+                compartments: vec![],
+                credential_ref: Some("env:CLASS_FIXTURE".into()),
+            },
+        );
+        assert_eq!(
+            require_unclassified_source(&source).unwrap_err().code,
+            "policy_delegation_unavailable"
+        );
+        source.spec.authorization.strategy =
+            munarium_matrix_types::assets::AuthorizationStrategy::PerClassPrincipals;
+        assert_eq!(
+            require_unclassified_source(&source).unwrap_err().code,
+            "policy_delegation_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamodb_runtime_resolves_each_declared_class_and_fails_closed() {
+        use crate::config::{Config, Role};
+        use munarium_matrix_adapter::{BoundParameters, EffectiveIdentity, Limits};
+        use munarium_matrix_types::assets::{AuthorizationClassSpec, AuthorizationStrategy};
+        use munarium_matrix_workers::ResolvedClass;
+
+        let config = Config {
+            role: Role::All,
+            http_addr: "127.0.0.1:0".into(),
+            ops_addr: "127.0.0.1:0".into(),
+            grpc_addr: None,
+            database_url: None,
+            db_max_conns: 2,
+            auth: AuthMode::Disabled,
+            server_url: None,
+            server_token_ref: None,
+            target_server_version: "1.5.2".into(),
+            max_concurrency: 2,
+            egress_default_deny: true,
+            log_format_json: false,
+            instance_id: "fixture".into(),
+            file_root: None,
+            promotion_min_identity_precision: 0.95,
+            promotion_min_value_conformance: 0.99,
+            admin_enabled: false,
+            boot_secret: "fixture".into(),
+        };
+        let state = AppState::new(
+            config,
+            munarium_matrix_store::MatrixStore::disconnected_for_tests(),
+        );
+        let Asset::DataSource(mut source) = munarium_matrix_types::parse_asset(include_str!(
+            "../../../fixtures/dynamodb-query-document/source.yaml"
+        ))
+        .unwrap() else {
+            panic!("fixture must be a DataSource")
+        };
+        source.spec.connection.remove("emulatorEndpoint");
+        source.spec.egress.allow_hosts = vec!["dynamodb.us-east-1.amazonaws.com".into()];
+        source.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+        let classes = [
+            ("a", "MATRIX_DYNAMO_RUNTIME_CLASS_A"),
+            ("b", "MATRIX_DYNAMO_RUNTIME_CLASS_B"),
+            ("missing", "MATRIX_DYNAMO_RUNTIME_CLASS_MISSING"),
+        ];
+        source.spec.authorization.classes = classes
+            .iter()
+            .map(|(name, key)| AuthorizationClassSpec {
+                name: (*name).into(),
+                access_level: 0,
+                compartments: vec![],
+                credential_ref: Some(format!("env:{key}")),
+            })
+            .collect();
+        for (name, key) in &classes[..2] {
+            std::env::set_var(
+                key,
+                format!(
+                    r#"{{"accessKeyId":"Fixture{name}","secretAccessKey":"fixture-secret-{name}"}}"#
+                ),
+            );
+        }
+        let class = |index: usize| ResolvedClass {
+            name: classes[index].0.into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: Some(format!("env:{}", classes[index].1)),
+        };
+        let a = class(0);
+        let b = class(1);
+        let a_client = open_adapter_for_class(&state, &source, &a).await.unwrap();
+        let b_client = open_adapter_for_class(&state, &source, &b).await.unwrap();
+        let identity_b = EffectiveIdentity {
+            class: Some(b.name.clone()),
+            credential_ref: b.credential_ref.clone(),
+            principal: "fixture".into(),
+        };
+        let error = a_client
+            .execute_with_schema(
+                "",
+                &BoundParameters::default(),
+                &identity_b,
+                Limits {
+                    max_rows: 1,
+                    max_bytes: 1,
+                    timeout_ms: 1,
+                },
+                &munarium_matrix_core::ResultSchema {
+                    columns: vec![],
+                    row_id_rule: munarium_matrix_core::RowIdRule::Keys,
+                    order_by: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "policy_delegation_unavailable");
+        drop(b_client);
+        let missing = match open_adapter_for_class(&state, &source, &class(2)).await {
+            Ok(_) => panic!("missing credential must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(missing.code, "credential_unresolved");
+        for (_, key) in &classes[..2] {
+            std::env::remove_var(key);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the disposable T0 PostgreSQL fixture"]
+    async fn class_connections_use_their_own_postgres_principals() {
+        use crate::config::{Config, Role};
+        use munarium_matrix_adapter::{BoundParameters, EffectiveIdentity, Limits};
+        use munarium_matrix_workers::ResolvedClass;
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL").unwrap();
+        let tail = url.split_once('@').unwrap().1;
+        std::env::set_var(
+            "MATRIX_CLASS_FIXTURE_A",
+            format!("postgres://matrix_reader:matrix-reader-dev@{tail}"),
+        );
+        std::env::set_var(
+            "MATRIX_CLASS_FIXTURE_B",
+            format!("postgres://matrix_bad_reader:matrix-bad-reader-dev@{tail}"),
+        );
+        let config = Config {
+            role: Role::All,
+            http_addr: "127.0.0.1:0".into(),
+            ops_addr: "127.0.0.1:0".into(),
+            grpc_addr: None,
+            database_url: None,
+            db_max_conns: 2,
+            auth: AuthMode::Disabled,
+            server_url: None,
+            server_token_ref: None,
+            target_server_version: "1.5.2".into(),
+            max_concurrency: 2,
+            egress_default_deny: true,
+            log_format_json: false,
+            instance_id: "fixture".into(),
+            file_root: None,
+            promotion_min_identity_precision: 0.95,
+            promotion_min_value_conformance: 0.99,
+            admin_enabled: false,
+            boot_secret: "fixture".into(),
+        };
+        let state = AppState::new(
+            config,
+            munarium_matrix_store::MatrixStore::disconnected_for_tests(),
+        );
+        let mut source = doc(&["db.example.com"]);
+        source.spec.credential_ref = Some("env:MATRIX_CLASS_FIXTURE_B".into());
+        let class = |name: &str, reference: &str| ResolvedClass {
+            name: name.into(),
+            access_level: 0,
+            compartments: vec![],
+            credential_ref: Some(reference.into()),
+        };
+        let a = class("a", "env:MATRIX_CLASS_FIXTURE_A");
+        let b = class("b", "env:MATRIX_CLASS_FIXTURE_B");
+        let identity = EffectiveIdentity {
+            class: None,
+            credential_ref: None,
+            principal: "fixture".into(),
+        };
+        let limits = Limits {
+            max_rows: 100,
+            max_bytes: 100_000,
+            timeout_ms: 5_000,
+        };
+        let query = "SELECT id FROM crm.opportunities ORDER BY id";
+        let a_adapter = open_adapter_for_class(&state, &source, &a).await.unwrap();
+        let b_adapter = open_adapter_for_class(&state, &source, &b).await.unwrap();
+        let a_rows = a_adapter
+            .execute(query, &BoundParameters::default(), &identity, limits)
+            .await
+            .unwrap()
+            .result
+            .rows;
+        let b_rows = b_adapter
+            .execute(query, &BoundParameters::default(), &identity, limits)
+            .await
+            .unwrap()
+            .result
+            .rows;
+        assert_eq!(a_rows.len(), 4);
+        assert_eq!(b_rows.len(), 8);
+        let missing = class("missing", "env:MATRIX_CLASS_FIXTURE_DOES_NOT_EXIST");
+        let refusal = match open_adapter_for_class(&state, &source, &missing).await {
+            Ok(_) => panic!("an unresolved credential must be refused"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(refusal.code, "credential_unresolved");
+    }
 
     fn doc(hosts: &[&str]) -> DataSourceDoc {
         let yaml = format!(

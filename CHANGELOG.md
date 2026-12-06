@@ -1,6 +1,52 @@
 # Munarium Matrix — release notes
 
-## 1.5.1 — maintenance release (unreleased)
+## 1.5.2 — unreleased
+
+### Added
+
+- Add the Cosmos SQL contract compiler and a
+  [runnable emulator capture fixture](fixtures/cosmos-query/README.md). The
+  compiler and adapter check partition predicates; the adapter refuses
+  cross-partition aggregation and ordering, and refuses partition-bound
+  aggregates that need continuation or distribution. Cosmos Mode B uses class-bound credentials and the shared backfill guard.
+- Add DynamoDB PartiQL query contracts with key-bounded reads and explicitly
+  declared, budgeted scans. DynamoDB Local covers
+  typed paginated reads and verified questions sealed through a mock Server.
+  The query-document fixture exercises search with a local Server; live AWS
+  qualification remains pending. See
+  [DynamoDB Mode B](docs/adapters/dynamodb.md#mode-b-queries).
+
+- Add dated [query documents](docs/guides/query-documents.md) with ordered
+  contract sections, sealed evidence, history declarations and immutable
+  publication reservations. Add Matrix control APIs and client helpers.
+- Add the [folder document source](docs/adapters/local-folder.md) for local and
+  mounted documents, with confined reads, content-hash versions, polling,
+  skip diagnostics and operator-reviewed deletion denials. A fictional
+  [Docker example](fixtures/local-folder/README.md) demonstrates sync and
+  Server retrieval. Cloud-synced files must be available offline.
+- Add folder asset helpers and document operations to the Matrix clients.
+  The service, image and client packages move to 1.5.2. The Server consumer
+  contract remains unchanged.
+
+### Fixed
+
+- Query-document backfills require an upper-bound slice predicate in the reviewed and compiled statements.
+- Pending query-document uploads resume their stored capture; active jobs for a slice are deduplicated.
+- Query-document rendering escapes Markdown, distinguishes nulls and orders rows deterministically (`query-documents@2`).
+- Probe, introspection and reconciliation apply the source's class restrictions.
+- Drain queued sync jobs before upgrading; jobs created before class selection was recorded must be submitted again.
+- DynamoDB Local requires an explicit development opt-in outside tests.
+- Compile MySQL and SQL Server contracts using their declared dialect names.
+- Query-document captures check Date bindings and historical effective-time filters.
+- Mode B queries, DataView and MetricView reads, sync and reconcile use the authorization class's own credential.
+- Mode A sync refuses multiple authorization classes when separate destinations cannot be verified.
+- Bind query parameters in the order the statement uses them.
+
+### Known limits
+
+- Interactive Mode B selects the first declared class when permitted classes have the same access level; an explicit tie-break policy is deferred to a later release.
+
+## 1.5.1 — maintenance release
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed
 workflow. The image release process now builds and certifies both architectures

@@ -104,6 +104,47 @@
         ],
         "type": "object"
       },
+      "DocumentSkipPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentSkipStatus"
+            },
+            "type": "array"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "DocumentSkipStatus": {
+        "description": "A currently skipped item observed during document-source enumeration.",
+        "properties": {
+          "itemId": {
+            "type": "string"
+          },
+          "observedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "itemId",
+          "reason",
+          "observedAt"
+        ],
+        "type": "object"
+      },
       "DocumentSourceItemStatus": {
         "description": "Matrix's last committed publication of a document-source item.",
         "properties": {
@@ -1063,7 +1104,7 @@
   "info": {
     "description": "The structured-evidence plane. Registers formal data sources, materializes governed record collections, executes verified query contracts, and seals typed evidence into munarium-server. The cross-tree contract with the server is contract/ in iokaio/munarium-matrix.",
     "title": "munarium-matrix",
-    "version": "1.5.1"
+    "version": "1.5.2"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1499,6 +1540,54 @@
         "summary": "Reset an active document enumeration pass (mgmt)"
       }
     },
+    "/v1/document-sources/{name}/skips": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentSkipPage"
+                }
+              }
+            },
+            "description": "a page of skipped source items"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "List current document-source skips (mgmt)"
+      }
+    },
     "/v1/document-sources/{name}/status": {
       "get": {
         "parameters": [
@@ -1735,6 +1824,77 @@
           }
         },
         "summary": "Run the metric view’s verified questions under the definition the source reports now, and record that definition’s fingerprint (rw)"
+      }
+    },
+    "/v1/query-documents": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "assets"
+          }
+        },
+        "summary": "List query documents"
+      },
+      "post": {
+        "responses": {
+          "200": {
+            "description": "applied"
+          }
+        },
+        "summary": "Apply a QueryDocument"
+      }
+    },
+    "/v1/query-documents/{name}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "yaml"
+          }
+        },
+        "summary": "The applied query-document YAML"
+      }
+    },
+    "/v1/query-documents/{name}/runs": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "slice": {
+                    "format": "date",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "slice"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "queued job id"
+          },
+          "400": {
+            "description": "invalid slice or history declaration"
+          }
+        },
+        "summary": "Enqueue a query-document slice"
+      }
+    },
+    "/v1/query-documents/{name}/slices": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "slice statuses"
+          }
+        },
+        "summary": "List declared slice and publication statuses"
       }
     },
     "/version": {
