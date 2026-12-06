@@ -70,8 +70,10 @@ declaring neither key columns nor a total ordering has no stable identity, and
 column you cannot return is also a column you cannot filter on.
 
 The [Cosmos monthly orders contract](../../fixtures/assets/valid/contract.cosmos-monthly-orders.yaml)
-shows a `cosmos` statement and a date range. It validates as a compiler example;
-Cosmos Mode B execution is not enabled in this build.
+shows a `cosmos` grouped statement pinned to one partition and a date range.
+The [order cells contract](../../fixtures/assets/valid/contract.cosmos-order-cells.yaml)
+shows a cross-partition projection with a total derived from the sealed cells.
+They are compiler examples; Cosmos Mode B execution is not enabled in this build.
 
 ## Verified questions are the regression suite
 

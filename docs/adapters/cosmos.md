@@ -16,7 +16,11 @@ If Cosmos reports that a composite index is missing, Matrix returns `not_covered
 
 Matrix decodes exact decimals from JSON text and refuses numbers outside the declared scale or decimal range. Cosmos documents binary64 precision for numeric properties. Matrix preserves the digits it receives. Use a declared string when the source stores exact digits as text.
 
-The [monthly orders contract](../../fixtures/assets/valid/contract.cosmos-monthly-orders.yaml) validates with the compiler; execution is disabled in this build. It binds an inclusive `month_start` and an exclusive `as_of`. Capturing a past slice requires a history-preserving source and declaration; filtering current items by date does not recreate a past database state.
+The [monthly orders contract](../../fixtures/assets/valid/contract.cosmos-monthly-orders.yaml) illustrates a grouped query whose `tenant` equality pins the container's full `/tenant` partition key. The [order cells contract](../../fixtures/assets/valid/contract.cosmos-order-cells.yaml) illustrates a cross-partition projection and a Matrix derivation over its sealed cells. Both are compiler examples; Mode B execution is disabled in this build.
+
+The intended aggregation scope is one logical partition: every partition-key component must be constrained by equality to a parameter or literal. Cross-partition grouping and aggregates are refused with `not_covered` and the message `cross-partition aggregation is not supported`. Revisit that limit only when Matrix can qualify a complete cross-partition execution method that preserves reviewed statements, limits and exact results. The REST gateway directly serves cross-partition projections and filters, but not cross-partition `ORDER BY`; it cannot provide a global ordering for that path. [REST gateway queries](https://learn.microsoft.com/en-us/rest/api/cosmos-db/querying-cosmosdb-resources-using-the-rest-api)
+
+Both examples bind an inclusive `month_start` and an exclusive `as_of`. Capturing a past slice requires a history-preserving source and declaration; filtering current items by date does not recreate a past database state.
 
 This source configuration reads one logical partition with the system watermark.
 

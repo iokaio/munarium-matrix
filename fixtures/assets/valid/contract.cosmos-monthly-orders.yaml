@@ -1,4 +1,5 @@
-# Compiler example: grouped Cosmos execution is not available yet.
+# Compiler example: grouped Cosmos execution is not available yet. The
+# container's full partition key is /tenant.
 # month_start is inclusive and as_of is exclusive. Past slices require a
 # preserved-history declaration and history-bearing source items; date filters
 # alone do not provide time travel.
@@ -11,6 +12,7 @@ spec:
   source: fictional-cosmos
   description: Monthly order totals by region for a declared date range.
   parameters:
+    tenant: { type: string, required: true }
     month_start: { type: date, required: true }
     as_of: { type: date, required: true }
   statementByDialect:
@@ -18,11 +20,11 @@ spec:
       inline: >-
         SELECT c.region, SUM(c.amount) AS total_amount
         FROM orders c
-        WHERE c.ordered_on >= :month_start AND c.ordered_on < :as_of
+        WHERE c.tenant = :tenant AND c.ordered_on >= :month_start AND c.ordered_on < :as_of
         GROUP BY c.region
   reads:
     tables: [orders]
-    columns: [region, amount, ordered_on]
+    columns: [tenant, region, amount, ordered_on]
   result:
     columns:
       region: { type: string, key: true }
@@ -34,5 +36,5 @@ spec:
   limits: { maxRows: 500, maxBytes: 1048576, timeoutMs: 6000 }
   verifiedQuestions:
     - question: Orders by region in January
-      parameters: { month_start: "2026-01-01", as_of: "2026-02-01" }
+      parameters: { tenant: example-tenant, month_start: "2026-01-01", as_of: "2026-02-01" }
       expect: { rows: 1 }
