@@ -5,10 +5,18 @@ import runpy
 from pathlib import Path
 
 import httpx
+import pytest
+
 from munarium_matrix import MatrixClient
 
 
-def test_contract_example_submits_fixture_unchanged_and_checks_verification():
+@pytest.mark.parametrize(
+    ("failed", "question_ok", "expected"),
+    [(0, True, 0), (1, False, 3), (0, False, 3)],
+)
+def test_contract_example_submits_fixture_unchanged_and_checks_verification(
+    failed: int, question_ok: bool, expected: int
+):
     root = Path(__file__).resolve().parents[3]
     example = runpy.run_path(str(root / "clients/python/examples/dynamodb_contract.py"))
     source = (root / "fixtures/dynamodb-query-document/source.yaml").read_bytes()
@@ -34,10 +42,10 @@ def test_contract_example_submits_fixture_unchanged_and_checks_verification():
             200,
             json={
                 "contract": "customer-balances@1",
-                "passed": 0,
-                "failed": 0,
+                "passed": int(question_ok),
+                "failed": failed,
                 "questions": [
-                    {"question": "balance", "ok": False, "failures": ["moved"]}
+                    {"question": "balance", "ok": question_ok, "failures": []}
                 ],
             },
         )
@@ -47,5 +55,5 @@ def test_contract_example_submits_fixture_unchanged_and_checks_verification():
         client._http = httpx.Client(
             transport=httpx.MockTransport(handler), headers=client._headers
         )
-        assert example["apply_and_verify"](client, root) == 3
+        assert example["apply_and_verify"](client, root) == expected
     assert seen == [source, contract]
