@@ -274,26 +274,14 @@ pub async fn run_document_sync(
                 .ok_or_else(|| DocError::Invalid.to_refusal())?;
             let path = server_path(key, target, &id, state.generation, &item.path)?;
             plan.meter.bytes += fetched.bytes.len() as u64;
-            let mut metadata = vec![
-                ("matrix_source_item_id".into(), id),
-                ("matrix_source_path".into(), item.path.as_str().to_owned()),
-            ];
-            if source.kind() == "folder" {
-                metadata.extend([
-                    ("matrix_source_kind".into(), "folder".into()),
-                    ("matrix_source_size".into(), fetched.bytes.len().to_string()),
-                    (
-                        "matrix_source_modified_at".into(),
-                        item.modified_at.to_rfc3339(),
-                    ),
-                    ("matrix_source_content_sha256".into(), item.version.clone()),
-                ]);
-            }
             let document = UploadDocument {
                 path,
                 bytes: fetched.bytes,
                 media_type: fetched.media_type,
-                metadata,
+                metadata: vec![
+                    ("matrix_source_item_id".into(), id),
+                    ("matrix_source_path".into(), item.path.into()),
+                ],
             };
             let hash = document.content_hash();
             let already_synced = state.content_hash.as_ref() == Some(&hash)
