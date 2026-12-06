@@ -26,6 +26,7 @@ pub mod canon;
 pub mod checkpoint;
 pub mod compile;
 pub mod derivation;
+pub mod partiql;
 pub mod planner;
 pub mod refusal;
 pub mod render;
