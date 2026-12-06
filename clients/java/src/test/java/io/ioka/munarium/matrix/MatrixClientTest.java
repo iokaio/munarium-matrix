@@ -71,6 +71,17 @@ class MatrixClientTest {
     }
 
     @Test
+    void cosmosContractYamlIsForwardedUnchanged() throws Exception {
+        String contract = "kind: QueryContract\nspec:\n  statementByDialect:\n    cosmos:\n      inline: \"SELECT c.id FROM orders c\"\n";
+        try (var stub = new StubMatrix(request -> {
+            assertEquals(contract, request.body());
+            return StubMatrix.Reply.json(200, "{\"asset_ref\":\"orders@1\",\"kind\":\"QueryContract\",\"unchanged\":false}");
+        }); var mx = stub.client()) {
+            assertEquals("orders@1", mx.apply(contract).assetRef());
+        }
+    }
+
+    @Test
     void aRefusalSurfacesItsClassAndCodeRatherThanProse() throws Exception {
         try (var stub = new StubMatrix(request -> StubMatrix.Reply.problem(429, """
                 {"type":"https://munarium.ioka.io/problems/matrix/budget-exceeded",

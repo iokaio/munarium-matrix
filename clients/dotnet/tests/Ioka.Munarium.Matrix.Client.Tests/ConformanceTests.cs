@@ -73,6 +73,19 @@ public class ConformanceTests
     }
 
     [Fact]
+    public async Task CosmosContractYamlIsForwardedUnchanged()
+    {
+        const string contract = "kind: QueryContract\nspec:\n  statementByDialect:\n    cosmos:\n      inline: \"SELECT c.id FROM orders c\"\n";
+        var (client, stub) = Stub.Over(_ => Stub.Ok("""
+            {"asset_ref":"orders@1","kind":"QueryContract","unchanged":false,"findings":[]}
+            """));
+        using var _ = client;
+        var outcome = await client.ApplyAsync(contract);
+        Assert.Equal("orders@1", outcome.AssetRef);
+        Assert.Equal(contract, stub.Bodies[0]);
+    }
+
+    [Fact]
     public async Task ARefusalSurfacesItsClassAndCodeRatherThanProse()
     {
         using var client = Stub.ClientOver(_ => Stub.Json(
