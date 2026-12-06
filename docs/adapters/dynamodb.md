@@ -5,12 +5,14 @@ Use `spec.adapter: dynamodb` in a `DataSource`. Matrix opens it directly as a
 core adapter.
 [Example DataSource](../../fixtures/assets/valid/dynamodb-datasource.yaml).
 
-For DynamoDB Local on the same host as Matrix, set `connection.emulatorEndpoint`
+For DynamoDB Local on the same host as Matrix, set `MUNARIUM_MATRIX_DYNAMODB_LOCAL=1`
+in the Matrix process for development or testing, and set `connection.emulatorEndpoint`
 to an HTTP origin such as `http://127.0.0.1:8000/`, set
 `egress.allowHosts: [127.0.0.1]`, and set `egress.allowPrivateRanges: true`.
-Matrix accepts only a literal `127.0.0.1` address with an explicit port, uses
-fictional emulator credentials, and does not load AWS credentials for that
-endpoint. Keep `connection.fips` false. Omit `emulatorEndpoint` for AWS.
+Matrix accepts only a literal `127.0.0.1` address with an explicit port.
+Source-native reads use fictional emulator credentials; class-bound reads use
+the selected class credential, so configure fictional credentials for local
+tests. Keep `connection.fips` false. Omit `emulatorEndpoint` for AWS.
 The [fictional local fixture](../../fixtures/dynamodb-query-document/README.md)
 includes setup commands, a DataSource, and a verified query contract.
 
@@ -184,7 +186,7 @@ shows a complete declaration.
 | `connection.attributes` | Required | Typed top-level attributes in exactly the order of `sync.projection`. The partition key and optional sort key must be non-null. |
 | `connection.consistentRead` | `false` | `true` requests strongly consistent item reads; it does not isolate a multi-page result. |
 | `connection.fips` | `false` | Selects supported AWS FIPS endpoints. Must be `false` with `emulatorEndpoint`. |
-| `connection.emulatorEndpoint` | Absent | Optional literal loopback HTTP origin with an explicit port. Egress must allow `127.0.0.1` and private ranges. |
+| `connection.emulatorEndpoint` | Absent | Optional literal loopback HTTP origin with an explicit port. Requires `MUNARIUM_MATRIX_DYNAMODB_LOCAL=1`; egress must allow `127.0.0.1` and private ranges. |
 | `connection.segments` | `1` | Range 1–16; applies to Mode A scans, not PartiQL. |
 | `connection.watermarkLookbackSeconds` | `300` | Mode A timestamp watermark overlap, in seconds; does not change query snapshots. |
 | `connection.allowMaxObservedWatermark` | `false` | Opts into Mode A non-timestamp watermark behavior; does not change query snapshots. |

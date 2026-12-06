@@ -34,6 +34,16 @@ const RETRIES: u32 = 3;
 const MAX_RETRY_TOKENS: u32 = 500;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(25);
 
+fn require_emulator_opt_in(test_build: bool, flag: Option<&str>) -> Result<()> {
+    if test_build || flag == Some("1") {
+        Ok(())
+    } else {
+        Err(Refusal::policy_denied(
+            "DynamoDB Local requires MUNARIUM_MATRIX_DYNAMODB_LOCAL=1 for development or testing",
+        ))
+    }
+}
+
 // Credential-bearing structures intentionally do not implement Debug or Display.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Credentials {
@@ -419,6 +429,8 @@ impl Transport {
 
     /// DynamoDB Local uses fictional credentials and cannot reach a non-loopback host.
     pub(crate) fn emulator(region: &str, raw: &str, egress: &EgressSpec) -> Result<Self> {
+        let flag = std::env::var("MUNARIUM_MATRIX_DYNAMODB_LOCAL").ok();
+        require_emulator_opt_in(cfg!(test), flag.as_deref())?;
         let url = Url::parse(raw)
             .map_err(|_| Refusal::policy_denied("invalid DynamoDB Local endpoint"))?;
         let host = check_endpoint_host(&url, egress)?;
@@ -1100,6 +1112,17 @@ mod tests {
         routing::{get, post},
         Json, Router,
     };
+
+    #[test]
+    fn emulator_requires_explicit_development_opt_in() {
+        assert_eq!(
+            require_emulator_opt_in(false, None).unwrap_err().code,
+            "policy_denied"
+        );
+        assert!(require_emulator_opt_in(false, Some("true")).is_err());
+        assert!(require_emulator_opt_in(false, Some("1")).is_ok());
+        assert!(require_emulator_opt_in(true, None).is_ok());
+    }
 
     #[test]
     fn class_secret_accepts_a_session_token_without_exposing_it() {

@@ -93,9 +93,11 @@ distinct document name for each capture. Unknown fields are refused.
 Safe segments contain ASCII letters, digits, `-`, `_` or `.`, and cannot be
 empty, `.` or `..`. The path is `<outputPrefix>/<name>/<date>.md`. The
 effective execution limits are the smallest source, contract and request
-limits. For DynamoDB PartiQL, each page consumes one unit of the conservative
-evaluated-item budget; an incomplete continuation or exceeded limit refuses
-the result rather than sealing a partial document.
+limits. For DynamoDB PartiQL, `maxRows` also limits the number of pages Matrix
+will request. Each request asks for at most one evaluated item, so a selective
+filter can exhaust the page budget before finding `maxRows` matching rows and
+can require one HTTP round trip per evaluated item. An incomplete continuation
+or exceeded limit refuses the result rather than sealing a partial document.
 
 ## Consistency and history
 
@@ -106,9 +108,10 @@ that there is no snapshot isolation; it does not invent a snapshot token.
 DynamoDB offers no query time travel. Its point-in-time recovery restores a
 table and is not query isolation.
 
-A capture-now slice uses the current UTC date. A past slice is accepted only
-when the reviewed contract declares `history.preservesHistory: true`; its
-optional `history.effectiveTimeField` names the effective-time attribute. The
+A capture-now slice uses the current UTC date; without preserved history every
+Date parameter must bind to that slice. A past slice requires the reviewed
+contract to declare `history.preservesHistory: true` and an effective-time
+attribute, with a direct comparison to a slice-bound Date parameter. The
 assertion must be true of the retained data and the reviewed query, including
 updates and deletions. A filter on a current-state table does not reconstruct
 overwritten or removed items. The fixture therefore makes no history claim and

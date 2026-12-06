@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- DynamoDB Local requires an explicit development opt-in outside tests.
 - Query-document captures check Date bindings and historical effective-time filters.
 - Mode B queries, DataView and MetricView reads, sync and reconcile use the authorization class's own credential.
 - Mode A sync refuses multiple authorization classes when separate destinations cannot be verified.

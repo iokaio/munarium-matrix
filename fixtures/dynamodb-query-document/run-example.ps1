@@ -107,6 +107,7 @@ try {
     $httpPort = Free-Port
     do { $opsPort = Free-Port } while ($opsPort -eq $httpPort)
     $env:MUNARIUM_MATRIX_ROLE = 'all'
+    $env:MUNARIUM_MATRIX_DYNAMODB_LOCAL = '1'
     $env:MUNARIUM_MATRIX_HTTP_ADDR = "127.0.0.1:$httpPort"
     $env:MUNARIUM_MATRIX_OPS_ADDR = "127.0.0.1:$opsPort"
     $env:MUNARIUM_MATRIX_GRPC_ADDR = 'disabled'
