@@ -61,6 +61,9 @@ jobs:
       - name: ground rules (boundaries, rustls-only, additive migrations)
         run: python3 scripts/boundaries.py
 
+      - name: migration version guard tests
+        run: python3 -m unittest discover -s scripts -p test_boundaries.py
+
       - name: cargo-deny
         run: |
           cargo install cargo-deny --locked --quiet || true
