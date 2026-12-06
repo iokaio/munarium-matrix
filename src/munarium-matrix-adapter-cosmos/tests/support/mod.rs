@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-pub mod query_adapter;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use munarium_matrix_adapter::{EffectiveIdentity, Limits};
 use munarium_matrix_core::checkpoint::Checkpoint;

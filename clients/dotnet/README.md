@@ -208,8 +208,8 @@ here as a silent field drop.
 
 The [Cosmos capture contract](../../fixtures/cosmos-query/contract.yaml) is an
 example of the YAML accepted by `ApplyAsync`; the client forwards it unchanged.
-Its [emulator fixture](../../fixtures/cosmos-query/README.md) uses a test-only
-adapter because Cosmos Mode B execution is not enabled yet.
+Its [emulator fixture](../../fixtures/cosmos-query/README.md) exercises the
+class-bound adapter through the query worker.
 
 This package targets Matrix `1.5.2` (`MatrixClient.TargetVersion`) and supports
 the existing client operations on Matrix 1.5 and 1.0. Validating or applying

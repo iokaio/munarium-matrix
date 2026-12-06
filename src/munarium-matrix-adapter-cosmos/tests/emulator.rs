@@ -248,10 +248,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         RowIdRule, Value as Cell,
     };
     use munarium_matrix_server_client::MockServer;
-    use munarium_matrix_types::{
-        contract::{EvidenceBlock, QueryIntent},
-        Asset,
-    };
+    use munarium_matrix_types::{contract::EvidenceBlock, Asset};
     use munarium_matrix_workers::{execute_with_result, verify, ExecuteContext};
     let adapter = support::query_client(&source(origin, true)).unwrap();
     let schema = ResultSchema {
@@ -360,8 +357,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
         .unwrap()
         .projection
         .push("event_date".into());
-    let worker_adapter =
-        support::query_adapter::QueryTestAdapter(support::query_client(&worker_source).unwrap());
+    let worker_adapter = support::query_client(&worker_source).unwrap();
     let asset = munarium_matrix_types::parse_asset(include_str!(
         "../../../fixtures/cosmos-query/contract.yaml"
     ))
@@ -373,12 +369,39 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     let Asset::QueryContract(contract) = asset else {
         panic!("expected query contract")
     };
-    let mut intent: QueryIntent = serde_json::from_value(json!({
-        "kind":"structured_query", "contract":"cosmos-capture@1",
-        "parameters":{"region":{"type":"string","value":"west"},"as_of":{"type":"date","value":chrono::Utc::now().date_naive().to_string()}},
-        "authorization":{"tenant":"fixture","access_level":2,"compartments":["sales"]},
-        "limits":{"max_rows":10,"max_bytes":16384}
-    }))
+    let today = chrono::Utc::now().date_naive();
+    let yesterday = today.pred_opt().unwrap();
+    let document_yaml = format!(
+        r#"apiVersion: munarium.ioka.io/v1
+kind: QueryDocument
+metadata: {{name: cosmos-capture-document, version: 1}}
+spec:
+  outputPrefix: reports/cosmos-capture
+  authorizationClass: {{accessLevel: 2, compartments: [sales]}}
+  slices: {{dates: ["{today}", "{yesterday}"]}}
+  sections:
+    - name: orders
+      contract: cosmos-capture@1
+      sourceClass: restricted
+      parameters:
+        region: {{type: string, value: west}}
+        as_of: {{slice: true}}
+"#
+    );
+    let Asset::QueryDocument(document) =
+        munarium_matrix_types::parse_asset(&document_yaml).unwrap()
+    else {
+        panic!("expected query document")
+    };
+    let section = &document.spec.sections[0];
+    let backfill = munarium_matrix_workers::query_document::prepare_section(
+        &document, section, &contract, "fixture", yesterday, today,
+    )
+    .unwrap_err();
+    assert_eq!(backfill.code, "query_document_history_required");
+    let mut intent = munarium_matrix_workers::query_document::prepare_section(
+        &document, section, &contract, "fixture", today, today,
+    )
     .unwrap();
     let domains = std::collections::BTreeMap::new();
     let query_identity = support::query_identity();
@@ -426,8 +449,7 @@ async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
     let before_fingerprint = worker_adapter.introspect().await.unwrap().1.fingerprint;
     let mut changed_source = worker_source;
     changed_source.spec.connection["columns"][4]["scale"] = json!(6);
-    let changed_adapter =
-        support::query_adapter::QueryTestAdapter(support::query_client(&changed_source).unwrap());
+    let changed_adapter = support::query_client(&changed_source).unwrap();
     let after_fingerprint = changed_adapter.introspect().await.unwrap().1.fingerprint;
     assert_ne!(before_fingerprint, after_fingerprint);
     let reverified = verify(&changed_adapter, &server, &contract, "fixture", &ctx).await;

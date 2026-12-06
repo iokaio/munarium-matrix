@@ -79,7 +79,7 @@ The [Cosmos monthly orders contract](../../fixtures/assets/valid/contract.cosmos
 shows a `cosmos` grouped statement pinned to one partition and a date range.
 The [order cells contract](../../fixtures/assets/valid/contract.cosmos-order-cells.yaml)
 shows a cross-partition projection with a total derived from the sealed cells.
-They are compiler examples; Cosmos Mode B execution is not enabled in this build.
+The Cosmos adapter executes these reviewed statements under the selected class credential.
 
 ## Verified questions are the regression suite
 

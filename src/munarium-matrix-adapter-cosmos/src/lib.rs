@@ -31,7 +31,7 @@ use projection::{attribute_error, Attribute};
 use transport::{Auth, AuthMode, Authorization, Query, Transport};
 use watermark::Position;
 
-const QUERY_REFUSAL: &str = "Cosmos DB query-contract execution is not enabled";
+const QUERY_REFUSAL: &str = "Cosmos DB query execution requires a declared result schema";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Deserialize)]
@@ -561,7 +561,8 @@ impl SourceAdapter for CosmosAdapter {
         Capabilities {
             sync_modes: vec![SyncMode::Snapshot, SyncMode::Watermark],
             policy_strategies: vec![PolicyStrategy::SourceNative],
-            // QUERY_REFUSAL describes why query contracts are unavailable.
+            query_contracts: true,
+            dialect: Some("cosmos".into()),
             ..Capabilities::minimal("sealed_result")
         }
     }

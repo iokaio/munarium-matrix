@@ -16,7 +16,6 @@ use munarium_matrix_adapter_cosmos::CosmosAdapter;
 use munarium_matrix_core::checkpoint::{DeleteSemantics, SyncMode};
 use munarium_matrix_types::assets::{AuthorizationStrategy, SnapshotSpec};
 use serde_json::{json, Value};
-use support::query_adapter::QueryTestAdapter;
 use support::{fictional_key, identity, limits, source, start, CONTAINER, DATABASE};
 
 const ROW_HIGH: &str = r#"{"p0":"z","p1":"west","p2":200,"p3":9007199254740993,"p4":0.1234567890123456789012345678,"p5":null}"#;
@@ -215,7 +214,7 @@ async fn cosmos_contract_runs_through_worker_sealing_and_verified_questions() {
             credential_ref: None,
         },
     );
-    let adapter = QueryTestAdapter(support::query_client(&classified_source).unwrap());
+    let adapter = support::query_client(&classified_source).unwrap();
     let contract = r#"
 apiVersion: munarium.ioka.io/v1
 kind: QueryContract
@@ -307,7 +306,7 @@ spec:
     let before = adapter.introspect().await.unwrap().1.fingerprint;
     let mut changed_source = classified_source;
     changed_source.spec.connection["columns"][4]["scale"] = json!(6);
-    let changed = QueryTestAdapter(support::query_client(&changed_source).unwrap());
+    let changed = support::query_client(&changed_source).unwrap();
     let after = changed.introspect().await.unwrap().1.fingerprint;
     assert_ne!(before, after);
     let reverified = verify(&changed, &server, &contract, "fixture", &ctx).await;
@@ -633,7 +632,7 @@ async fn partition_grouping_is_sealed_by_the_query_worker() {
     };
     use munarium_matrix_workers::{execute_with_result, ExecuteContext};
     let fixture = Fixture::open(vec![Reply::page(&[r#"{"units":5,"n":2}"#], None)]).await;
-    let adapter = QueryTestAdapter(support::query_client(&source(&fixture.origin, true)).unwrap());
+    let adapter = support::query_client(&source(&fixture.origin, true)).unwrap();
     let asset = munarium_matrix_types::parse_asset(r#"
 apiVersion: munarium.ioka.io/v1
 kind: QueryContract
@@ -1585,7 +1584,7 @@ async fn names_missing_and_mismatched_attributes_and_refuses_mode_b() {
         assert_eq!(refusal.code, "not_covered");
         assert!(refusal.message.contains(attribute));
     }
-    assert!(!adapter.capabilities().query_contracts);
+    assert!(adapter.capabilities().query_contracts);
     assert!(adapter.capabilities().snapshot_marker.is_none());
     assert_eq!(
         adapter
