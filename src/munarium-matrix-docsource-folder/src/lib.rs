@@ -74,6 +74,10 @@ pub fn media_type(path: &str) -> Option<&'static str> {
     match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
         "md" | "markdown" => Some("text/markdown"),
         "txt" => Some("text/plain"),
+        "json" => Some("application/json"),
+        "jsonl" | "ndjson" => Some("application/x-ndjson"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "xml" => Some("application/xml"),
         "pdf" => Some("application/pdf"),
         "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
         "csv" => Some("text/csv"),
@@ -382,6 +386,9 @@ mod tests {
     fn only_known_extraction_types_are_selected() {
         assert_eq!(media_type("report.PDF"), Some("application/pdf"));
         assert_eq!(media_type("docs/report.md"), Some("text/markdown"));
+        assert_eq!(media_type("report.json"), Some("application/json"));
+        assert_eq!(media_type("report.jsonl"), Some("application/x-ndjson"));
+        assert_eq!(media_type("report.yaml"), Some("application/yaml"));
         assert_eq!(
             media_type("draft.docx"),
             Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
@@ -392,6 +399,10 @@ mod tests {
 
     #[test]
     fn scope_changes_with_asset_folder_and_class() {
+        assert_eq!(
+            scope_id("docs", "files", "readers").unwrap(),
+            "folder:5a2ec5ed1bffc0b3297c0966c7583a85c403ea14472797273f176e044014ded5"
+        );
         let first = scope_id("asset", "documents", "readers").unwrap();
         assert_eq!(first, scope_id("asset", "documents", "readers").unwrap());
         assert_ne!(first, scope_id("other", "documents", "readers").unwrap());
