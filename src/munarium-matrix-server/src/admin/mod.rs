@@ -118,7 +118,7 @@ fn view_only_requested(headers: &HeaderMap) -> bool {
 fn admin_auth(state: &AppState, headers: &HeaderMap) -> Result<AdminCtx, Response> {
     let token = credential(headers);
     match state.authenticate(token.as_deref()) {
-        Ok(caller) if caller.role == "mgmt" || caller.disabled_mode => Ok(AdminCtx {
+        Ok(caller) if caller.has_role("mgmt") || caller.disabled_mode => Ok(AdminCtx {
             csrf: csrf_token(state, headers),
             view_only: view_only_requested(headers),
             caller,
@@ -418,7 +418,7 @@ async fn login_submit(
         return login_page(Some("origin does not match host"));
     }
     match state.authenticate(Some(form.token.trim())) {
-        Ok(c) if c.role == "mgmt" || c.disabled_mode => {
+        Ok(c) if c.has_role("mgmt") || c.disabled_mode => {
             // `Secure` is set when the request arrived over TLS. Behind ACA
             // ingress that is `X-Forwarded-Proto`, and behind nothing it is
             // absent — a `Secure` cookie on a plain-http loopback deployment

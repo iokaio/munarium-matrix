@@ -789,6 +789,7 @@ mod tests {
             promotion_min_value_conformance: 0.99,
             admin_enabled: false,
             boot_secret: "fixture".into(),
+            operator: None,
         };
         let state = AppState::new(
             config,
@@ -906,6 +907,7 @@ mod tests {
             promotion_min_value_conformance: 0.99,
             admin_enabled: false,
             boot_secret: "fixture".into(),
+            operator: None,
         };
         let state = AppState::new(
             config,

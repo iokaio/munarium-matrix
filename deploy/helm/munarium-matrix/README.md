@@ -94,6 +94,10 @@ With the default target, Matrix reports `exact` in `/version` for Server 1.5.x.
 | `egressDefaultDeny` | `true` | Sets `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` for the runtime's DataSource egress checks. Document connectors, Cosmos DB and DynamoDB enforce their own asset allowlists. |
 | `workloadIdentity.clientId` | `""` | With a client ID, the chart configures the service account and `AZURE_CLIENT_ID` for the Azure workload identity webhook. |
 | `admin` | `enabled` | `MUNARIUM_MATRIX_ADMIN`; `disabled` unmounts the console |
+| `operatorIdentity.enabled` | `false` | Sets `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc` so Matrix verifies operator tokens from Server's console (1.6.0). See [operator identity](../../../docs/security/operator-identity.md). |
+| `operatorIdentity.issuer` / `.audience` | `""` | `MUNARIUM_MATRIX_OPERATOR_ISSUER` / `_AUDIENCE`; required when enabled |
+| `operatorIdentity.jwksUrl` | `""` | `MUNARIUM_MATRIX_OPERATOR_JWKS_URL`, only for an issuer without discovery |
+| `operatorIdentity.mapConfigMap` / `.mapKey` | `""` / `operators.yaml` | An existing ConfigMap holding the mapping file, mounted read-only at `/etc/munarium-matrix/operators`; required when enabled |
 | `metrics.scrapeAnnotations` | `true` | Prometheus annotations for `/metrics` on 9190 |
 | `resources` | 100m/128Mi – 1/512Mi | per pod |
 

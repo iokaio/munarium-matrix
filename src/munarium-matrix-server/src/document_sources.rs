@@ -163,7 +163,7 @@ pub(crate) async fn enqueue(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<JobAccepted>), ApiError> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     let asset = load_asset(&state, &caller.tenant, &name).await?;
     state.document_connectors.factory(asset.spec.connector)?;
@@ -176,9 +176,11 @@ pub(crate) async fn enqueue(
         .store
         .journal(
             &caller.tenant,
-            JournalRecord::new("enqueue_document_sync", "ok")
-                .source(&asset_ref)
-                .via("api"),
+            caller.stamp(
+                JournalRecord::new("enqueue_document_sync", "ok")
+                    .source(&asset_ref)
+                    .via("api"),
+            ),
         )
         .await?;
     Ok((
@@ -196,11 +198,11 @@ pub(crate) async fn reset_pass(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_mgmt()?;
     let asset = load_asset(&state, &caller.tenant, &name).await?;
     let key = DocumentSourceKey {
-        tenant: caller.tenant,
+        tenant: caller.tenant.clone(),
         asset_ref: asset.metadata.asset_ref(),
     };
     let reset = state.store.reset_document_pass(&key).await?;
@@ -208,10 +210,12 @@ pub(crate) async fn reset_pass(
         state
             .store
             .journal(
-                &key.tenant,
-                JournalRecord::new("reset_document_pass", "ok")
-                    .source(&key.asset_ref)
-                    .via("api"),
+                &caller.tenant,
+                caller.stamp(
+                    JournalRecord::new("reset_document_pass", "ok")
+                        .source(&key.asset_ref)
+                        .via("api"),
+                ),
             )
             .await?;
     }
@@ -232,7 +236,7 @@ pub(crate) async fn item_status(
     Query(query): Query<ItemStatusQuery>,
     headers: HeaderMap,
 ) -> Result<Json<DocumentSourceItemStatus>, ApiError> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_mgmt()?;
     let asset = load_asset(&state, &caller.tenant, &name).await?;
     let key = DocumentSourceKey {
@@ -260,7 +264,7 @@ pub(crate) async fn list_skips(
     Query(query): Query<SkipQuery>,
     headers: HeaderMap,
 ) -> Result<Json<DocumentSkipPage>, ApiError> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_mgmt()?;
     let asset = load_asset(&state, &caller.tenant, &name).await?;
     let key = DocumentSourceKey {
@@ -365,7 +369,7 @@ pub(crate) async fn list_denials(
     Query(query): Query<DenialQuery>,
     headers: HeaderMap,
 ) -> Result<Json<PendingDocumentDenials>, ApiError> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_mgmt()?;
     let limit = query.limit.unwrap_or(100).clamp(1, 100) as usize;
     let mut events = state
@@ -390,7 +394,7 @@ pub(crate) async fn acknowledge_denial(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_mgmt()?;
     if !id
         .strip_prefix("ddn-")
@@ -408,9 +412,11 @@ pub(crate) async fn acknowledge_denial(
         .store
         .journal(
             &caller.tenant,
-            JournalRecord::new("ack_document_denial", "ok")
-                .request(Some(id.clone()))
-                .via("api"),
+            caller.stamp(
+                JournalRecord::new("ack_document_denial", "ok")
+                    .request(Some(id.clone()))
+                    .via("api"),
+            ),
         )
         .await?;
     Ok(Json(serde_json::json!({ "id": id, "acknowledged": true })))

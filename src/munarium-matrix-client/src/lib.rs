@@ -407,6 +407,12 @@ impl MatrixClient {
         Self::send(self.req(reqwest::Method::GET, &format!("/v1/journal?limit={limit}"))).await
     }
 
+    /// What Matrix resolved for this client's credentials: tenant, roles and
+    /// the journal actor. A description, not an authorization.
+    pub async fn whoami(&self) -> Result<WhoAmIResponse> {
+        Self::send(self.req(reqwest::Method::GET, "/v1/whoami")).await
+    }
+
     pub async fn healthdata(&self) -> Result<HealthDataResponse> {
         Self::send(self.req(reqwest::Method::GET, "/healthdata")).await
     }

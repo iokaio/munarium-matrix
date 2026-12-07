@@ -17,7 +17,7 @@ Pick the path that matches why you are reading.
 | **Evaluating** whether Matrix fits | [Repository README](../README.md) → [use cases](guides/maximizing-munarium.md) → [architecture](concepts/architecture.md) → [adapter support matrix](adapters/build-matrix.md) → known limits ([1.5.3](../CHANGELOG.md#known-limits), [1.5.2](../CHANGELOG.md#known-limits-1), [1.5.0](../CHANGELOG.md#known-limitations)) → [technical guide](guides/technical/matrix-technical-guide.md) |
 | **Operating** a deployment | [Helm chart](../deploy/helm/munarium-matrix/README.md) → [user guide](getting-started/user-guide.md) → [operator console](guides/admin-ui.md) → [runbooks](ops/runbooks.md) → [upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) |
 | **Developing or integrating** against Matrix | [User guide](getting-started/user-guide.md) → [mode B guide](guides/mode-b-query.md) → [query documents](guides/query-documents.md) → [REST reference](api/rest.md) → [refusal registry](errors.md) → [client libraries](../clients/README.md) → [wire contract](../contract/README.md) |
-| **Reviewing security** | [SECURITY.md](../SECURITY.md) → [architecture](concepts/architecture.md) → [console threat model](security/admin-ui.md) → [refusal registry](errors.md) → [MCP reference](api/mcp.md) → [conformance scenarios](../conformance/SCENARIOS.md) |
+| **Reviewing security** | [SECURITY.md](../SECURITY.md) → [architecture](concepts/architecture.md) → [console threat model](security/admin-ui.md) → [operator identity](security/operator-identity.md) → [refusal registry](errors.md) → [MCP reference](api/mcp.md) → [conformance scenarios](../conformance/SCENARIOS.md) |
 | **Reviewing a release** | [Release notes](../CHANGELOG.md) → [image release guide](ops/image-release.md) → [Docker Hub README](../CONTAINER.md) → [contract publication](contract-publication.md) → [client release notes](../clients/CHANGELOG.md) → [history](HISTORY.md) |
 | **Contributing** | [CONTRIBUTING.md](../CONTRIBUTING.md) → [AGENTS.md](../AGENTS.md) → [architecture](concepts/architecture.md) → [conformance scenarios](../conformance/SCENARIOS.md) |
 
@@ -123,6 +123,7 @@ Running, upgrading and recovering a deployment.
 |---|---|
 | [SECURITY.md](../SECURITY.md) | How to report a vulnerability, supported versions, and what Matrix defends and assumes. |
 | [Console threat model](security/admin-ui.md) | The operator console's threat model, its header set, and what it does not defend against. |
+| [Operator identity](security/operator-identity.md) | How Matrix verifies, maps and journals an operator that Server's console acts for (1.6.0): the two credentials, the mapping file, the settings, and the refusals. |
 
 ## Release
 

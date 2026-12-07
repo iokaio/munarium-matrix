@@ -1414,6 +1414,93 @@ spec:
             "a journal row keeps nothing by default"
         );
     }
+
+    /// Operator identity (1.6.0) at the store: the operator and display name
+    /// round-trip, a shared console session stays out of the redaction flag,
+    /// and both Server console planes raise the drift flag that `admin-ui`
+    /// raised, which a later API apply clears.
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL"]
+    async fn journal_console_applies_keep_the_operator_and_raise_drift() {
+        use munarium_matrix_store::journal::JournalQuery;
+        let Some(store) = store().await else {
+            eprintln!("SKIP: no database url");
+            return;
+        };
+        let t = tenant("operator-journal");
+        let apply = |via: &str| {
+            JournalRecord::new("apply", "ok")
+                .asset("contract/a@1")
+                .via(via)
+        };
+        let drifted = |store: &MatrixStore, t: String| {
+            let store = store.clone();
+            async move { store.drifted_assets(&t).await.unwrap() }
+        };
+
+        store
+            .journal(
+                &t,
+                apply("server-console")
+                    .actor(Some("https://issuer.test/v2.0#sub-1".into()))
+                    .actor_display(Some("Ada Operator".into())),
+            )
+            .await
+            .unwrap();
+        let rows = store
+            .list_journal(
+                &t,
+                &JournalQuery {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0].actor.as_deref(),
+            Some("https://issuer.test/v2.0#sub-1")
+        );
+        assert_eq!(rows[0].actor_display.as_deref(), Some("Ada Operator"));
+        assert_eq!(drifted(&store, t.clone()).await.len(), 1);
+
+        store
+            .journal(&t, apply("api").actor(Some(format!("{t}:rw"))))
+            .await
+            .unwrap();
+        assert!(
+            drifted(&store, t.clone()).await.is_empty(),
+            "an API apply clears it"
+        );
+
+        store
+            .journal(
+                &t,
+                apply("server-console-shared")
+                    .actor(Some(format!("shared:{t}:rw")))
+                    .console_session(Some("mcs1_abc".into())),
+            )
+            .await
+            .unwrap();
+        let rows = store
+            .list_journal(
+                &t,
+                &JournalQuery {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(rows[0].redacted, "a session reference is not request data");
+        assert!(rows[0].actor_display.is_none());
+        assert_eq!(drifted(&store, t.clone()).await.len(), 1);
+
+        // The 1.5 console's rows still read as drift.
+        let t2 = tenant("operator-journal-legacy");
+        store.journal(&t2, apply("admin-ui")).await.unwrap();
+        assert_eq!(drifted(&store, t2).await.len(), 1);
+    }
 }
 
 /// The gRPC data plane: `matrix.v1.MatrixQuery/Execute`

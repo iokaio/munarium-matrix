@@ -54,6 +54,17 @@ async-trait = { workspace = true }
 ring = { workspace = true }
 sqlx = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
+# Operator identity: the issuer's keys are fetched through reqwest with the
+# hickory resolver plugged in (`operator::HickoryResolver`), because musl's
+# getaddrinfo in a static image can answer AAAA-only on an IPv4-only network
+# and fail every key fetch. hickory 0.26 directly, not reqwest's
+# `hickory-dns` feature: that pins hickory 0.25, which carries open
+# advisories with no fixed 0.25 release.
+reqwest = { workspace = true }
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "system-config"] }
+jsonwebtoken = { workspace = true }
+serde_saphyr = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
+base64 = { workspace = true }

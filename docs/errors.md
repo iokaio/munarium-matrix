@@ -194,6 +194,36 @@ a source that misbehaved.
 | `question_required` | invalid | Asking a model surface nothing costs money and answers nothing. |
 | `genie_http`, `genie_malformed`, `genie_timeout`, `genie_unreachable`, `genie_failed` | unavailable | **Enterprise adapter.** The planner transport did not answer usefully. The policy half — `genie_asset_not_allowed`, `genie_plan_unpinned` — is core and is emitted by this repository. |
 
+### Operator identity
+
+These answer a `/v1` request that carries `X-Munarium-Operator-Token`, the
+header Server's console uses to act for a signed-in operator, or
+`X-Munarium-Console-Session` (1.6.0). The problem's `type` ends in the code
+with `-` for `_`, and the body carries the typed refusal. The 403 messages
+name no subject, group, tenant or rule. See
+[operator identity](security/operator-identity.md).
+
+| Code | Class | HTTP | Meaning, and what to do |
+|---|---|---|---|
+| `operator_token_invalid` | denied | 401 | The operator token did not verify: malformed or over 64 KiB, a symmetric or unknown algorithm, a key that does not fit the algorithm (an RSA header against an EC key, for example), wrong issuer or audience, an `azp` other than the audience, expired or not yet valid beyond 60 s of skew, bad signature, unknown key id, or the issuer's keys could not be fetched. The detail names the reason, never the token. Matrix does not fall back to the service token's role. A proxy with no `--cookie-refresh` keeps forwarding an expired token; sign in again. |
+| `operator_not_mapped` | denied | 403 | The token verified, but no rule in `MUNARIUM_MATRIX_OPERATOR_MAP_FILE` grants this identity a Matrix role. Add a rule with a `matrix:` list. |
+| `operator_groups_overage` | denied | 403 | The token verified, but the identity provider replaced its `groups` claim with a reference (`_claim_names`, or Entra's `hasgroups`), so no group rule can match. Matrix never follows the reference. Map application roles (`role:`) or groups assigned to the application. |
+| `operator_mapping_ambiguous` | denied | 403 | Rules grant the identity roles in more than one tenant. Matrix refuses rather than choose by file order. |
+| `operator_tenant_mismatch` | denied | 403 | The operator's mapped tenant is not the service token's tenant. Fix the service token Server uses, or the rule's `tenant`. |
+| `operator_auth_not_configured` | invalid | 400 | The request carries an operator token, but `MUNARIUM_MATRIX_OPERATOR_AUTH` is not `oidc`. The token is refused rather than ignored. |
+| `console_session_invalid` | invalid | 400 | `X-Munarium-Console-Session` is not one value of 1 to 128 letters, digits, `.`, `_`, `:` or `-`. The header is a label only: a valid value grants and removes nothing, and this refusal is the only way it changes an answer. |
+
+`operator_not_mapped` and `operator_tenant_mismatch` are separate codes on
+purpose, as the 1.6.0 console plan specifies. Both go only to a caller that
+already holds a valid Matrix service token, which in this path is Server.
+The distinction tells Server's operator which of two different fixes
+applies (a missing rule, or a service token for the wrong tenant). Neither
+body names the subject, the tenant or the rule, so the code reveals only
+that the identity is mapped somewhere, and only to a service-token holder.
+
+A missing or wrong service token is still `401 unauthenticated`, checked
+before the operator token, and a role check is still `403 forbidden`.
+
 ### Document sync and asset errors
 
 Document connector failures use the shared refusal classes and codes.

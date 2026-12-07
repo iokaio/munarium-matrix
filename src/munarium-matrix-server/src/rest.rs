@@ -93,15 +93,20 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-pub(crate) fn auth(state: &AppState, headers: &HeaderMap) -> ApiResult<Caller> {
-    Ok(state.authenticate(bearer(headers))?)
+/// Authenticate a `/v1` request: the service token, then the operator token
+/// when one is sent ([`crate::operator`]). Plain identity headers are never
+/// read.
+pub(crate) async fn auth(state: &AppState, headers: &HeaderMap) -> ApiResult<Caller> {
+    Ok(crate::operator::authenticate(state, headers).await?)
 }
 
 /// The plane a journal row came in on.
 ///
 /// A closed little vocabulary rather than free text, and a PARAMETER rather
 /// than a header: `via` is an audit field, and an audit field a caller can set
-/// is one nobody can trust.
+/// is one nobody can trust. From 1.6.0 the two Server console values,
+/// `server-console` and `server-console-shared`, replace this parameter when
+/// the caller authenticated that way ([`Caller::stamp`]).
 pub(crate) const VIA_API: &str = "api";
 pub(crate) const VIA_ADMIN_UI: &str = "admin-ui";
 
@@ -152,6 +157,38 @@ async fn version(State(state): State<Arc<AppState>>) -> Json<VersionResponse> {
     })
 }
 
+/// `GET /v1/whoami` — what Matrix resolved for this caller (1.6.0).
+///
+/// Any authenticated caller, on every role, because every role
+/// authenticates. Server reads it to decide which actions to offer; it is a
+/// description, and every route still checks the caller itself.
+async fn whoami(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<WhoAmIResponse>> {
+    let caller = auth(&state, &headers).await?;
+    let via = caller
+        .stamp(JournalRecord::new("whoami", "ok").via(VIA_API))
+        .via
+        .unwrap_or_else(|| VIA_API.to_string());
+    let roles = if caller.disabled_mode {
+        vec!["mgmt".to_string(), "rw".to_string()]
+    } else {
+        caller.roles.iter().cloned().collect()
+    };
+    Ok(Json(WhoAmIResponse {
+        tenant: caller.tenant.clone(),
+        roles,
+        operator: caller.operator.is_some(),
+        issuer: caller.operator.as_ref().map(|o| o.issuer.clone()),
+        subject: caller.operator.as_ref().map(|o| o.subject.clone()),
+        display_name: caller.operator.as_ref().and_then(|o| o.display.clone()),
+        actor: caller.actor(),
+        via,
+        auth_disabled: caller.disabled_mode,
+    }))
+}
+
 async fn openapi_json() -> Json<serde_json::Value> {
     Json(crate::openapi::document())
 }
@@ -169,6 +206,7 @@ and seals the exact typed evidence an answer used into munarium-server.</p>
 <li><strong>registry</strong> — <code>/v1/datasources</code>, <code>/v1/contracts</code>, <code>/v1/mappings</code> (apply is idempotent by name+version)</li>
 <li><strong>operations</strong> — <code>/v1/datasources/{name}/introspect|probe|sync</code>, <code>/v1/contracts/{name}/execute|verify</code>, <code>/v1/mappings/{name}/run</code></li>
 <li><strong>observability</strong> — <code>/v1/journal</code>, <code>/healthdata</code>; <code>/metrics</code> on the ops port</li>
+<li><strong>identity</strong> — <code>/v1/whoami</code>: the tenant, roles and operator Matrix resolved for the caller</li>
 </ul>
 <p>The machine-readable contract with munarium-server is <code>contract/</code> in iokaio/munarium-matrix;
 this API's own schema is <a href="/openapi.json">/openapi.json</a>.</p>
@@ -180,7 +218,7 @@ async fn healthdata(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<HealthDataResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     let sources = state
         .store
         .list_assets(&caller.tenant, Some("DataSource"), true)
@@ -222,7 +260,7 @@ async fn apply_asset(
     headers: HeaderMap,
     yaml: String,
 ) -> ApiResult<Json<ApplyResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     op_apply_asset(&state, &caller, &yaml, request_id(&headers), VIA_API)
         .await
@@ -268,10 +306,12 @@ pub(crate) async fn op_apply_asset(
         .store
         .journal(
             &caller.tenant,
-            JournalRecord::new("apply", "ok")
-                .asset(&outcome.asset_ref)
-                .request(request_id)
-                .via(via),
+            caller.stamp(
+                JournalRecord::new("apply", "ok")
+                    .asset(&outcome.asset_ref)
+                    .request(request_id)
+                    .via(via),
+            ),
         )
         .await;
     state.metrics.inc(
@@ -294,7 +334,7 @@ async fn validate_asset(
     headers: HeaderMap,
     yaml: String,
 ) -> ApiResult<Json<ValidateResponse>> {
-    let _ = auth(&state, &headers)?;
+    let _ = auth(&state, &headers).await?;
     match parse_asset(&yaml) {
         Ok(asset) => {
             let findings = asset.validate();
@@ -337,7 +377,7 @@ async fn list_kind(
     kind: &str,
     q: &ListQuery,
 ) -> ApiResult<Json<AssetListResponse>> {
-    let caller = auth(state, headers)?;
+    let caller = auth(state, headers).await?;
     let assets = state
         .store
         .list_assets(&caller.tenant, Some(kind), !q.all_versions)
@@ -353,7 +393,7 @@ async fn get_kind(
     kind: &str,
     name: &str,
 ) -> ApiResult<Response> {
-    let caller = auth(state, headers)?;
+    let caller = auth(state, headers).await?;
     let asset = state.store.get_asset(&caller.tenant, kind, name).await?;
     // The applied YAML back, verbatim. A round-trip through the parsed form
     // would silently normalize an operator's file.
@@ -491,7 +531,7 @@ async fn list_journal(
     Query(p): Query<JournalParams>,
     headers: HeaderMap,
 ) -> ApiResult<Json<JournalListResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_mgmt()?;
     let q = JournalQuery {
         kind: p.kind,
@@ -655,7 +695,7 @@ async fn journal_outcome(
     caller: &Caller,
     rec: munarium_matrix_store::journal::JournalRecord,
 ) {
-    if let Err(e) = state.store.journal(&caller.tenant, rec).await {
+    if let Err(e) = state.store.journal(&caller.tenant, caller.stamp(rec)).await {
         tracing::warn!(error = %e, tenant = %caller.tenant, "journal write failed");
     }
 }
@@ -670,7 +710,7 @@ async fn execute_contract(
     headers: HeaderMap,
     Json(intent): Json<munarium_matrix_types::contract::QueryIntent>,
 ) -> ApiResult<Response> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     // The body lives in `execute.rs`, shared with the gRPC plane, so the two
     // cannot diverge. REST has no progress to report.
@@ -726,7 +766,7 @@ async fn verify_semantic_view(
     headers: HeaderMap,
     kind: &str,
 ) -> ApiResult<Json<VerifyResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
 
     let doc = crate::runtime::load_semantic_view(&state, &caller.tenant, &name, Some(kind)).await?;
@@ -826,7 +866,7 @@ async fn verify_contract(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<VerifyResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     op_verify_contract(&state, &caller, &name, request_id(&headers), VIA_API)
         .await
@@ -949,7 +989,7 @@ async fn probe_source(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ProbeResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     op_probe(&state, &caller, &name, request_id(&headers), VIA_API)
         .await
@@ -1025,7 +1065,7 @@ async fn introspect_source(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<IntrospectResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     op_introspect(&state, &caller, &name, request_id(&headers), VIA_API)
         .await
@@ -1119,7 +1159,7 @@ async fn enqueue_sync(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<JobAccepted>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     op_enqueue_sync(&state, &caller, &name, request_id(&headers), VIA_API)
         .await
@@ -1193,7 +1233,7 @@ async fn planner_ask(
     headers: HeaderMap,
     Json(req): Json<PlannerAskRequest>,
 ) -> ApiResult<Json<PlannerAskResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     if req.question.trim().is_empty() {
         return Err(Refusal::invalid(
@@ -1339,7 +1379,7 @@ async fn enqueue_mapping(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<JobAccepted>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     op_enqueue_mapping(&state, &caller, &name, request_id(&headers), VIA_API)
         .await
@@ -1423,7 +1463,7 @@ async fn promotion_status(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<PromotionStatus>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     op_promotion_status(&state, &caller, &name).await.map(Json)
 }
 
@@ -1486,7 +1526,7 @@ async fn gate_history(
     Query(q): Query<GateHistoryParams>,
     headers: HeaderMap,
 ) -> ApiResult<Json<GateHistory>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     let mapping = load_mapping(&state, &caller.tenant, &name).await?;
     let runs = state
         .store
@@ -1543,7 +1583,7 @@ async fn promote_mapping(
     headers: HeaderMap,
     Json(req): Json<PromoteRequest>,
 ) -> ApiResult<Json<PromotionStatus>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     op_promote(&state, &caller, &name, &req, request_id(&headers), VIA_API)
         .await
@@ -1639,10 +1679,7 @@ pub(crate) async fn op_promote(
         )
         .into());
     }
-    let actor = req
-        .actor
-        .clone()
-        .unwrap_or_else(|| format!("{}:{}", caller.tenant, caller.role));
+    let actor = promotion_actor(state.operator.is_some(), caller, req);
     state
         .store
         .promote_mapping(
@@ -1669,6 +1706,22 @@ pub(crate) async fn op_promote(
     op_promotion_status(state, caller, &name).await
 }
 
+/// Who the promotion record names.
+///
+/// With operator identity configured, the request body never names the
+/// actor, for any caller: a verified operator is recorded as themself and
+/// every other caller as its credential (`<tenant>:<roles>`, or the shared
+/// console label). Only with operator identity off does the 1.5.3 behaviour
+/// remain, where a caller may name the person it acts for and defaults to
+/// its credential.
+fn promotion_actor(operator_auth: bool, caller: &Caller, req: &PromoteRequest) -> String {
+    if operator_auth || caller.subject().is_some() || caller.console_session.is_some() {
+        caller.actor()
+    } else {
+        req.actor.clone().unwrap_or_else(|| caller.actor())
+    }
+}
+
 /// `POST /v1/mappings/{name}/demote` — stop the writes. One call, effective
 /// on the next reconcile poll; nothing already proposed is touched (that is
 /// what rollback is for).
@@ -1678,7 +1731,7 @@ async fn demote_mapping(
     headers: HeaderMap,
     Json(req): Json<DecisionRequest>,
 ) -> ApiResult<Json<PromotionStatus>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     op_demote(&state, &caller, &name, &req, request_id(&headers), VIA_API)
         .await
@@ -1731,7 +1784,7 @@ async fn rollback_mapping(
     headers: HeaderMap,
     Json(req): Json<DecisionRequest>,
 ) -> ApiResult<Json<RollbackResponse>> {
-    let caller = auth(&state, &headers)?;
+    let caller = auth(&state, &headers).await?;
     caller.require_rw()?;
     if req.decision_id.trim().is_empty() {
         return Err(Refusal::invalid("decision_required", "a rollback needs a decision id").into());
@@ -1800,6 +1853,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/version", get(version))
+        .route("/v1/whoami", get(whoami))
         .route("/openapi.json", get(openapi_json))
         .route("/docs", get(docs_page));
 
@@ -1941,6 +1995,7 @@ mod tests {
             promotion_min_value_conformance: 0.99,
             admin_enabled: true,
             boot_secret: "test-boot-secret".into(),
+            operator: None,
         };
         AppState::new(config, MatrixStore::disconnected_for_tests())
     }
@@ -1959,6 +2014,51 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// `PromoteRequest.actor` names someone only while operator identity is
+    /// off, and only for a static caller. An operator, or a shared console
+    /// call, is always recorded as itself; with operator identity on, so is
+    /// every static caller.
+    #[test]
+    fn a_promotion_by_an_operator_cannot_name_someone_else() {
+        let req = PromoteRequest {
+            decision_id: "d-1".into(),
+            actor: Some("somebody-else".into()),
+            reason: None,
+        };
+        let operator = Caller {
+            operator: Some(crate::state::OperatorIdentity {
+                issuer: "https://issuer.test".into(),
+                subject: "op-1".into(),
+                display: None,
+            }),
+            ..Caller::new("acme", "rw")
+        };
+        let shared = Caller {
+            console_session: Some("mcs1_x".into()),
+            ..Caller::new("acme", "rw")
+        };
+        let api = Caller::new("acme", "rw");
+        let unnamed = PromoteRequest {
+            actor: None,
+            ..req.clone()
+        };
+        for operator_auth in [false, true] {
+            assert_eq!(
+                promotion_actor(operator_auth, &operator, &req),
+                "https://issuer.test#op-1"
+            );
+            assert_eq!(
+                promotion_actor(operator_auth, &shared, &req),
+                "shared:acme:rw"
+            );
+            assert_eq!(promotion_actor(operator_auth, &api, &unnamed), "acme:rw");
+        }
+        // Operator identity on: a static caller cannot name anyone either.
+        assert_eq!(promotion_actor(true, &api, &req), "acme:rw");
+        // Operator identity off: the 1.5.3 behaviour.
+        assert_eq!(promotion_actor(false, &api, &req), "somebody-else");
     }
 
     #[tokio::test]

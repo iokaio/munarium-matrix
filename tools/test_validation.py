@@ -175,6 +175,11 @@ function Invoke-MatrixTests {
             $script:Validation.Current['fixture_filter'] = 'class_connections_use_their_own_postgres_principals'
             return
         }
+        if ($Arguments -contains 'operator_writes_are_journaled_as_the_operator') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost operator database' }
+            $script:Validation.Current['fixture_filter'] = 'operator_writes_are_journaled_as_the_operator'
+            return
+        }
         if ($Arguments -contains 'class_state_backfills_once_and_keeps_checkpoints_separate') {
             if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
             $script:Validation.Current['fixture_filter'] = 'class_state_backfills_once_and_keeps_checkpoints_separate'
@@ -229,6 +234,7 @@ Add-MatrixValidationTiers $true $false $false $false $false
             "scenarios::postgres::", "scenarios::cdc::",
             "reports::",
             "query_document",
+            "operator_writes_are_journaled_as_the_operator",
             "class_connections_use_their_own_postgres_principals",
             "class_state_backfills_once_and_keeps_checkpoints_separate",
             "two_classes_use_their_own_rows_and_evidence",

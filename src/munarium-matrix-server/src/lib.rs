@@ -34,6 +34,7 @@ pub mod grpc;
 pub mod mcp;
 pub mod metrics;
 pub mod openapi;
+pub mod operator;
 pub mod ops;
 pub mod proposals;
 pub mod query_documents;
@@ -212,6 +213,25 @@ pub async fn run() {
     }
 
     let state = state::AppState::with_server_version(config, store, server_version);
+
+    // Operator identity: load the issuer's keys in the background, with
+    // retry. Startup never waits for the issuer; until the keys load, every
+    // operator token is refused (fail closed) and static tokens work as ever.
+    if let Some(verifier) = &state.operator {
+        let settings = verifier.settings();
+        tracing::info!(
+            map_file = %settings.map_file,
+            matrix_rules = settings.map.matrix_rules(),
+            discovery = settings.jwks_url.is_none(),
+            "operator identity enabled (MUNARIUM_MATRIX_OPERATOR_AUTH=oidc)"
+        );
+        if settings.map.matrix_rules() == 0 {
+            tracing::warn!(
+                "the operator mapping grants no Matrix role to anyone; every operator token will be refused as not mapped"
+            );
+        }
+        verifier.clone().spawn_refresh();
+    }
 
     // Step 5: the listeners.
     let rest_addr = state.config.http_addr.clone();

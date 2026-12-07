@@ -45,6 +45,9 @@ is a claim with no test.
 | `registry.matrix_owner_cannot_write_public` | - | 1 | postgres |
 | `budget.concurrent_reservations_cannot_exceed_the_ceiling` | G7 | 1 | postgres |
 | `queue.two_workers_claim_disjoint_jobs` | - | 1 | postgres |
+| `journal.console_applies_keep_the_operator_and_raise_drift` | - | 7 | postgres |
+| `identity.plain_forwarded_headers_grant_nothing` | G6 | 7 | http |
+| `identity.an_operator_token_is_never_a_credential_alone` | G6 | 7 | http |
 | `contract.committed_contract_compiles` | G7 | 3 | offline |
 | `contract.undeclared_source_column_refuses` | G7 | 3 | offline |
 | `contract.denied_column_beats_a_reads_declaration` | G6 | 3 | offline |
@@ -122,7 +125,7 @@ is a claim with no test.
 - **G3**: 7 scenario(s)
 - **G4**: 19 scenario(s)
 - **G5**: 4 scenario(s)
-- **G6**: 20 scenario(s)
+- **G6**: 22 scenario(s)
 - **G7**: 27 scenario(s)
 
 ## Tiers, and whether they have ever run
@@ -131,8 +134,8 @@ is a claim with no test.
 |---|---|---|
 | `dynamodb-fake` | 4 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
-| `http` | 7 | yes — compose, $0 |
+| `http` | 9 | yes — compose, $0 |
 | `mysql` | 8 | yes — compose, $0, behind a profile and a variable |
 | `offline` | 55 | yes — every push, $0 |
-| `postgres` | 19 | yes — compose, $0 |
+| `postgres` | 20 | yes — compose, $0 |
 | `sqlserver` | 7 | yes — compose, $0, behind a profile and a variable |
