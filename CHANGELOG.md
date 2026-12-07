@@ -1,5 +1,11 @@
 # Munarium Matrix — release notes
 
+## Unreleased
+
+### Changed
+
+- Update `serde_json` to 1.0.157.
+
 ## 1.5.3 — unreleased
 
 Matrix 1.5.3 is prepared for release and is not yet published; the published
