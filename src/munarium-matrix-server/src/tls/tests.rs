@@ -171,7 +171,9 @@ fn each_listener_file_problem_names_its_setting() {
     assert!(matches!(ok.listener, ListenerTls::Enabled(_)));
     assert!(ok.opt_out_warnings().is_empty(), "no opt-out, no warning");
 
-    let cases: Vec<(&str, Vec<(&str, &str)>, &str)> = vec![
+    // (why, environment, what the error must name)
+    type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+    let cases: Vec<Case> = vec![
         (
             "key unset",
             vec![("TLS_CERT_FILE", &cert)],
