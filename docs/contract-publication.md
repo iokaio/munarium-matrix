@@ -32,7 +32,7 @@ routes, operands and the two verification policies. The operator's configured
 base URL remains the only authority. A consumer expands `{name}` within a path
 segment and encodes `--limit` as a query value. Keep TLS, headers, response
 formatting and usage handling in the bundled CLI. The profile contains no shell
-commands or runtime downloads. See the [CLI crosswalk](user-guide.md#mxctl-and-mmctl-matrix)
+commands or runtime downloads. See the [CLI crosswalk](getting-started/user-guide.md#mxctl-and-mmctl-matrix)
 for the output, auth and exit behavior.
 
 ```sh
@@ -46,4 +46,4 @@ v1.4.0 source. It also runs it against `/mmctl` in the published v1.4.0 image by
 digest. Those checks establish CLI forwarding behavior. The same workflow runs
 the Rust DTO and evidence-provider tests against the reproduced vectors and
 exercises sealing, replay and reconciliation against real Server processes.
-See the [transfer inventory](clearview-transfer.md) for remaining cutover checks.
+See the [transfer inventory](design/clearview-transfer.md) for remaining cutover checks.

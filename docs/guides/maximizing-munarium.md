@@ -25,7 +25,7 @@ or document that backs it. What this guide could not verify is listed under
 
 Matrix is a separately deployed, **read-only** Rust service. It never issues
 DDL or DML against a source, never talks to a model provider and never writes a
-Server table ([architecture](../architecture.md)). It does three jobs:
+Server table ([architecture](../concepts/architecture.md)). It does three jobs:
 
 | Mode | What Matrix does | Output | Guide |
 |---|---|---|---|
@@ -618,7 +618,7 @@ with `source_unavailable`. Compose supplies a development Server token for
 [README quickstart](../../README.md#quickstart). The `/version` response reports
 `server_compatibility`; without a Server URL `unknown` is expected. Values
 other than `exact` mean compatibility is not established. See
-[the user guide](../user-guide.md) and [upgrade notes](../ops/upgrade-1.5.md).
+[the user guide](../getting-started/user-guide.md) and [upgrade notes](../ops/upgrade-1.5.md).
 
 These commands build Matrix from the checkout. To run the published image
 instead, pull `docker.io/iokaio/munarium-matrix:1.5.2` and verify its

@@ -13,22 +13,22 @@ vocabulary; it never widens the contract.
 | Asset | What it declares | Guide |
 |---|---|---|
 | `DataSource` | Adapter kind, connection metadata, `credentialRef`, egress allowlist, the role posture the source principal must have, limits, sync policy | below |
-| `DocumentSource` | Document connector, credential references, egress, verified scope, byte limit and Server ingest targets by class | [document sources](adapters/document-sources.md), [local folders](adapters/local-folder.md) |
-| `QueryDocument` | Ordered contract sections, bindings, dates, output prefix and authorization class | [query documents](guides/query-documents.md) |
-| `QueryContract` | One reviewed SQL statement per dialect, typed parameters, the tables and columns it may read, the result schema, verified questions | [mode B](guides/mode-b-query.md) |
-| `DataView` / `MetricView` | Closed lists of measures and dimensions over a native aggregate or a provider's semantic layer | [mode B](guides/mode-b-query.md) |
-| `ClaimMapping` | Row identity, properties, aliases, temporal meaning, shadow or authoritative mode, authority scopes | [mode C](guides/mode-c-reconcile.md) |
+| `DocumentSource` | Document connector, credential references, egress, verified scope, byte limit and Server ingest targets by class | [document sources](../adapters/document-sources.md), [local folders](../adapters/local-folder.md) |
+| `QueryDocument` | Ordered contract sections, bindings, dates, output prefix and authorization class | [query documents](../guides/query-documents.md) |
+| `QueryContract` | One reviewed SQL statement per dialect, typed parameters, the tables and columns it may read, the result schema, verified questions | [mode B](../guides/mode-b-query.md) |
+| `DataView` / `MetricView` | Closed lists of measures and dimensions over a native aggregate or a provider's semantic layer | [mode B](../guides/mode-b-query.md) |
+| `ClaimMapping` | Row identity, properties, aliases, temporal meaning, shadow or authoritative mode, authority scopes | [mode C](../guides/mode-c-reconcile.md) |
 
-The committed examples under [`fixtures/assets/valid/`](../fixtures/assets/valid/)
+The committed examples under [`fixtures/assets/valid/`](../../fixtures/assets/valid/)
 are complete and annotated; start from
-[`datasource.crm.yaml`](../fixtures/assets/valid/datasource.crm.yaml) and
-[`contract.open-pipeline.yaml`](../fixtures/assets/valid/contract.open-pipeline.yaml).
-Every file under [`fixtures/assets/invalid/`](../fixtures/assets/invalid/) is
+[`datasource.crm.yaml`](../../fixtures/assets/valid/datasource.crm.yaml) and
+[`contract.open-pipeline.yaml`](../../fixtures/assets/valid/contract.open-pipeline.yaml).
+Every file under [`fixtures/assets/invalid/`](../../fixtures/assets/invalid/) is
 one fail-closed rule, named for the finding it produces.
 
 For a DynamoDB query, start with the [PartiQL configuration and local
-fixture](adapters/dynamodb.md#mode-b-queries). The fixture verifies and seals
-to a mock Server. The [DynamoDB query-document guide](guides/dynamodb-query-documents.md)
+fixture](../adapters/dynamodb.md#mode-b-queries). The fixture verifies and seals
+to a mock Server. The [DynamoDB query-document guide](../guides/dynamodb-query-documents.md)
 describes the separate Server search walkthrough and its integration requirement.
 
 A `DataSource` names a **reference** to a credential, never a value:
@@ -82,7 +82,7 @@ errors exit 1 on stderr, with findings printed before the HTTP error when the
 peer supplies them. Failed verified questions exit 3 after printing the reply.
 `mxctl` formats replies for human use and exits 2 for usage errors or 3 for
 local validation findings and failed verified questions. Use [the exported
-profile](contract-publication.md) when testing existing `mmctl matrix` scripts.
+profile](../contract-publication.md) when testing existing `mmctl matrix` scripts.
 
 ### Document commands in Matrix 1.5
 
@@ -96,7 +96,7 @@ profile](contract-publication.md) when testing existing `mmctl matrix` scripts.
 | `document-denials acknowledge <id>` | Record completion with `mgmt` after confirming the denial in Server. |
 
 Read item upload status and export provenance through the
-[document-source REST API](api/rest.md#document-sources-and-denials--control-matrix-15).
+[document-source REST API](../api/rest.md#document-sources-and-denials--control-matrix-15).
 
 ## Prove it against the source
 
@@ -124,8 +124,8 @@ question is a result, not a transport error.
 | B — query | `POST /v1/contracts/{name}/execute` with a `QueryIntent` | Binds, compiles, executes, canonicalizes and seals; returns an `EvidenceBlock` with an `evidence_id`. |
 | C — reconcile | `mxctl reconcile captable` | Enqueues a pass; in shadow it files findings and touches canon not at all. |
 
-The full REST surface is in [api/rest.md](api/rest.md); the same `execute`
-is reachable over [gRPC](api/grpc.md) and as an [MCP tool](api/mcp.md).
+The full REST surface is in [api/rest.md](../api/rest.md); the same `execute`
+is reachable over [gRPC](../api/grpc.md) and as an [MCP tool](../api/mcp.md).
 
 ## Read a refusal
 
@@ -137,19 +137,19 @@ A refusal is an answer, not an error:
 
 Switch on **`class`** — six closed values that will not grow without a
 contract MAJOR. Read **`code`** as an operator; a code you do not know falls
-back to its class. The registry is [errors.md](errors.md), including
-[which refusals spend budget](errors.md#which-refusals-spend-budget).
+back to its class. The registry is [errors.md](../errors.md), including
+[which refusals spend budget](../errors.md#which-refusals-spend-budget).
 
 Two refusals worth knowing before the first apply: `adapter_not_available`
 means the asset is valid but this build carries no adapter for the kind it
 names — the Databricks, BigQuery, Snowflake, Cube and dbt adapters are
 Munarium Matrix Enterprise, and
-[adapters/build-matrix.md](adapters/build-matrix.md) says exactly what each
+[adapters/build-matrix.md](../adapters/build-matrix.md) says exactly what each
 adapter in this repository can do. `metric_view_changed` means a semantic
 definition moved since it was verified: verify it again.
 
 ## Operating it
 
-[guides/admin-ui.md](guides/admin-ui.md) is the operator console;
-[ops/runbooks.md](ops/runbooks.md) is what to do — and what not to do — when
+[guides/admin-ui.md](../guides/admin-ui.md) is the operator console;
+[ops/runbooks.md](../ops/runbooks.md) is what to do — and what not to do — when
 a checkpoint gaps, evidence retention comes due, or the circuit breaker opens.
