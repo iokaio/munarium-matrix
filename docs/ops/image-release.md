@@ -62,8 +62,12 @@ either tag if it points elsewhere. Native runners then verify the signature and
 exercise each pulled platform. Review the publication and pulled-image evidence.
 A failure can leave the source tag or some release tags published; inspect the
 registry before retrying. Release notes, Docker Hub README and immutable-tag
-updates remain manual; [CONTAINER.md](../../CONTAINER.md) holds the README text
-to paste, and its pinned links need repointing to the release revision.
+updates remain manual. [CONTAINER.md](../../CONTAINER.md) holds the README text
+to paste and, in a comment at its top, the short description. Docker Hub limits
+the README to 25,000 characters and the short description to 100. The page has
+no relative links; repoint its commit-pinned Matrix links for each release, and
+record the published tags, digest and release run in its "Published image"
+section.
 
 ## Verify an image signature
 
@@ -76,8 +80,11 @@ Later images released by this workflow use:
 https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main
 ```
 
-For Matrix 1.5.2, resolve `docker.io/iokaio/munarium-matrix:1.5.2` and replace
-`<digest>` with its resolved digest:
+Use cosign v3 or later; cosign v2 cannot read the signature format. Matrix
+1.5.2 was published on 2026-12-06 from `main` at `8e6d43d` with index digest
+`sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0`. To
+check it yourself, resolve `docker.io/iokaio/munarium-matrix:1.5.2` and replace
+`<digest>` with the resolved digest:
 
 ```sh
 cosign verify --certificate-identity 'https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main' \
@@ -85,5 +92,6 @@ cosign verify --certificate-identity 'https://github.com/iokaio/munarium-matrix/
   'docker.io/iokaio/munarium-matrix@<digest>'
 ```
 
-Use the legacy identity for 1.5.0. Keep the legacy workflow history available
-for verification of existing signatures.
+Matrix 1.5.2 supersedes 1.5.1 and 1.5.0. The legacy identity applies only to
+1.5.0; keep the legacy workflow history available for verification of existing
+signatures.
