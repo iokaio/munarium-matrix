@@ -272,8 +272,17 @@ pub struct JournalEntry {
     pub asset_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Who caused the row. A verified operator is `<issuer>#<subject>`; a
+    /// shared-credential console call is `shared:<tenant>:<roles>`; a static
+    /// token is `<tenant>:<roles>` (1.6.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// The operator's display name, beside the verified `actor` (1.6.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_display: Option<String>,
+    /// `api`, `admin-ui` (1.5 console), `server-console` (an operator token),
+    /// `server-console-shared` (Server's console under token sign-in), or a
+    /// worker plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
     pub outcome: String,
@@ -305,6 +314,34 @@ pub struct JournalListResponse {
     pub entries: Vec<JournalEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_before: Option<String>,
+}
+
+/// `GET /v1/whoami` (1.6.0): what Matrix resolved for this caller.
+///
+/// Server's console reads it to decide which actions to offer and to show the
+/// operator what Matrix thinks of them. It is a description, never an
+/// authorization: every route still checks the caller itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WhoAmIResponse {
+    pub tenant: String,
+    /// Each of `rw`, `ro`, `mgmt`, sorted.
+    pub roles: Vec<String>,
+    /// True when the identity came from a verified operator token.
+    pub operator: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The journal `actor` Matrix records for this caller.
+    pub actor: String,
+    /// The journal `via` Matrix records for a write by this caller over
+    /// `/v1`: `api`, `server-console` or `server-console-shared`.
+    pub via: String,
+    /// True when `MUNARIUM_MATRIX_AUTH_MODE=disabled`: every gate passes.
+    #[serde(default)]
+    pub auth_disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]

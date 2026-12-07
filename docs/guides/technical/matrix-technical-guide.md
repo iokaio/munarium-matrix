@@ -866,8 +866,11 @@ Built-in static tokens use `token:tenant:role` entries with `ro`, `rw`, or
 `mgmt`. `AUTH_MODE=disabled` grants broad development behavior on
 `tenant-default` and is unsuitable outside isolated conformance/local use.
 Terminate TLS and add enterprise identity/rate controls at an ingress or
-service mesh; the service itself currently does not provide login throttling or
-OIDC federation.
+service mesh; the service itself does not provide login throttling or an OIDC
+sign-in flow. From 1.6.0 it can verify an operator's OIDC ID token that
+Munarium Server's console forwards beside a service token, map it to a tenant
+and roles, and journal the person as the actor; see
+[operator identity](../../security/operator-identity.md).
 
 ### 12.2 Defense in depth
 
@@ -1376,6 +1379,11 @@ from a secret provider; this table names references and nonsecret controls.
 | `MUNARIUM_MATRIX_AUTH_MODE` | `static` | `static` or development-only `disabled`. |
 | `MUNARIUM_MATRIX_STATIC_TOKENS` | Required in static mode unless a token file is set | Comma-separated `token:tenant:role` entries. Roles are `ro`, `rw` and `mgmt`. |
 | `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` | Used when `MUNARIUM_MATRIX_STATIC_TOKENS` is unset or blank | Path to a file with the same comma-separated entries. |
+| `MUNARIUM_MATRIX_OPERATOR_AUTH` | `disabled` | `oidc` verifies operator ID tokens sent by Server's console in `X-Munarium-Operator-Token`. Requires `AUTH_MODE=static`. See [operator identity](../../security/operator-identity.md). |
+| `MUNARIUM_MATRIX_OPERATOR_ISSUER` | Required with `oidc` | The exact `iss`; `https` (plain `http` only for loopback). |
+| `MUNARIUM_MATRIX_OPERATOR_AUDIENCE` | Required with `oidc` | The exact `aud`: the proxy's client id. |
+| `MUNARIUM_MATRIX_OPERATOR_MAP_FILE` | Required with `oidc` | YAML mapping of `subject`, `oid`, `group` or `role` to a tenant and Matrix roles. Read at startup. |
+| `MUNARIUM_MATRIX_OPERATOR_JWKS_URL` | Discovery | Key-set URL for an issuer without OpenID discovery. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | Optional reference | Server bearer secret reference. |
 | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.2` | Lockstep target. |

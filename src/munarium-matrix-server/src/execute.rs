@@ -633,7 +633,7 @@ pub fn rows_of(block: &EvidenceBlock) -> usize {
 }
 
 async fn journal(state: &AppState, caller: &Caller, rec: JournalRecord) {
-    if let Err(e) = state.store.journal(&caller.tenant, rec).await {
+    if let Err(e) = state.store.journal(&caller.tenant, caller.stamp(rec)).await {
         tracing::warn!(error = %e, tenant = %caller.tenant, "journal write failed");
     }
 }
@@ -769,13 +769,10 @@ mod verification_tests {
             promotion_min_value_conformance: 0.99,
             admin_enabled: false,
             boot_secret: "fixture".into(),
+            operator: None,
         };
         let state = AppState::new(config, store);
-        let caller = Caller {
-            tenant: format!("verify-fixture-{}", std::process::id()),
-            role: "rw".into(),
-            disabled_mode: false,
-        };
+        let caller = Caller::new(format!("verify-fixture-{}", std::process::id()), "rw");
         let munarium_matrix_types::Asset::DataSource(mut source) =
             munarium_matrix_types::parse_asset(include_str!(
                 "../../../fixtures/assets/valid/dynamodb-datasource.yaml"

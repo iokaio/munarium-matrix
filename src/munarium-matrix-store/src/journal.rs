@@ -16,7 +16,15 @@ pub struct JournalRecord {
     pub asset_ref: Option<String>,
     pub request_id: Option<String>,
     pub actor: Option<String>,
+    /// The operator's display claim (1.6.0). `None` for a static caller.
+    #[serde(default)]
+    pub actor_display: Option<String>,
     pub via: Option<String>,
+    /// The Server console session a shared-credential call named. Kept in
+    /// the payload, which never makes the row count as unredacted: it is an
+    /// audit reference, not request data.
+    #[serde(default)]
+    pub console_session: Option<String>,
     pub outcome: String,
     pub refusal_class: Option<String>,
     pub refusal_code: Option<String>,
@@ -40,7 +48,9 @@ impl JournalRecord {
             asset_ref: None,
             request_id: None,
             actor: None,
+            actor_display: None,
             via: None,
+            console_session: None,
             outcome: outcome.to_string(),
             refusal_class: None,
             refusal_code: None,
@@ -68,6 +78,14 @@ impl JournalRecord {
     }
     pub fn actor(mut self, s: Option<String>) -> Self {
         self.actor = s;
+        self
+    }
+    pub fn actor_display(mut self, s: Option<String>) -> Self {
+        self.actor_display = s;
+        self
+    }
+    pub fn console_session(mut self, s: Option<String>) -> Self {
+        self.console_session = s;
         self
     }
     pub fn via(mut self, s: &str) -> Self {
@@ -120,13 +138,28 @@ pub struct JournalQuery {
 impl MatrixStore {
     pub async fn journal(&self, tenant: &str, rec: JournalRecord) -> Result<String> {
         let id = new_id("jrn");
+        // Redaction describes request data. The console session reference
+        // rides in the payload but is not request data, so it is decided
+        // before the reference is added.
         let redacted = rec.payload.is_none();
+        let payload = match (&rec.console_session, rec.payload.clone()) {
+            (None, payload) => payload,
+            (Some(session), Some(serde_json::Value::Object(mut map))) => {
+                map.insert("console_session".into(), session.clone().into());
+                Some(serde_json::Value::Object(map))
+            }
+            (Some(session), Some(other)) => Some(serde_json::json!({
+                "console_session": session,
+                "data": other,
+            })),
+            (Some(session), None) => Some(serde_json::json!({ "console_session": session })),
+        };
         sqlx::query(
             "INSERT INTO matrix.journal
                (id, tenant_id, kind, source_name, asset_ref, request_id, actor, via, outcome,
                 refusal_class, refusal_code, rows_out, bytes_out, duration_ms, evidence_id,
-                payload_json, redacted, source_ms, seal_ms)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+                payload_json, redacted, source_ms, seal_ms, actor_display)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
         )
         .bind(&id)
         .bind(tenant)
@@ -143,10 +176,11 @@ impl MatrixStore {
         .bind(rec.bytes_out)
         .bind(rec.duration_ms)
         .bind(&rec.evidence_id)
-        .bind(&rec.payload)
+        .bind(&payload)
         .bind(redacted)
         .bind(rec.source_ms)
         .bind(rec.seal_ms)
+        .bind(&rec.actor_display)
         .execute(self.pool())
         .await?;
         Ok(id)
@@ -170,6 +204,7 @@ impl MatrixStore {
             asset_ref: Option<String>,
             request_id: Option<String>,
             actor: Option<String>,
+            actor_display: Option<String>,
             via: Option<String>,
             outcome: String,
             refusal_code: Option<String>,
@@ -183,7 +218,7 @@ impl MatrixStore {
             seal_ms: Option<i64>,
         }
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, kind, source_name, asset_ref, request_id, actor, via, outcome,
+            "SELECT id, kind, source_name, asset_ref, request_id, actor, actor_display, via, outcome,
                     refusal_code, rows_out, bytes_out, duration_ms, evidence_id, redacted,
                     created_at::text AS created_at, source_ms, seal_ms
                FROM matrix.journal
@@ -213,6 +248,7 @@ impl MatrixStore {
                 asset_ref: r.asset_ref,
                 request_id: r.request_id,
                 actor: r.actor,
+                actor_display: r.actor_display,
                 via: r.via,
                 outcome: r.outcome,
                 refusal_code: r.refusal_code,
@@ -229,7 +265,14 @@ impl MatrixStore {
     }
 }
 
-/// An asset whose LATEST successful apply came through the operator console
+/// The `via` values that mean "applied in place from an operator console".
+///
+/// `admin-ui` is the Matrix console of 1.5 and is kept so its history still
+/// reads as drift; the two `server-console` values are Server's unified
+/// console from 1.6.0, with and without a verified operator.
+pub const CONSOLE_VIAS: [&str; 3] = ["admin-ui", "server-console", "server-console-shared"];
+
+/// An asset whose LATEST successful apply came through an operator console
 ///: the deployment holds bytes the repository does not, until the
 /// exported bundle lands and is applied from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,7 +296,7 @@ impl MatrixStore {
             "SELECT a.asset_ref, a.request_id, a.created_at::text
                FROM matrix.journal a
               WHERE a.tenant_id = $1
-                AND a.kind = 'apply' AND a.outcome = 'ok' AND a.via = 'admin-ui'
+                AND a.kind = 'apply' AND a.outcome = 'ok' AND a.via = ANY($2)
                 AND a.asset_ref IS NOT NULL
                 AND NOT EXISTS (
                     SELECT 1 FROM matrix.journal b
@@ -264,6 +307,7 @@ impl MatrixStore {
               ORDER BY a.created_at DESC",
         )
         .bind(tenant)
+        .bind(&CONSOLE_VIAS[..])
         .fetch_all(self.pool())
         .await?;
         Ok(rows

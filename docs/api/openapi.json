@@ -364,6 +364,14 @@
         "description": "One journal row. Parameters and results are **redacted by default**; an\nexplicit reveal is itself journaled.",
         "properties": {
           "actor": {
+            "description": "Who caused the row. A verified operator is `<issuer>#<subject>`; a\nshared-credential console call is `shared:<tenant>:<roles>`; a static\ntoken is `<tenant>:<roles>` (1.6.0).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_display": {
+            "description": "The operator's display name, beside the verified `actor` (1.6.0).",
             "type": [
               "string",
               "null"
@@ -460,6 +468,7 @@
             "type": "string"
           },
           "via": {
+            "description": "`api`, `admin-ui` (1.5 console), `server-console` (an operator token),\n`server-console-shared` (Server's console under token sign-in), or a\nworker plane.",
             "type": [
               "string",
               "null"
@@ -1090,6 +1099,63 @@
           "contract_version",
           "role",
           "target_server_version"
+        ],
+        "type": "object"
+      },
+      "WhoAmIResponse": {
+        "description": "`GET /v1/whoami` (1.6.0): what Matrix resolved for this caller.\n\nServer's console reads it to decide which actions to offer and to show the\noperator what Matrix thinks of them. It is a description, never an\nauthorization: every route still checks the caller itself.",
+        "properties": {
+          "actor": {
+            "description": "The journal `actor` Matrix records for this caller.",
+            "type": "string"
+          },
+          "auth_disabled": {
+            "description": "True when `MUNARIUM_MATRIX_AUTH_MODE=disabled`: every gate passes.",
+            "type": "boolean"
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operator": {
+            "description": "True when the identity came from a verified operator token.",
+            "type": "boolean"
+          },
+          "roles": {
+            "description": "Each of `rw`, `ro`, `mgmt`, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "via": {
+            "description": "The journal `via` Matrix records for a write by this caller over\n`/v1`: `api`, `server-console` or `server-console-shared`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant",
+          "roles",
+          "operator",
+          "actor",
+          "via"
         ],
         "type": "object"
       }
@@ -1907,6 +1973,53 @@
           }
         },
         "summary": "List declared slice and publication statuses"
+      }
+    },
+    "/v1/whoami": {
+      "get": {
+        "parameters": [
+          {
+            "description": "An operator's OIDC ID token, beside the service bearer. Verified only when MUNARIUM_MATRIX_OPERATOR_AUTH=oidc.",
+            "in": "header",
+            "name": "X-Munarium-Operator-Token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Server's console session id in shared-credential mode. Unverified; recorded as via server-console-shared.",
+            "in": "header",
+            "name": "X-Munarium-Console-Session",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhoAmIResponse"
+                }
+              }
+            },
+            "description": "the resolved caller"
+          },
+          "400": {
+            "description": "operator_auth_not_configured, or console_session_invalid"
+          },
+          "401": {
+            "description": "the service token is missing or invalid, or operator_token_invalid"
+          },
+          "403": {
+            "description": "operator_not_mapped, operator_groups_overage, operator_mapping_ambiguous or operator_tenant_mismatch"
+          }
+        },
+        "summary": "What Matrix resolved for this caller: tenant, roles, and the verified operator when X-Munarium-Operator-Token was sent (any authenticated caller, every role)"
       }
     },
     "/version": {

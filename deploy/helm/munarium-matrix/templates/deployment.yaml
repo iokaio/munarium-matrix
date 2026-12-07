@@ -19,6 +19,15 @@ lifts it into a single local.
 - { name: MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY, value: {{ .Values.egressDefaultDeny | quote }} }
 - { name: MUNARIUM_MATRIX_ADMIN, value: {{ .Values.admin | quote }} }
 - { name: MUNARIUM_MATRIX_LOG, value: info }
+{{- if .Values.operatorIdentity.enabled }}
+- { name: MUNARIUM_MATRIX_OPERATOR_AUTH, value: oidc }
+- { name: MUNARIUM_MATRIX_OPERATOR_ISSUER, value: {{ required "operatorIdentity.issuer is required when operatorIdentity.enabled" .Values.operatorIdentity.issuer | quote }} }
+- { name: MUNARIUM_MATRIX_OPERATOR_AUDIENCE, value: {{ required "operatorIdentity.audience is required when operatorIdentity.enabled" .Values.operatorIdentity.audience | quote }} }
+- { name: MUNARIUM_MATRIX_OPERATOR_MAP_FILE, value: {{ printf "/etc/munarium-matrix/operators/%s" .Values.operatorIdentity.mapKey | quote }} }
+{{- if .Values.operatorIdentity.jwksUrl }}
+- { name: MUNARIUM_MATRIX_OPERATOR_JWKS_URL, value: {{ .Values.operatorIdentity.jwksUrl | quote }} }
+{{- end }}
+{{- end }}
 {{- if .Values.workloadIdentity.clientId }}
 - { name: AZURE_CLIENT_ID, value: {{ .Values.workloadIdentity.clientId | quote }} }
 {{- end }}
@@ -91,6 +100,16 @@ spec:
             httpGet: { path: /healthz, port: 8180 }
           readinessProbe:
             httpGet: { path: /readyz, port: 8180 }
+          {{- if $.Values.operatorIdentity.enabled }}
+          volumeMounts:
+            - { name: operator-map, mountPath: /etc/munarium-matrix/operators, readOnly: true }
+          {{- end }}
+      {{- if $.Values.operatorIdentity.enabled }}
+      volumes:
+        - name: operator-map
+          configMap:
+            name: {{ required "operatorIdentity.mapConfigMap is required when operatorIdentity.enabled" $.Values.operatorIdentity.mapConfigMap | quote }}
+      {{- end }}
 {{- end }}
 {{- if .Values.workloadIdentity.clientId }}
 ---

@@ -2,39 +2,137 @@
 //! Shared application state and authentication.
 
 use crate::config::{AuthMode, Config, Role};
+use munarium_matrix_store::journal::JournalRecord;
 use munarium_matrix_store::MatrixStore;
 use munarium_matrix_types::dto::Problem;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The authenticated caller.
+///
+/// A static-token caller has one role and no subject. An operator caller
+/// (1.6.0, [`crate::operator`]) carries the set of Matrix roles its mapping
+/// granted and the verified identity the journal records. The service token
+/// that came with an operator token grants nothing of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     pub tenant: String,
-    /// rw | ro | mgmt
-    pub role: String,
+    /// Each of rw | ro | mgmt. One element for a static token.
+    pub roles: BTreeSet<String>,
     pub disabled_mode: bool,
+    /// Present only when an operator token verified and mapped.
+    pub operator: Option<OperatorIdentity>,
+    /// The Server console session a shared-credential call names
+    /// (`X-Munarium-Console-Session`). Unverified, and recorded as such.
+    pub console_session: Option<String>,
 }
 
+/// Who an operator token says the person is, after verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorIdentity {
+    pub issuer: String,
+    pub subject: String,
+    /// The display claim (`name`, then `preferred_username`, then `email`).
+    pub display: Option<String>,
+}
+
+/// The `via` a journal row gets when Server acts for a verified operator.
+pub const VIA_SERVER_CONSOLE: &str = "server-console";
+/// The `via` for Server's console in shared-credential (token sign-in) mode.
+pub const VIA_SERVER_CONSOLE_SHARED: &str = "server-console-shared";
+
 impl Caller {
+    /// A static-token caller: one role, no subject.
+    pub fn new(tenant: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            tenant: tenant.into(),
+            roles: BTreeSet::from([role.into()]),
+            disabled_mode: false,
+            operator: None,
+            console_session: None,
+        }
+    }
+
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.contains(role)
+    }
+
+    /// The roles as one label, `mgmt+rw`, for messages and the shared actor.
+    pub fn role_label(&self) -> String {
+        self.roles.iter().cloned().collect::<Vec<_>>().join("+")
+    }
+
+    /// The verified subject, when the caller is an operator.
+    pub fn subject(&self) -> Option<&str> {
+        self.operator.as_ref().map(|o| o.subject.as_str())
+    }
+
+    /// The journal's `actor` for this caller.
+    ///
+    /// An operator is `<issuer>#<subject>`: an OIDC issuer has no fragment,
+    /// so `#` cannot be ambiguous. A shared-credential console call is
+    /// `shared:<tenant>:<roles>`, which says plainly that nobody was
+    /// verified. Anything else is `<tenant>:<roles>`, the form promote has
+    /// always used.
+    pub fn actor(&self) -> String {
+        if let Some(op) = &self.operator {
+            format!("{}#{}", op.issuer, op.subject)
+        } else if self.console_session.is_some() {
+            format!("shared:{}:{}", self.tenant, self.role_label())
+        } else {
+            format!("{}:{}", self.tenant, self.role_label())
+        }
+    }
+
+    /// Put this caller on a journal row.
+    ///
+    /// Every journal write made for a caller goes through here, so the row
+    /// names who caused it. For an operator or a shared console call the
+    /// actor and `via` come from the authenticated channel and replace
+    /// anything the call site set: `via` is an audit field, and the plane is
+    /// decided by how the caller authenticated, not by the route. A static
+    /// caller keeps an actor the call site chose (promote's recorded actor)
+    /// and its `via`.
+    pub fn stamp(&self, rec: JournalRecord) -> JournalRecord {
+        if let Some(op) = &self.operator {
+            rec.actor(Some(self.actor()))
+                .actor_display(op.display.clone())
+                .via(VIA_SERVER_CONSOLE)
+        } else if let Some(session) = &self.console_session {
+            rec.actor(Some(self.actor()))
+                .via(VIA_SERVER_CONSOLE_SHARED)
+                .console_session(Some(session.clone()))
+        } else if rec.actor.is_none() {
+            let actor = self.actor();
+            rec.actor(Some(actor))
+        } else {
+            rec
+        }
+    }
+
     /// Commands need rw. `mgmt` deliberately does NOT pass: the management
     /// role reads and administers; it does not apply assets. Same split the
     /// server draws, for the same reason — a leaked mgmt token must not be
-    /// able to change what the system does.
+    /// able to change what the system does. An operator's role set is
+    /// checked the same way, so `[mgmt]` alone still cannot write.
     pub fn require_rw(&self) -> Result<(), Problem> {
-        if self.role == "rw" || self.disabled_mode {
+        if self.has_role("rw") || self.disabled_mode {
             Ok(())
         } else {
             Err(Problem::new(
                 "forbidden",
                 403,
                 "forbidden",
-                format!("role '{}' cannot execute commands (rw required)", self.role),
+                format!(
+                    "role '{}' cannot execute commands (rw required)",
+                    self.role_label()
+                ),
             ))
         }
     }
 
     pub fn require_mgmt(&self) -> Result<(), Problem> {
-        if self.role == "mgmt" || self.disabled_mode {
+        if self.has_role("mgmt") || self.disabled_mode {
             Ok(())
         } else {
             Err(Problem::new(
@@ -43,7 +141,7 @@ impl Caller {
                 "forbidden",
                 format!(
                     "role '{}' cannot use the management plane (mgmt required)",
-                    self.role
+                    self.role_label()
                 ),
             ))
         }
@@ -71,6 +169,10 @@ pub struct AppState {
     /// registered is refused by name rather than mis-served.
     pub adapters: Arc<crate::adapters::AdapterRegistry>,
     pub document_connectors: Arc<crate::document_sources::DocumentConnectorRegistry>,
+    /// The operator-token verifier, present when
+    /// `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`. Its key refresh is started by
+    /// the binary, not here, so building a state never spawns a task.
+    pub operator: Option<Arc<crate::operator::OperatorVerifier>>,
 }
 
 impl AppState {
@@ -124,6 +226,12 @@ impl AppState {
     ) -> Arc<Self> {
         let server_compatibility =
             crate::compat::compare(&config.target_server_version, server_version.as_deref());
+        let operator = config.operator.as_ref().map(|settings| {
+            Arc::new(crate::operator::OperatorVerifier::new(
+                settings.clone(),
+                Arc::new(crate::operator::HttpKeySource::new(settings)),
+            ))
+        });
         Arc::new(Self {
             config,
             store,
@@ -134,6 +242,7 @@ impl AppState {
             metrics: Arc::new(crate::metrics::Metrics::default()),
             adapters,
             document_connectors,
+            operator,
         })
     }
 
@@ -152,9 +261,8 @@ impl AppState {
     pub fn authenticate(&self, bearer: Option<&str>) -> Result<Caller, Problem> {
         match &self.config.auth {
             AuthMode::Disabled => Ok(Caller {
-                tenant: "tenant-default".into(),
-                role: "rw".into(),
                 disabled_mode: true,
+                ..Caller::new("tenant-default", "rw")
             }),
             AuthMode::Static(tokens) => {
                 let token = bearer.ok_or_else(|| {
@@ -168,11 +276,7 @@ impl AppState {
                 tokens
                     .iter()
                     .find(|t| constant_time_eq(&t.token, token))
-                    .map(|t| Caller {
-                        tenant: t.tenant.clone(),
-                        role: t.role.clone(),
-                        disabled_mode: false,
-                    })
+                    .map(|t| Caller::new(t.tenant.clone(), t.role.clone()))
                     .ok_or_else(|| {
                         Problem::new("unauthenticated", 401, "unauthenticated", "invalid token")
                     })
@@ -215,6 +319,7 @@ mod tests {
             promotion_min_value_conformance: 0.99,
             admin_enabled: true,
             boot_secret: "test-boot-secret".into(),
+            operator: None,
         }
     }
 
@@ -232,6 +337,7 @@ mod tests {
             document_connectors: Arc::new(
                 crate::document_sources::DocumentConnectorRegistry::builtins(),
             ),
+            operator: None,
         }
     }
 
@@ -278,21 +384,9 @@ mod tests {
 
     #[test]
     fn mgmt_cannot_write_and_rw_cannot_administer() {
-        let rw = Caller {
-            tenant: "a".into(),
-            role: "rw".into(),
-            disabled_mode: false,
-        };
-        let mgmt = Caller {
-            tenant: "a".into(),
-            role: "mgmt".into(),
-            disabled_mode: false,
-        };
-        let ro = Caller {
-            tenant: "a".into(),
-            role: "ro".into(),
-            disabled_mode: false,
-        };
+        let rw = Caller::new("a", "rw");
+        let mgmt = Caller::new("a", "mgmt");
+        let ro = Caller::new("a", "ro");
 
         assert!(rw.require_rw().is_ok());
         assert!(
@@ -303,6 +397,68 @@ mod tests {
 
         assert!(mgmt.require_mgmt().is_ok());
         assert!(rw.require_mgmt().is_err());
+    }
+
+    #[test]
+    fn an_operators_role_set_is_checked_like_a_single_role() {
+        let operator = |roles: &[&str]| Caller {
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            operator: Some(OperatorIdentity {
+                issuer: "https://issuer.test".into(),
+                subject: "op".into(),
+                display: None,
+            }),
+            ..Caller::new("a", "ro")
+        };
+        let observer = operator(&["mgmt"]);
+        assert!(observer.require_mgmt().is_ok());
+        assert!(
+            observer.require_rw().is_err(),
+            "an operator mapped to mgmt alone must not write"
+        );
+        let actor = operator(&["mgmt", "rw"]);
+        assert!(actor.require_mgmt().is_ok() && actor.require_rw().is_ok());
+        assert_eq!(actor.role_label(), "mgmt+rw");
+        assert!(operator(&[]).require_mgmt().is_err());
+    }
+
+    #[test]
+    fn a_journal_row_names_the_caller_and_the_plane_it_authenticated_on() {
+        let base = || JournalRecord::new("apply", "ok").via("api");
+
+        // A static caller: its credential, and the call site's plane.
+        let rec = Caller::new("acme", "rw").stamp(base());
+        assert_eq!(rec.actor.as_deref(), Some("acme:rw"));
+        assert_eq!(rec.via.as_deref(), Some("api"));
+        assert!(rec.actor_display.is_none() && rec.console_session.is_none());
+        // ... and an actor the call site chose (promote's) is kept.
+        let rec = Caller::new("acme", "rw").stamp(base().actor(Some("named".into())));
+        assert_eq!(rec.actor.as_deref(), Some("named"));
+
+        // An operator: the verified identity, whatever the call site set.
+        let op = Caller {
+            roles: BTreeSet::from(["mgmt".to_string(), "rw".to_string()]),
+            operator: Some(OperatorIdentity {
+                issuer: "https://issuer.test/v2.0".into(),
+                subject: "sub-1".into(),
+                display: Some("Ada".into()),
+            }),
+            ..Caller::new("acme", "ro")
+        };
+        let rec = op.stamp(base().actor(Some("someone-else".into())));
+        assert_eq!(rec.actor.as_deref(), Some("https://issuer.test/v2.0#sub-1"));
+        assert_eq!(rec.actor_display.as_deref(), Some("Ada"));
+        assert_eq!(rec.via.as_deref(), Some(VIA_SERVER_CONSOLE));
+
+        // A shared-credential console call: labelled, with its session.
+        let shared = Caller {
+            console_session: Some("mcs1_x".into()),
+            ..Caller::new("acme", "rw")
+        };
+        let rec = shared.stamp(base());
+        assert_eq!(rec.actor.as_deref(), Some("shared:acme:rw"));
+        assert_eq!(rec.via.as_deref(), Some(VIA_SERVER_CONSOLE_SHARED));
+        assert_eq!(rec.console_session.as_deref(), Some("mcs1_x"));
     }
 
     #[tokio::test]

@@ -51,6 +51,7 @@ fn schemas() -> serde_json::Value {
         SyncRunResponse,
         MappingRunResponse,
         VersionResponse,
+        WhoAmIResponse,
         PromotionGates,
         PromotionStatus,
         GateHistory,
@@ -88,6 +89,19 @@ pub fn document() -> serde_json::Value {
         "/version": { "get": { "summary": "Build, role and contract version", "security": [], "responses": { "200": { "description": "version" } } } },
         "/openapi.json": { "get": { "summary": "This document", "security": [], "responses": { "200": { "description": "spec" } } } },
         "/docs": { "get": { "summary": "Human landing page", "security": [], "responses": { "200": { "description": "html" } } } },
+        "/v1/whoami": { "get": {
+          "summary": "What Matrix resolved for this caller: tenant, roles, and the verified operator when X-Munarium-Operator-Token was sent (any authenticated caller, every role)",
+          "parameters": [
+            { "name": "X-Munarium-Operator-Token", "in": "header", "required": false, "description": "An operator's OIDC ID token, beside the service bearer. Verified only when MUNARIUM_MATRIX_OPERATOR_AUTH=oidc.", "schema": { "type": "string" } },
+            { "name": "X-Munarium-Console-Session", "in": "header", "required": false, "description": "Server's console session id in shared-credential mode. Unverified; recorded as via server-console-shared.", "schema": { "type": "string", "maxLength": 128 } }
+          ],
+          "responses": {
+            "200": { "description": "the resolved caller", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WhoAmIResponse" } } } },
+            "400": { "description": "operator_auth_not_configured, or console_session_invalid" },
+            "401": { "description": "the service token is missing or invalid, or operator_token_invalid" },
+            "403": { "description": "operator_not_mapped, operator_groups_overage, operator_mapping_ambiguous or operator_tenant_mismatch" }
+          }
+        } },
         "/healthdata": { "get": { "summary": "Per-source health (control role)", "responses": { "200": { "description": "sources" } } } },
         // One path, one verb, because JSON-RPC puts the method in the body.
         // Describing the individual MCP methods here would be inventing an

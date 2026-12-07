@@ -152,6 +152,11 @@ pub struct Config {
     /// on restart is the point — a synchronizer token from a previous process
     /// is stale, and a stale form is refused rather than replayed.
     pub boot_secret: String,
+    /// Operator identity (1.6.0). `Some` when
+    /// `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`: Server's console may then send
+    /// an operator's ID token beside its service token, and Matrix verifies
+    /// and maps it itself. `None` (the default) behaves as 1.5.
+    pub operator: Option<crate::operator::OperatorSettings>,
 }
 
 const DEFAULT_TARGET_SERVER_VERSION: &str = "1.5.2";
@@ -231,6 +236,8 @@ impl Config {
             }
         };
 
+        let operator = operator_settings(&auth, env)?;
+
         let database_url = env("DATABASE_URL");
         // Every role except a bare `query` needs the store, and a query role
         // without one cannot journal — which is not a mode we offer.
@@ -278,7 +285,50 @@ impl Config {
                 &format!("matrix-{}", uuid::Uuid::new_v4().simple()),
             ),
             file_root: env("FILE_ROOT"),
+            operator,
         })
+    }
+}
+
+/// `MUNARIUM_MATRIX_OPERATOR_*`. Every problem is a startup error: a Matrix
+/// told to verify operators that cannot is refused before a port is bound.
+fn operator_settings(
+    auth: &AuthMode,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<crate::operator::OperatorSettings>, String> {
+    let mode = env("OPERATOR_AUTH").unwrap_or_else(|| "disabled".into());
+    match mode.trim().to_lowercase().as_str() {
+        "disabled" => Ok(None),
+        "oidc" => {
+            // An operator token is accepted only beside a service token, so
+            // an ID token alone is never a Matrix credential. With
+            // authentication disabled there is no service token to require.
+            if !matches!(auth, AuthMode::Static(_)) {
+                return Err("MUNARIUM_MATRIX_OPERATOR_AUTH=oidc requires MUNARIUM_MATRIX_AUTH_MODE=static: an operator token is accepted only beside a service token"
+                    .into());
+            }
+            let required = |key: &str| {
+                env(key).ok_or_else(|| {
+                    format!("MUNARIUM_MATRIX_OPERATOR_AUTH=oidc requires MUNARIUM_MATRIX_{key}")
+                })
+            };
+            let issuer = required("OPERATOR_ISSUER")?;
+            let audience = required("OPERATOR_AUDIENCE")?;
+            let map_file = required("OPERATOR_MAP_FILE")?;
+            let map_text = std::fs::read_to_string(&map_file)
+                .map_err(|e| format!("MUNARIUM_MATRIX_OPERATOR_MAP_FILE {map_file}: {e}"))?;
+            crate::operator::OperatorSettings::new(
+                &issuer,
+                &audience,
+                env("OPERATOR_JWKS_URL").as_deref(),
+                &map_file,
+                &map_text,
+            )
+            .map(Some)
+        }
+        other => Err(format!(
+            "MUNARIUM_MATRIX_OPERATOR_AUTH must be disabled|oidc, got '{other}'"
+        )),
     }
 }
 
@@ -376,6 +426,74 @@ mod tests {
             assert!(validate_pool_size(role, minimum).is_ok());
         }
         assert!(validate_pool_size(Role::Control, 1).is_ok());
+    }
+
+    #[test]
+    fn operator_auth_is_off_by_default_and_validated_when_on() {
+        let statics = AuthMode::Static(vec![StaticToken {
+            token: "t".into(),
+            tenant: "acme".into(),
+            role: "ro".into(),
+        }]);
+        let dir = std::env::temp_dir().join(format!("m03-map-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("map.yaml");
+        std::fs::write(
+            &map,
+            "version: 1\noperators:\n  - match: { subject: a }\n    tenant: acme\n    matrix: [mgmt]\n",
+        )
+        .unwrap();
+        let map_path = map.to_string_lossy().to_string();
+        let vars = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+
+        assert_eq!(operator_settings(&statics, vars(&[])).unwrap(), None);
+        assert_eq!(
+            operator_settings(&statics, vars(&[("OPERATOR_AUTH", "disabled")])).unwrap(),
+            None
+        );
+        assert!(operator_settings(&statics, vars(&[("OPERATOR_AUTH", "jwt")])).is_err());
+
+        let full = [
+            ("OPERATOR_AUTH", "oidc"),
+            ("OPERATOR_ISSUER", "https://login.example/t/v2.0"),
+            ("OPERATOR_AUDIENCE", "client-id"),
+            ("OPERATOR_MAP_FILE", map_path.as_str()),
+        ];
+        let ok = operator_settings(&statics, vars(&full)).unwrap().unwrap();
+        assert_eq!(ok.audience, "client-id");
+        assert_eq!(ok.map.matrix_rules(), 1);
+        assert!(ok.jwks_url.is_none());
+
+        // Each required value, missing in turn, is a startup error naming it.
+        for missing in ["OPERATOR_ISSUER", "OPERATOR_AUDIENCE", "OPERATOR_MAP_FILE"] {
+            let partial: Vec<(&str, &str)> = full
+                .iter()
+                .copied()
+                .filter(|(k, _)| *k != missing)
+                .collect();
+            let err = operator_settings(&statics, vars(&partial)).unwrap_err();
+            assert!(err.contains(missing), "{err}");
+        }
+        // An unreadable or unparseable map is a startup error too.
+        let mut bad = full;
+        bad[3] = ("OPERATOR_MAP_FILE", "Z:/no/such/map.yaml");
+        assert!(operator_settings(&statics, vars(&bad)).is_err());
+        std::fs::write(&map, "version: 1\noperators: [ {").unwrap();
+        assert!(operator_settings(&statics, vars(&full)).is_err());
+        // And operator auth needs a service token to stand beside.
+        let err = operator_settings(&AuthMode::Disabled, vars(&full)).unwrap_err();
+        assert!(err.contains("AUTH_MODE=static"), "{err}");
+        assert!(
+            !err.contains("  "),
+            "the startup error reads as one sentence: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -471,7 +471,7 @@ pub async fn handle(
         return Json(json!({ "jsonrpc": "2.0", "result": {} }));
     }
 
-    let caller = match auth(&state, &headers) {
+    let caller = match auth(&state, &headers).await {
         Ok(c) => c,
         // Authentication failure is a JSON-RPC error rather than a bare 401:
         // an MCP client reads the envelope, and a status code with no
@@ -671,11 +671,7 @@ spec:
 
     #[test]
     fn a_tool_call_becomes_the_same_intent_a_rest_caller_would_send() {
-        let caller = Caller {
-            tenant: "demo".into(),
-            role: "rw".into(),
-            disabled_mode: false,
-        };
+        let caller = Caller::new("demo", "rw");
         let t = tool_for_contract("open-pipeline-by-region", &contract());
         let types = contract()
             .spec
@@ -696,11 +692,7 @@ spec:
 
     #[test]
     fn an_undeclared_argument_is_refused_before_an_intent_exists() {
-        let caller = Caller {
-            tenant: "demo".into(),
-            role: "rw".into(),
-            disabled_mode: false,
-        };
+        let caller = Caller::new("demo", "rw");
         let t = tool_for_contract("open-pipeline-by-region", &contract());
         let types = contract()
             .spec

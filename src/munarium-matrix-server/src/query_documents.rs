@@ -80,9 +80,11 @@ pub(crate) async fn enqueue_slice(
         .store
         .journal(
             &caller.tenant,
-            munarium_matrix_store::journal::JournalRecord::new("enqueue_query_document", "ok")
-                .asset(document.metadata.asset_ref())
-                .via(via),
+            caller.stamp(
+                munarium_matrix_store::journal::JournalRecord::new("enqueue_query_document", "ok")
+                    .asset(document.metadata.asset_ref())
+                    .via(via),
+            ),
         )
         .await
     {
@@ -101,7 +103,7 @@ pub(crate) async fn enqueue_http(
     headers: axum::http::HeaderMap,
     axum::Json(request): axum::Json<RunSliceRequest>,
 ) -> Result<axum::Json<munarium_matrix_types::dto::JobAccepted>, crate::rest::ApiError> {
-    let caller = crate::rest::auth(&state, &headers)?;
+    let caller = crate::rest::auth(&state, &headers).await?;
     caller.require_rw()?;
     let slice = chrono::NaiveDate::parse_from_str(&request.slice, "%Y-%m-%d")
         .map_err(|_| Refusal::invalid("asset_invalid", "slice must be an ISO date"))?;
@@ -141,7 +143,7 @@ pub(crate) async fn list_slices_http(
     axum::extract::Path(name): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::Json<SliceList>, crate::rest::ApiError> {
-    let caller = crate::rest::auth(&state, &headers)?;
+    let caller = crate::rest::auth(&state, &headers).await?;
     Ok(axum::Json(list_slices(&state, &caller, &name).await?))
 }
 
@@ -271,11 +273,7 @@ pub(crate) async fn run_job(
     let slice = chrono::NaiveDate::parse_from_str(&job.entity, "%Y-%m-%d").map_err(|_| {
         Refusal::invalid("asset_invalid", "query-document job has an invalid slice")
     })?;
-    let caller = Caller {
-        tenant: job.tenant_id.clone(),
-        role: "rw".into(),
-        disabled_mode: false,
-    };
+    let caller = Caller::new(job.tenant_id.clone(), "rw");
     publish_slice(state, &caller, &document, slice).await?;
     Ok(())
 }
@@ -623,13 +621,10 @@ mod tests {
             promotion_min_value_conformance: 0.99,
             admin_enabled: false,
             boot_secret: "fixture".into(),
+            operator: None,
         };
         let state = AppState::new(config, store.clone());
-        let caller = Caller {
-            tenant: tenant.clone(),
-            role: "rw".into(),
-            disabled_mode: false,
-        };
+        let caller = Caller::new(tenant.clone(), "rw");
         // A historical document is refused before any section executes if
         // even one pinned contract lacks the required history declaration.
         let current_only_yaml =

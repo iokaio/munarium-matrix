@@ -2,9 +2,47 @@
 
 ## Unreleased
 
+### Added
+
+- **Operator identity.** With `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`, a `/v1`
+  request may carry an operator's OIDC ID token in
+  `X-Munarium-Operator-Token` beside a service token. Matrix verifies the
+  token itself (signature against the issuer's keys, exact issuer and
+  audience, expiry and not-before with 60 s skew), maps it through
+  `MUNARIUM_MATRIX_OPERATOR_MAP_FILE` to one tenant and a set of Matrix roles,
+  requires that tenant to equal the service token's, and runs the request as
+  the operator. The service token's role grants nothing in that path, and a
+  failed operator token never falls back to it. New refusal codes:
+  `operator_token_invalid`, `operator_not_mapped`, `operator_groups_overage`,
+  `operator_mapping_ambiguous`, `operator_tenant_mismatch`,
+  `operator_auth_not_configured` and `console_session_invalid`. Off by
+  default. See [operator identity](docs/security/operator-identity.md).
+- `GET /v1/whoami` returns the tenant, roles and operator Matrix resolved for
+  the caller.
+- `X-Munarium-Console-Session` labels a call from Server's console under
+  token sign-in: `via = server-console-shared`,
+  `actor = shared:<tenant>:<roles>`. It grants nothing.
+- The journal records `actor` on every row written for a caller, and a new
+  `actor_display` column (migration 0017) holds an operator's display name.
+  The `via` values `server-console` and `server-console-shared` raise the
+  "drifted from git" flag as `admin-ui` does.
+
 ### Changed
 
 - Update `serde_json` to 1.0.157.
+- **Behaviour change:** `PromoteRequest.actor` is ignored when the caller is
+  an operator or a shared console call; the promotion is recorded against
+  the caller. A static-token caller may still set it.
+- A journal row written for a static token now names it as
+  `<tenant>:<roles>`; before, `actor` was empty on every row except
+  promote's.
+- New dependencies: `jsonwebtoken` 9.3.1 without default features (ring
+  backend), and `hickory-resolver` 0.26.4, plugged into reqwest for the
+  issuer key fetch so the static image resolves the issuer's host without the
+  C library resolver. reqwest's own `hickory-dns` feature is not used: it
+  pins hickory 0.25, which has open advisories.
+- `state::Caller` carries a role set, the operator identity and the console
+  session; construct a static caller with `Caller::new(tenant, role)`.
 
 ## 1.5.3 — unreleased
 

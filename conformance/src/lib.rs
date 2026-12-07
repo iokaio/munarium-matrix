@@ -15,6 +15,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod admin_tier;
+pub mod identity_tier;
 #[cfg(test)]
 mod landing;
 pub mod measure;
@@ -349,6 +350,24 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         guarantee: "-",
         phase: "1",
         tier: "postgres",
+    },
+    ScenarioInfo {
+        name: "journal.console_applies_keep_the_operator_and_raise_drift",
+        guarantee: "-",
+        phase: "7",
+        tier: "postgres",
+    },
+    ScenarioInfo {
+        name: "identity.plain_forwarded_headers_grant_nothing",
+        guarantee: "G6",
+        phase: "7",
+        tier: "http",
+    },
+    ScenarioInfo {
+        name: "identity.an_operator_token_is_never_a_credential_alone",
+        guarantee: "G6",
+        phase: "7",
+        tier: "http",
     },
     ScenarioInfo {
         name: "contract.committed_contract_compiles",
@@ -855,6 +874,7 @@ mod tests {
             include_str!("scenarios.rs"),
             include_str!("landing.rs"),
             include_str!("admin_tier.rs"),
+            include_str!("identity_tier.rs"),
             include_str!("lib.rs"),
         );
         let dynamodb_src = include_str!("../../src/munarium-matrix-adapter-dynamodb/src/tests.rs");

@@ -17,7 +17,8 @@ Ops (`/metrics`, liveness) is on **9190**, its own listener.
 ## Shape
 
 - **Bearer token** on everything but the meta routes. Three roles: `ro`, `rw`,
-  `mgmt`.
+  `mgmt`. From 1.6.0 Server's console may also send an operator's ID token in
+  `X-Munarium-Operator-Token`; see [Identity](#identity).
 - Matrix handler errors use `application/problem+json` with a `matrix:` slug.
   A [typed refusal](../errors.md) travels in the body when an operation emits one.
   Malformed route or query parameters can be rejected before the handler runs.
@@ -34,6 +35,26 @@ Ops (`/metrics`, liveness) is on **9190**, its own listener.
 | `GET /readyz` | Readiness; 503 while draining, so a load balancer stops routing before in-flight work finishes. |
 | `GET /version` | Build, role, contract version — and the **lockstep** answer: `server_version`, `target_server_version`, `server_compatibility`. Anything but `exact` means an evidence id minted here may not resolve there. |
 | `GET /openapi.json`, `GET /docs` | This surface, machine- and human-readable. |
+
+## Identity
+
+From 1.6.0. See [operator identity](../security/operator-identity.md) for the
+model, the mapping file and the settings.
+
+| Route | |
+|---|---|
+| `GET /v1/whoami` | What Matrix resolved for the caller: `tenant`, `roles`, `operator`, `issuer`, `subject`, `display_name`, and the `actor` and `via` it journals. Any authenticated caller, on every role. A description, not an authorization. |
+
+Two request headers apply to every authenticated `/v1` route:
+
+| Header | |
+|---|---|
+| `X-Munarium-Operator-Token` | An operator's OIDC ID token, sent beside the service bearer. With `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc` Matrix verifies it, maps it to a tenant and roles, and runs the request as that operator; the bearer's own role grants nothing. Without that setting the request is refused with `400 operator_auth_not_configured`. Refusals: `401 operator_token_invalid`; `403 operator_not_mapped`, `operator_groups_overage`, `operator_mapping_ambiguous`, `operator_tenant_mismatch`. |
+| `X-Munarium-Console-Session` | Server's console session id under token sign-in. Grants nothing; labels the journal row `via = server-console-shared`, `actor = shared:<tenant>:<roles>`. Ignored when an operator token is present. A malformed value is `400 console_session_invalid`. |
+
+Plain identity headers (`X-Forwarded-User`, `X-Forwarded-Email`,
+`X-Forwarded-Groups`, `X-Forwarded-Access-Token`, `X-Auth-Request-*`,
+`Remote-User`) are never read.
 
 ## Registry — `control`
 
@@ -151,7 +172,11 @@ server-side turn with the execute it triggered.
 ## Audit — `mgmt`
 
 `GET /v1/journal` — every operation, with `via` naming the plane it arrived on
-(`api`, `grpc`, `mcp`, `admin-ui`). Payloads are **redacted at write time**: a
+(`api`, `grpc`, `mcp`, `admin-ui`, and from 1.6.0 `server-console` and
+`server-console-shared`), and `actor` naming who caused it: a verified
+operator as `<issuer>#<subject>` with `actor_display` beside it, a shared
+console call as `shared:<tenant>:<roles>`, a static token as
+`<tenant>:<roles>`. Payloads are **redacted at write time**: a
 parameter value is customer data. An `execute` row carries `duration_ms` and,
 since 2026-08-30, `source_ms` and `seal_ms` — the two pieces of that time that
 are not Matrix's own (see *Where the time went* above).

@@ -154,13 +154,10 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         promotion_min_value_conformance: 0.99,
         admin_enabled: false,
         boot_secret: "fixture".into(),
+        operator: None,
     };
     let state = AppState::new(config, store.clone());
-    let caller = Caller {
-        tenant: tenant.clone(),
-        role: "rw".into(),
-        disabled_mode: false,
-    };
+    let caller = Caller::new(tenant.clone(), "rw");
     for refusal in [
         crate::rest::op_probe(&state, &caller, "fixture", None, "test")
             .await

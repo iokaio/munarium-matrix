@@ -71,6 +71,24 @@ workloadIdentity:
 # The operator console on the control role. `disabled` unmounts it.
 admin: enabled
 
+# Operator identity (1.6.0): verify the OIDC ID token Munarium Server's console
+# forwards in X-Munarium-Operator-Token beside a service token, map it to a
+# tenant and Matrix roles, and journal the person. Off by default. The mapping
+# file comes from an existing ConfigMap (the same file Server's console mounts
+# is the documented deployment); the chart mounts it read-only. Matrix must be
+# able to reach the issuer's discovery and key endpoints.
+# See docs/security/operator-identity.md.
+operatorIdentity:
+  enabled: false
+  # The exact `iss`, e.g. https://login.microsoftonline.com/<tenant-id>/v2.0
+  issuer: ""
+  # The exact `aud`: the proxy's OIDC client id.
+  audience: ""
+  # Only for an issuer without OpenID discovery.
+  jwksUrl: ""
+  mapConfigMap: ""
+  mapKey: operators.yaml
+
 metrics:
   scrapeAnnotations: true
 
