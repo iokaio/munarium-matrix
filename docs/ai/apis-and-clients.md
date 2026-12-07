@@ -1,6 +1,6 @@
 # APIs, clients and common tasks
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.2.
+Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
 
 ## Entry points
 
@@ -111,18 +111,17 @@ questions. Source: [user guide](../getting-started/user-guide.md#apply-it),
 
 ## Client libraries
 
-All three are REST clients at version **1.5.2**. PyPI and NuGet held 1.5.2 on
-2026-12-06; the Java 1.5.2 release had not reached Maven Central when checked
-that day, and 1.5.1 was the newest version there
+All three are REST clients at version **1.5.3**. PyPI, NuGet and Maven Central
+held 1.5.3 on 2026-12-07
 ([clients/README.md](../../clients/README.md#installation-and-publication)).
 They support Matrix 1.5 and 1.0. None has a gRPC transport.
 Record: [`clients/compatibility.json`](../../clients/compatibility.json).
 
 | Language | Package | Install |
 |---|---|---|
-| Python 3.10+ | [`munarium-matrix`](https://pypi.org/project/munarium-matrix/) (import `munarium_matrix`) | `python -m pip install munarium-matrix==1.5.2` |
-| .NET 10 | [`Ioka.Munarium.Matrix.Client`](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | `dotnet add package Ioka.Munarium.Matrix.Client --version 1.5.2` |
-| Java 21+ | [`io.ioka.munarium:munarium-matrix-client`](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | Gradle: `implementation("io.ioka.munarium:munarium-matrix-client:1.5.2")`. Check Maven Central first; until 1.5.2 is there, these coordinates do not resolve. |
+| Python 3.10+ | [`munarium-matrix`](https://pypi.org/project/munarium-matrix/) (import `munarium_matrix`) | `python -m pip install munarium-matrix==1.5.3` |
+| .NET 10 | [`Ioka.Munarium.Matrix.Client`](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | `dotnet add package Ioka.Munarium.Matrix.Client --version 1.5.3` |
+| Java 21+ | [`io.ioka.munarium:munarium-matrix-client`](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | Gradle: `implementation("io.ioka.munarium:munarium-matrix-client:1.5.3")` |
 
 Python, from [`clients/python/README.md`](../../clients/python/README.md):
 
@@ -174,7 +173,7 @@ Run from a checkout of this repository unless noted. `py` may be `python` or
 | Check a source is reachable | `curl -X POST -H 'authorization: Bearer mxdev' http://localhost:8180/v1/datasources/crm/probe` |
 | Check a source role's posture | `curl -X POST -H 'authorization: Bearer mxdev' http://localhost:8180/v1/datasources/crm/introspect` |
 | Run a query-document slice | `cargo run -p munarium-matrix-cli -- query-documents run <name> --slice 2026-09-30`, then `... query-documents slices <name>` until it reports `published: true` |
-| Run the local folder example | The commands in [`fixtures/local-folder/README.md`](../../fixtures/local-folder/README.md); it pulls the published Matrix and Server 1.5.2 images |
+| Run the local folder example | The commands in [`fixtures/local-folder/README.md`](../../fixtures/local-folder/README.md); it pulls the published Matrix and Server 1.5.3 images |
 | Run the query-document example | The script described in [`fixtures/query-documents/README.md`](../../fixtures/query-documents/README.md) |
 | Add a real Server to the stack | Set `MUNARIUM_SERVER_IMAGE` and `MUNARIUM_MATRIX_COMPOSE_SERVER_URL=http://munarium-server:8080`, then `docker compose --profile server up -d --build` |
 | Offline tests | `./test.ps1` (PowerShell 7) |

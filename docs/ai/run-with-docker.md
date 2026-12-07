@@ -1,22 +1,22 @@
 # Run the Docker image
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.2.
+Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
 
 ## Image
 
 | Fact | Value | Source |
 |---|---|---|
 | Repository | `docker.io/iokaio/munarium-matrix` | [image release guide](../ops/image-release.md) |
-| Current version tag | `1.5.2`, published 2026-12-06 | [CONTAINER.md](../../CONTAINER.md#published-image-152) |
-| Index digest | `sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0` | [CONTAINER.md](../../CONTAINER.md#published-image-152); the `1.5.2` tag resolved to it when pulled on 2026-12-06 |
-| Other tags | `1.5` and `latest` (both 1.5.2), and `sha-<full commit>` per release. The `1.5.0` and `1.5.1` tags are superseded and are being withdrawn. | [CONTAINER.md](../../CONTAINER.md#image-tags) |
+| Current version tag | `1.5.3`, published 2026-12-07 | [CONTAINER.md](../../CONTAINER.md#published-image-153) |
+| Index digest | `sha256:87f90cd6e427bc3fa136209ec796925295df48925a57d2cae09c27d7bdb93c2a` | [CONTAINER.md](../../CONTAINER.md#published-image-153); the `1.5.3` tag resolved to it when pulled on 2026-12-07 |
+| Other tags | `1.5` and `latest` (both 1.5.3), `1.5.2` (the previous release), and `sha-<full commit>` per release. The `1.5.0` and `1.5.1` tags were removed on 2026-12-07. | [CONTAINER.md](../../CONTAINER.md#image-tags) |
 | Platforms | `linux/amd64`, `linux/arm64` | `Dockerfile` |
 | Base | Distroless static, user `nonroot`. No shell, no `curl`. | `Dockerfile` |
 | Binaries | `/munarium-matrix` (entrypoint) and `/mxctl` | `Dockerfile` |
 | Exposed ports | 8180, 9190, 50151 | `Dockerfile` |
 | Licences | `/usr/share/licenses/munarium-matrix/` | `Dockerfile` |
 
-Pin `1.5.2` or the digest in anything you build; `latest` moves. To verify the
+Pin `1.5.3` or the digest in anything you build; `latest` moves. To verify the
 signature, follow [Verify an image signature](../ops/image-release.md#verify-an-image-signature);
 it needs cosign v3 or later. [CONTAINER.md](../../CONTAINER.md) is the page
 published on Docker Hub.
@@ -34,12 +34,11 @@ published on Docker Hub.
 
 ## Minimal Compose example
 
-This file was run against `iokaio/munarium-matrix:1.5.2` on 2026-12-06: the
+This file was run against `iokaio/munarium-matrix:1.5.3` on 2026-12-07: the
 service started, migrated, and answered `/healthz`, `/readyz`, `/version`, an
 authenticated `GET /v1/datasources` and `GET /v1/query-documents`, an MCP
 `tools/list`, and `/mxctl version` inside the container. That run mapped the
-three ports to other host ports, because the host reserved 50151; the container
-ports were as written here. Replace every `change-me` value. Ports are bound to
+three ports to other host ports; the container ports were as written here. Replace every `change-me` value. Ports are bound to
 loopback on purpose.
 
 `compose.yaml`:
@@ -62,7 +61,7 @@ services:
       retries: 20
 
   munarium-matrix:
-    image: docker.io/iokaio/munarium-matrix:1.5.2
+    image: docker.io/iokaio/munarium-matrix:1.5.3
     depends_on:
       matrix-db:
         condition: service_healthy
@@ -106,7 +105,7 @@ curl -fsS -H "authorization: Bearer $MUNARIUM_MATRIX_TOKEN" http://127.0.0.1:818
 docker compose exec -e MUNARIUM_MATRIX_TOKEN="$MUNARIUM_MATRIX_TOKEN" munarium-matrix /mxctl version
 ```
 
-With no Server configured, `/version` reports `"version":"1.5.2"`,
+With no Server configured, `/version` reports `"version":"1.5.3"`,
 `"contract_version":"0.1.0"` and `"server_compatibility":"unknown"`.
 
 ## Ports
@@ -206,7 +205,8 @@ the same tenant Matrix's callers use:
       MATRIX_SEAL_TOKEN: change-me-server-rw-token
 ```
 
-Matrix 1.5.2 targets Server 1.5.2 and reports `exact` for a Server 1.5.x peer.
+Matrix 1.5.3 targets Server 1.5.2 by default and reports `exact` for a Server
+1.5.x peer, including Server 1.5.3.
 The repository's `docker-compose.yml` shows a complete pairing under its
 `server` and `server-source` profiles. See [integration](integration.md).
 

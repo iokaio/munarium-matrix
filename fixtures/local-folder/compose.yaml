@@ -26,7 +26,7 @@ services:
       timeout: 3s
       retries: 30
   server:
-    image: ${SERVER_IMAGE:-iokaio/munarium:1.5.2}
+    image: ${SERVER_IMAGE:-iokaio/munarium:1.5.3}
     depends_on:
       server-db: {condition: service_healthy}
     environment:
@@ -51,7 +51,7 @@ services:
       timeout: 5s
       retries: 40
   matrix:
-    image: ${MATRIX_IMAGE:-iokaio/munarium-matrix:1.5.2}
+    image: ${MATRIX_IMAGE:-iokaio/munarium-matrix:1.5.3}
     depends_on:
       matrix-db: {condition: service_healthy}
       server: {condition: service_healthy}
