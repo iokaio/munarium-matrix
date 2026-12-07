@@ -1,9 +1,19 @@
 # Upgrade Matrix from 1.0 to 1.5
 
-Matrix 1.5.0 targets Munarium Server 1.5.0. Build the Matrix service and
-`mxctl` from this checkout or build the container for your registry. The Helm
-chart is `0.3.0` with app version `1.5.0`. The 1.5.0 Python, .NET and Java
-clients support the operations they expose on Matrix 1.0 and 1.5.
+This page describes the 1.0 to 1.5 upgrade. The current release is Matrix
+1.5.2: replace `1.5.0` with `1.5.2` in the steps below. Matrix 1.5.2 targets
+Server 1.5.2 by default. Pull `docker.io/iokaio/munarium-matrix:1.5.2` and
+[verify its signature](../../CONTAINER.md#verify-the-signature), or build the
+Matrix service and `mxctl` from this checkout. The 1.5.2 Helm chart is `0.3.2`
+with app version `1.5.2`. The 1.5.2 Python, .NET and Java clients support the
+operations they expose on Matrix 1.0 and 1.5. Matrix 1.5.1 and 1.5.0 are
+superseded.
+
+When upgrading to 1.5.2 from 1.5.0 or 1.5.1, drain queued sync jobs first. Jobs
+created before class selection was recorded are refused after the upgrade and
+must be submitted again. Matrix 1.5.2 adds the additive
+[migrations](../../src/munarium-matrix-store/migrations/) 0011 through 0016 at
+startup; see the [release notes](../../CHANGELOG.md).
 
 ## Before restarting Matrix
 

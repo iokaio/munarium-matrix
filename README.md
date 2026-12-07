@@ -12,10 +12,13 @@ provider, never writes a server table, and never issues DDL or DML against a
 customer source.
 
 
-> **Status.** Munarium Matrix **1.5.2** is prepared for release. It builds on 1.5’s
-> Mode A data sources and document sync worker alongside the `control`, `query`,
-> `sync` and `reconcile` roles. See the [release notes](CHANGELOG.md),
-> [1.0 to 1.5 upgrade guide](docs/ops/upgrade-1.5.md) and [documentation index](docs/README.md).
+> **Status.** Munarium Matrix **1.5.2** was published on 2026-12-06 as
+> `docker.io/iokaio/munarium-matrix:1.5.2`; [CONTAINER.md](CONTAINER.md) records its
+> digest and signature check. It adds a local folder source, dated query documents
+> and per-class source credentials to 1.5’s Mode A data sources and document sync
+> worker, alongside the `control`, `query`, `sync` and `reconcile` roles. See the
+> [release notes](CHANGELOG.md), [1.0 to 1.5 upgrade guide](docs/ops/upgrade-1.5.md)
+> and [documentation index](docs/README.md).
 >
 > **What is validated, and how.** Every adapter row in
 > [docs/adapters/build-matrix.md](docs/adapters/build-matrix.md) states what that adapter can do,
@@ -31,7 +34,41 @@ customer source.
 > needs. See [NOTICE](NOTICE) and [SUPPORT.md](SUPPORT.md).
 >
 
-For image publication and signature verification, see the [image release guide](docs/ops/image-release.md). Matrix client packages publish through `iokaio/munarium-clients-publish`.
+For image publication and signature verification, see the [image release guide](docs/ops/image-release.md). Matrix client packages publish through `iokaio/munarium-clients-publish`; the [clients page](clients/README.md#installation-and-publication) records what each registry holds.
+
+## Why Matrix
+
+Munarium Server answers from governed collections. Matrix is how the systems you
+already run get there as **citable, reproducible evidence** rather than live,
+ad hoc reads:
+
+- **Materialized documents.** A record becomes a deterministic Markdown document
+  and a file becomes a version-pinned upload, from a file store or a mounted
+  [local folder](docs/adapters/local-folder.md). Server ingests both; record sync
+  seals count and coverage evidence, while document sync reports journal counters.
+- **Point in time, two ways.** A [query document](docs/guides/query-documents.md)
+  captures reviewed multi-table SQL, DynamoDB PartiQL or Cosmos SQL as one dated,
+  immutable Markdown document per time slice, with sealed evidence for each
+  section. A past slice runs only when the contract declares preserved history
+  and bounds every source table by the slice date. Mode A still updates a record
+  document in place; Server's immutable index versions, effective-dated
+  publications, ledger `as_of_seq` reads and sealed evidence keep that history.
+- **Governed and read-only.** Classes carry access level and compartments, a
+  source that cannot be classified is refused, each class reads its source with
+  its own credential, and Matrix never writes to a source.
+
+## Use cases
+
+Policy and handbook corpora, incident knowledge, contract and obligation
+tracking, audit evidence packs, engineering docs and runbooks, support
+knowledge, project status snapshots, onboarding packs, due-diligence data rooms,
+cross-system change logs, month-end snapshots from reviewed SQL over
+PostgreSQL, dated captures from DynamoDB and Cosmos DB, and a team folder on a
+mounted drive. Each is written up with its sources, output and
+limits in [Getting the most from Munarium Server with Matrix](docs/guides/maximizing-munarium.md),
+with a step-by-step how-to, five diagrams and a section on what not to
+materialize. Cases that need Box, Google Drive, SharePoint, OneDrive or an
+Enterprise adapter are marked not available.
 
 ## New in 1.5
 
@@ -73,7 +110,7 @@ dependency; they meet only at the versioned wire contract in [contract/](contrac
 
 Matrix is versioned and released here. This release aligns with Munarium Server
 1.5.2 (see
-[Server versions and verification](https://github.com/iokaio/munarium/blob/main/server/CONTAINER.md#versions-and-verification)).
+[Server versions and verification](https://github.com/iokaio/munarium/blob/v1.5.2/server/CONTAINER.md#versions-and-verification)).
 
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
 Server's `iokaio/munarium` image contains Server and `mmctl`; it does not contain
@@ -95,7 +132,7 @@ denied columns and typed refusals are the precedent for the narrow tools Gate
 will mediate.
 
 Three platform integrations are planned for Matrix and tracked in the hub, not
-capabilities of 1.5.0: registering its approved query capabilities with
+capabilities of 1.5.x: registering its approved query capabilities with
 Registry, accepting the platform's verified identity context, and assembling
 evidence packets for Council. A read's consequence will be classified by what it
 discloses, what it costs and where its output goes, not by the fact that the
@@ -238,7 +275,7 @@ means every selected requirement passed; 1 means failure; 3 means required
 coverage was unavailable or the source changed. `-ReceiptPath` selects the output;
 otherwise it is under `scratch/validation/<run-id>/receipt.json`.
 Ignored and early-return scenarios never establish stateful coverage. The shared
-[receipt contract](https://github.com/iokaio/munarium/blob/main/server/docs/guides/validation.md#outcomes-and-receipts)
+[receipt contract](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/validation.md#outcomes-and-receipts)
 applies to Matrix too; `tools/validation.ps1` is this repository's copy of that
 runner.
 

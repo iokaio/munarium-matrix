@@ -10,7 +10,7 @@ Install [munarium-matrix from PyPI](https://pypi.org/project/munarium-matrix/)
 with Python 3.10+:
 
 ```console
-python -m pip install munarium-matrix==1.1.1
+python -m pip install munarium-matrix==1.5.2
 ```
 
 Or install from the repository root:
@@ -19,8 +19,8 @@ Or install from the repository root:
 python -m pip install ./clients/python
 ```
 
-PyPI had **1.1.1** as of 2026-09-15. The checkout is **1.5.2**, prepared for
-release with folder-source helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
+PyPI had **1.5.2** as of 2026-12-06, the version of this checkout, with
+folder-source and query-document helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
 One runtime dependency, `httpx` — the same choice the server's Python client
 made, for the same reasons: one library for sync and async, a timeout that is

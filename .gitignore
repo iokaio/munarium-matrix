@@ -4,6 +4,8 @@ target/
 .terraform/
 tfplan
 .mxtest-current.json
+# Local Compose overlays contain host-specific mount paths.
+/compose.*.local.yaml
 # NOT `results/`. §18.3 is explicit: "Results files are committed (they are
 # small and are the evidence), never gitignored." A cycle costs money and its
 # result file is what every "recorded cycle" exit criterion in Phases 1-5 means

@@ -12,7 +12,7 @@ in your application's Gradle build (Java 21+):
 ```kotlin
 // build.gradle.kts
 repositories { mavenCentral() }
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.0.0") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.2") }
 ```
 
 For Maven:
@@ -21,12 +21,13 @@ For Maven:
 <dependency>
   <groupId>io.ioka.munarium</groupId>
   <artifactId>munarium-matrix-client</artifactId>
-  <version>1.0.0</version>
+  <version>1.5.2</version>
 </dependency>
 ```
 
-Maven Central had **1.0.0** as of 2026-09-15. The checkout is **1.5.2**,
-prepared for release with folder-source helpers. See the
+The checkout is **1.5.2**, with folder-source and query-document helpers.
+Version 1.5.2 had not reached Maven Central when checked on 2026-12-06; until
+it does, these coordinates do not resolve there, so install from source. See the
 [clients front door](../README.md#installation-and-publication) for all packages.
 
 ### Install from source

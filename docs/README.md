@@ -13,6 +13,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | Document | What it answers |
 |---|---|
 | [user-guide.md](user-guide.md) | Author a DataSource, a QueryContract and a ClaimMapping; apply them; read a refusal. |
+| [guides/maximizing-munarium.md](guides/maximizing-munarium.md) | **Getting the most from Munarium Server:** why materialized and dated documents, thirteen use cases, a source-to-answer how-to, Lens retrieval, what to materialize, and honest limits. |
 | [adapters/build-matrix.md](adapters/build-matrix.md) | **What each adapter can actually do, and what it refuses** — mode A/B support, replay level, the run behind each row, and which adapters are in this repository. |
 | [adapters/cosmos.md](adapters/cosmos.md) | Configure Azure Cosmos DB for NoSQL materialization, partition scope, and watermark coverage. |
 | [adapters/dynamodb.md](adapters/dynamodb.md) | DynamoDB table projection, scan checkpoints, PartiQL query configuration and refusals, credential setup, and local qualification. |
@@ -33,7 +34,7 @@ adapter descriptions identify capabilities outside this open-source checkout.
 | [Query-document coordination design](guides/query-document-design.md) | Declaration and history names shared with the NoSQL work. |
 | [DynamoDB query documents](guides/dynamodb-query-documents.md) | Capture a reviewed DynamoDB query, understand history and consistency, and run the local Server search fixture. |
 | [guides/mode-c-reconcile.md](guides/mode-c-reconcile.md) | Mode C: shadow first, the two promotion gates, and why rollback is supersession. |
-| [Image release](ops/image-release.md) | Rehearse, publish and verify Matrix container images. |
+| [Image release](ops/image-release.md) | Rehearse, publish and verify Matrix container images. The [Docker Hub README](../CONTAINER.md) is the source of the repository page for `docker.io/iokaio/munarium-matrix`. |
 | [ops/runbooks.md](ops/runbooks.md) | Resnapshot, retention and legal holds, the circuit breaker — each with the reasoning that decides whether to act. |
 | [Upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) | Migrations, pool sizing, Server lockstep, Confluence key rotation and operational changes. |
 | [guides/admin-ui.md](guides/admin-ui.md) | **The operator console** (`/admin`): every page, the configure loop, and why exporting a bundle is the default path. |

@@ -24,9 +24,9 @@ docker compose -p $project -f fixtures/local-folder/compose.yaml up -d
 python fixtures/local-folder/demo.py
 ```
 
-The Compose defaults use the Matrix and Server 1.5.2 images after they are
-published. Before publication, set `MATRIX_IMAGE` and `SERVER_IMAGE` to local
-images at those versions. Compose waits for Server before starting Matrix. The
+The Compose defaults pull the published Matrix and Server 1.5.2 images. To
+test other builds, set `MATRIX_IMAGE` and `SERVER_IMAGE` to local images.
+Compose waits for Server before starting Matrix. The
 script checks both services and exact version compatibility, applies the shape
 and runbook to Server, then applies the folder asset to Matrix. It enqueues a
 document sync and waits for committed status. Next, it starts the Server
