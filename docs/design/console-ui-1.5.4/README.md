@@ -356,9 +356,9 @@ cookie holds that token itself, so one browser cannot be signed out without
 rotating the token. Every operator who shares the token is audited as one
 principal.
 
-1.5.4 adopts the same proxy sign-on as the Server console, following the hub's
-proposed
-[ADR 0031: console proxy sign-on](https://github.com/iokaio/munarium-platform/blob/docs/adr-console-proxy-sso/docs/decisions/0031-console-proxy-sign-on.md):
+1.5.4 adopts the same proxy sign-on as the Server console, following the proposed
+[console proxy sign-on record](https://github.com/iokaio/munarium/blob/docs/ui-plan-1.5.4/server/docs/design/console-proxy-sign-on.md) in the Server repository
+(on an unmerged branch; this link is pinned to its merge commit once it lands):
 
 - An opt-in proxy mode, in which an OIDC proxy such as oauth2-proxy signs the
   operator in. Matrix verifies the forwarded ID token itself and never trusts
@@ -418,5 +418,5 @@ by value to an operator against cost.
     the cookie, so one browser can be signed out without rotating the token.
     This would change the security design, so it should be its own decision
     record.
-16. **Proxy sign-on and server-side sessions** per ADR 0031 (see "Sign-in
+16. **Proxy sign-on and server-side sessions** per the Server sign-on record (see "Sign-in
     and identity"). This supersedes candidate 15.
