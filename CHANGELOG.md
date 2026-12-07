@@ -1,6 +1,14 @@
 # Munarium Matrix — release notes
 
-## 1.5.2 — unreleased
+## 1.5.2 — released 2026-12-06
+
+Matrix 1.5.2 is published as `docker.io/iokaio/munarium-matrix:1.5.2` for
+`linux/amd64` and `linux/arm64`, built from `main` at `8e6d43d` and signed by
+this repository's release workflow. [CONTAINER.md](CONTAINER.md#published-image-152)
+records the digest and how to verify it. The Python and .NET clients are
+published at 1.5.2; the Java client's Maven Central release was still pending
+when this record was written (see the [client notes](clients/CHANGELOG.md)).
+1.5.2 supersedes 1.5.1 and 1.5.0.
 
 ### Added
 
@@ -47,7 +55,24 @@
 
 - Interactive Mode B selects the first declared class when permitted classes have the same access level; an explicit tie-break policy is deferred to a later release.
 
-## 1.5.1 — maintenance release
+### Documentation added after publication
+
+These pages describe 1.5.2 and were added after the image was built. They
+change no version, API or image.
+
+- Add [Getting the most from Munarium Server with Matrix](docs/guides/maximizing-munarium.md):
+  why materialized and dated documents, thirteen use cases, a source-to-answer
+  how-to, Lens retrieval, choosing what to capture, limitations, and five
+  Mermaid diagrams.
+- Add "Why Matrix" and "Use cases" to the README and link the guide from the
+  documentation index.
+- Add [CONTAINER.md](CONTAINER.md), the Docker Hub README for
+  `docker.io/iokaio/munarium-matrix`. Publishing it to Docker Hub stays manual.
+- Pin Server links in the README, the guide and the document-source page to
+  the Server `v1.5.2` tag.
+- State the past-slice text rules in the [refusal registry](docs/errors.md).
+
+## 1.5.1 — maintenance release, 2026-12-05 (superseded by 1.5.2)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed
 workflow. The image release process now builds and certifies both architectures

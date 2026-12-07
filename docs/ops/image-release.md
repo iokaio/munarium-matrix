@@ -62,7 +62,8 @@ either tag if it points elsewhere. Native runners then verify the signature and
 exercise each pulled platform. Review the publication and pulled-image evidence.
 A failure can leave the source tag or some release tags published; inspect the
 registry before retrying. Release notes, Docker Hub README and immutable-tag
-updates remain manual.
+updates remain manual; [CONTAINER.md](../../CONTAINER.md) holds the README text
+to paste, and its pinned links need repointing to the release revision.
 
 ## Verify an image signature
 
