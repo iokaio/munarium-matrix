@@ -44,6 +44,8 @@
   pins hickory 0.25, which has open advisories.
 - `state::Caller` carries a role set, the operator identity and the console
   session; construct a static caller with `Caller::new(tenant, role)`.
+- `AGENTS.md` is now the only agent instruction file and points to the AI
+  documentation in `docs/ai/`. `CLAUDE.md` is removed.
 - `./test.ps1 -Postgres` and Matrix CI run the queue and budget report queries
   against PostgreSQL 16.
 
