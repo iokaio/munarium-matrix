@@ -174,7 +174,9 @@ marker. DynamoDB offers no query time travel. Historical query-document
 backfills require the separately declared and reviewed history capability.
 Past-slice PartiQL queries must use one flat table scope, with its declared
 effective-time attribute directly bounded by the slice; subqueries and joins
-are refused. Match identifier case exactly. See the
+are refused. Comments are refused in past-slice statements; the
+`/* matrix:allow-scan */ ` annotation at the start of the statement remains
+accepted. Match identifier case exactly. See the
 [historical-slice rules](../guides/query-documents.md#historical-slices).
 
 ### Query configuration reference

@@ -15,7 +15,8 @@ pub fn history_sources_compare_to_slice(
     fields: &BTreeMap<String, String>,
     names: &[String],
 ) -> bool {
-    history_predicate(statement, dialect, fields, names)
+    history_tokens(statement, dialect)
+        .is_some_and(|tokens| history_predicate(tokens, dialect, fields, names))
 }
 
 /// Apply the same source-scoped guard to the executable statement.
@@ -26,9 +27,8 @@ pub fn compiled_history_sources_compare_to_slice(
     names: &[String],
     parameter_order: &[String],
 ) -> bool {
-    use sqlparser::dialect::GenericDialect;
-    use sqlparser::tokenizer::{Token, Tokenizer};
-    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
+    use sqlparser::tokenizer::Token;
+    let Some(tokens) = history_tokens(statement, dialect) else {
         return false;
     };
     let mut index = 0;
@@ -46,33 +46,210 @@ pub fn compiled_history_sources_compare_to_slice(
                 .and_then(|n| n.checked_sub(1))
                 .and_then(|n| parameter_order.get(n)),
             _ => {
-                normalized.push(token.to_string());
+                normalized.push(token);
                 continue;
             }
         };
         let Some(name) = name else {
             return false;
         };
-        normalized.push(format!(":{name}"));
+        normalized.push(Token::Colon);
+        normalized.push(Token::make_word(name, None));
     }
-    history_predicate(&normalized.join(" "), dialect, fields, names)
+    history_predicate(normalized, dialect, fields, names)
+}
+
+/// Return the text of a past-slice statement if the guard's tokenizer and
+/// every supported engine read it the same way.
+///
+/// Engines differ on comments, string escapes, identifier quoting and the
+/// characters that separate or continue a token. The guard does not model each
+/// engine. It accepts a small lexical language in which those differences
+/// cannot arise and refuses the rest:
+///
+/// - no comment marker (`--`, `/*`, `*/`, `#`), backslash or control character
+///   anywhere, including inside a string literal;
+/// - ASCII only outside string literals, so no lookalike keyword or separator;
+/// - plain single-quoted strings without a prefix or an embedded quote;
+/// - one identifier quote per dialect, around a simple name;
+/// - parameters as `:name`, `$n`, `?`, and `@name` for Cosmos only;
+/// - no semicolon, bracket, brace or other operator character.
+fn history_text<'a>(statement: &'a str, dialect: &str) -> Option<&'a str> {
+    // The scan annotation is Matrix's own marker. The DynamoDB adapter removes
+    // it before I/O, so it is the one comment that never reaches an engine.
+    let statement = match dialect {
+        "dynamodb-partiql" => statement
+            .strip_prefix(crate::partiql::ALLOW_SCAN_ANNOTATION)
+            .unwrap_or(statement),
+        _ => statement,
+    };
+    if ["--", "/*", "*/"].iter().any(|m| statement.contains(m))
+        || statement.chars().any(|c| {
+            matches!(c, '#' | '\\') || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        })
+    {
+        return None;
+    }
+    let identifier_quote = match dialect {
+        "postgres" | "postgresql" | "dynamodb-partiql" => Some('"'),
+        "mysql" => Some('`'),
+        _ => None,
+    };
+    let chars: Vec<char> = statement.chars().collect();
+    let at = |i: usize| chars.get(i).copied();
+    let start = |c: char| c.is_ascii_alphabetic() || c == '_';
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let quote = |c: char| matches!(c, '\'' | '"' | '`');
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        let previous = i.checked_sub(1).and_then(at);
+        match c {
+            ' ' | '\t' | '\n' | '\r' | ',' | '(' | ')' | '=' | '<' | '>' | '+' | '-' | '*'
+            | '/' | '%' => i += 1,
+            '!' if at(i + 1) == Some('=') => i += 2,
+            '|' if at(i + 1) == Some('|') && at(i + 2) != Some('|') => i += 2,
+            ':' if at(i + 1) == Some(':') && at(i + 2) != Some(':') => i += 2,
+            ':' if !previous.is_some_and(part) && at(i + 1).is_some_and(start) => i += 1,
+            '@' if dialect == "cosmos"
+                && !previous.is_some_and(part)
+                && at(i + 1).is_some_and(start) =>
+            {
+                i += 1
+            }
+            '?' if !at(i + 1).is_some_and(part) => i += 1,
+            '$' if !previous.is_some_and(part) && at(i + 1).is_some_and(|c| c.is_ascii_digit()) => {
+                i += 1;
+                while at(i).is_some_and(|c| c.is_ascii_digit()) {
+                    i += 1;
+                }
+                if at(i).is_some_and(|c| part(c) || quote(c) || c == '$') {
+                    return None;
+                }
+            }
+            '.' if previous.is_some_and(|c| part(c) || Some(c) == identifier_quote)
+                && at(i + 1).is_some_and(|c| start(c) || Some(c) == identifier_quote) =>
+            {
+                i += 1
+            }
+            c if c.is_ascii_digit() => {
+                while at(i).is_some_and(|c| c.is_ascii_digit()) {
+                    i += 1;
+                }
+                if at(i) == Some('.') {
+                    if !at(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                        return None;
+                    }
+                    while at(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if at(i).is_some_and(|c| part(c) || quote(c) || matches!(c, '.' | '$' | '@')) {
+                    return None;
+                }
+            }
+            c if start(c) => {
+                while at(i).is_some_and(part) {
+                    i += 1;
+                }
+                // A name directly before a quote is a prefixed literal such as
+                // N'...', E'...', X'...' or a character-set introducer.
+                if at(i).is_some_and(quote) {
+                    return None;
+                }
+            }
+            '\'' => {
+                i += 1;
+                while at(i)? != '\'' {
+                    i += 1;
+                }
+                i += 1;
+                // A doubled quote is an escape in some engines and two
+                // adjacent strings in others.
+                if at(i).is_some_and(|c| part(c) || quote(c)) {
+                    return None;
+                }
+            }
+            c if Some(c) == identifier_quote => {
+                i += 1;
+                let name = i;
+                while at(i)? != c {
+                    if !(part(at(i)?) || matches!(at(i)?, ' ' | '-')) {
+                        return None;
+                    }
+                    i += 1;
+                }
+                if i == name {
+                    return None;
+                }
+                i += 1;
+                if at(i).is_some_and(|c| part(c) || quote(c)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(statement)
+}
+
+/// Tokenize a past-slice statement, or refuse text outside the historical
+/// language. Whitespace is dropped; a comment is never whitespace here.
+fn history_tokens(statement: &str, dialect: &str) -> Option<Vec<sqlparser::tokenizer::Token>> {
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+    let statement = history_text(statement, dialect)?;
+    let tokens = Tokenizer::new(&GenericDialect {}, statement)
+        .tokenize()
+        .ok()?;
+    // Only these token kinds are part of the historical language. A comment is
+    // a refusal, never whitespace: an engine may execute what it contains.
+    if tokens.iter().any(|token| {
+        !matches!(
+            token,
+            Token::Word(_)
+                | Token::Number(_, _)
+                | Token::SingleQuotedString(_)
+                | Token::Placeholder(_)
+                | Token::Comma
+                | Token::Period
+                | Token::LParen
+                | Token::RParen
+                | Token::Eq
+                | Token::Neq
+                | Token::Lt
+                | Token::Gt
+                | Token::LtEq
+                | Token::GtEq
+                | Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::Mod
+                | Token::Colon
+                | Token::DoubleColon
+                | Token::AtSign
+                | Token::StringConcat
+                | Token::Whitespace(Whitespace::Space | Whitespace::Newline | Whitespace::Tab)
+        )
+    }) {
+        return None;
+    }
+    Some(
+        tokens
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .collect(),
+    )
 }
 
 fn history_predicate(
-    statement: &str,
+    tokens: Vec<sqlparser::tokenizer::Token>,
     dialect: &str,
     fields: &BTreeMap<String, String>,
     names: &[String],
 ) -> bool {
-    use sqlparser::dialect::GenericDialect;
-    use sqlparser::tokenizer::{Token, Tokenizer};
-    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, statement).tokenize() else {
-        return false;
-    };
-    let tokens: Vec<_> = tokens
-        .into_iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
+    use sqlparser::tokenizer::Token;
     // A delimiter is an identifier only in dialects where its meaning is fixed.
     // In particular, MySQL and Cosmos may treat double quotes as string values.
     if tokens.iter().any(|token| match token {
@@ -932,23 +1109,313 @@ mod tests {
             &BTreeMap::new(),
             &names
         ));
-        for marker in ["$1", "?", "@as_of"] {
+        for (dialect, marker) in [("postgres", "$1"), ("postgres", "?"), ("cosmos", "@as_of")] {
             let bounded = format!("SELECT t.v FROM t JOIN other o ON t.id = o.id WHERE t.e <= {marker} AND o.e <= {marker}");
             let unbounded =
                 format!("SELECT t.v FROM t JOIN other o ON t.id = o.id WHERE t.e <= {marker}");
             let order = vec!["as_of".into(), "as_of".into()];
             assert!(
                 compiled_history_sources_compare_to_slice(
-                    &bounded, "postgres", &fields, &names, &order
+                    &bounded, dialect, &fields, &names, &order
                 ),
                 "{bounded}"
             );
             assert!(
                 !compiled_history_sources_compare_to_slice(
-                    &unbounded, "postgres", &fields, &names, &order
+                    &unbounded, dialect, &fields, &names, &order
                 ),
                 "{unbounded}"
             );
+        }
+        // `@name` is a parameter in Cosmos and a variable elsewhere.
+        for dialect in ["postgres", "mysql", "sqlserver", "dynamodb-partiql"] {
+            let sql = "SELECT v FROM t WHERE e <= @as_of";
+            assert!(
+                !history_sources_compare_to_slice(sql, dialect, &fields, &names),
+                "{dialect}"
+            );
+            assert!(
+                !compiled_history_sources_compare_to_slice(sql, dialect, &fields, &names, &names),
+                "{dialect}"
+            );
+        }
+    }
+
+    const DIALECTS: [&str; 6] = [
+        "postgres",
+        "postgresql",
+        "mysql",
+        "sqlserver",
+        "cosmos",
+        "dynamodb-partiql",
+    ];
+
+    /// Assert that neither guard accepts the text, as reviewed or as compiled.
+    fn refused(sql: &str, dialect: &str) {
+        let fields = BTreeMap::from([("t".to_string(), "e".to_string())]);
+        let names = vec!["p".to_string()];
+        assert!(
+            !history_sources_compare_to_slice(sql, dialect, &fields, &names),
+            "reviewed {dialect}: {sql:?}"
+        );
+        let markers: &[&str] = match dialect {
+            "cosmos" => &[":p", "@p"],
+            _ => &[":p", "$1", "?"],
+        };
+        for marker in markers {
+            let compiled = sql.replace(":p", marker);
+            assert!(
+                !compiled_history_sources_compare_to_slice(
+                    &compiled, dialect, &fields, &names, &names
+                ),
+                "compiled {dialect}: {compiled:?}"
+            );
+        }
+    }
+
+    fn accepted(sql: &str, dialect: &str) {
+        let fields = BTreeMap::from([("t".to_string(), "e".to_string())]);
+        let names = vec!["p".to_string()];
+        assert!(
+            history_sources_compare_to_slice(sql, dialect, &fields, &names),
+            "reviewed {dialect}: {sql:?}"
+        );
+        assert!(
+            compiled_history_sources_compare_to_slice(sql, dialect, &fields, &names, &names),
+            "compiled {dialect}: {sql:?}"
+        );
+    }
+
+    #[test]
+    fn past_slices_refuse_every_comment_form() {
+        for dialect in DIALECTS {
+            accepted("SELECT e FROM t WHERE e <= :p", dialect);
+            for sql in [
+                // MySQL reads `--1` as `- -1`, so the tail is part of the filter.
+                "SELECT e FROM t WHERE e <= :p --1 OR 1=1",
+                // MySQL executes the body of a `/*! ... */` comment.
+                "SELECT e FROM t WHERE e <= :p /*! OR 1=1 */",
+                "SELECT e FROM t WHERE e <= :p /*!80000 OR 1=1 */",
+                "SELECT e FROM t WHERE e <= :p /*+ hint */",
+                "SELECT e FROM t WHERE e <= :p -- note",
+                "SELECT e FROM t WHERE e <= :p --",
+                "SELECT e FROM t WHERE e <= :p --\n",
+                "SELECT e FROM t WHERE e <= :p /* note */",
+                "SELECT e FROM t WHERE e <= :p /**/",
+                "SELECT e FROM t /* note */ WHERE e <= :p",
+                "/* note */ SELECT e FROM t WHERE e <= :p",
+                "SELECT e -- note\n FROM t WHERE e <= :p",
+                "SELECT e FROM t WHERE e <= :p # OR 1=1",
+                "SELECT e FROM t WHERE e <= :p #\n OR 1=1",
+                "SELECT e FROM t WHERE e <= :p ORDER BY e # note",
+                // PostgreSQL nests block comments; most engines do not.
+                "SELECT e FROM t WHERE e <= :p /* a /* b */ OR 1=1 */",
+                "SELECT e FROM t WHERE e <= :p /* a /* b */ c */",
+                "SELECT e FROM t WHERE e <= :p */",
+                // An unterminated comment runs to the end in some engines.
+                "SELECT e FROM t WHERE e <= :p /* OR 1=1",
+                // The marker is refused wherever it appears, strings included.
+                "SELECT e FROM t WHERE e <= :p AND v = '--'",
+                "SELECT e FROM t WHERE e <= :p AND v = '/* x */'",
+                "SELECT e FROM t WHERE e <= :p AND v = '#'",
+                "SELECT e FROM t WHERE e <= :p AND v = 1--1",
+            ] {
+                refused(sql, dialect);
+            }
+        }
+    }
+
+    #[test]
+    fn the_dynamodb_scan_annotation_is_the_only_accepted_comment() {
+        let annotation = crate::partiql::ALLOW_SCAN_ANNOTATION;
+        let fields = BTreeMap::from([("t".to_string(), "e".to_string())]);
+        let names = vec!["p".to_string()];
+        let reviewed = format!("{annotation}SELECT e FROM t WHERE e <= :p");
+        let compiled = format!("{annotation}SELECT \"e\" FROM \"t\" WHERE \"e\" <= ?");
+        assert!(history_sources_compare_to_slice(
+            &reviewed,
+            "dynamodb-partiql",
+            &fields,
+            &names
+        ));
+        assert!(compiled_history_sources_compare_to_slice(
+            &compiled,
+            "dynamodb-partiql",
+            &fields,
+            &names,
+            &names
+        ));
+        for dialect in ["postgres", "mysql", "sqlserver", "cosmos"] {
+            refused(&reviewed, dialect);
+        }
+        for sql in [
+            format!("{annotation}{annotation}SELECT e FROM t WHERE e <= :p"),
+            format!(" {annotation}SELECT e FROM t WHERE e <= :p"),
+            "/* matrix:allow-scan */SELECT e FROM t WHERE e <= :p".to_string(),
+            "/*matrix:allow-scan*/ SELECT e FROM t WHERE e <= :p".to_string(),
+            format!("SELECT e FROM t WHERE e <= :p {annotation}"),
+        ] {
+            refused(&sql, "dynamodb-partiql");
+        }
+    }
+
+    #[test]
+    fn past_slices_refuse_text_that_engines_tokenize_differently() {
+        for dialect in DIALECTS {
+            for sql in [
+                // MySQL, and PostgreSQL without standard_conforming_strings,
+                // read a backslash as an escape; other engines do not.
+                "SELECT e FROM t WHERE e <= :p AND v = 'a\\' AND w = ' OR 1=1 OR w = '",
+                "SELECT e FROM t WHERE e <= :p AND v = '\\\\'",
+                "SELECT e FROM t WHERE e <= :p AND v = 'a\\nb'",
+                "SELECT e \\ FROM t WHERE e <= :p",
+                // A doubled quote is an escape or two adjacent strings.
+                "SELECT e FROM t WHERE e <= :p AND v = 'it''s'",
+                "SELECT e FROM t WHERE e <= :p AND v = 'a'' OR 1=1 OR v = ''b'",
+                "SELECT e FROM t WHERE e <= :p AND v = ''''",
+                "SELECT e FROM t WHERE e <= :p AND v = 'a",
+                // Prefixed literals: national, escape, hex, bit, raw, Unicode
+                // and character-set introducers.
+                "SELECT e FROM t WHERE e <= :p AND v = N'a'",
+                "SELECT e FROM t WHERE e <= :p AND v = n'a'",
+                "SELECT e FROM t WHERE e <= :p AND v = E'a'",
+                "SELECT e FROM t WHERE e <= :p AND v = e'a'",
+                "SELECT e FROM t WHERE e <= :p AND v = X'41'",
+                "SELECT e FROM t WHERE e <= :p AND v = B'01'",
+                "SELECT e FROM t WHERE e <= :p AND v = R'a'",
+                "SELECT e FROM t WHERE e <= :p AND v = U&'a'",
+                "SELECT e FROM t WHERE e <= :p AND v = _utf8mb4'a'",
+                "SELECT e, N'a' FROM t WHERE e <= :p",
+                "SELECT e, E'a' FROM t WHERE e <= :p",
+                // SQL Server brackets quote anything, including a quote.
+                "SELECT e FROM t WHERE [e] <= :p",
+                "SELECT e FROM [t] WHERE e <= :p",
+                "SELECT e AS [it's] FROM t WHERE 1 = 1 OR v = ' FROM t WHERE e <= :p AND v = '",
+                "SELECT e AS [x] FROM t WHERE e <= :p",
+                "SELECT e FROM t WHERE e <= :p AND v = {d '2030-01-01'}",
+                // PostgreSQL dollar quoting, which MySQL reads as identifiers.
+                "SELECT $$ FROM t WHERE e <= :p $$ FROM t WHERE e <= :p",
+                "SELECT e AS $a$ FROM t WHERE e <= :p ORDER BY $a$",
+                "SELECT $a$x$a$ FROM t WHERE e <= :p",
+                "SELECT e FROM t WHERE e <= :p AND v = $$a$$",
+                "SELECT e FROM t WHERE e <= :p$ OR 1=1 OR e <= :p$",
+                "SELECT e FROM t WHERE e <= :p AND a$b = 1",
+                "SELECT e FROM t WHERE e <= :p AND v = $x",
+                // Variables and assignments.
+                "SELECT e FROM t WHERE e <= :p AND v = @@version",
+                "SELECT e, @v := 1 FROM t WHERE e <= :p",
+                "SELECT e FROM t WHERE e <= :p AND a@b = 1",
+                // Quoted identifiers that embed a quote, or use an escape.
+                "SELECT e FROM t WHERE e <= :p AND \"a\"\"b\" = 1",
+                "SELECT e FROM t WHERE e <= :p AND `a``b` = 1",
+                "SELECT e FROM t WHERE e <= :p AND \"it's\" = 1 AND v = 'x'",
+                "SELECT e FROM t WHERE e <= :p AND `it's` = 1 AND v = 'x'",
+                "SELECT e FROM t WHERE e <= :p AND \"\" = 1",
+                "SELECT e FROM t WHERE e <= :p AND U&\"e\" = 1",
+                "SELECT e FROM t WHERE e <= :p AND \"e",
+                // Numbers each engine splits at a different character.
+                "SELECT e FROM t WHERE e <= :p AND v = 0x1F",
+                "SELECT e FROM t WHERE e <= :p AND v = 1e5",
+                "SELECT e FROM t WHERE e <= :p AND v = 1.",
+                "SELECT e FROM t WHERE e <= :p AND v = .5",
+                "SELECT e FROM t WHERE e <= :p AND v = 1.e",
+                "SELECT e FROM t WHERE e <= :p AND v = 1and 1 = 1",
+                // Statement separators and other operator characters.
+                "SELECT e FROM t WHERE e <= :p;",
+                "SELECT e FROM t WHERE e <= :p ORDER BY e;",
+                "SELECT e FROM t WHERE e <= :p; SELECT e FROM t",
+                "SELECT e FROM t WHERE e <= :p ORDER BY e; DROP TABLE t",
+                "SELECT e FROM t; SELECT e FROM t WHERE e <= :p",
+                "SELECT e FROM t WHERE e <= :p || 1 = 1",
+                "SELECT e FROM t WHERE e <= :p && 1 = 1",
+                "SELECT e FROM t WHERE e <= :p | 1",
+                "SELECT e FROM t WHERE e <= :p ^ 1",
+                "SELECT e FROM t WHERE e <=> :p",
+                "SELECT e FROM t WHERE e <= ?1",
+                // Control characters, including a NUL that can end a statement.
+                "SELECT e FROM t WHERE e <= :p\0 OR 1=1",
+                "SELECT e FROM t WHERE e <= :p AND v = 'a\0'",
+                "SELECT e FROM t WHERE e <= :p\u{b}OR 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{c}OR 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{1a}",
+                // Lookalike keywords and separators outside the ASCII range.
+                "SELECT e FROM t WHERE e <= :p \u{ff2f}\u{ff32} 1=1",
+                "SELECT e FROM t WHERE e <= :p \u{39f}R 1=1",
+                "SELECT e FROM t WHERE e <= :p O\u{280}R 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{2028}OR 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{2029}OR 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{85}OR 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{a0}OR 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{3000}OR 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{200b}OR 1=1",
+                "SELECT e FROM t WHERE e <= :p\u{feff}",
+                "SELECT e FROM t\u{a0}u WHERE e <= :p",
+                "SELECT e FROM t WHERE \u{435} <= :p",
+                "SELECT e FROM t WHERE e \u{2264} :p",
+                "SELECT e FROM t WHERE e <= :p AND caf\u{e9} = 1",
+            ] {
+                refused(sql, dialect);
+            }
+            // Text inside a plain string literal is content in every engine.
+            for sql in [
+                "SELECT e FROM t WHERE e <= :p AND v = 'caf\u{e9} \u{2028} OR 1=1'",
+                "SELECT e FROM t WHERE e <= :p AND v = ''",
+                "SELECT e FROM t WHERE e <= :p AND v = 'a;b [c] \"d\" `e` $$ @f'",
+                "SELECT e FROM t WHERE e <= :p AND v = 1.50 AND w <> 20",
+                "SELECT e\r\n\tFROM t\nWHERE e <= :p",
+            ] {
+                accepted(sql, dialect);
+            }
+        }
+        // Each dialect has at most one identifier quote.
+        for (sql, dialects) in [
+            (
+                "SELECT e FROM t WHERE \"e\" <= :p",
+                &["postgres", "postgresql", "dynamodb-partiql"][..],
+            ),
+            ("SELECT e FROM t WHERE `e` <= :p", &["mysql"][..]),
+            ("SELECT e FROM t WHERE e <= @p", &["cosmos"][..]),
+        ] {
+            for dialect in DIALECTS {
+                if dialects.contains(&dialect) {
+                    accepted(sql, dialect);
+                } else {
+                    refused(sql, dialect);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn historical_filters_refuse_constructs_outside_the_allowlist() {
+        for dialect in DIALECTS {
+            for sql in [
+                "SELECT e FROM t WHERE e <= :p AND v IN (SELECT v FROM t)",
+                "SELECT e FROM t WHERE e <= :p AND v IN (SELECT 1)",
+                "SELECT e FROM t WHERE e <= :p AND v IN (:p)",
+                "SELECT e FROM t WHERE e <= :p AND v IN ()",
+                "SELECT e FROM t WHERE e <= :p AND v IS NOT DISTINCT FROM w",
+                "SELECT e FROM t WHERE e <= :p AND v IS DISTINCT FROM w",
+                "SELECT e FROM t WHERE e IS NOT DISTINCT FROM :p",
+                "SELECT e FROM t WHERE e <= :p AND v IS NOT TRUE",
+                "SELECT e FROM t WHERE e <= :p AND v IS UNKNOWN",
+                "SELECT e FROM t WHERE e <= :p AND v LIKE 'a'",
+                "SELECT e FROM t WHERE e <= :p AND v = ANY (w)",
+                "SELECT e FROM t WHERE e <= :p XOR 1 = 1",
+                "SELECT e FROM t WHERE (e <= :p)",
+                "SELECT e FROM t WHERE e <= :p AND (v = 1 OR v = 2)",
+            ] {
+                refused(sql, dialect);
+            }
+            // A comparison between two columns is a filter like any other.
+            for sql in [
+                "SELECT e FROM t WHERE e <= :p AND v = w",
+                "SELECT e FROM t WHERE e <= :p AND t.v <> t.w AND (v < w AND w >= 1)",
+                "SELECT a.e FROM t a JOIN t b ON a.v = b.w AND b.e <= :p WHERE a.e <= :p",
+                "SELECT e FROM t WHERE e <= :p AND v IN (1, 'a', NULL, true)",
+            ] {
+                accepted(sql, dialect);
+            }
         }
     }
 

@@ -802,6 +802,79 @@ mod tests {
         }
     }
 
+    /// The compiler's parser reads a comment as whitespace, so the compiled
+    /// text keeps it. An engine may execute what the comment contains.
+    #[test]
+    fn past_slices_refuse_comments_in_reviewed_and_compiled_statements() {
+        let (document, mut contract) = inputs();
+        contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
+            preserves_history: true,
+            effective_time_fields: BTreeMap::from([("opportunities".into(), "updated_at".into())]),
+        });
+        let statement = contract.spec.statement_by_dialect["postgres"].clone();
+        let slice = document.spec.slices.dates[0];
+        let run_date = slice.succ_opt().unwrap();
+        for dialect in ["postgres", "mysql", "sqlserver"] {
+            for suffix in [
+                " --1 OR 1=1",
+                " /*! OR 1=1 */",
+                " -- note",
+                " /* note */",
+                " # note",
+            ] {
+                let mut candidate = statement.clone();
+                candidate.inline = Some(format!(
+                    "SELECT region FROM opportunities WHERE updated_at <= :as_of{suffix}"
+                ));
+                contract.spec.statement_by_dialect.clear();
+                contract
+                    .spec
+                    .statement_by_dialect
+                    .insert(dialect.into(), candidate);
+                assert_eq!(
+                    prepare_section(
+                        &document,
+                        &document.spec.sections[0],
+                        &contract,
+                        "tenant",
+                        slice,
+                        run_date
+                    )
+                    .unwrap_err()
+                    .code,
+                    "query_document_history_required",
+                    "{dialect}{suffix}"
+                );
+                // The compiler's parser refuses `#` itself, before the guard.
+                let compiled =
+                    check_compiled_history(&contract, &document.spec.sections[0], dialect)
+                        .unwrap_err()
+                        .code;
+                assert_eq!(
+                    compiled,
+                    if suffix == " # note" {
+                        "not_covered"
+                    } else {
+                        "query_document_history_required"
+                    },
+                    "{dialect}{suffix}"
+                );
+                // The current-day capture keeps the ordinary contract rules.
+                if suffix != " # note" {
+                    prepare_section(
+                        &document,
+                        &document.spec.sections[0],
+                        &contract,
+                        "tenant",
+                        slice,
+                        slice,
+                    )
+                    .unwrap_or_else(|refusal| panic!("{dialect}{suffix}: {refusal:?}"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn refuses_unlisted_slice_or_wrong_contract() {
         let (document, mut contract) = inputs();

@@ -71,6 +71,10 @@ requires each field in `reads.columns` and a direct, top-level comparison to a
 slice-bound Date parameter for each source alias in every reviewed statement.
 Both reviewed and compiled filters must match
 the allowlisted grammar in the [query-document guide](query-documents.md#historical-slices).
+Comments are refused in past-slice statements, in every form and for every
+dialect, together with string escapes and quoting forms that engines read
+differently. The guard cannot tokenize such text exactly as each engine does,
+so it refuses the text instead of interpreting it.
 Engine-native historical
 reads without such a field are not supported by this check. This declaration
 is an operator assertion, not proof that retention, version selection or the

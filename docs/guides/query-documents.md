@@ -70,11 +70,17 @@ comparison must be a top-level `AND` conjunct,
 without parentheses around it, and bound the field at or before the slice:
 `field <= :slice`, `field < :slice`, `field = :slice`, `:slice >= field`,
 `:slice > field`, or `:slice = field`. Historical `WHERE` and inner `JOIN ON`
-expressions accept only comparisons between identifiers, literals and
-parameters, `AND`, parentheses, `IS NULL`, `IS NOT NULL`, and `IN` with a
-literal list. Literals are unsigned numbers, single-quoted strings, booleans
+expressions accept only comparisons, `AND`, parentheses, `IS NULL`,
+`IS NOT NULL`, and `IN` with a literal list. A comparison uses `=`, `<>`, `!=`,
+`<`, `<=`, `>` or `>=` between any two of a column, a literal and a parameter,
+so a comparison between two columns, such as `a.id = b.id` or
+`e.closed_on >= e.opened_on`, is accepted when joined with `AND`. Such a
+comparison is an additional filter; only a comparison between the declared
+effective-time field and a slice-bound parameter counts as the bound.
+Literals are unsigned numbers, single-quoted strings, booleans
 or `NULL`; parentheses may be nested at most 64 levels. The expressions do not
-accept scalar functions, `BETWEEN`, `CASE`, `OR`,
+accept scalar functions, arithmetic, `BETWEEN`, `CASE`, `OR`, `LIKE`,
+`IS DISTINCT FROM`, `IN` with a subquery or a parameter,
 other uses of `NOT`, or nested paths. `HAVING`, multiple `WHERE` clauses, set operations
 and file-backed statements are refused; use an
 inline reviewed statement with a direct comparison. Map each table name as it
@@ -92,6 +98,35 @@ quotes table and attribute names in its compiled statement; both forms pass
 the history guard.
 Self-joins need a bound for each alias. Outer and cross joins are refused for
 past slices; comma joins are supported.
+
+Engines read comments, string escapes and quoting differently, so a past-slice
+statement must also use a plain text form that every supported engine reads the
+same way. Matrix checks it in both the reviewed and the compiled statement, for
+every dialect:
+
+- Comments are refused in every form: `--`, `/* ... */` (including `/*! ... */`
+  and hint comments) and `#`. The markers `--`, `/*`, `*/` and `#` are refused
+  anywhere in the statement, including inside a string literal.
+- A backslash, and any control character other than tab, line feed and carriage
+  return, is refused anywhere in the statement.
+- Outside string literals the statement is ASCII only.
+- A string literal is a plain single-quoted string. Prefixed forms such as
+  `N'...'`, `E'...'` and `X'...'`, dollar-quoted strings, and a literal that
+  contains a quote (written `''`) are refused.
+- A quoted identifier may contain only ASCII letters, digits, `_`, spaces and
+  `-`. Square brackets and braces are refused.
+- A number is written with digits and an optional decimal fraction, such as
+  `10` or `0.5`. Hexadecimal and exponent forms are refused.
+- Semicolons are refused, including a trailing one. `@name` is accepted only as
+  a Cosmos parameter. Operator characters other than `=`, `<`, `>`, `!=`, `+`,
+  `-`, `*`, `/`, `%`, `||` and `::` are refused.
+
+Bind a value that needs any refused form as a contract parameter. The one
+accepted comment is the DynamoDB `/* matrix:allow-scan */ ` annotation at the
+start of a statement, which Matrix removes before execution. These text rules
+apply to past slices only; a capture for the current date keeps the ordinary
+contract rules.
+
 Nested SELECTs, derived tables, common table expressions and subqueries are also
 refused. Single-table contracts declare a map with one entry.
 For example:
@@ -180,7 +215,7 @@ job must still be checked for publication or a refusal.
 
 | Result | Action |
 |---|---|
-| `query_document_history_required` | Bind Date parameters to the current slice, or use a reviewed historical contract with a declared effective-time field directly compared to a slice binding. |
+| `query_document_history_required` | Bind Date parameters to the current slice, or use a reviewed historical contract with a declared effective-time field directly compared to a slice binding. For a past slice, also remove comments and the other [refused text forms](#historical-slices) from the statement. |
 | `query_document_future_slice` | Wait until the date or choose a declared nonfuture slice. |
 | `query_document_slice_changed` | Preserve the reserved path; use a new document name for a different capture. |
 | `result_truncated` | Narrow the reviewed query or raise authorized limits and run a new document; incomplete results are not published. |
