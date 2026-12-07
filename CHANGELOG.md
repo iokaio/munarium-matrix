@@ -1,5 +1,35 @@
 # Munarium Matrix — release notes
 
+## 1.5.3 — unreleased
+
+Matrix 1.5.3 is prepared for release and is not yet published; the published
+image is still 1.5.2. It changes how an authorization class is chosen and
+nothing else. The asset grammar, the REST and gRPC shapes and the wire contract
+(`0.1.0`) are unchanged, and the default Server target stays 1.5.2.
+
+### Fixed
+
+- Class selection no longer resolves equal access levels by declaration order;
+  such requests are refused. When two or more permitted classes share the
+  highest access level, interactive Mode B refuses with the new
+  `class_selection_ambiguous` code before it connects to the source. Contract,
+  MetricView and DataView verification refuse the same way when the source's
+  classes tie at the highest level, and record nothing. A single highest class
+  is chosen as before, and a tie below the highest level changes nothing. See
+  [how a class is chosen](docs/guides/mode-b-query.md#how-a-class-is-chosen).
+- The service, image, Helm app version (chart `0.3.3`) and client packages move
+  to 1.5.3. The client APIs are unchanged.
+
+### Known limits
+
+- Explicit class selection is not available yet: a caller cannot name the class
+  to read under. Avoid the refusal by giving classes distinct access levels or
+  by declaring them on separate DataSources.
+- Before upgrading, check each `per_class_principals` DataSource for classes
+  that share its highest access level. Verification of its contracts and views
+  is refused after the upgrade, and so is an interactive query from a session
+  that dominates more than one of those classes.
+
 ## 1.5.2 — released 2026-12-06
 
 Matrix 1.5.2 is published as `docker.io/iokaio/munarium-matrix:1.5.2` for
@@ -53,7 +83,7 @@ when this record was written (see the [client notes](clients/CHANGELOG.md)).
 
 ### Known limits
 
-- Interactive Mode B selects the first declared class when permitted classes have the same access level; an explicit tie-break policy is deferred to a later release.
+- Interactive Mode B selects the first declared class when permitted classes have the same access level; an explicit tie-break policy is deferred to a later release. Changed in 1.5.3: such a request is refused.
 
 ### Documentation added after publication
 

@@ -116,8 +116,11 @@ From the [release notes](../../CHANGELOG.md), the
   (1.5.2) are covered by an emulator and DynamoDB Local; live Azure and AWS
   qualification is pending.
 - The local folder source is not yet qualified on cloud-sync mounts.
-- Interactive mode B selects the first declared class when permitted classes
-  have the same access level. An explicit tie-break policy is deferred.
+- Explicit class selection is not available. When permitted classes share the
+  highest access level, the published 1.5.2 image reads under the first one
+  declared; 1.5.3, prepared and not yet published, refuses the request with
+  `class_selection_ambiguous`. Give classes distinct access levels or declare
+  them on separate DataSources.
 - Query documents support explicit dates only: no `latest` mirror, no recurring
   schedule and no atomic snapshot across sections.
 - The Java client 1.5.2 was not on Maven Central when checked on 2026-12-06.

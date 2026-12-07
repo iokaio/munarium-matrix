@@ -170,6 +170,11 @@ function Add-MatrixValidationTiers {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','two_classes_use_their_own_rows_and_evidence','--','--ignored')
                 }
             } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.class-selection' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','classes_tied_at_the_highest_level_are_refused_before_the_source_is_reached','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
             Add-ValidationStep 'matrix.document-sync' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-workers','--test','document_sync','--','--ignored')

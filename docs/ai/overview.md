@@ -148,6 +148,14 @@ compartments. From 1.5.2:
   credential. A class or credential that cannot be used is refused with
   `policy_delegation_unavailable`; there is no fallback to a source-wide
   credential.
+- **One class is chosen, or the request is refused.** Interactive mode B reads
+  under the highest-level class the session dominates. Contract and view
+  verification run as the source's highest class. From 1.5.3, two or more
+  classes tied at that highest level are refused with
+  `class_selection_ambiguous` before Matrix connects; 1.5.2 used the first
+  one declared. A caller cannot name a class. Sync, reconcile and
+  query-document sections match their class by exact name. See
+  [how a class is chosen](../guides/mode-b-query.md#how-a-class-is-chosen).
 - **Support differs by adapter.** PostgreSQL, MySQL and SQL Server open a
   separate connection per class. Cosmos DB and DynamoDB use class credentials
   for mode B only. PostgreSQL CDC refuses one

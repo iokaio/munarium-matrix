@@ -27,7 +27,7 @@ pub mod semantic;
 pub mod sync;
 
 pub use authority::{decide as decide_authority, AuthorityContext, AuthorityDecision};
-pub use classes::{resolve_classes, ResolvedClass};
+pub use classes::{highest_class, resolve_classes, ResolvedClass};
 pub use evidence::{build_manifest, canonical_csv, count_result, seal, SealContext};
 pub use observe::{observe, ObserveContext, ObserveStats};
 pub use query::{

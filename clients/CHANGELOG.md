@@ -4,6 +4,14 @@ The Python, .NET and Java clients for Munarium Matrix. Releases before 1.5.0
 were cut from `iokaio/munarium`, where these clients lived beside the Server
 clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
+## 1.5.3 — maintenance release (unreleased)
+
+The Python, .NET and Java packages align with Matrix 1.5.3, because the
+service, image and clients share one version. Their API and supported Matrix
+minors are unchanged. Matrix 1.5.3 can answer an execute or verify call with
+the new `class_selection_ambiguous` refusal code, class `denied`; the clients
+surface it like any other refusal.
+
 ## 1.5.2 — folder sources and query documents, released 2026-12-06
 
 Published to PyPI (`munarium-matrix`) and NuGet (`Ioka.Munarium.Matrix.Client`)

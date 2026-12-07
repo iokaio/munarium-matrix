@@ -42,6 +42,48 @@ impl ResolvedClass {
     }
 }
 
+/// The single class with the highest access level among `candidates`.
+///
+/// `Ok(None)` when there are no candidates; the caller knows which refusal
+/// that is. When two or more candidates share the highest level the choice is
+/// refused (`class_selection_ambiguous`) rather than settled by the order the
+/// classes were declared in: each class carries its own credential and scope,
+/// and an order is not a decision about either. A tie below the highest level
+/// changes nothing, because those classes were never going to be chosen.
+///
+/// # Callers must pass only classes the requester may know about
+///
+/// The refusal message names every tied class. This function cannot tell who
+/// is asking, so the caller is responsible for the candidate set: for a
+/// session, filter to the classes that session dominates before calling; pass
+/// every declared class only for an operator action on the source itself.
+pub fn highest_class<'a>(
+    candidates: impl IntoIterator<Item = &'a ResolvedClass>,
+) -> Result<Option<&'a ResolvedClass>, Refusal> {
+    let mut top: Vec<&ResolvedClass> = Vec::new();
+    for class in candidates {
+        match top
+            .first()
+            .map(|best| class.access_level.cmp(&best.access_level))
+        {
+            None | Some(std::cmp::Ordering::Greater) => top = vec![class],
+            Some(std::cmp::Ordering::Equal) => top.push(class),
+            Some(std::cmp::Ordering::Less) => {}
+        }
+    }
+    match top.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only)),
+        tied => {
+            let names: Vec<&str> = tied.iter().map(|class| class.name.as_str()).collect();
+            Err(Refusal::class_selection_ambiguous(
+                tied[0].access_level,
+                &names,
+            ))
+        }
+    }
+}
+
 /// Work out the classes a source's records fall into.
 ///
 /// The refusals here are the point:
@@ -231,6 +273,59 @@ mod tests {
         };
         let err = resolve_classes(&spec).unwrap_err();
         assert_eq!(err.class, munarium_matrix_core::RefusalClass::Denied);
+    }
+
+    fn resolved(name: &str, level: i32, compartments: &[&str]) -> ResolvedClass {
+        ResolvedClass {
+            name: name.into(),
+            access_level: level,
+            compartments: compartments.iter().map(|c| c.to_string()).collect(),
+            credential_ref: Some(format!("env:{name}")),
+        }
+    }
+
+    #[test]
+    fn a_unique_highest_class_is_chosen_whatever_the_declaration_order() {
+        let classes = [
+            resolved("low", 0, &[]),
+            resolved("top", 3, &["east"]),
+            resolved("mid", 1, &[]),
+        ];
+        assert_eq!(highest_class(&classes).unwrap().unwrap().name, "top");
+        let reversed: Vec<_> = classes.iter().rev().collect();
+        assert_eq!(highest_class(reversed).unwrap().unwrap().name, "top");
+        assert!(highest_class(&[] as &[ResolvedClass]).unwrap().is_none());
+    }
+
+    #[test]
+    fn classes_tied_at_the_highest_level_are_refused_in_either_order() {
+        let classes = [
+            resolved("low", 0, &[]),
+            resolved("east", 2, &["east"]),
+            resolved("west", 2, &["west"]),
+        ];
+        for ordered in [
+            classes.iter().collect::<Vec<_>>(),
+            classes.iter().rev().collect::<Vec<_>>(),
+        ] {
+            let err = highest_class(ordered).unwrap_err();
+            assert_eq!(err.code, "class_selection_ambiguous");
+            assert_eq!(err.class, munarium_matrix_core::RefusalClass::Denied);
+            assert!(err.message.contains("'east'"), "{}", err.message);
+            assert!(err.message.contains("'west'"), "{}", err.message);
+            assert!(err.message.contains("level 2"), "{}", err.message);
+            assert!(!err.message.contains("'low'"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_tie_below_the_highest_level_does_not_matter() {
+        let classes = [
+            resolved("east", 1, &["east"]),
+            resolved("west", 1, &["west"]),
+            resolved("top", 4, &["east", "west"]),
+        ];
+        assert_eq!(highest_class(&classes).unwrap().unwrap().name, "top");
     }
 
     #[test]

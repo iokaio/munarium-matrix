@@ -25,7 +25,8 @@ For Maven:
 </dependency>
 ```
 
-The checkout is **1.5.2**, with folder-source and query-document helpers.
+The checkout is **1.5.3**, prepared for release with the same API as 1.5.2,
+which added folder-source and query-document helpers.
 Version 1.5.2 had not reached Maven Central when checked on 2026-12-06; until
 it does, these coordinates do not resolve there, so install from source. See the
 [clients front door](../README.md#installation-and-publication) for all packages.
@@ -217,7 +218,7 @@ example of the YAML accepted by `apply`; the client forwards it unchanged.
 Its [emulator fixture](../../fixtures/cosmos-query/README.md) exercises the
 class-bound adapter through the query worker.
 
-This library targets Matrix `1.5.2` and supports the existing client operations
+This library targets Matrix `1.5.3` and supports the existing client operations
 on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
 assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source
 and denial operations require Matrix 1.5 and direct REST calls. See the

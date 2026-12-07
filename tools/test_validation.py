@@ -179,6 +179,11 @@ function Invoke-MatrixTests {
             $script:Validation.Current['fixture_filter'] = 'two_classes_use_their_own_rows_and_evidence'
             return
         }
+        if ($Arguments -contains 'classes_tied_at_the_highest_level_are_refused_before_the_source_is_reached') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
+            $script:Validation.Current['fixture_filter'] = 'classes_tied_at_the_highest_level_are_refused_before_the_source_is_reached'
+            return
+        }
         $documentFilter = $Arguments | Where-Object { $_ -in @('document_sync', 'document_sources::confluence_oauth::') }
         if ($documentFilter) {
             if ($env:MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost document database' }
@@ -219,7 +224,9 @@ Add-MatrixValidationTiers $true $false $false $false $false
             "query_document",
             "class_connections_use_their_own_postgres_principals",
             "class_state_backfills_once_and_keeps_checkpoints_separate",
-            "two_classes_use_their_own_rows_and_evidence", "document_sync",
+            "two_classes_use_their_own_rows_and_evidence",
+            "classes_tied_at_the_highest_level_are_refused_before_the_source_is_reached",
+            "document_sync",
             "document_sources::confluence_oauth::",
             "changed_fingerprint_reverifies_and_failed_result_blocks_execution",
         ])

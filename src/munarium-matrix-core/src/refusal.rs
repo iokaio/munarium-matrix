@@ -200,6 +200,31 @@ impl Refusal {
             ),
         )
     }
+    /// Several authorization classes share the highest access level, so there
+    /// is no single class to read under. Picking one by declaration order
+    /// would decide the credential and scope of the read without anyone
+    /// having chosen them, so nothing runs.
+    ///
+    /// The message names the tied classes and their level, never data. A
+    /// caller only passes classes the requester is already entitled to see.
+    pub fn class_selection_ambiguous(access_level: i32, tied: &[&str]) -> Self {
+        let names = tied
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Self::new(
+            RefusalClass::Denied,
+            "class_selection_ambiguous",
+            format!(
+                "{} authorization classes share the highest access level {access_level}: \
+                 {names}. Explicit class selection is not available in this release, so \
+                 nothing was executed; give the classes distinct access levels or declare \
+                 them on separate DataSources",
+                tied.len()
+            ),
+        )
+    }
     pub fn seal_failed(message: impl Into<String>) -> Self {
         Self::new(RefusalClass::Unavailable, "seal_failed", message)
     }
@@ -255,6 +280,24 @@ mod tests {
         );
         assert_eq!(Refusal::budget_exceeded("x").class, RefusalClass::Exhausted);
         assert_eq!(Refusal::schema_drift("x").class, RefusalClass::Invalid);
+    }
+
+    #[test]
+    fn an_ambiguous_class_selection_names_the_classes_and_the_level() {
+        let r = Refusal::class_selection_ambiguous(2, &["east", "west"]);
+        assert_eq!(r.class, RefusalClass::Denied);
+        assert_eq!(r.code, "class_selection_ambiguous");
+        assert!(!r.class.retryable());
+        for expected in [
+            "'east'",
+            "'west'",
+            "level 2",
+            "not available in this release",
+        ] {
+            assert!(r.message.contains(expected), "{}", r.message);
+        }
+        assert!(r.source_id.is_none());
+        assert!(r.detail.is_none());
     }
 
     #[test]

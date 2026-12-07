@@ -520,6 +520,14 @@ async fn list_journal(
 /// they dominate — because a caller cleared for more should not silently get
 /// the least-privileged view.
 ///
+/// That choice needs ONE class at the highest level. Two permitted classes
+/// that share it (different compartments, say) each carry their own credential
+/// and scope, and the order they were declared in is not a decision between
+/// them, so the intent is refused (`class_selection_ambiguous`) before
+/// anything is wired or run. A tie further down does not matter. Only classes
+/// the session dominates are compared, so the refusal names nothing the
+/// caller could not already read under.
+///
 /// Nothing here filters rows. A class the caller cannot dominate is refused
 /// outright, because a partial answer that looks whole is the failure mode this
 /// design exists to prevent.
@@ -527,15 +535,11 @@ pub(crate) fn class_for_intent<'a>(
     classes: &'a [munarium_matrix_workers::ResolvedClass],
     snapshot: &munarium_matrix_types::contract::AuthorizationSnapshot,
 ) -> Result<&'a munarium_matrix_workers::ResolvedClass, Refusal> {
-    let mut permitted: Vec<&munarium_matrix_workers::ResolvedClass> = classes
-        .iter()
-        .filter(|c| {
-            c.as_core()
-                .dominated_by(snapshot.access_level, &snapshot.compartments)
-        })
-        .collect();
-    permitted.sort_by_key(|c| -c.access_level);
-    permitted.first().copied().ok_or_else(|| {
+    let permitted = classes.iter().filter(|c| {
+        c.as_core()
+            .dominated_by(snapshot.access_level, &snapshot.compartments)
+    });
+    munarium_matrix_workers::highest_class(permitted)?.ok_or_else(|| {
         // Name the requirement, never the data. Saying which compartment is
         // missing is fine; saying what it would have revealed is not.
         Refusal::policy_denied(format!(
@@ -544,6 +548,24 @@ pub(crate) fn class_for_intent<'a>(
             snapshot.access_level,
             snapshot.compartments,
             classes.len()
+        ))
+    })
+}
+
+/// The class an operator verification runs as: the source's own
+/// most-privileged class, because verification asks whether an asset still
+/// computes what it said and is not a customer read.
+///
+/// Like [`class_for_intent`], it needs one class at the highest level. A tie
+/// is refused (`class_selection_ambiguous`) before the source is wired, so a
+/// verification record is never written under a class nobody chose.
+pub(crate) fn class_for_verification<'a>(
+    classes: &'a [munarium_matrix_workers::ResolvedClass],
+    source_name: &str,
+) -> Result<&'a munarium_matrix_workers::ResolvedClass, Refusal> {
+    munarium_matrix_workers::highest_class(classes)?.ok_or_else(|| {
+        Refusal::policy_delegation_unavailable(format!(
+            "source '{source_name}' resolved no authorization class"
         ))
     })
 }
@@ -711,15 +733,7 @@ async fn verify_semantic_view(
     let view = doc.as_view();
     let source = crate::runtime::load_data_source(&state, &caller.tenant, view.source()).await?;
     let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
-    let class = classes
-        .iter()
-        .max_by_key(|c| c.access_level)
-        .ok_or_else(|| {
-            Refusal::policy_delegation_unavailable(format!(
-                "source '{}' resolved no authorization class",
-                source.metadata.name
-            ))
-        })?;
+    let class = class_for_verification(&classes, &source.metadata.name)?;
     let wiring = crate::runtime::wire_for_class(&state, source, class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = std::collections::BTreeMap::new();
@@ -838,16 +852,8 @@ pub(crate) async fn op_verify_contract(
     let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     // Verification runs as the source's OWN most-privileged class: it is an
     // operator action about whether the contract still computes what it said,
-    // not a customer read.
-    let class = classes
-        .iter()
-        .max_by_key(|c| c.access_level)
-        .ok_or_else(|| {
-            Refusal::policy_delegation_unavailable(format!(
-                "source '{}' resolved no authorization class",
-                source.metadata.name
-            ))
-        })?;
+    // not a customer read. Classes tied at that level are refused.
+    let class = class_for_verification(&classes, &source.metadata.name)?;
     let wiring = crate::runtime::wire_for_class(state, source, class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
@@ -2235,6 +2241,168 @@ mod tests {
             "the refusal names the requirement, never what it would have revealed: {}",
             err.message
         );
+    }
+
+    fn selection_class(
+        name: &str,
+        level: i32,
+        compartments: &[&str],
+    ) -> munarium_matrix_workers::ResolvedClass {
+        munarium_matrix_workers::ResolvedClass {
+            name: name.into(),
+            access_level: level,
+            compartments: compartments.iter().map(|c| c.to_string()).collect(),
+            credential_ref: Some(format!("env:{name}")),
+        }
+    }
+
+    fn selection_session(
+        level: i32,
+        compartments: &[&str],
+    ) -> munarium_matrix_types::contract::AuthorizationSnapshot {
+        munarium_matrix_types::contract::AuthorizationSnapshot {
+            tenant: "acme".into(),
+            uid: None,
+            access_level: level,
+            compartments: compartments.iter().map(|c| c.to_string()).collect(),
+            session_id: None,
+            runbook_ref: None,
+        }
+    }
+
+    /// Two permitted classes at the same highest level, in different
+    /// compartments: neither is "the" class, and the order they were declared
+    /// in must not pick one.
+    #[test]
+    fn permitted_classes_tied_at_the_highest_level_are_refused() {
+        let declared = vec![
+            selection_class("open", 0, &[]),
+            selection_class("east", 2, &["east"]),
+            selection_class("west", 2, &["west"]),
+        ];
+        let session = selection_session(2, &["east", "west"]);
+        let reversed: Vec<_> = declared.iter().rev().cloned().collect();
+        for classes in [&declared, &reversed] {
+            let err = class_for_intent(classes, &session).expect_err("a tie must refuse");
+            assert_eq!(err.code, "class_selection_ambiguous");
+            assert_eq!(err.class, munarium_matrix_core::RefusalClass::Denied);
+            for expected in [
+                "'east'",
+                "'west'",
+                "level 2",
+                "not available in this release",
+            ] {
+                assert!(err.message.contains(expected), "{}", err.message);
+            }
+            assert!(!err.message.contains("'open'"), "{}", err.message);
+            // Decided before any statement exists, so no budget is spent.
+            assert!(!source_was_touched(&err));
+        }
+    }
+
+    #[test]
+    fn a_unique_highest_permitted_class_is_still_chosen() {
+        let classes = vec![
+            selection_class("east", 2, &["east"]),
+            selection_class("open", 0, &[]),
+            selection_class("west", 2, &["west"]),
+        ];
+        // The session holds one compartment, so only one level-2 class is
+        // permitted: the tie in the declaration is not a tie for this caller,
+        // and the class it cannot read is neither chosen nor named.
+        assert_eq!(
+            class_for_intent(&classes, &selection_session(2, &["west"]))
+                .unwrap()
+                .name,
+            "west"
+        );
+        assert_eq!(
+            class_for_intent(&classes, &selection_session(9, &["east"]))
+                .unwrap()
+                .name,
+            "east"
+        );
+        assert_eq!(
+            class_for_intent(&classes, &selection_session(9, &[]))
+                .unwrap()
+                .name,
+            "open"
+        );
+    }
+
+    #[test]
+    fn a_tie_below_the_highest_permitted_level_does_not_matter() {
+        let classes = vec![
+            selection_class("east", 1, &["east"]),
+            selection_class("west", 1, &["west"]),
+            selection_class("both", 3, &["east", "west"]),
+        ];
+        assert_eq!(
+            class_for_intent(&classes, &selection_session(3, &["east", "west"]))
+                .unwrap()
+                .name,
+            "both"
+        );
+        // Below the top class's level the same two classes ARE the highest
+        // the session can read, and then they tie.
+        let err = class_for_intent(&classes, &selection_session(2, &["east", "west"]))
+            .expect_err("the tie is now at the top");
+        assert_eq!(err.code, "class_selection_ambiguous");
+        assert!(!err.message.contains("'both'"), "{}", err.message);
+    }
+
+    #[test]
+    fn verification_needs_one_class_at_the_highest_level() {
+        let unique = vec![
+            selection_class("east", 1, &["east"]),
+            selection_class("west", 1, &["west"]),
+            selection_class("both", 3, &["east", "west"]),
+        ];
+        assert_eq!(class_for_verification(&unique, "crm").unwrap().name, "both");
+
+        let tied = vec![
+            selection_class("open", 0, &[]),
+            selection_class("east", 2, &["east"]),
+            selection_class("west", 2, &["west"]),
+        ];
+        let reversed: Vec<_> = tied.iter().rev().cloned().collect();
+        for classes in [&tied, &reversed] {
+            let err = class_for_verification(classes, "crm").expect_err("a tie must refuse");
+            assert_eq!(err.code, "class_selection_ambiguous");
+            assert!(err.message.contains("'east'"), "{}", err.message);
+            assert!(err.message.contains("'west'"), "{}", err.message);
+        }
+
+        let none = class_for_verification(&[], "crm").expect_err("no class");
+        assert_eq!(none.code, "policy_delegation_unavailable");
+    }
+
+    /// The new code rides the same mapping as every other `denied` refusal on
+    /// both planes: 403 problem+json over REST, a `Refusal` message with the
+    /// closed class over gRPC.
+    #[test]
+    fn an_ambiguous_class_selection_maps_like_other_denied_refusals() {
+        use munarium_matrix_core::Refusal;
+        let refusal = Refusal::class_selection_ambiguous(2, &["east", "west"]);
+
+        let rest: ApiError = refusal.clone().into();
+        let policy: ApiError = Refusal::policy_denied("no").into();
+        assert_eq!(rest.0.status, policy.0.status);
+        assert_eq!(rest.0.status, 403);
+        assert_eq!(rest.0.slug(), "class-selection-ambiguous");
+        assert_eq!(
+            rest.0.refusal.as_ref().unwrap()["code"],
+            "class_selection_ambiguous"
+        );
+        assert_eq!(rest.0.refusal.as_ref().unwrap()["class"], "denied");
+
+        let grpc = munarium_matrix_proto::v1::Refusal::from(&refusal);
+        assert_eq!(
+            grpc.class,
+            munarium_matrix_proto::v1::Refusal::from(&Refusal::policy_denied("no")).class
+        );
+        assert_eq!(grpc.code, "class_selection_ambiguous");
+        assert_eq!(Refusal::try_from(&grpc).unwrap(), refusal);
     }
 
     #[tokio::test]

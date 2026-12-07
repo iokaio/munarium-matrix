@@ -2,7 +2,7 @@
 
 The structured-evidence plane as a Kubernetes release: **one Deployment per
 runtime role** (`control`, `query`, `sync`, `reconcile` — or a single `all`),
-a Service per role, and nothing else. Chart `0.3.2` deploys Matrix `1.5.2` and
+a Service per role, and nothing else. Chart `0.3.3` deploys Matrix `1.5.3` and
 targets Munarium Server `1.5.2` by default (`server.lockstepVersion`).
 
 **Historical chart smoke test** (kind, 2026-08-30, with the fixture's
@@ -54,7 +54,7 @@ split, not an operator's environment.
 
 ## Composition with the server chart
 
-Install the two charts side by side. Supply images built for Matrix 1.5.2 and
+Install the two charts side by side. Supply images built for Matrix 1.5.3 and
 Munarium Server 1.5.2.
 
 ```
@@ -67,7 +67,7 @@ helm upgrade --install munarium server/deploy/helm/munarium \
 
 # matrix release: where Matrix seals evidence and reads the ledger.
 helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
-  --set image.repository=<your-matrix-image> --set image.tag=1.5.2 \
+  --set image.repository=<your-matrix-image> --set image.tag=1.5.3 \
   --set server.url=http://munarium-server:8080 \
   --set database.secretName=munarium-matrix-db \
   --set server.tokenSecretName=munarium-matrix-server-token
@@ -83,7 +83,7 @@ With the default target, Matrix reports `exact` in `/version` for Server 1.5.x.
 
 | Key | Default | What it does |
 |---|---|---|
-| `image.repository` / `image.tag` | _(required)_ / `"1.5.2"` | Matrix image repository and tag |
+| `image.repository` / `image.tag` | _(required)_ / `"1.5.3"` | Matrix image repository and tag |
 | `roles[]` | control 1 · query 2 (grpc) · sync 1 · reconcile 1 | one Deployment + Service each; `grpc: true` exposes 50151 on that role |
 | `database.secretName` / `.key` | `munarium-matrix-db` / `url` | `MUNARIUM_MATRIX_DATABASE_URL` from an existing Secret |
 | `server.url` | `http://munarium-server:8080` | `MUNARIUM_MATRIX_SERVER_URL` |

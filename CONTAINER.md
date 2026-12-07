@@ -7,7 +7,8 @@ Read-only structured evidence for Munarium Server: governed sources as cited, da
 `docker.io/iokaio/munarium-matrix` is the image of **Munarium Matrix**, the
 read-only structured-evidence service for
 [Munarium Server](https://github.com/iokaio/munarium/tree/v1.5.2/server). The
-current release is **1.5.2**, published on 2026-12-07 UTC. The source, contract and
+current release is **1.5.2**, published on 2026-12-07 UTC. Matrix **1.5.3** is
+[prepared and not yet published](#prepared-153). The source, contract and
 documentation are in
 [iokaio/munarium-matrix](https://github.com/iokaio/munarium-matrix). Every link
 on this page is absolute because Docker Hub cannot resolve relative links.
@@ -16,6 +17,7 @@ tags.
 
 - [What Matrix is](#what-matrix-is)
 - [New in 1.5.2](#new-in-152)
+- [Prepared: 1.5.3](#prepared-153)
 - [How Matrix maximizes Munarium Server](#how-matrix-maximizes-munarium-server)
 - [Image tags](#image-tags)
 - [Quick start](#quick-start)
@@ -124,6 +126,19 @@ drive. The repository README's
 [Why Matrix](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/README.md#why-matrix)
 and [Use cases](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/README.md#use-cases)
 sections summarize them.
+
+## Prepared: 1.5.3
+
+Matrix 1.5.3 is prepared in the source repository and is **not yet published**.
+Every tag on this page still resolves to 1.5.2.
+
+It changes one behavior. When two or more permitted authorization classes share
+the highest access level, 1.5.2 reads under the first one declared. 1.5.3
+refuses the request with `class_selection_ambiguous` before it connects, and
+refuses contract and view verification the same way. A single highest class is
+chosen as before. Explicit class selection is not available yet. On either
+version, give a source's classes distinct access levels, or declare them on
+separate DataSources.
 
 ## Image tags
 

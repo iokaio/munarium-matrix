@@ -108,6 +108,43 @@ A definition that moved since it was verified is refused
 `metric_view_changed` — not because the answer would be wrong, but because
 nobody can say whether it would be.
 
+## How a class is chosen
+
+A `DataSource` that uses `per_class_principals` declares authorization classes.
+Each has an access level, compartments and its own credential. A caller does
+not name a class. Matrix chooses one before it connects:
+
+1. **Permitted classes.** A session may read under a class it dominates: its
+   access level is at least the class's, and it holds every one of the class's
+   compartments. A session that dominates no class is refused with
+   `policy_denied`.
+2. **The highest one.** Matrix reads under the permitted class with the highest
+   access level, so a caller cleared for more does not get the narrower view.
+3. **Exactly one.** If two or more permitted classes share that highest level,
+   there is no single class to choose, and the request is refused with
+   `class_selection_ambiguous`. Matrix does not connect to the source, execute,
+   seal evidence or spend budget. The message names the tied classes and the
+   level, and no data.
+
+| Session | Classes the source declares | Outcome |
+|---|---|---|
+| level 2, `[east]` | `open` 0; `east` 2 `[east]`; `west` 2 `[west]` | Reads as `east`, the only level-2 class the session dominates. |
+| level 2, `[east, west]` | The same | Refused: `east` and `west` tie at level 2. |
+| level 3, `[east, west]` | `east` 1 `[east]`; `west` 1 `[west]`; `both` 3 `[east, west]` | Reads as `both`. A tie below the highest level does not matter. |
+| level 0, no compartments | `east` 2 `[east]` | Refused with `policy_denied`. |
+
+Verifying a contract, metric view or data view is an operator action. It runs
+as the source's highest class and compares every class the source declares. A
+tie at the highest level is refused the same way, and no verification is
+recorded.
+
+Explicit class selection is not available in this release. To avoid the
+refusal, give the classes distinct access levels, or declare them on separate
+DataSources. Sync jobs, reconcile jobs and
+[query-document](query-documents.md) sections name their class exactly and are
+not affected. Before 1.5.3, a tie was resolved by the order the classes were
+declared in.
+
 ## What comes back
 
 An `EvidenceBlock`: the rows, their `row_id`s, the manifest, and an
@@ -165,5 +202,5 @@ survive: a generative surface writes all of those. That is the design working.
 
 `not_covered`, `metric_not_covered`, `metric_view_changed`, `schema_drift`,
 `budget_exceeded`, `result_too_large`, `result_truncated`,
-`deadline_exceeded` — see [errors.md](../errors.md), including
+`deadline_exceeded`, `policy_denied`, `class_selection_ambiguous` — see [errors.md](../errors.md), including
 [which refusals spend budget](../errors.md#which-refusals-spend-budget).

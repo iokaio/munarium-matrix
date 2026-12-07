@@ -39,7 +39,7 @@ observations the Server reconciles. See the
 | Conformance | `conformance/` | The scenario registry; [SCENARIOS.md](../conformance/SCENARIOS.md) is generated from it. |
 | Clients | `clients/python`, `clients/dotnet`, `clients/java` | REST clients for Python, .NET and Java. |
 | Fixtures | `fixtures/` | The adversarial T0 fixture, annotated assets, and runnable examples for the local folder source, query documents, DynamoDB query documents and Cosmos queries. All data is fictional. |
-| Deployment | `Dockerfile`, `docker-compose.yml`, `deploy/helm/munarium-matrix` | The container image, the development stack and the Helm chart (chart `0.3.2`). |
+| Deployment | `Dockerfile`, `docker-compose.yml`, `deploy/helm/munarium-matrix` | The container image, the development stack and the Helm chart (chart `0.3.3`). |
 
 ### Documentation layout
 
@@ -63,8 +63,9 @@ describes every document; the [move map](reorg-map.md) records what moved.
 ### Release channels and current versions
 
 One version number names the service, its image, the Helm chart's `appVersion`
-and the three clients. The checked-in version is **1.5.2**, which supersedes
-1.5.1 and 1.5.0.
+and the three clients. The checked-in version is **1.5.3**, prepared for release
+and not yet published. The latest published release is **1.5.2**, which
+supersedes 1.5.1 and 1.5.0; the table lists what is published.
 
 | Channel | Name | Latest | Source |
 |---|---|---|---|
@@ -72,7 +73,7 @@ and the three clients. The checked-in version is **1.5.2**, which supersedes
 | Python client | `munarium-matrix` on PyPI | 1.5.2 | [clients/README.md](../clients/README.md#installation-and-publication), checked 2026-12-06 |
 | .NET client | `Ioka.Munarium.Matrix.Client` on NuGet | 1.5.2 | The same record |
 | Java client | `io.ioka.munarium:munarium-matrix-client` on Maven Central | 1.5.1; 1.5.2 pending | The same record |
-| Helm chart | `deploy/helm/munarium-matrix` in this repository | chart `0.3.2`, app `1.5.2` | `Chart.yaml`. **Uncertain:** whether the chart is published outside this repository. |
+| Helm chart | `deploy/helm/munarium-matrix` in this repository | chart `0.3.3`, app `1.5.3` (checked in, for the unpublished 1.5.3) | `Chart.yaml`. **Uncertain:** whether the chart is published outside this repository. |
 | Wire contract | `contract/`, vendored by the Server | `0.1.0`, unchanged by 1.5.2 | `contract/VERSION` |
 
 Images are published by the manual
@@ -270,7 +271,9 @@ Matrix was developed inside `iokaio/munarium`, beside Munarium Server.
 
 The 1.5.2 release notes list the fixes and the one known limit: interactive
 mode B selects the first declared class when permitted classes have the same
-access level. Before upgrading from 1.5.0 or 1.5.1, drain queued sync jobs;
+access level. Matrix 1.5.3, prepared and not yet published, refuses such a
+request instead (`class_selection_ambiguous`) and does not yet offer explicit
+class selection. Before upgrading from 1.5.0 or 1.5.1, drain queued sync jobs;
 see the [upgrade guide](ops/upgrade-1.5.md). Live qualification against AWS,
 Cosmos DB and the cloud document vendors remains pending
 ([support matrix](adapters/build-matrix.md)).

@@ -1104,7 +1104,7 @@
   "info": {
     "description": "The structured-evidence plane. Registers formal data sources, materializes governed record collections, executes verified query contracts, and seals typed evidence into munarium-server. The cross-tree contract with the server is contract/ in iokaio/munarium-matrix.",
     "title": "munarium-matrix",
-    "version": "1.5.2"
+    "version": "1.5.3"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1233,7 +1233,7 @@
             "description": "evidence block"
           },
           "403": {
-            "description": "the session dominates no authorization class"
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)"
           },
           "422": {
             "description": "not covered: undeclared parameter, dialect or operation"
@@ -1253,6 +1253,9 @@
         "responses": {
           "200": {
             "description": "per-question outcomes; `failed` is non-zero when any moved"
+          },
+          "403": {
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used"
           }
         },
         "summary": "Run the contract’s verified questions — its regression suite (query role)"
@@ -1389,6 +1392,9 @@
           "200": {
             "description": "evidence block"
           },
+          "403": {
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)"
+          },
           "422": {
             "description": "metric_not_covered, or metric_view_changed / no passing verification on record"
           },
@@ -1407,6 +1413,9 @@
         "responses": {
           "200": {
             "description": "per-question outcomes plus `fingerprint`"
+          },
+          "403": {
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used"
           }
         },
         "summary": "Run the data view’s verified questions and record the table definition’s fingerprint (rw)"
@@ -1801,7 +1810,7 @@
             "description": "evidence block"
           },
           "403": {
-            "description": "the session dominates no authorization class"
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)"
           },
           "422": {
             "description": "metric_not_covered, or metric_view_changed / no passing verification on record"
@@ -1821,6 +1830,9 @@
         "responses": {
           "200": {
             "description": "per-question outcomes plus `fingerprint`; `failed` is non-zero when any moved"
+          },
+          "403": {
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used"
           }
         },
         "summary": "Run the metric view’s verified questions under the definition the source reports now, and record that definition’s fingerprint (rw)"

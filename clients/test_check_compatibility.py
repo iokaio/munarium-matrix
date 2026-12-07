@@ -16,7 +16,7 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(gate.matrix_target_problems(self.record), [])
 
     def test_different_or_newer_client_is_rejected(self):
-        for version in ('1.6.0', '1.5.3', '1.5.1', 'invalid'):
+        for version in ('1.6.0', '1.5.4', '1.5.2', 'invalid'):
             record = copy.deepcopy(self.record)
             record['clients']['matrix-dotnet']['version'] = version
             with self.subTest(version=version):
