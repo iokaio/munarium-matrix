@@ -141,7 +141,7 @@ Running, upgrading and recovering a deployment.
 |---|---|
 | [ClearView transfer inventory](design/clearview-transfer.md) | A pinned source inventory, the Matrix destinations and the remaining Server cutover evidence. |
 | [Query-document coordination design](design/query-document-design.md) | Declaration and history names shared with the NoSQL work. |
-| [Operator console review and 1.5.4 UI plan](design/console-ui-1.5.4/README.md) | Screenshots of every `/admin` page in the 1.5.3 image, observed defects and UX problems, operator tasks with no UI, and candidate improvements for the maintainer. |
+| [1.5.3 console review (input to the 1.6.0 plan)](design/console-ui-1.5.4/README.md) | Screenshots of every `/admin` page in the 1.5.3 image, observed defects and operator tasks with no UI. Records that the console is removed in 1.6.0, that the operator UI moves to the Server console, and the Matrix changes that requires. |
 | [History](HISTORY.md) | The current state of the code and documentation, and each significant effort and release. |
 | [Reorganization map](reorg-map.md) | What moved in the December 2026 documentation reorganization, what stayed and why. |
 

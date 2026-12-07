@@ -1,16 +1,24 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Operator console: 1.5.3 review and 1.5.4 UI plan
+# 1.5.3 console review (input to the 1.6.0 plan)
 
 This document records what Matrix's web UI, the `/admin` operator console,
-looks like and does in the published 1.5.3 image. It is the input to a
-maintainer decision on whether to improve the console in 1.5.4. The
-"Candidate improvements" section lists proposals only. None is accepted or
-scheduled.
+looks like and does in the published 1.5.3 image. It is an input to the
+[unified console plan for 1.6.0](https://github.com/iokaio/munarium/blob/docs/unified-console-plan-1.6.0/server/docs/design/unified-console-1.6.0/README.md)
+in the Server repository. That link points at an unmerged branch and will be
+pinned to the merge commit once the plan lands.
 
-A companion review of Munarium Server's `/admin` console is being prepared
-in `iokaio/munarium` as `server/docs/design/console-ui-1.5.4/README.md`, on
-the unmerged branch `docs/ui-plan-1.5.4` based on `198d117`. A pinned link
-will be added once it merges.
+The maintainer has decided that **the Matrix console is removed in 1.6.0**
+and that the Server console becomes the single operator UI for Server,
+Matrix and Lens. This page is therefore a record of what the Server console
+must replace. The section
+[What 1.6.0 does with this console](#what-160-does-with-this-console)
+replaces the earlier sign-in plan and candidate list. The folder keeps its
+original name so that existing links still work.
+
+The companion review of Munarium Server's `/admin` console is in
+`iokaio/munarium` as
+[`server/docs/design/console-ui-1.5.4/README.md`](https://github.com/iokaio/munarium/blob/docs/unified-console-plan-1.6.0/server/docs/design/console-ui-1.5.4/README.md),
+on the same unmerged branch.
 
 ## Scope
 
@@ -349,74 +357,84 @@ These tasks can be done only through `/v1`, gRPC, MCP or `mxctl`:
   console. Apply in place works for any kind the validator accepts, but the
   seed loop produces only contracts.
 
-## Sign-in and identity (1.5.4)
+## What 1.6.0 does with this console
 
-The console signs operators in with a pasted management token, and the session
-cookie holds that token itself, so one browser cannot be signed out without
-rotating the token. Every operator who shares the token is audited as one
-principal.
+Matrix's `/admin` console is **removed in 1.6.0**. It is not switched off
+and kept: the code, routes, tests, browser tier, documentation and the
+`MUNARIUM_MATRIX_ADMIN` setting all go. The operator UI moves to the Server
+console at Server's `/admin`, which gains a `matrix` group with a page for
+every capability recorded above that is still needed, including the
+contract author loop. `mxctl` is the fallback when Server is down.
 
-1.5.4 adopts the same proxy sign-on as the Server console, following the proposed
-[console proxy sign-on record](https://github.com/iokaio/munarium/blob/docs/ui-plan-1.5.4/server/docs/design/console-proxy-sign-on.md) in the Server repository
-(on an unmerged branch; this link is pinned to its merge commit once it lands):
+The plan is the
+[unified console plan for 1.6.0](https://github.com/iokaio/munarium/blob/docs/unified-console-plan-1.6.0/server/docs/design/unified-console-1.6.0/README.md)
+in the Server repository (unmerged branch; pinned after merge). Its
+[page map](https://github.com/iokaio/munarium/blob/docs/unified-console-plan-1.6.0/server/docs/design/unified-console-1.6.0/README.md#page-map) gives the 1.6.0
+home of each page in the inventory above. Its
+[integration page](https://github.com/iokaio/munarium/blob/docs/unified-console-plan-1.6.0/server/docs/design/unified-console-1.6.0/integration.md#matrix-side-changes)
+specifies the Matrix changes, and its
+[work breakdown](https://github.com/iokaio/munarium/blob/docs/unified-console-plan-1.6.0/server/docs/design/unified-console-1.6.0/work-breakdown.md#matrix-units)
+lists them as units M-01 to M-08. Work in this repository follows this
+repository's `AGENTS.md` and CI.
 
-- An opt-in proxy mode, in which an OIDC proxy such as oauth2-proxy signs the
-  operator in. Matrix verifies the forwarded ID token itself and never trusts
-  plain identity headers.
-- An explicit mapping from issuer and subject, or group, to the management role.
-  Unmapped identities are refused.
-- A new server-side, revocable console session. Matrix has none today, and token
-  sign-in moves to it too. This replaces candidate 15 below.
-- Token sign-in stays available as break-glass; the default is unchanged.
-- Login-page guidance and the same optional first-run bootstrap as Server.
-- Live qualification with the maintainer's Entra ID tenant through oauth2-proxy
-  in front of disposable local containers, with Server and Matrix behind one
-  proxy.
+### Where each capability goes
 
-## Candidate improvements
+| This console | 1.6.0 |
+|---|---|
+| Overview, sources, runs, journal, verification, mappings, registry | Pages in the Server console's `matrix` group, reading Matrix's management API |
+| Probe, introspect, sync, verify, mapping run, promote and demote | Actions in the Server console, calling the existing `/v1` routes |
+| Author: seed, validate, diff, export, apply in place | The Server console's author page. Seeding moves behind `POST /v1/datasources/{name}/introspect?draft=contract`; diff and export are computed in Server. |
+| Not offered here: document sources, denials, query documents, a job list, mapping rollback, gate history, verify for metric views and data views | Added in the Server console |
+| Login page and the cookie that holds the mgmt token | **Dropped.** Server's sign-in replaces it, and Matrix keeps no browser session. |
+| An rw token typed into every action form | **Dropped under proxy sign-on**, where Matrix authorizes the operator's own roles. Kept under token sign-in. |
+| Raw store error text on a page | **Dropped.** Pages show a short message and a request id. |
+| View-only mode | Kept, as Server's view-only header and a `view` role |
 
-*Proposals for the maintainer. None is accepted.* They are roughly ordered
-by value to an operator against cost.
+### Changes Matrix needs in 1.6.0
 
-1. **Fix the queue-depth decode** (`::float8` in `queue_depth`) and add a
-   regression test that renders the overview with a queued job against
-   PostgreSQL 16. This is a correctness defect, not a UX choice.
-2. **Make refusals visible.** Journal refused probe, introspect and verify
-   calls, and refused sync and reconcile jobs, or show them on runs and the
-   overview. Today the console reports "none" while the log reports
-   refusals.
-3. **Add a jobs view:** queued, running, failed and refused jobs per queue,
-   with age and error code. This also gives the overview queue panel
-   something to link to.
-4. **Separate "not configured" from "drifted"** in the overview's server and
-   lockstep rows, and show store errors as a short operator message with the
-   detail behind a `<details>` element.
-5. **Add document sources and query documents:** a page listing each with
-   status, skips and the last pass, the denials queue with acknowledge, and
-   both kinds in the registry.
-6. **Ask for the rw token once per form, labelled.** Use a single labelled
-   "rw token for this action" field per action group, or one field shared by
-   all actions on a page.
-7. **Collapse unchanged lines in the author diff** (hunks with a few lines
-   of context), and add line numbers to the draft and YAML views.
-8. **Offer export as a download** (a `Content-Disposition` response, which
-   still needs no JavaScript) alongside the on-page text.
-9. **Add a status column to sources** (last sync, checkpoint age, last probe
-   outcome), all read from the store, so no source traffic is needed.
-10. **Fill in verification:** last verified time and outcome per contract,
-    and verify buttons for metric views and data views.
-11. **Complete the mapping actions:** rollback (with the same rw token and
-    decision id posture as promote) and a gate-history table.
-12. **Journal usability:** time-window and source/asset filters, paging,
-    shorter timestamps, and filled or removed actor and took columns.
-13. **Add a dark theme** through `prefers-color-scheme`, and use the full
-    width on wide screens.
-14. **Optional auto-refresh** on observe pages through
-    `<meta http-equiv="refresh">`, selected by a query parameter, which keeps
-    the zero-JavaScript rule.
-15. **Consider a server-side session** in place of storing the mgmt token in
-    the cookie, so one browser can be signed out without rotating the token.
-    This would change the security design, so it should be its own decision
-    record.
-16. **Proxy sign-on and server-side sessions** per the Server sign-on record (see "Sign-in
-    and identity"). This supersedes candidate 15.
+1. **Report decode fixes (M-01).** `queue_depth` casts `EXTRACT(EPOCH …)`
+   to `float8`. `budget_ledger` has the same class of fault with
+   `SUM(units)` and is fixed with it. Both get regression tests against
+   PostgreSQL 16 with a queued job and a reservation. These reports are
+   served over the API from 1.6.0, so the fix is not console-only.
+2. **Refusal journaling (M-02).** Refused probe, introspect, sync, verify,
+   apply and early execute calls, and role refusals, write a journal row
+   with a refusal code. Refused and failed jobs record an error code and
+   message in new job columns, instead of the message being stored as a run
+   id. Reconcile passes are journaled.
+3. **Operator identity (M-03).** Matrix verifies an operator's OIDC ID
+   token that Server forwards in `X-Munarium-Operator-Token`, next to a
+   service token that identifies Server. Matrix checks the signature,
+   issuer, audience and expiry itself, resolves its own mapping file to a
+   tenant and a set of roles, and never falls back to the service token's
+   role. Plain `X-Forwarded-*` headers grant nothing. The journal records
+   the operator as `actor`, with `via` set to `server-console`. A new
+   `GET /v1/whoami` reports what Matrix resolved. This is off by default
+   (`MUNARIUM_MATRIX_OPERATOR_AUTH`); with it off, static tokens work
+   exactly as in 1.5.
+4. **API additions (M-04, M-05).** Read routes for what the overview showed
+   and what it lacked: queues, activity, refusals, budgets, sync runs,
+   checkpoints, verifications, drift, a job list, and the effective
+   configuration with secrets shown only as present or absent. `/version`
+   gains a `capabilities` list and `server_configured`, so that a Matrix
+   with no Server reads "not configured" and not "drifted". Introspect can
+   return a seeded contract draft.
+5. **`mxctl` (M-06).** It gains `probe`, `introspect`, `queues`, `jobs`,
+   `config`, `whoami` and `reports`, so that every console operation has a
+   command.
+6. **Console removal (M-07).** After the Server pages have merged and a
+   parity check against this page's inventory has passed:
+   `src/munarium-matrix-server/src/admin/`, its mount in `rest.rs`,
+   `MUNARIUM_MATRIX_ADMIN` and the Helm `admin` value,
+   `conformance/src/admin_tier.rs`, `ui-smoke/`, the operator console guide
+   and the console threat model are removed. A variable that is still set
+   produces one startup warning. The upgrade notes
+   (`docs/ops/upgrade-1.6.md`) state the removal, point to the Server
+   console, and keep `mxctl` as the fallback.
+7. **Matrix 1.6.0 (M-08).** The version and the lockstep target move to
+   1.6.0 with Server, Lens and the clients.
+
+The earlier proposals on this page for a Matrix proxy sign-in, a server-side
+console session, a dark theme and other console improvements are withdrawn,
+because there is no Matrix console to improve. The defects they addressed
+are carried by the items above or by the Server console's pages.
