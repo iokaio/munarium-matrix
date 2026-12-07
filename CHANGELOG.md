@@ -7,6 +7,18 @@
 - Update `serde_json` to 1.0.157.
 - `AGENTS.md` is now the only agent instruction file and points to the AI
   documentation in `docs/ai/`. `CLAUDE.md` is removed.
+- `./test.ps1 -Postgres` and Matrix CI run the queue and budget report queries
+  against PostgreSQL 16.
+
+### Fixed
+
+- The operator console's queue report no longer fails once a sync or
+  reconcile job exists. PostgreSQL 14 and later return `numeric` for the
+  oldest-job age, which the store decoded as a float; the age is now cast to
+  `float8`.
+- The current hour's budget ledger no longer fails once a reservation exists.
+  `SUM` over the `BIGINT` units column returns `numeric`, which the store
+  decoded as a 64-bit integer; each total is now cast to `bigint`.
 
 ## 1.5.3 — released 2026-12-07
 
