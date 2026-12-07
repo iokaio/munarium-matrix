@@ -118,7 +118,9 @@ worth it, and when a sealed Mode B query is the better tool.
 1. **Authorization class first.** Each source declares `authorization` classes,
    each with an `accessLevel`, `compartments` and, optionally, its own
    `credentialRef`. Matrix selects the class before it connects and reads the
-   source with that class's credential. A source that cannot be classified is
+   source with that class's credential. From 1.5.3 it refuses when permitted
+   classes tie at the highest access level
+   ([how a class is chosen](mode-b-query.md#how-a-class-is-chosen)). A source that cannot be classified is
    refused ([`classes.rs`](../../src/munarium-matrix-workers/src/classes.rs)).
    See [class credentials](#governance-tenants-access-levels-compartments-audit).
 2. **Render.** Mode A renders one record to
@@ -826,9 +828,12 @@ qualification is pending, so treat it as a preview in production planning.
 - **History is declared, not verified.** Matrix checks that a past-slice
   statement bounds every table by the slice date and stays inside the
   allowlisted grammar. It cannot check that the source retained the rows.
-- **One class per Mode A source.** A multi-class Mode A sync is refused. With
-  several permitted classes at the same access level, interactive Mode B picks
-  the first declared class.
+- **One class per Mode A source.** A multi-class Mode A sync is refused.
+- **No explicit class selection.** A caller cannot name the class to read
+  under. With several permitted classes at the same highest access level, the
+  published 1.5.2 image picks the first declared class; 1.5.3, prepared and
+  not yet published, refuses the request (`class_selection_ambiguous`). Give
+  classes distinct access levels or declare them on separate DataSources.
 - **`effective_on` and publications are Server-side acts.** Matrix does not
   create them or collections. Setting up collection bindings and publications is
   manual operator work.

@@ -716,6 +716,8 @@ deny egress requires the source host to appear in its asset allowlist.
 1. Authenticate bearer token in constant time and bind tenant/role.
 2. Load the exact immutable asset version and validate intent contract version.
 3. Resolve the authorization class/effective principal and effective ceilings.
+   Permitted classes tied at the highest access level are refused
+   (`class_selection_ambiguous`) before the source is contacted.
 4. Reserve request budget atomically in PostgreSQL.
 5. Bind typed parameters or validate a semantic selection.
 6. Compile/authorize; execute with deadline/cancellation behavior advertised by

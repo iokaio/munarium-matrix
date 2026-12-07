@@ -15,6 +15,15 @@ must be submitted again. Matrix 1.5.2 adds the additive
 [migrations](../../src/munarium-matrix-store/migrations/) 0011 through 0016 at
 startup; see the [release notes](../../CHANGELOG.md).
 
+Matrix 1.5.3 is prepared and not yet published; its Helm chart is `0.3.3` and
+it still targets Server 1.5.2. It adds no migration. Before moving to it, check
+each `per_class_principals` DataSource for classes that share its highest access
+level. Verification of that source's contracts and views is refused with
+`class_selection_ambiguous` after the upgrade, and so is an interactive query
+from a session that dominates more than one of those classes. Give the classes
+distinct access levels, or declare them on separate DataSources; see
+[how a class is chosen](../guides/mode-b-query.md#how-a-class-is-chosen).
+
 ## Before restarting Matrix
 
 1. Back up the Matrix PostgreSQL database and use the schema-owning Matrix

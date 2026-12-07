@@ -12,7 +12,10 @@ provider, never writes a server table, and never issues DDL or DML against a
 customer source.
 
 
-> **Status.** Munarium Matrix **1.5.2** was published on 2026-12-06 as
+> **Status.** This checkout is Munarium Matrix **1.5.3**, prepared for release and
+> not yet published. It refuses a class selection that 1.5.2 resolved by
+> declaration order; see the [release notes](CHANGELOG.md).
+> Munarium Matrix **1.5.2** was published on 2026-12-06 as
 > `docker.io/iokaio/munarium-matrix:1.5.2`; [CONTAINER.md](CONTAINER.md) records its
 > digest and signature check. It adds a local folder source, dated query documents
 > and per-class source credentials to 1.5’s Mode A data sources and document sync
@@ -109,7 +112,7 @@ This repository holds Matrix, its contract, and its Python, .NET and Java
 clients ([clients/](clients/README.md)). They moved from
 [iokaio/munarium](https://github.com/iokaio/munarium) beside Munarium Server,
 which stays there. The service, container image, Helm app version and clients
-share version 1.5.2.
+share one version: 1.5.3 in this checkout, and 1.5.2 as last published.
 
 `iokaio/munarium` includes this repository as a Git submodule at `matrix/`, so
 Server and Matrix can be read side by side from one checkout

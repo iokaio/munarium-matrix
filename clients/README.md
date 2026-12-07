@@ -30,9 +30,10 @@ and query-document control; see the [gRPC reference](../docs/api/grpc.md).
 | Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | 1.5.1; 1.5.2 pending | [Java](java/README.md#install) |
 
 Registry versions were verified on **2026-12-06**. The source manifests here
-are **1.5.2**, which PyPI and NuGet hold. The Java 1.5.2 release had not reached
-Maven Central when checked; 1.5.1 was the newest version there. Versions before
-1.5.2 are superseded. Installing from a registry is the normal path; each
+are **1.5.3**, prepared for release and not yet published; its client API is
+the same as 1.5.2. PyPI and NuGet hold 1.5.2. The Java 1.5.2 release had not
+reached Maven Central when checked; 1.5.1 was the newest version there.
+Versions before 1.5.2 are superseded. Installing from a registry is the normal path; each
 language README also shows how to build from a checkout.
 
 For a local folder, use the typed helpers shown in the [Python](python/README.md#folder-documents),
@@ -59,7 +60,7 @@ registry already has.
 **[`compatibility.json`](compatibility.json) is the authoritative record.** It
 names the Matrix release the clients target (`target_matrix`, which must be
 the version this checkout builds) and the Matrix minors each client supports:
-**1.5 and 1.0** for the 1.5.2 clients. The window covers the target minor and
+**1.5 and 1.0** for the 1.5.3 clients. The window covers the target minor and
 the previous released Matrix minor. Matrix 1.1 through 1.4 were never
 released. Existing client methods use REST operations available in both minors.
 

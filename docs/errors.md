@@ -67,6 +67,7 @@ listed here.
 | `adapter_not_available` | not_covered | This build has no registered adapter or document connector for the kind named by the asset. See the [adapter support matrix](adapters/build-matrix.md) and [document connector registration](adapters/document-sources.md#registration-in-15). |
 | `policy_denied` | denied | The authorization class does not permit this read. |
 | `policy_delegation_unavailable` | denied | The selected authorization class or its credential cannot be used for the operation. Check the source's class declaration and adapter support. |
+| `class_selection_ambiguous` | denied | Two or more authorization classes share the highest access level, so there is no single class to read under. Interactive mode B compares the classes the session dominates; contract and view verification compare every class the source declares. Nothing is executed and no budget is spent. The message names the tied classes and the level. Explicit class selection is not available in this release: give the classes distinct access levels, or declare them on separate DataSources. See [how a class is chosen](guides/mode-b-query.md#how-a-class-is-chosen). |
 | `sync_destination_not_isolated` | denied | Matrix cannot verify separate destinations for a multi-class sync. Give each class its own destination, or split the source. |
 | `too_many_classes` | invalid | A collection carries exactly one class; this asset asked for several. |
 | `required_evidence_not_permitted` | denied | The session cannot see evidence the answer would need. |

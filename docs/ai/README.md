@@ -19,6 +19,11 @@ clients are published at 1.5.2; the Java client's 1.5.2 was pending on Maven
 Central when checked that day. The wire contract shared with the Server is
 unchanged at `0.1.0`.
 
+The checkout itself is Matrix **1.5.3**, prepared for release and not yet
+published. It differs from 1.5.2 in one behavior: a class selection that 1.5.2
+resolved by declaration order is refused with `class_selection_ambiguous`
+([overview](overview.md#authorization-classes-and-credentials)).
+
 ## Pages
 
 - [Overview](overview.md): what Matrix is, why it exists, the architecture, the

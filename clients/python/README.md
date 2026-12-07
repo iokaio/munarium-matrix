@@ -19,8 +19,8 @@ Or install from the repository root:
 python -m pip install ./clients/python
 ```
 
-PyPI had **1.5.2** as of 2026-12-06, the version of this checkout, with
-folder-source and query-document helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
+PyPI had **1.5.2** as of 2026-12-06, with folder-source and query-document
+helpers. The checkout is **1.5.3**, prepared for release with the same API. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
 One runtime dependency, `httpx` — the same choice the server's Python client
 made, for the same reasons: one library for sync and async, a timeout that is
@@ -178,7 +178,7 @@ example of the YAML accepted by `apply`; the client forwards it unchanged.
 Its [emulator fixture](../../fixtures/cosmos-query/README.md) exercises the
 class-bound adapter through the query worker.
 
-This package targets Matrix `1.5.2` and supports the existing client operations
+This package targets Matrix `1.5.3` and supports the existing client operations
 on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
 assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source
 and denial operations require Matrix 1.5 and direct REST calls. See the

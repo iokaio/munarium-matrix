@@ -697,6 +697,9 @@ fn job_lease_secs() -> i64 {
 mod class_integration;
 
 #[cfg(test)]
+mod class_selection;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{AuthMode, Config, Role};
