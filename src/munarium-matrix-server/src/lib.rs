@@ -8,8 +8,12 @@
 //!
 //! `munarium-matrix` — one binary, one role, three listeners at most.
 //!
-//!   :8180  REST (registry on the control role; meta on every role)
-//!   :9190  ops: /healthz, /readyz, /metrics
+//!   :8180  REST (registry on the control role; meta on every role), TLS
+//!   :50151 gRPC (query and control roles), TLS
+//!   :9190  ops: /healthz, /readyz, /metrics, plain HTTP by design
+//!
+//! REST and gRPC serve TLS unless `MUNARIUM_MATRIX_TLS=disabled`; see
+//! [`tls`].
 //!
 //! Startup order is the design, copied from the server because it earned it:
 //! **everything checkable without side effects fails before a port is bound.**
@@ -42,6 +46,7 @@ pub mod rest;
 pub mod roles;
 pub mod runtime;
 pub mod state;
+pub mod tls;
 
 use config::Config;
 use std::sync::atomic::Ordering;
@@ -130,6 +135,11 @@ pub async fn run() {
         contract = munarium_matrix_core::CONTRACT_VERSION,
         "munarium-matrix starting"
     );
+    // One warning per transport opt-out, so a plaintext deployment says so
+    // every time it starts.
+    for warning in config.transport.opt_out_warnings() {
+        tracing::warn!("{warning}");
+    }
 
     // Step 4: the store. Exit 1 — the environment was plausible, the world said no.
     let url = config.database_url.clone().expect("checked in Config");
@@ -158,6 +168,7 @@ pub async fn run() {
                 url,
                 &token,
                 std::time::Duration::from_secs(10),
+                &config.transport.outbound,
             ) {
                 Ok(client) => {
                     use munarium_matrix_server_client::ServerClient as _;
@@ -244,7 +255,15 @@ pub async fn run() {
             std::process::exit(1);
         }
     };
-    tracing::info!(addr = %rest_addr, "REST plane listening");
+    let rest_tls = match &state.config.transport.listener {
+        tls::ListenerTls::Enabled(cert) => Some(cert.clone()),
+        tls::ListenerTls::Disabled => None,
+    };
+    tracing::info!(
+        addr = %rest_addr,
+        tls = rest_tls.is_some(),
+        "REST plane listening"
+    );
 
     let ops_state = state.clone();
     // An ops bind failure is a WARNING, not a death: losing the scrape target
@@ -278,10 +297,13 @@ pub async fn run() {
         if state.config.role.serves_query() || state.config.role.serves_control() {
             let grpc_state = state.clone();
             let notify = grpc_shutdown.clone();
-            tracing::info!(addr = %addr, "gRPC plane listening");
+            let grpc_tls = rest_tls.as_ref().map(|cert| cert.grpc_config());
+            tracing::info!(addr = %addr, tls = grpc_tls.is_some(), "gRPC plane listening");
             tokio::spawn(async move {
-                if let Err(e) =
-                    grpc::serve(grpc_state, addr, async move { notify.notified().await }).await
+                if let Err(e) = grpc::serve(grpc_state, addr, grpc_tls, async move {
+                    notify.notified().await
+                })
+                .await
                 {
                     // FATAL, like a REST bind failure: a plane the config asked
                     // for and did not get is a misconfiguration, and a process
@@ -291,7 +313,7 @@ pub async fn run() {
                     // (the bind refusal, usually) is in the source chain. Found
                     // 2026-08-29 on a Windows dev box where 50151 sat inside a
                     // Hyper-V excluded port range.
-                    let cause = std::error::Error::source(&e)
+                    let cause = std::error::Error::source(&*e)
                         .map(|c| c.to_string())
                         .unwrap_or_default();
                     tracing::error!(error = %e, cause = %cause, addr = %addr, "startup error: gRPC plane");
@@ -312,18 +334,34 @@ pub async fn run() {
     let workers = roles::spawn(state.clone());
 
     let shutdown_state = state.clone();
-    let server = axum::serve(rest_listener, rest::router(state.clone())).with_graceful_shutdown(
-        async move {
-            shutdown_signal().await;
-            // Flip readiness FIRST, then drain: a load balancer needs a
-            // window to stop routing before in-flight work finishes.
-            shutdown_state.draining.store(true, Ordering::Relaxed);
-            grpc_shutdown.notify_waiters();
-            tracing::info!("draining");
+    let shutdown = async move {
+        shutdown_signal().await;
+        // Flip readiness FIRST, then drain: a load balancer needs a
+        // window to stop routing before in-flight work finishes.
+        shutdown_state.draining.store(true, Ordering::Relaxed);
+        grpc_shutdown.notify_waiters();
+        tracing::info!("draining");
+    };
+    let app = rest::router(state.clone());
+    // One port, one protocol: with TLS on, only completed handshakes reach
+    // the router, and plain HTTP to the port is never answered.
+    let served = match rest_tls {
+        Some(cert) => match tls::TlsListener::new(rest_listener, cert.rest_config()) {
+            Ok(listener) => {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown)
+                    .await
+            }
+            Err(e) => Err(e),
         },
-    );
+        None => {
+            axum::serve(rest_listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+    };
 
-    if let Err(e) = server.await {
+    if let Err(e) = served {
         tracing::error!(error = %e, "REST plane stopped");
         std::process::exit(1);
     }

@@ -622,6 +622,7 @@ mod tests {
             admin_enabled: false,
             boot_secret: "fixture".into(),
             operator: None,
+            transport: crate::tls::Transport::plaintext(),
         };
         let state = AppState::new(config, store.clone());
         let caller = Caller::new(tenant.clone(), "rw");

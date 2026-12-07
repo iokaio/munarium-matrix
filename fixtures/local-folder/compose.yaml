@@ -65,6 +65,11 @@ services:
       MUNARIUM_MATRIX_SERVER_TOKEN_REF: env:FOLDER_SERVER_TOKEN
       FOLDER_SERVER_TOKEN: folder-server
       MUNARIUM_MATRIX_GRPC_ADDR: disabled
+      # Plain HTTP between the two containers, by explicit setting: Matrix
+      # 1.6.0 serves TLS and requires https:// peers by default. Matrix 1.5.x
+      # ignores both. Loopback-only evaluation; see docs/security/transport.md.
+      MUNARIUM_MATRIX_TLS: disabled
+      MUNARIUM_MATRIX_OUTBOUND_TLS: optional
     volumes:
       - ./:/folder-root:ro
     ports:

@@ -94,10 +94,14 @@ pub struct OperatorSettings {
     /// Where the mapping was read from, for messages.
     pub map_file: String,
     pub map: OperatorMap,
+    /// `MUNARIUM_MATRIX_OUTBOUND_TLS` and the CA bundle: whether the issuer
+    /// may be `http://`, and which authorities its certificate may chain to.
+    pub outbound: munarium_matrix_server_client::OutboundTls,
 }
 
 impl OperatorSettings {
-    /// Validate the parts. Every failure is a startup error.
+    /// Validate the parts, under the default outbound rule (`https://` only,
+    /// the built-in public roots). Every failure is a startup error.
     pub fn new(
         issuer: &str,
         audience: &str,
@@ -105,8 +109,28 @@ impl OperatorSettings {
         map_file: &str,
         map_text: &str,
     ) -> Result<Self, String> {
+        Self::new_with_outbound(
+            issuer,
+            audience,
+            jwks_url,
+            map_file,
+            map_text,
+            munarium_matrix_server_client::OutboundTls::required(),
+        )
+    }
+
+    /// As [`Self::new`], under the configured outbound rule: the issuer and
+    /// key-set addresses must be `https://` unless it is `optional`.
+    pub fn new_with_outbound(
+        issuer: &str,
+        audience: &str,
+        jwks_url: Option<&str>,
+        map_file: &str,
+        map_text: &str,
+        outbound: munarium_matrix_server_client::OutboundTls,
+    ) -> Result<Self, String> {
         let issuer = issuer.trim().to_string();
-        check_url("MUNARIUM_MATRIX_OPERATOR_ISSUER", &issuer)?;
+        outbound.check_url("MUNARIUM_MATRIX_OPERATOR_ISSUER", &issuer)?;
         if issuer.contains('#') || issuer.contains('?') {
             return Err(
                 "MUNARIUM_MATRIX_OPERATOR_ISSUER must not contain a query or fragment".into(),
@@ -118,7 +142,7 @@ impl OperatorSettings {
         }
         let jwks_url = match jwks_url.map(str::trim).filter(|u| !u.is_empty()) {
             Some(u) => {
-                check_url("MUNARIUM_MATRIX_OPERATOR_JWKS_URL", u)?;
+                outbound.check_url("MUNARIUM_MATRIX_OPERATOR_JWKS_URL", u)?;
                 Some(u.to_string())
             }
             None => None,
@@ -131,26 +155,8 @@ impl OperatorSettings {
             jwks_url,
             map_file: map_file.to_string(),
             map,
+            outbound,
         })
-    }
-}
-
-/// An `https` URL, or `http` to a loopback host. Keys fetched over plain
-/// HTTP from anywhere else could be replaced on the way.
-fn check_url(name: &str, value: &str) -> Result<(), String> {
-    let url = reqwest::Url::parse(value).map_err(|e| format!("{name} is not a URL: {e}"))?;
-    let loopback = url.host_str().is_some_and(|h| {
-        let h = h.trim_start_matches('[').trim_end_matches(']');
-        h == "localhost"
-            || h.parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    match url.scheme() {
-        "https" => Ok(()),
-        "http" if loopback => Ok(()),
-        other => Err(format!(
-            "{name} must use https (http is accepted only for a loopback host), got '{other}'"
-        )),
     }
 }
 
@@ -502,6 +508,7 @@ pub struct HttpKeySource {
     client: Result<reqwest::Client, String>,
     issuer: String,
     jwks_url: Option<String>,
+    outbound: munarium_matrix_server_client::OutboundTls,
 }
 
 impl HttpKeySource {
@@ -515,7 +522,11 @@ impl HttpKeySource {
         connect: Duration,
         request: Duration,
     ) -> Self {
-        let client = reqwest::Client::builder()
+        // The outbound builder: the CA bundle, and HTTPS-only unless
+        // MUNARIUM_MATRIX_OUTBOUND_TLS=optional.
+        let client = settings
+            .outbound
+            .client_builder()
             .dns_resolver(Arc::new(HickoryResolver::default()))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(connect)
@@ -526,6 +537,7 @@ impl HttpKeySource {
             client,
             issuer: settings.issuer.clone(),
             jwks_url: settings.jwks_url.clone(),
+            outbound: settings.outbound.clone(),
         }
     }
 
@@ -597,7 +609,8 @@ impl KeySource for HttpKeySource {
                     .and_then(|v| v.as_str())
                     .ok_or("issuer discovery: no jwks_uri")?
                     .to_string();
-                check_url("jwks_uri", &jwks_uri)
+                self.outbound
+                    .check_url("jwks_uri", &jwks_uri)
                     .map_err(|_| "issuer discovery: jwks_uri is not https".to_string())?;
                 jwks_uri
             }
@@ -1468,13 +1481,34 @@ operators:
         assert_eq!(OperatorMap::parse(MAP).unwrap().matrix_rules(), 3);
     }
 
+    /// The issuer follows MUNARIUM_MATRIX_OUTBOUND_TLS: `required` (the
+    /// default) refuses plain HTTP everywhere, loopback included; `optional`
+    /// accepts it as written. Neither accepts another scheme.
     #[test]
-    fn settings_refuse_plain_http_except_loopback() {
+    fn settings_follow_the_outbound_rule_for_plain_http() {
         let ok = |i: &str| OperatorSettings::new(i, "aud", None, "m", MAP);
         assert!(ok("https://login.example/v2.0").is_ok());
-        assert!(ok("http://127.0.0.1:8080/default").is_ok());
-        assert!(ok("http://localhost:8080/default").is_ok());
-        assert!(ok("http://issuer.internal/default").is_err());
+        for http in [
+            "http://127.0.0.1:8080/default",
+            "http://localhost:8080/default",
+            "http://issuer.internal/default",
+        ] {
+            let err = ok(http).unwrap_err();
+            assert!(
+                err.contains("MUNARIUM_MATRIX_OUTBOUND_TLS"),
+                "{http}: {err}"
+            );
+            let optional = OperatorSettings::new_with_outbound(
+                http,
+                "aud",
+                None,
+                "m",
+                MAP,
+                munarium_matrix_server_client::OutboundTls::optional(),
+            );
+            assert!(optional.is_ok(), "{http}");
+        }
+        assert!(ok("ftp://issuer.internal/default").is_err());
         assert!(ok("https://login.example/v2.0#frag").is_err());
         assert!(OperatorSettings::new("https://i.example", " ", None, "m", MAP).is_err());
         assert!(OperatorSettings::new(

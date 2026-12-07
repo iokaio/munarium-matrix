@@ -1,0 +1,842 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Transport security, with certificates generated for each run.
+//!
+//! - startup: every way the listener settings can be wrong is an error that
+//!   names the setting, and the outbound rule refuses `http://` peers;
+//! - the listeners: REST and gRPC answer over TLS, and plain HTTP to the
+//!   port is not answered;
+//! - outbound to a stub Server and a stub issuer: an untrusted, wrongly
+//!   named or expired certificate is refused, a plaintext peer behind an
+//!   `https://` address is not retried in plaintext, and the token is sent in
+//!   none of these;
+//! - a source test that fails on any `danger_accept_invalid_*` call.
+//!
+//! No certificate or key is committed: each test makes its own CA and leaves
+//! in a fresh temporary directory, and nothing outside it is touched.
+
+use super::*;
+use crate::config::Config;
+use munarium_matrix_server_client::{HttpServerClient, ServerClient as _};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+// ---------------------------------------------------------------------------
+// certificates, generated per run
+// ---------------------------------------------------------------------------
+
+struct Ca {
+    pem: String,
+    cert: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+struct Leaf {
+    cert_pem: String,
+    key_pem: String,
+}
+
+impl Ca {
+    fn new(name: &str) -> Self {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        Self {
+            pem: cert.pem(),
+            cert,
+            key,
+        }
+    }
+
+    /// A server leaf for `names`; `expired` puts its validity in the past.
+    fn leaf(&self, names: &[&str], expired: bool) -> Leaf {
+        let mut params =
+            rcgen::CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+                .unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, names[0]);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        if expired {
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        }
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        Leaf {
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+        }
+    }
+
+    fn outbound(&self) -> OutboundTls {
+        OutboundTls::required()
+            .with_ca_bundle_pem("ca.crt", self.pem.as_bytes())
+            .unwrap()
+    }
+}
+
+/// The usual leaf: the names a local caller uses.
+fn local_leaf(ca: &Ca) -> Leaf {
+    ca.leaf(&["localhost", "127.0.0.1"], false)
+}
+
+/// A fresh directory for one test's files, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("m09-tls-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn write(&self, name: &str, contents: &[u8]) -> String {
+        let path = self.0.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.to_string_lossy().to_string()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An environment for `from_lookup`: keys without the prefix, blanks unset.
+fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let map: BTreeMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    move |key: &str| map.get(key).filter(|v| !v.trim().is_empty()).cloned()
+}
+
+fn transport(pairs: &[(&str, &str)]) -> Result<Transport, String> {
+    Transport::from_lookup(&lookup(pairs))
+}
+
+// ---------------------------------------------------------------------------
+// startup
+// ---------------------------------------------------------------------------
+
+/// With no certificate and no opt-out, configuration fails and names the
+/// setting and the opt-out. `run` exits with status 2 on a configuration
+/// error before it connects to the store, binds a port or spawns a worker.
+#[test]
+fn no_certificate_and_no_opt_out_is_a_startup_error() {
+    let err = transport(&[]).unwrap_err();
+    assert!(err.contains("MUNARIUM_MATRIX_TLS_CERT_FILE"), "{err}");
+    assert!(err.contains("MUNARIUM_MATRIX_TLS=disabled"), "{err}");
+
+    // The same through the whole configuration, as the binary reads it.
+    let err = Config::from_lookup(&lookup(&[
+        ("AUTH_MODE", "disabled"),
+        ("DATABASE_URL", "postgres://unused"),
+    ]))
+    .unwrap_err();
+    assert!(err.contains("MUNARIUM_MATRIX_TLS_CERT_FILE"), "{err}");
+}
+
+#[test]
+fn each_listener_file_problem_names_its_setting() {
+    let ca = Ca::new("m09 startup CA");
+    let leaf = local_leaf(&ca);
+    let other = local_leaf(&ca);
+    let dir = TempDir::new();
+    let cert = dir.write("tls.crt", leaf.cert_pem.as_bytes());
+    let key = dir.write("tls.key", leaf.key_pem.as_bytes());
+    let other_key = dir.write("other.key", other.key_pem.as_bytes());
+    let not_pem = dir.write("not-pem.txt", b"this is not PEM\n");
+    // A key file that is broken PEM, with a marker that must never be echoed.
+    let broken_key = dir.write(
+        "broken.key",
+        b"-----BEGIN PRIVATE KEY-----\nMARKER-KEY-CONTENT!!\n-----END PRIVATE KEY-----\n",
+    );
+    let missing = dir.0.join("absent.pem").to_string_lossy().to_string();
+    let a_directory = dir.0.to_string_lossy().to_string();
+
+    // The good pair loads.
+    let ok = transport(&[("TLS_CERT_FILE", &cert), ("TLS_KEY_FILE", &key)]).unwrap();
+    assert!(matches!(ok.listener, ListenerTls::Enabled(_)));
+    assert!(ok.opt_out_warnings().is_empty(), "no opt-out, no warning");
+
+    let cases: Vec<(&str, Vec<(&str, &str)>, &str)> = vec![
+        (
+            "key unset",
+            vec![("TLS_CERT_FILE", &cert)],
+            "MUNARIUM_MATRIX_TLS_KEY_FILE",
+        ),
+        (
+            "cert unset",
+            vec![("TLS_KEY_FILE", &key)],
+            "MUNARIUM_MATRIX_TLS_CERT_FILE",
+        ),
+        (
+            "cert missing",
+            vec![("TLS_CERT_FILE", &missing), ("TLS_KEY_FILE", &key)],
+            "MUNARIUM_MATRIX_TLS_CERT_FILE",
+        ),
+        (
+            "key missing",
+            vec![("TLS_CERT_FILE", &cert), ("TLS_KEY_FILE", &missing)],
+            "MUNARIUM_MATRIX_TLS_KEY_FILE",
+        ),
+        (
+            "cert unreadable",
+            vec![("TLS_CERT_FILE", &a_directory), ("TLS_KEY_FILE", &key)],
+            "MUNARIUM_MATRIX_TLS_CERT_FILE",
+        ),
+        (
+            "key unreadable",
+            vec![("TLS_CERT_FILE", &cert), ("TLS_KEY_FILE", &a_directory)],
+            "MUNARIUM_MATRIX_TLS_KEY_FILE",
+        ),
+        (
+            "cert not PEM",
+            vec![("TLS_CERT_FILE", &not_pem), ("TLS_KEY_FILE", &key)],
+            "MUNARIUM_MATRIX_TLS_CERT_FILE",
+        ),
+        (
+            "key not PEM",
+            vec![("TLS_CERT_FILE", &cert), ("TLS_KEY_FILE", &not_pem)],
+            "MUNARIUM_MATRIX_TLS_KEY_FILE",
+        ),
+        (
+            "key broken PEM",
+            vec![("TLS_CERT_FILE", &cert), ("TLS_KEY_FILE", &broken_key)],
+            "MUNARIUM_MATRIX_TLS_KEY_FILE",
+        ),
+        (
+            "key is a cert",
+            vec![("TLS_CERT_FILE", &cert), ("TLS_KEY_FILE", &cert)],
+            "MUNARIUM_MATRIX_TLS_KEY_FILE",
+        ),
+        (
+            "mismatched",
+            vec![("TLS_CERT_FILE", &cert), ("TLS_KEY_FILE", &other_key)],
+            "does not match",
+        ),
+        (
+            "unknown value",
+            vec![
+                ("TLS", "on"),
+                ("TLS_CERT_FILE", &cert),
+                ("TLS_KEY_FILE", &key),
+            ],
+            "MUNARIUM_MATRIX_TLS must be enabled or disabled",
+        ),
+        (
+            "disabled with cert",
+            vec![("TLS", "disabled"), ("TLS_CERT_FILE", &cert)],
+            "MUNARIUM_MATRIX_TLS_CERT_FILE",
+        ),
+        (
+            "disabled with key",
+            vec![("TLS", "disabled"), ("TLS_KEY_FILE", &key)],
+            "MUNARIUM_MATRIX_TLS_KEY_FILE",
+        ),
+        (
+            "outbound unknown",
+            vec![("TLS", "disabled"), ("OUTBOUND_TLS", "off")],
+            "MUNARIUM_MATRIX_OUTBOUND_TLS must be required or optional",
+        ),
+        (
+            "bundle missing",
+            vec![("TLS", "disabled"), ("CA_BUNDLE_FILE", &missing)],
+            "MUNARIUM_MATRIX_CA_BUNDLE_FILE",
+        ),
+        (
+            "bundle not PEM",
+            vec![("TLS", "disabled"), ("CA_BUNDLE_FILE", &not_pem)],
+            "MUNARIUM_MATRIX_CA_BUNDLE_FILE",
+        ),
+    ];
+    for (why, pairs, expect) in cases {
+        let err = transport(&pairs).expect_err(why);
+        assert!(err.contains(expect), "{why}: {err}");
+        assert!(
+            !err.contains("MARKER-KEY-CONTENT"),
+            "{why}: a key's contents are never echoed: {err}"
+        );
+    }
+}
+
+/// Each opt-out is one warning naming its setting; with TLS disabled and
+/// outbound required, exactly one.
+#[test]
+fn each_opt_out_logs_exactly_one_warning() {
+    let disabled = transport(&[("TLS", "disabled")]).unwrap();
+    let warnings = disabled.opt_out_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("MUNARIUM_MATRIX_TLS=disabled"));
+
+    let both = transport(&[("TLS", "disabled"), ("OUTBOUND_TLS", "optional")]).unwrap();
+    let warnings = both.opt_out_warnings();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[1].starts_with("MUNARIUM_MATRIX_OUTBOUND_TLS=optional"));
+}
+
+/// The outbound rule applies to the Server address and the issuer when the
+/// configuration is read: `http://` is a startup error unless `optional`.
+#[test]
+fn a_plaintext_peer_address_is_a_startup_error_unless_optional() {
+    let dir = TempDir::new();
+    let map = dir.write(
+        "map.yaml",
+        b"version: 1\noperators:\n  - match: { subject: a }\n    tenant: acme\n    matrix: [mgmt]\n",
+    );
+    let base = [
+        ("TLS", "disabled"),
+        ("AUTH_MODE", "static"),
+        ("STATIC_TOKENS", "t:acme:rw"),
+        ("DATABASE_URL", "postgres://unused"),
+    ];
+    let with = |extra: &[(&'static str, &str)]| {
+        let mut pairs: Vec<(&str, &str)> = base.to_vec();
+        pairs.extend_from_slice(extra);
+        Config::from_lookup(&lookup(&pairs))
+    };
+
+    let err = with(&[("SERVER_URL", "http://server:8080")]).unwrap_err();
+    assert!(err.contains("MUNARIUM_MATRIX_SERVER_URL"), "{err}");
+    assert!(
+        err.contains("MUNARIUM_MATRIX_OUTBOUND_TLS=optional"),
+        "{err}"
+    );
+    // Loopback is no exception.
+    assert!(with(&[("SERVER_URL", "http://127.0.0.1:8080")]).is_err());
+    assert!(with(&[("SERVER_URL", "https://server:8080")]).is_ok());
+    let optional = with(&[
+        ("SERVER_URL", "http://server:8080"),
+        ("OUTBOUND_TLS", "optional"),
+    ]);
+    assert!(optional.is_ok(), "{optional:?}");
+
+    let operator = [
+        ("OPERATOR_AUTH", "oidc"),
+        ("OPERATOR_ISSUER", "http://issuer.example/t"),
+        ("OPERATOR_AUDIENCE", "aud"),
+        ("OPERATOR_MAP_FILE", map.as_str()),
+    ];
+    let err = with(&operator).unwrap_err();
+    assert!(err.contains("MUNARIUM_MATRIX_OPERATOR_ISSUER"), "{err}");
+    let mut relaxed = operator.to_vec();
+    relaxed.push(("OUTBOUND_TLS", "optional"));
+    assert!(with(&relaxed).is_ok());
+}
+
+/// With every opt-out set, the configuration is what 1.5.3 read.
+#[test]
+fn every_opt_out_set_reads_as_before() {
+    let config = Config::from_lookup(&lookup(&[
+        ("TLS", "disabled"),
+        ("OUTBOUND_TLS", "optional"),
+        ("AUTH_MODE", "disabled"),
+        ("DATABASE_URL", "postgres://unused"),
+        ("SERVER_URL", "http://server:8080"),
+    ]))
+    .unwrap();
+    assert!(matches!(config.transport.listener, ListenerTls::Disabled));
+    assert_eq!(config.server_url.as_deref(), Some("http://server:8080"));
+}
+
+/// Paths are shown; file contents never are, not even in a debug dump.
+#[test]
+fn transport_settings_never_print_file_contents() {
+    let ca = Ca::new("m09 marker CA");
+    let leaf = local_leaf(&ca);
+    let dir = TempDir::new();
+    let cert = dir.write("tls.crt", leaf.cert_pem.as_bytes());
+    let key = dir.write("tls.key", leaf.key_pem.as_bytes());
+    let bundle = dir.write("ca.crt", ca.pem.as_bytes());
+    let t = transport(&[
+        ("TLS_CERT_FILE", &cert),
+        ("TLS_KEY_FILE", &key),
+        ("CA_BUNDLE_FILE", &bundle),
+    ])
+    .unwrap();
+    let printed = format!("{t:?}");
+    assert!(
+        printed.contains("tls.crt") && printed.contains("tls.key") && printed.contains("ca.crt")
+    );
+    for marker in [
+        "BEGIN",
+        "PRIVATE",
+        &leaf.key_pem[40..80],
+        &leaf.cert_pem[40..80],
+        &ca.pem[40..80],
+    ] {
+        assert!(!printed.contains(marker), "{marker} in {printed}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the listeners
+// ---------------------------------------------------------------------------
+
+fn listener_cert(leaf: &Leaf) -> ListenerCert {
+    ListenerCert::from_pem(
+        "tls.crt",
+        leaf.cert_pem.as_bytes(),
+        "tls.key",
+        leaf.key_pem.as_bytes(),
+    )
+    .unwrap()
+}
+
+/// Serve `app` over TLS on a loopback port.
+async fn serve_tls(leaf: &Leaf, app: axum::Router) -> SocketAddr {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let listener = TlsListener::new(tcp, listener_cert(leaf).rest_config()).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+fn test_state() -> Arc<crate::state::AppState> {
+    let config = Config::from_lookup(&lookup(&[
+        ("TLS", "disabled"),
+        ("AUTH_MODE", "disabled"),
+        ("DATABASE_URL", "postgres://unused"),
+    ]))
+    .unwrap();
+    crate::state::AppState::new(
+        config,
+        munarium_matrix_store::MatrixStore::disconnected_for_tests(),
+    )
+}
+
+/// Send raw bytes to a port and return whatever comes back before it closes.
+async fn raw_exchange(addr: SocketAddr, bytes: &[u8]) -> Vec<u8> {
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(bytes).await.unwrap();
+    let mut back = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut back)).await;
+    back
+}
+
+#[tokio::test]
+async fn rest_answers_over_tls_and_not_in_plain_http() {
+    let ca = Ca::new("m09 REST CA");
+    let leaf = local_leaf(&ca);
+    let addr = serve_tls(&leaf, crate::rest::router(test_state())).await;
+
+    // HTTPS with the CA: answered, over HTTP/2 by ALPN, and over HTTP/1.1.
+    let client = ca.outbound().client_builder().build().unwrap();
+    let resp = client
+        .get(format!("https://127.0.0.1:{}/version", addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.version(), reqwest::Version::HTTP_2, "ALPN chose h2");
+    let http1 = ca.outbound().client_builder().http1_only().build().unwrap();
+    let resp = http1
+        .get(format!("https://127.0.0.1:{}/version", addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.version(), reqwest::Version::HTTP_11);
+
+    // No fallback: plain HTTP to the TLS port gets no HTTP answer.
+    let back = raw_exchange(addr, b"GET /version HTTP/1.1\r\nhost: x\r\n\r\n").await;
+    assert!(
+        !back.starts_with(b"HTTP/"),
+        "plain HTTP was answered: {:?}",
+        String::from_utf8_lossy(&back)
+    );
+    let plain = OutboundTls::optional().client_builder().build().unwrap();
+    assert!(plain
+        .get(format!("http://127.0.0.1:{}/version", addr.port()))
+        .send()
+        .await
+        .is_err());
+
+    // And the port still serves TLS after the plaintext attempt.
+    assert_eq!(
+        client
+            .get(format!("https://127.0.0.1:{}/version", addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+/// A client that never finishes its handshake does not hold up others.
+#[tokio::test]
+async fn a_stalled_handshake_does_not_block_other_clients() {
+    let ca = Ca::new("m09 stall CA");
+    let leaf = local_leaf(&ca);
+    let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+    let addr = serve_tls(&leaf, app).await;
+    let _stalled = TcpStream::connect(addr).await.unwrap();
+    let client = ca.outbound().client_builder().build().unwrap();
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .get(format!("https://127.0.0.1:{}/", addr.port()))
+            .send(),
+    )
+    .await
+    .expect("answered while another handshake stalls")
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn grpc_answers_over_tls_and_not_in_plaintext() {
+    munarium_matrix_adapter::install_crypto_provider();
+    let ca = Ca::new("m09 gRPC CA");
+    let leaf = local_leaf(&ca);
+    let cert = listener_cert(&leaf);
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(crate::grpc::serve(
+        test_state(),
+        addr,
+        Some(cert.grpc_config()),
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    // Wait for the port.
+    for _ in 0..100 {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let tls = tonic::transport::ClientTlsConfig::new()
+        .ca_certificate(tonic::transport::Certificate::from_pem(&ca.pem))
+        .domain_name("localhost");
+    let channel = tonic::transport::Channel::from_shared(format!("https://127.0.0.1:{port}"))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect()
+        .await
+        .expect("TLS gRPC connects");
+    let mut health = tonic_health::pb::health_client::HealthClient::new(channel);
+    let status = health
+        .check(tonic_health::pb::HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .expect("health over TLS")
+        .into_inner()
+        .status;
+    assert_eq!(
+        status,
+        tonic_health::pb::health_check_response::ServingStatus::Serving as i32
+    );
+
+    // Plaintext HTTP/2 to the same port is not served.
+    let plain = async {
+        let channel = tonic::transport::Channel::from_shared(format!("http://127.0.0.1:{port}"))
+            .unwrap()
+            .connect()
+            .await?;
+        tonic_health::pb::health_client::HealthClient::new(channel)
+            .check(tonic_health::pb::HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .map_err(|s| Box::new(s) as Box<dyn std::error::Error + Send + Sync>)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let plain = tokio::time::timeout(Duration::from_secs(10), plain)
+        .await
+        .expect("a plaintext call ends");
+    assert!(
+        plain.is_err(),
+        "plaintext gRPC was answered on the TLS port"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = served.await;
+}
+
+// ---------------------------------------------------------------------------
+// outbound, to a stub Server
+// ---------------------------------------------------------------------------
+
+const TOKEN: &str = "m09-server-token-marker";
+
+/// A stub Server's `/version`; records each request's HTTP version and
+/// whether it carried the token.
+#[derive(Clone, Default)]
+struct Seen(Arc<Mutex<Vec<(reqwest::Version, bool)>>>);
+
+fn stub_server(seen: Seen) -> axum::Router {
+    axum::Router::new().route(
+        "/version",
+        axum::routing::get(move |req: axum::extract::Request| {
+            let seen = seen.clone();
+            async move {
+                let token = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains(TOKEN));
+                seen.0.lock().unwrap().push((req.version(), token));
+                axum::Json(serde_json::json!({ "version": "1.6.0" }))
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn the_server_client_trusts_the_bundle_and_negotiates_h2() {
+    let ca = Ca::new("m09 outbound CA");
+    let seen = Seen::default();
+    let addr = serve_tls(&local_leaf(&ca), stub_server(seen.clone())).await;
+    let url = format!("https://127.0.0.1:{}", addr.port());
+
+    let h2 = HttpServerClient::new(&url, TOKEN, Duration::from_secs(5), &ca.outbound()).unwrap();
+    assert_eq!(h2.server_version().await.unwrap(), "1.6.0");
+    let h1 =
+        HttpServerClient::new_http1(&url, TOKEN, Duration::from_secs(5), &ca.outbound()).unwrap();
+    assert_eq!(h1.server_version().await.unwrap(), "1.6.0");
+
+    let seen = seen.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen.iter().all(|(_, token)| *token),
+        "the token arrived over TLS"
+    );
+    // Over TLS the default client negotiates HTTP/2 by ALPN rather than
+    // assuming it by prior knowledge, and gets it from a listener that
+    // offers h2 and http/1.1, as Server's does.
+    assert_eq!(seen[0].0, reqwest::Version::HTTP_2);
+}
+
+/// Every refusal below happens in the handshake, so the stub sees no
+/// request and the token is never sent.
+#[tokio::test]
+async fn untrusted_wrong_name_and_expired_certificates_are_refused() {
+    let ca = Ca::new("m09 refusal CA");
+    let stranger = Ca::new("m09 stranger CA");
+    let cases = [
+        (
+            "untrusted",
+            stranger.leaf(&["localhost", "127.0.0.1"], false),
+        ),
+        ("wrong host name", ca.leaf(&["other.example"], false)),
+        ("expired", ca.leaf(&["localhost", "127.0.0.1"], true)),
+    ];
+    for (why, leaf) in cases {
+        let seen = Seen::default();
+        let addr = serve_tls(&leaf, stub_server(seen.clone())).await;
+        let url = format!("https://127.0.0.1:{}", addr.port());
+        for client in [
+            HttpServerClient::new(&url, TOKEN, Duration::from_secs(5), &ca.outbound()).unwrap(),
+            HttpServerClient::new_http1(&url, TOKEN, Duration::from_secs(5), &ca.outbound())
+                .unwrap(),
+        ] {
+            let err = client.server_version().await.unwrap_err().to_string();
+            assert!(!err.contains(TOKEN), "{why}: {err}");
+        }
+        assert!(
+            seen.0.lock().unwrap().is_empty(),
+            "{why}: a request reached the stub"
+        );
+    }
+    // Without the bundle, the generated CA is not trusted either: the
+    // built-in public roots alone do not include it.
+    let seen = Seen::default();
+    let addr = serve_tls(&local_leaf(&ca), stub_server(seen.clone())).await;
+    let url = format!("https://127.0.0.1:{}", addr.port());
+    let client = HttpServerClient::new_http1(
+        &url,
+        TOKEN,
+        Duration::from_secs(5),
+        &OutboundTls::required(),
+    )
+    .unwrap();
+    assert!(client.server_version().await.is_err());
+    assert!(seen.0.lock().unwrap().is_empty());
+}
+
+/// A plain HTTP stub behind an `https://` address: the handshake fails, and
+/// the client does not try again in plaintext. Every connection the stub
+/// accepts begins with a TLS record, and the token never appears.
+#[tokio::test]
+async fn a_plaintext_peer_behind_https_is_not_retried_in_plaintext() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let log = received.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = tcp.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(0);
+                log.lock().unwrap().push(buf[..n].to_vec());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 21\r\n\r\n{\"version\": \"1.6.0\"}\n")
+                    .await;
+            });
+        }
+    });
+    let url = format!("https://127.0.0.1:{}", addr.port());
+    for client in [
+        HttpServerClient::new(
+            &url,
+            TOKEN,
+            Duration::from_secs(5),
+            &OutboundTls::required(),
+        )
+        .unwrap(),
+        HttpServerClient::new_http1(
+            &url,
+            TOKEN,
+            Duration::from_secs(5),
+            &OutboundTls::optional(),
+        )
+        .unwrap(),
+    ] {
+        assert!(client.server_version().await.is_err());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let received = received.lock().unwrap().clone();
+    assert!(!received.is_empty());
+    for bytes in &received {
+        assert_eq!(
+            bytes.first(),
+            Some(&0x16),
+            "a connection began without a TLS handshake"
+        );
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(TOKEN) && !text.to_lowercase().contains("authorization"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// outbound, to a stub operator issuer
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_issuer_key_fetch_follows_the_outbound_rule() {
+    use crate::operator::{HttpKeySource, KeySource as _, OperatorSettings};
+    const MAP: &str =
+        "version: 1\noperators:\n  - match: { subject: a }\n    tenant: acme\n    matrix: [mgmt]\n";
+    let ca = Ca::new("m09 issuer CA");
+    let jwks_uri = Arc::new(Mutex::new(String::new()));
+    let issuer = Arc::new(Mutex::new(String::new()));
+    let (j, i) = (jwks_uri.clone(), issuer.clone());
+    let app = axum::Router::new()
+        .route(
+            "/iss/.well-known/openid-configuration",
+            axum::routing::get(move || {
+                let (j, i) = (j.clone(), i.clone());
+                async move {
+                    let jwks_uri = j.lock().unwrap().clone();
+                    let issuer = i.lock().unwrap().clone();
+                    axum::Json(serde_json::json!({ "issuer": issuer, "jwks_uri": jwks_uri }))
+                }
+            }),
+        )
+        .route(
+            "/keys",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "keys": [crate::operator::test_issuer::TestIssuer::new("k1").jwk]
+                }))
+            }),
+        );
+    let addr = serve_tls(&local_leaf(&ca), app).await;
+    let base = format!("https://127.0.0.1:{}", addr.port());
+    *issuer.lock().unwrap() = format!("{base}/iss");
+    *jwks_uri.lock().unwrap() = format!("{base}/keys");
+    let source = |outbound: OutboundTls| {
+        let settings = OperatorSettings::new_with_outbound(
+            &format!("{base}/iss"),
+            "aud",
+            None,
+            "m",
+            MAP,
+            outbound,
+        )
+        .unwrap();
+        HttpKeySource::with_timeouts(&settings, Duration::from_secs(2), Duration::from_secs(5))
+    };
+
+    // Trusted through the bundle: discovery, then the keys, over HTTPS.
+    let keys = source(ca.outbound()).fetch().await.unwrap();
+    assert_eq!(keys.keys.len(), 1);
+    // Without the bundle the issuer's certificate is not trusted.
+    let err = source(OutboundTls::required()).fetch().await.unwrap_err();
+    assert!(err.starts_with("issuer discovery: request failed"), "{err}");
+    // Under `required`, discovery that names an http:// key set is refused
+    // before it is fetched.
+    *jwks_uri.lock().unwrap() = format!("http://127.0.0.1:{}/keys", addr.port());
+    let err = source(ca.outbound()).fetch().await.unwrap_err();
+    assert_eq!(err, "issuer discovery: jwks_uri is not https");
+}
+
+// ---------------------------------------------------------------------------
+// the source test
+// ---------------------------------------------------------------------------
+
+/// Nothing in this repository turns certificate verification off. The plan
+/// for 1.6.0 forbids any way to skip it; this fails if one appears.
+#[test]
+fn no_source_file_disables_certificate_verification() {
+    // Built from parts so this file does not match itself.
+    let needles = [
+        concat!("danger_accept_", "invalid"),
+        concat!("insecure_skip_", "verify"),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut offenders = Vec::new();
+    let mut stack = vec![root.join("src"), root.join("conformance")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                // Code only: prose may name the call it forbids.
+                let code = text
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .any(|l| needles.iter().any(|n| l.contains(n)));
+                if code {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "verification disabled in: {offenders:?}"
+    );
+}

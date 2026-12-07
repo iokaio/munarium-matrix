@@ -238,11 +238,15 @@ impl MatrixQuery for MatrixQuerySvc {
 }
 
 /// The tonic server for this plane: the query service, health, reflection.
+///
+/// With `tls` it binds the port itself and serves only connections that
+/// completed a TLS handshake (ALPN `h2`); without it, plain HTTP/2 as in 1.5.
 pub async fn serve(
     state: Arc<AppState>,
     addr: std::net::SocketAddr,
+    tls: Option<Arc<rustls::ServerConfig>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> Result<(), tonic::transport::Error> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
         .set_serving::<MatrixQueryServer<MatrixQuerySvc>>()
@@ -259,12 +263,21 @@ pub async fn serve(
         .build_v1()
         .expect("the embedded descriptor set is valid");
 
-    tonic::transport::Server::builder()
+    let router = tonic::transport::Server::builder()
         .add_service(health_service)
         .add_service(reflection)
-        .add_service(MatrixQuerySvc::server(state))
-        .serve_with_shutdown(addr, shutdown)
-        .await
+        .add_service(MatrixQuerySvc::server(state));
+    match tls {
+        Some(config) => {
+            let tcp = tokio::net::TcpListener::bind(addr).await?;
+            let incoming = crate::tls::TlsListener::new(tcp, config)?.into_incoming();
+            router
+                .serve_with_incoming_shutdown(incoming, shutdown)
+                .await?
+        }
+        None => router.serve_with_shutdown(addr, shutdown).await?,
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -295,6 +308,7 @@ mod query_document_tests {
             admin_enabled: true,
             boot_secret: "test-boot-secret".into(),
             operator: None,
+            transport: crate::tls::Transport::plaintext(),
         };
         MatrixQuerySvc {
             state: AppState::new(config, MatrixStore::disconnected_for_tests()),

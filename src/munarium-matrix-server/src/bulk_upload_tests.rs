@@ -84,7 +84,14 @@ async fn upload_across_two_chunks(failed: u64) -> Result<UploadOutcome, ServerEr
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = HttpServerClient::new_http1(&url, "fixture", Duration::from_secs(10)).unwrap();
+    let client = HttpServerClient::new_http1(
+        &url,
+        "fixture",
+        Duration::from_secs(10),
+        // The stub is plain HTTP, so the test opts out explicitly.
+        &munarium_matrix_server_client::OutboundTls::optional(),
+    )
+    .unwrap();
     let documents: Vec<_> = (0..502)
         .map(|id| UploadDocument {
             path: format!("row-{id}.md"),
