@@ -1,5 +1,11 @@
 # Munarium Matrix — release notes
 
+## Unreleased
+
+### Changed
+
+- Update `serde_json` to 1.0.157.
+
 ## 1.5.3 — released 2026-12-07
 
 Matrix 1.5.3 is published as `docker.io/iokaio/munarium-matrix:1.5.3` for
