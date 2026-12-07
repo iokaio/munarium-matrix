@@ -7,7 +7,7 @@ Read-only structured evidence for Munarium Server: governed sources as cited, da
 `docker.io/iokaio/munarium-matrix` is the image of **Munarium Matrix**, the
 read-only structured-evidence service for
 [Munarium Server](https://github.com/iokaio/munarium/tree/v1.5.2/server). The
-current release is **1.5.2**, published on 2026-12-06. The source, contract and
+current release is **1.5.2**, published on 2026-12-07 UTC. The source, contract and
 documentation are in
 [iokaio/munarium-matrix](https://github.com/iokaio/munarium-matrix). Every link
 on this page is absolute because Docker Hub cannot resolve relative links.
@@ -67,7 +67,7 @@ DynamoDB testing, are still pending. See the
   directory mounted read-only under `MUNARIUM_MATRIX_FOLDER_ROOT`. Reads are
   confined to that root, a file's version is the SHA-256 of its bytes, and a
   deletion is inferred only after a complete scan and left for an operator to
-  apply. See the [folder source](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/adapters/local-folder.md).
+  apply. See the [folder source](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/adapters/local-folder.md).
 - **Point-in-time query documents.** A `QueryDocument` runs reviewed contracts
   for a declared date and publishes one immutable Markdown document per slice,
   with sealed evidence for each section. Sections can use multi-table SQL,
@@ -85,7 +85,7 @@ DynamoDB testing, are still pending. See the
 
 Before upgrading, drain queued sync jobs: jobs queued by an earlier version are
 refused after the upgrade and must be submitted again. Migrations are additive.
-The [release notes](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/CHANGELOG.md) list every change.
+The [release notes](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/CHANGELOG.md) list every change.
 
 ## How Matrix maximizes Munarium Server
 
@@ -115,14 +115,14 @@ live, ad hoc reads:
   over them.
 
 The guide
-[Getting the most from Munarium Server with Matrix](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/guides/maximizing-munarium.md)
+[Getting the most from Munarium Server with Matrix](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/guides/maximizing-munarium.md)
 has thirteen use cases, a step-by-step how-to, five diagrams, advice on what to
 capture and the limitations. The use cases include month-end snapshots from
 reviewed SQL over PostgreSQL, dated captures from DynamoDB and Cosmos DB, one
 database read under separate class credentials, and a team folder on a mounted
 drive. The repository README's
-[Why Matrix](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/README.md#why-matrix)
-and [Use cases](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/README.md#use-cases)
+[Why Matrix](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/README.md#why-matrix)
+and [Use cases](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/README.md#use-cases)
 sections summarize them.
 
 ## Image tags
@@ -186,7 +186,7 @@ docker run --rm --network host \
 Docker network and use the service name.) To apply and run a source, follow the
 [user guide](https://github.com/iokaio/munarium-matrix/blob/8e6d43dd9e409c3ff4b3762d51c3b94499278fdb/docs/user-guide.md)
 and the guide's
-[how-to](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/guides/maximizing-munarium.md#how-to-from-source-to-cited-answer).
+[how-to](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/guides/maximizing-munarium.md#how-to-from-source-to-cited-answer).
 The repository's
 [compose file](https://github.com/iokaio/munarium-matrix/blob/8e6d43dd9e409c3ff4b3762d51c3b94499278fdb/docker-compose.yml)
 shows a complete local stack, including a profile that starts a real Server.
@@ -244,7 +244,7 @@ The container runs as the distroless `nonroot` user, and the entrypoint is
 `/munarium-matrix`. Licenses and third-party notices are at
 `/usr/share/licenses/munarium-matrix/`. Back up the Matrix database and drain
 queued sync jobs before an upgrade. See the
-[upgrade guide](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/ops/upgrade-1.5.md).
+[upgrade guide](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/ops/upgrade-1.5.md).
 
 ## Verify the signature
 
@@ -265,14 +265,14 @@ cosign verify \
 ```
 
 The
-[image release guide](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/ops/image-release.md#verify-an-image-signature)
+[image release guide](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/ops/image-release.md#verify-an-image-signature)
 describes how images are built, audited, published and verified.
 
 ## Published image: 1.5.2
 
 | | |
 |---|---|
-| Published | 2026-12-06 |
+| Published | 2026-12-07 01:19 UTC |
 | Tags | `1.5.2`, `1.5`, `latest`, `sha-8e6d43dd9e409c3ff4b3762d51c3b94499278fdb` |
 | Index digest | `sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0` |
 | Platforms | `linux/amd64`, `linux/arm64` |
@@ -287,8 +287,8 @@ Pin the digest where you need an immutable reference:
 docker pull docker.io/iokaio/munarium-matrix@sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0
 ```
 
-1.5.2 supersedes 1.5.1 and 1.5.0. Their tags are being withdrawn from Docker
-Hub; move to 1.5.2.
+1.5.2 supersedes 1.5.1 and 1.5.0. Their tags were removed from Docker Hub on
+2026-12-07; move to 1.5.2.
 
 ## Client packages
 
@@ -298,9 +298,9 @@ The clients share the image's version.
 |---|---|---|
 | Python | [munarium-matrix on PyPI](https://pypi.org/project/munarium-matrix/1.5.2/) | Published |
 | .NET | [Ioka.Munarium.Matrix.Client on NuGet](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client/1.5.2) | Published |
-| Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | Pending: not on Maven Central when checked on 2026-12-06 |
+| Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | Published |
 
-The [clients page](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/clients/README.md) has installation and compatibility
+The [clients page](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/clients/README.md) has installation and compatibility
 notes.
 
 ## Pair it with Lens
@@ -331,15 +331,15 @@ Lens production qualification is pending.
 
 ## Documentation
 
-- [Guide: getting the most from Munarium Server](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/guides/maximizing-munarium.md)
-- [README](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/README.md)
-  and [documentation index](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/README.md)
+- [Guide: getting the most from Munarium Server](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/guides/maximizing-munarium.md)
+- [README](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/README.md)
+  and [documentation index](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/README.md)
 - [Query documents](https://github.com/iokaio/munarium-matrix/blob/8e6d43dd9e409c3ff4b3762d51c3b94499278fdb/docs/guides/query-documents.md)
-  and the [folder source](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/adapters/local-folder.md)
-- [Refusal registry](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/errors.md)
-- [Document sources](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/docs/adapters/document-sources.md)
+  and the [folder source](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/adapters/local-folder.md)
+- [Refusal registry](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/errors.md)
+- [Document sources](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/docs/adapters/document-sources.md)
 - [Wire contract](https://github.com/iokaio/munarium-matrix/blob/8e6d43dd9e409c3ff4b3762d51c3b94499278fdb/contract/README.md)
-- [Release notes](https://github.com/iokaio/munarium-matrix/blob/b1dfe01c27a596cb2ea6ce8c7553e25305727367/CHANGELOG.md)
+- [Release notes](https://github.com/iokaio/munarium-matrix/blob/ca85443ff50a298308e6d042dcc4708d6a4099e7/CHANGELOG.md)
 - [Support](https://github.com/iokaio/munarium-matrix/blob/8e6d43dd9e409c3ff4b3762d51c3b94499278fdb/SUPPORT.md)
   and [security policy](https://github.com/iokaio/munarium-matrix/blob/8e6d43dd9e409c3ff4b3762d51c3b94499278fdb/SECURITY.md)
 - [Munarium Server](https://github.com/iokaio/munarium/tree/v1.5.2/server)
