@@ -1,6 +1,6 @@
 # Integration, limits and known gaps
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.2.
+Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
 
 ## The three Munarium products
 
@@ -35,7 +35,7 @@ Rules that decide whether the pairing works:
   Matrix still starts.
 - **Citations.** An answer cites `evidence/<id>` with a row id; a reader
   resolves it through the Server's `GET /v1/evidence/{id}/rows`.
-- **Wire contract.** The contract pin is unchanged in 1.5.2: `CONTRACT_VERSION`
+- **Wire contract.** The contract pin is unchanged in 1.5.3: `CONTRACT_VERSION`
   is `0.1.0` (`src/munarium-matrix-core/src/lib.rs`, `contract/VERSION`). The
   query-document and folder APIs are Matrix APIs and add nothing to it.
 - **Query-document destinations.** Bind a Server collection to the document's
@@ -103,7 +103,7 @@ Source: [README.md](../../README.md#matrix-in-the-munarium-governance-platform).
   Server document when a file disappears; it records a pending denial.
 - It does not run a multi-class mode A sync into a shared destination.
 
-## Known gaps in 1.5.2
+## Known gaps in 1.5.3
 
 From the [release notes](../../CHANGELOG.md), the
 [support matrix](../adapters/build-matrix.md) and the
@@ -117,13 +117,11 @@ From the [release notes](../../CHANGELOG.md), the
   qualification is pending.
 - The local folder source is not yet qualified on cloud-sync mounts.
 - Explicit class selection is not available. When permitted classes share the
-  highest access level, the published 1.5.2 image reads under the first one
-  declared; 1.5.3, prepared and not yet published, refuses the request with
-  `class_selection_ambiguous`. Give classes distinct access levels or declare
-  them on separate DataSources.
+  highest access level, Matrix refuses the request with
+  `class_selection_ambiguous`; 1.5.2 read under the first one declared. Give
+  classes distinct access levels or declare them on separate DataSources.
 - Query documents support explicit dates only: no `latest` mirror, no recurring
   schedule and no atomic snapshot across sections.
-- The Java client 1.5.2 was not on Maven Central when checked on 2026-12-06.
 - Sync jobs queued by 1.5.0 or 1.5.1 are refused after the upgrade and must be
   submitted again. Drain the queue first ([upgrade guide](../ops/upgrade-1.5.md)).
 - Filesystem `landing` sources need an explicit root-relative manifest and
@@ -142,6 +140,6 @@ vulnerabilities privately as [SECURITY.md](../../SECURITY.md) describes.
 
 ## Releases to avoid
 
-Matrix 1.5.0 and 1.5.1 are superseded by 1.5.2. Do not build against them. Do
+Matrix 1.5.0 and 1.5.1 are superseded. Do not build against them; use 1.5.3. Do
 not rely on any capability that is not in the [release notes](../../CHANGELOG.md)
 or the [OpenAPI document](../api/openapi.json).

@@ -4,7 +4,9 @@ Matrix turns the systems and files an organization already has into
 **structured, citable evidence** that Munarium Server can govern, index,
 version and answer from. This guide explains what that buys you, which
 situations it fits, how to run it step by step, and where the limits are. It
-describes Matrix 1.5.2, published on 2026-12-06, with Munarium Server 1.5.2.
+was written for Matrix 1.5.2 with Munarium Server 1.5.2. The current release,
+Matrix 1.5.3, changes one behavior, which the [limits](#limitations-and-open-questions)
+name.
 
 All data in the examples is fictional. Every capability claim links to the code
 or document that backs it. What this guide could not verify is listed under
@@ -623,7 +625,7 @@ other than `exact` mean compatibility is not established. See
 [the user guide](../getting-started/user-guide.md) and [upgrade notes](../ops/upgrade-1.5.md).
 
 These commands build Matrix from the checkout. To run the published image
-instead, pull `docker.io/iokaio/munarium-matrix:1.5.2` and verify its
+instead, pull `docker.io/iokaio/munarium-matrix:1.5.3` and verify its
 signature as [CONTAINER.md](../../CONTAINER.md#verify-the-signature) describes.
 
 ### 2. Configure a source
@@ -781,7 +783,7 @@ documents Matrix delivered.
 
 Server 1.5.1 accepts embeddings at exactly 1,024 dimensions only, so a
 768-dimension Lens needs Server 1.5.2, which supports 64 to 4,096. A
-rerank-only configuration is allowed on 1.5.1. Matrix 1.5.2 targets Server
+rerank-only configuration is allowed on 1.5.1. Matrix 1.5.3 targets Server
 1.5.2 by default.
 
 Steps (Server side, detail in the Server guide):
@@ -830,10 +832,10 @@ qualification is pending, so treat it as a preview in production planning.
   allowlisted grammar. It cannot check that the source retained the rows.
 - **One class per Mode A source.** A multi-class Mode A sync is refused.
 - **No explicit class selection.** A caller cannot name the class to read
-  under. With several permitted classes at the same highest access level, the
-  published 1.5.2 image picks the first declared class; 1.5.3, prepared and
-  not yet published, refuses the request (`class_selection_ambiguous`). Give
-  classes distinct access levels or declare them on separate DataSources.
+  under. With several permitted classes at the same highest access level,
+  Matrix 1.5.3 refuses the request (`class_selection_ambiguous`); 1.5.2 picked
+  the first declared class. Give classes distinct access levels or declare
+  them on separate DataSources.
 - **`effective_on` and publications are Server-side acts.** Matrix does not
   create them or collections. Setting up collection bindings and publications is
   manual operator work.
