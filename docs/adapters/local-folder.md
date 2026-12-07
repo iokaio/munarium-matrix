@@ -10,7 +10,7 @@ file in the source.
 ## Try it on Docker Desktop
 
 Start Docker Desktop in Linux-container mode and install Python 3. Clone this
-repository and use a checkout containing the 1.5.2 fixture. The complete
+repository and use a checkout containing the fixture. The complete
 [fictional example](../../fixtures/local-folder/README.md) contains its source,
 Server shape, runbook, Compose file and executable REST walkthrough.
 
@@ -24,7 +24,7 @@ docker compose -p $project -f fixtures/local-folder/compose.yaml up -d
 python fixtures/local-folder/demo.py
 ```
 
-The Compose defaults pull the published Matrix and Server 1.5.2 images. To
+The Compose defaults pull the published Matrix and Server 1.5.3 images. To
 test other builds, set `MATRIX_IMAGE` and `SERVER_IMAGE` to local images.
 Compose waits for Server before starting Matrix. The
 script checks both services and exact version compatibility, applies the shape

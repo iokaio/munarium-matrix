@@ -9,7 +9,7 @@ retrieval returns the report. It makes no model calls.
 
 You need Docker Desktop running Linux containers, Python 3 and a checkout of
 this repository. Run these commands from the repository root. The defaults
-pull the published Matrix and Server 1.5.2 images. To test other builds, set
+pull the published Matrix and Server 1.5.3 images. To test other builds, set
 `MATRIX_IMAGE` and `SERVER_IMAGE` to locally available images.
 Use a fresh project name and unused loopback ports 18091 and 18190.
 

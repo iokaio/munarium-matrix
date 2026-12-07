@@ -12,7 +12,7 @@ in your application's Gradle build (Java 21+):
 ```kotlin
 // build.gradle.kts
 repositories { mavenCentral() }
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.2") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.3") }
 ```
 
 For Maven:
@@ -21,14 +21,12 @@ For Maven:
 <dependency>
   <groupId>io.ioka.munarium</groupId>
   <artifactId>munarium-matrix-client</artifactId>
-  <version>1.5.2</version>
+  <version>1.5.3</version>
 </dependency>
 ```
 
-The checkout is **1.5.3**, prepared for release with the same API as 1.5.2,
-which added folder-source and query-document helpers.
-Version 1.5.2 had not reached Maven Central when checked on 2026-12-06; until
-it does, these coordinates do not resolve there, so install from source. See the
+Maven Central had **1.5.3** as of 2026-12-07. Its API is the same as 1.5.2,
+which added folder-source and query-document helpers. See the
 [clients front door](../README.md#installation-and-publication) for all packages.
 
 ### Install from source
@@ -39,7 +37,7 @@ Or use a composite build, adjusting the path for your checkout:
 // settings.gradle.kts
 includeBuild("path/to/munarium-matrix/clients/java")
 // build.gradle.kts
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.2") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.3") }
 ```
 
 **One runtime dependency: Jackson databind.** REST rides `java.net.http`,
