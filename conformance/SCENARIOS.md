@@ -72,6 +72,7 @@ is a claim with no test.
 | `mysql.a_snapshot_read_reports_no_marker_when_the_server_has_none` | G2 | 6 | mysql |
 | `mysql.introspect_reports_row_security_as_absent_rather_than_omitting_it` | G6 | 6 | mysql |
 | `mysql.watermark_advances_by_the_declared_columns` | G4 | 6 | mysql |
+| `mysql.a_past_slice_refuses_comment_text_the_server_executes` | G4 | 6 | mysql |
 | `cdc.a_missing_slot_is_refused_with_the_statement_that_creates_it` | G7 | 6 | postgres |
 | `cdc.a_slot_that_decodes_with_test_decoding_is_refused` | G6 | 6 | postgres |
 | `cdc.a_publication_without_a_row_filter_on_a_secured_table_is_refused` | G6 | 6 | postgres |
@@ -119,7 +120,7 @@ is a claim with no test.
 - **G1**: 15 scenario(s)
 - **G2**: 4 scenario(s)
 - **G3**: 7 scenario(s)
-- **G4**: 18 scenario(s)
+- **G4**: 19 scenario(s)
 - **G5**: 4 scenario(s)
 - **G6**: 20 scenario(s)
 - **G7**: 27 scenario(s)
@@ -131,7 +132,7 @@ is a claim with no test.
 | `dynamodb-fake` | 4 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
 | `http` | 7 | yes — compose, $0 |
-| `mysql` | 7 | yes — compose, $0, behind a profile and a variable |
+| `mysql` | 8 | yes — compose, $0, behind a profile and a variable |
 | `offline` | 55 | yes — every push, $0 |
 | `postgres` | 19 | yes — compose, $0 |
 | `sqlserver` | 7 | yes — compose, $0, behind a profile and a variable |

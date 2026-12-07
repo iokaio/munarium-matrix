@@ -3,7 +3,8 @@
 -- The test adds and removes its own uniquely named rows with the fixture admin.
 CREATE TABLE crm.query_document_accounts (
     account_id BIGINT PRIMARY KEY,
-    region TEXT NOT NULL
+    region TEXT NOT NULL,
+    effective_on DATE NOT NULL
 );
 
 CREATE TABLE crm.query_document_events (

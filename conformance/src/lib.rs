@@ -513,6 +513,12 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "mysql",
     },
     ScenarioInfo {
+        name: "mysql.a_past_slice_refuses_comment_text_the_server_executes",
+        guarantee: "G4",
+        phase: "6",
+        tier: "mysql",
+    },
+    ScenarioInfo {
         name: "cdc.a_missing_slot_is_refused_with_the_statement_that_creates_it",
         guarantee: "G7",
         phase: "6",

@@ -94,7 +94,7 @@ listed here.
 | `snapshot_expired` | unavailable | The snapshot the read pinned is gone. Re-read. |
 | `seal_failed` | invalid | munarium-server refused the evidence. The message carries its answer. |
 | `result_not_identifiable` | invalid | The result declares neither key columns nor a total ordering, so it cannot be sealed at all. |
-| `query_document_history_required` | invalid | Bind Date parameters to the slice for current captures without preserved history. For past slices, declare preserved history and an effective-time field in `reads.columns`, and compare it directly to a slice-bound Date parameter in each reviewed statement. |
+| `query_document_history_required` | invalid | Bind Date parameters to the slice for current captures without preserved history. For past slices, declare preserved history and use `effectiveTimeFields` to name an effective-time field in `reads.columns` for each source. Bound each table alias directly to a slice-bound Date parameter and use the [historical filter allowlist](guides/query-documents.md#historical-slices) in reviewed and compiled statements. Comments (`--`, `/* */`, `#`) are refused in past-slice statements, as are backslashes, prefixed or dollar-quoted strings, brackets, semicolons and non-ASCII text outside string literals. |
 | `query_document_future_slice` | invalid | A query-document slice is in the future. Run it on or after the slice date. |
 | `query_document_slice_changed` | invalid | A slice path is already reserved for a different result. Preserve it and choose a new document name for a revised capture. |
 

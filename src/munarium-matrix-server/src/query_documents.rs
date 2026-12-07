@@ -511,7 +511,10 @@ mod tests {
         let today = chrono::Utc::now().date_naive();
         let yesterday = today.pred_opt().unwrap();
         let first_sql = include_str!("../../../fixtures/query-documents/first-slice.sql")
-            .replace("VALUES (1, 'west')", &format!("VALUES ({account}, 'west')"))
+            .replace(
+                "VALUES (1, 'west', '2026-09-01')",
+                &format!("VALUES ({account}, 'west', '{yesterday}')"),
+            )
             .replace("VALUES (1, 1,", &format!("VALUES ({account}, {account},"))
             .replace("2026-09-30", &yesterday.to_string());
         sqlx::raw_sql(&first_sql).execute(&admin).await.unwrap();
@@ -631,9 +634,10 @@ mod tests {
         // even one pinned contract lacks the required history declaration.
         let current_only_yaml =
             include_str!("../../../fixtures/query-documents/events-contract.yaml")
+                .replace("\r\n", "\n")
                 .replace("query-document-events", "query-document-current-events")
                 .replace(
-                    "  history: { preservesHistory: true, effectiveTimeField: effective_on }\n",
+                    "  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: effective_on } }\n",
                     "",
                 );
         let current_only = munarium_matrix_types::parse_asset(&current_only_yaml).unwrap();
@@ -702,13 +706,14 @@ mod tests {
             ),
             (
                 "query-document-projected-field",
-                "  history: { preservesHistory: true, effectiveTimeField: amount }\n",
+                "  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: amount } }\n",
             ),
         ] {
             let yaml = include_str!("../../../fixtures/query-documents/events-contract.yaml")
+                .replace("\r\n", "\n")
                 .replace("query-document-events", name)
                 .replace(
-                    "  history: { preservesHistory: true, effectiveTimeField: effective_on }\n",
+                    "  history: { preservesHistory: true, effectiveTimeFields: { query_document_events: effective_on } }\n",
                     history,
                 );
             let asset = munarium_matrix_types::parse_asset(&yaml).unwrap();

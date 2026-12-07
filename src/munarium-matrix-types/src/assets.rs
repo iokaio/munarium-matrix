@@ -439,8 +439,9 @@ pub struct QueryContractSpec {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueryHistorySpec {
     pub preserves_history: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_time_field: Option<String>,
+    /// Effective-time field for each named source table in a multi-table query.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub effective_time_fields: std::collections::BTreeMap<String, String>,
 }
 
 /// What a contract's statement may read.

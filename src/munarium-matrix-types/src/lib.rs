@@ -240,7 +240,7 @@ spec:
     fn contract_history_is_optional_and_dialect_neutral() {
         let yaml = CONTRACT.replace(
             "  source: crm\n",
-            "  source: crm\n  history: { preservesHistory: true, effectiveTimeField: effective_at }\n",
+            "  source: crm\n  history: { preservesHistory: true, effectiveTimeFields: { opportunities: effective_at } }\n",
         );
         let Asset::QueryContract(contract) = parse_asset(&yaml).unwrap() else {
             panic!("expected query contract")
@@ -248,11 +248,19 @@ spec:
         let history = contract.spec.history.unwrap();
         assert!(history.preserves_history);
         assert_eq!(
-            history.effective_time_field.as_deref(),
+            history
+                .effective_time_fields
+                .get("opportunities")
+                .map(String::as_str),
             Some("effective_at")
         );
         let bad = yaml.replace("preservesHistory", "preserveHistory");
         assert!(parse_asset(&bad).is_err());
+        let old_field = yaml.replace(
+            "effectiveTimeFields: { opportunities: effective_at }",
+            "effectiveTimeField: effective_at",
+        );
+        assert!(parse_asset(&old_field).is_err());
         let native = CONTRACT.replace(
             "  source: crm\n",
             "  source: crm\n  history: { preservesHistory: true }\n",
@@ -260,7 +268,12 @@ spec:
         let Asset::QueryContract(contract) = parse_asset(&native).unwrap() else {
             panic!("expected query contract")
         };
-        assert_eq!(contract.spec.history.unwrap().effective_time_field, None);
+        assert!(contract
+            .spec
+            .history
+            .unwrap()
+            .effective_time_fields
+            .is_empty());
         let Asset::QueryContract(contract) = parse_asset(CONTRACT).unwrap() else {
             panic!("expected query contract")
         };

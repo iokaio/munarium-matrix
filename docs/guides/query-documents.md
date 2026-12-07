@@ -62,18 +62,85 @@ and execution limits. Runtime input never supplies a statement.
 ## Historical slices
 
 A contract may declare `spec.history.preservesHistory: true` and
-`spec.history.effectiveTimeField`, the effective-time column or attribute used
-by a versioned record or event item. `effectiveTimeField` defaults to absent;
-past slices require it to appear in `reads.columns` and in a direct comparison
-to a slice-bound Date parameter in each reviewed dialect statement, using an
-unquoted field identifier. The comparison must be a top-level `AND` conjunct,
+`spec.history.effectiveTimeFields`, a map from source table to the effective-time
+column or attribute used by a versioned record or event item. The map defaults
+to empty; past slices require each field in `reads.columns` and in a direct comparison
+to a slice-bound Date parameter in each reviewed dialect statement. The
+comparison must be a top-level `AND` conjunct,
 without parentheses around it, and bound the field at or before the slice:
 `field <= :slice`, `field < :slice`, `field = :slice`, `:slice >= field`,
-`:slice > field`, or `:slice = field`. The check refuses historical filters containing
-`OR` or `NOT`, multiple `WHERE` clauses, set operations, file-backed statements, and more complex comparisons; use an
-inline reviewed statement with a direct comparison. Before execution Matrix
-also checks that the selected compiled statement retains the field and a
-slice-bound Date parameter. The assertion covers the data *and*
+`:slice > field`, or `:slice = field`. Historical `WHERE` and inner `JOIN ON`
+expressions accept only comparisons, `AND`, parentheses, `IS NULL`,
+`IS NOT NULL`, and `IN` with a literal list. A comparison uses `=`, `<>`, `!=`,
+`<`, `<=`, `>` or `>=` between any two of a column, a literal and a parameter,
+so a comparison between two columns, such as `a.id = b.id` or
+`e.closed_on >= e.opened_on`, is accepted when joined with `AND`. Such a
+comparison is an additional filter; only a comparison between the declared
+effective-time field and a slice-bound parameter counts as the bound.
+Literals are unsigned numbers, single-quoted strings, booleans
+or `NULL`; parentheses may be nested at most 64 levels. The expressions do not
+accept scalar functions, arithmetic, `BETWEEN`, `CASE`, `OR`, `LIKE`,
+`IS DISTINCT FROM`, `IN` with a subquery or a parameter,
+other uses of `NOT`, or nested paths. `HAVING`, multiple `WHERE` clauses, set operations
+and file-backed statements are refused; use an
+inline reviewed statement with a direct comparison. Map each table name as it
+appears in the statement to its effective-time field, and declare every table
+and field in `reads.tables` and `reads.columns`. Every table reference must have its own direct bound,
+qualified by that reference's alias, in the top-level `WHERE` or that table's
+`JOIN ON`. Reviewed and compiled identifiers require exact case and follow the
+same quoting rule: double quotes are accepted for PostgreSQL and DynamoDB
+PartiQL, and backticks for MySQL. Other quoted forms are refused. In particular,
+double quotes are refused for MySQL and Cosmos, where they can denote strings;
+SQL Server and Cosmos historical statements use bare identifiers. Unquoted
+names that the SQL tokenizer treats as keywords are refused in filters except
+`id`, `value`, and `stage`. The PartiQL compiler accepts bare reviewed names and
+quotes table and attribute names in its compiled statement; both forms pass
+the history guard.
+Self-joins need a bound for each alias. Outer and cross joins are refused for
+past slices; comma joins are supported.
+
+Engines read comments, string escapes and quoting differently, so a past-slice
+statement must also use a plain text form that every supported engine reads the
+same way. Matrix checks it in both the reviewed and the compiled statement, for
+every dialect:
+
+- Comments are refused in every form: `--`, `/* ... */` (including `/*! ... */`
+  and hint comments) and `#`. The markers `--`, `/*`, `*/` and `#` are refused
+  anywhere in the statement, including inside a string literal.
+- A backslash, and any control character other than tab, line feed and carriage
+  return, is refused anywhere in the statement.
+- Outside string literals the statement is ASCII only.
+- A string literal is a plain single-quoted string. Prefixed forms such as
+  `N'...'`, `E'...'` and `X'...'`, dollar-quoted strings, and a literal that
+  contains a quote (written `''`) are refused.
+- A quoted identifier may contain only ASCII letters, digits, `_`, spaces and
+  `-`. Square brackets and braces are refused.
+- A number is written with digits and an optional decimal fraction, such as
+  `10` or `0.5`. Hexadecimal and exponent forms are refused.
+- Semicolons are refused, including a trailing one. `@name` is accepted only as
+  a Cosmos parameter. Operator characters other than `=`, `<`, `>`, `!=`, `+`,
+  `-`, `*`, `/`, `%`, `||` and `::` are refused.
+
+Bind a value that needs any refused form as a contract parameter. The one
+accepted comment is the DynamoDB `/* matrix:allow-scan */ ` annotation at the
+start of a statement, which Matrix removes before execution. These text rules
+apply to past slices only; a capture for the current date keeps the ordinary
+contract rules.
+
+Nested SELECTs, derived tables, common table expressions and subqueries are also
+refused. Single-table contracts declare a map with one entry.
+For example:
+
+```yaml
+history:
+  preservesHistory: true
+  effectiveTimeFields: { events: effective_on, accounts: valid_from }
+```
+
+For that declaration, a joined statement can use
+`WHERE e.effective_on <= :as_of AND a.valid_from <= :as_of`, with `e` and `a`
+as the aliases of `events` and `accounts`. Before execution Matrix checks the
+same bounds on the selected compiled statement. The assertion covers the data *and*
 the reviewed query: they must reconstruct updates and deletions throughout the
 requested period. The declaration does not prove that retention or the query is
 correct. A current-state table filtered by `updated_at` cannot restore removed
@@ -148,13 +215,13 @@ job must still be checked for publication or a refusal.
 
 | Result | Action |
 |---|---|
-| `query_document_history_required` | Bind Date parameters to the current slice, or use a reviewed historical contract with a declared effective-time field directly compared to a slice binding. |
+| `query_document_history_required` | Bind Date parameters to the current slice, or use a reviewed historical contract with a declared effective-time field directly compared to a slice binding. For a past slice, also remove comments and the other [refused text forms](#historical-slices) from the statement. |
 | `query_document_future_slice` | Wait until the date or choose a declared nonfuture slice. |
 | `query_document_slice_changed` | Preserve the reserved path; use a new document name for a different capture. |
 | `result_truncated` | Narrow the reviewed query or raise authorized limits and run a new document; incomplete results are not published. |
 | `policy_denied` or `policy_delegation_unavailable` | Check each declared source class and the document's access level and compartments. |
 | `not_covered` or `asset_invalid` | Check the pinned contract, date and typed bindings against the declaration. |
-| Upload or status remains pending | Check the worker and Server connectivity, then retry the same document version and slice. Matrix resumes the stored capture without re-executing its sources. |
+| Upload or status remains pending | Check the worker and Server connectivity, then retry the same document version and slice. Matrix publishes the stored immutable capture without re-executing its sources or re-evaluating later contract or authorization changes. There is no operator abandon action. |
 
 See the [refusal registry](../errors.md) for the complete vocabulary. A failed
 section prevents publication of the entire document. An unconfirmed upload can

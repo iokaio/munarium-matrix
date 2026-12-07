@@ -3733,6 +3733,89 @@ mod mysql {
         );
     }
 
+    /// A past slice holds nothing dated after it. The contract compiler's
+    /// parser reads a comment as whitespace and the adapter sends the text as
+    /// written, but this server reads `--1` as `- -1` and executes the body of
+    /// `/*! ... */`. The server's reading is measured here, on a slice older
+    /// than every fixture row, and the past-slice guard must refuse the text in
+    /// both its reviewed and its compiled form before it reaches the adapter.
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_MYSQL"]
+    async fn mysql_a_past_slice_refuses_comment_text_the_server_executes() {
+        use munarium_matrix_core::query_document::{
+            compiled_history_sources_compare_to_slice, history_sources_compare_to_slice,
+        };
+        let Some(a) = adapter().await else { return };
+        let fields = std::collections::BTreeMap::from([(
+            "crm.opportunities".to_string(),
+            "updated_at".to_string(),
+        )]);
+        let names = vec!["as_of".to_string()];
+        let scope = munarium_matrix_core::compile::CompileScope::new(
+            &["crm.opportunities".into()],
+            &["id".into(), "updated_at".into()],
+            &names,
+        );
+        let slice = chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let mut params = BoundParameters::default();
+        params
+            .positional
+            .push(munarium_matrix_core::Value::Date(slice));
+        params.index.insert("as_of".into(), 0);
+        let bounded = "SELECT id, updated_at FROM crm.opportunities WHERE updated_at <= :as_of";
+
+        let plain = munarium_matrix_core::compile(bounded, "mysql", &scope).expect("compiles");
+        assert!(history_sources_compare_to_slice(
+            bounded, "mysql", &fields, &names
+        ));
+        assert!(compiled_history_sources_compare_to_slice(
+            &plain.sql,
+            "mysql",
+            &fields,
+            &names,
+            &plain.parameter_order
+        ));
+        let out = a
+            .execute(&plain.sql, &params, &identity(), limits())
+            .await
+            .expect("the bounded statement runs");
+        assert!(
+            out.result.rows.is_empty(),
+            "every fixture row is dated after the 2020 slice"
+        );
+
+        for suffix in [" --1 OR 1=1", " /*! OR 1=1 */"] {
+            let reviewed = format!("{bounded}{suffix}");
+            let compiled = munarium_matrix_core::compile(&reviewed, "mysql", &scope)
+                .expect("the contract compiler reads the comment as whitespace");
+            let out = a
+                .execute(&compiled.sql, &params, &identity(), limits())
+                .await
+                .expect("the server runs the text");
+            assert_eq!(
+                out.result.rows.len(),
+                5,
+                "the server executes the comment text and returns rows dated after the \
+                 slice: {reviewed}"
+            );
+            assert!(
+                !history_sources_compare_to_slice(&reviewed, "mysql", &fields, &names),
+                "reviewed: {reviewed}"
+            );
+            assert!(
+                !compiled_history_sources_compare_to_slice(
+                    &compiled.sql,
+                    "mysql",
+                    &fields,
+                    &names,
+                    &compiled.parameter_order
+                ),
+                "compiled: {}",
+                compiled.sql
+            );
+        }
+    }
+
     /// The posture this engine can actually prove — and the one it cannot.
     #[tokio::test]
     #[ignore = "needs MUNARIUM_MATRIX_TEST_MYSQL"]

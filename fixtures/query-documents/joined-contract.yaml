@@ -4,7 +4,11 @@ metadata: { name: query-document-joined, version: 1 }
 spec:
   source: query-document-source
   description: Fictional event amounts joined to their account region.
-  history: { preservesHistory: true, effectiveTimeField: effective_on }
+  history:
+    preservesHistory: true
+    effectiveTimeFields:
+      query_document_events: effective_on
+      query_document_accounts: effective_on
   parameters:
     account_id: { type: int64, required: true }
     as_of: { type: date, required: true }
@@ -14,7 +18,7 @@ spec:
         SELECT e.event_id, a.region, e.amount
         FROM query_document_events e
         JOIN query_document_accounts a ON e.account_id = a.account_id
-        WHERE e.effective_on <= :as_of AND e.account_id = :account_id
+        WHERE e.effective_on <= :as_of AND a.effective_on <= :as_of AND e.account_id = :account_id
         ORDER BY e.event_id
   reads:
     tables: [query_document_events, query_document_accounts]
