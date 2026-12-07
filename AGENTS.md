@@ -1,5 +1,19 @@
 # Agent guidance for Munarium Matrix
 
+## AI documentation
+
+[docs/ai/README.md](docs/ai/README.md) is the entry point to short, source-checked
+pages that explain Matrix to an agent using it from another project or changing
+this repository. Read the page for your task before changing code. Where a page and
+this file disagree, this file governs; where a page and the code disagree, the code
+is right.
+
+- [docs/ai/README.md](docs/ai/README.md): purpose, covered versions, page index and authoritative references.
+- [docs/ai/overview.md](docs/ai/overview.md): what Matrix is, its architecture and data flow, and the rules that never bend.
+- [docs/ai/run-with-docker.md](docs/ai/run-with-docker.md): image tags, a minimal Compose file, ports, volumes, health checks, authentication and environment variables.
+- [docs/ai/apis-and-clients.md](docs/ai/apis-and-clients.md): REST, gRPC and MCP entry points, `mxctl`, the client libraries and common tasks.
+- [docs/ai/integration.md](docs/ai/integration.md): how Matrix works with Munarium Server and Lens, its limits and known gaps.
+
 ## Scope and sources of truth
 
 This is the open-source Apache-2.0 Munarium Matrix repository, published at
@@ -7,9 +21,9 @@ This is the open-source Apache-2.0 Munarium Matrix repository, published at
 local checkout also holds files that `.gitignore` deliberately keeps out of the
 public repository; the section "Ignored local files" below lists them and the
 rules that apply. These instructions apply to work throughout this checkout.
-`AGENTS.md` and `CLAUDE.md` are identical, tracked contributor instructions.
-Update both together and include them in public contributions when they change.
-Keep their contents suitable for public distribution.
+`AGENTS.md` is the single tracked contributor instruction file; there is no
+`CLAUDE.md`, and Claude Code reads this file directly. Include it in public
+contributions when it changes and keep its contents suitable for public distribution.
 
 Read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), the affected
 crate or client's README, and any more specific directory guidance before
@@ -44,7 +58,7 @@ Reuse local build caches and batch related fixes before pushing.
 Use the validation commands below to choose useful checks. Record what ran, the
 results and any unavailable checks in the PR. Do not claim skipped tests passed.
 Automatic CI retains its configured build and test suites; local checks
-supplement that coverage. Keep AGENTS.md and CLAUDE.md aligned.
+supplement that coverage.
 
 ## Establish the task and protect existing work
 

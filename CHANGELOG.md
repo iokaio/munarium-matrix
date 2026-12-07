@@ -5,6 +5,8 @@
 ### Changed
 
 - Update `serde_json` to 1.0.157.
+- `AGENTS.md` is now the only agent instruction file and points to the AI
+  documentation in `docs/ai/`. `CLAUDE.md` is removed.
 - `./test.ps1 -Postgres` and Matrix CI run the queue and budget report queries
   against PostgreSQL 16.
 
