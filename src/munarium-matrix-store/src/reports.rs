@@ -75,14 +75,17 @@ pub struct RefusalCount {
 }
 
 impl MatrixStore {
+    /// `EXTRACT` returns `numeric` from PostgreSQL 14, so the age is cast to
+    /// `float8` to match the decoded type; without the cast the query fails
+    /// as soon as one job exists.
     pub async fn queue_depth(&self, tenant: &str) -> Result<Vec<QueueDepth>> {
         let rows: Vec<(String, String, i64, Option<f64>)> = sqlx::query_as(
             "SELECT 'sync', state, COUNT(*),
-                    EXTRACT(EPOCH FROM (now() - MIN(created_at)))
+                    EXTRACT(EPOCH FROM (now() - MIN(created_at)))::float8
                FROM matrix.sync_jobs WHERE tenant_id = $1 GROUP BY state
              UNION ALL
              SELECT 'reconcile', state, COUNT(*),
-                    EXTRACT(EPOCH FROM (now() - MIN(created_at)))
+                    EXTRACT(EPOCH FROM (now() - MIN(created_at)))::float8
                FROM matrix.mapping_jobs WHERE tenant_id = $1 GROUP BY state
              ORDER BY 1, 2",
         )
@@ -206,12 +209,15 @@ impl MatrixStore {
     /// same window expression `reserve_budget` uses, so the console reports
     /// the window the ceiling is actually enforced over rather than a
     /// rolling one that would disagree with it.
+    ///
+    /// `SUM` over a `BIGINT` column returns `numeric`, so each total is cast
+    /// back to `bigint` to decode as `i64`.
     pub async fn budget_ledger(&self, tenant: &str) -> Result<Vec<BudgetRow>> {
         let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
             "SELECT source_name,
-                    COALESCE(SUM(units) FILTER (WHERE state = 'held'), 0),
-                    COALESCE(SUM(units) FILTER (WHERE state = 'settled'), 0),
-                    COALESCE(SUM(units) FILTER (WHERE state = 'released'), 0)
+                    COALESCE(SUM(units) FILTER (WHERE state = 'held'), 0)::bigint,
+                    COALESCE(SUM(units) FILTER (WHERE state = 'settled'), 0)::bigint,
+                    COALESCE(SUM(units) FILTER (WHERE state = 'released'), 0)::bigint
                FROM matrix.budget_reservations
               WHERE tenant_id = $1 AND window_start = date_trunc('hour', now())
               GROUP BY source_name ORDER BY source_name",
@@ -285,5 +291,125 @@ impl MatrixStore {
         .bind(tenant)
         .fetch_all(self.pool())
         .await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Database-gated: each test needs a disposable PostgreSQL in
+    //! `MUNARIUM_MATRIX_TEST_DATABASE_URL` and runs only under `--ignored`.
+    //! Each uses its own tenant and deletes its rows before asserting, so the
+    //! database stays usable by the other tests of the PostgreSQL tier.
+
+    use crate::{BudgetOutcome, MatrixStore};
+
+    async fn store() -> (MatrixStore, String) {
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL")
+            .expect("MUNARIUM_MATRIX_TEST_DATABASE_URL names a disposable PostgreSQL");
+        let store = MatrixStore::connect(&url, 2).await.unwrap();
+        store.migrate().await.unwrap();
+        let tenant = format!("reports-{}", uuid::Uuid::new_v4().simple());
+        (store, tenant)
+    }
+
+    /// Delete this test's rows before any assertion can panic. Workers claim
+    /// queued jobs across tenants, so a job left behind would be claimed by
+    /// another test that shares the database.
+    async fn remove_tenants(store: &MatrixStore, tenants: &[&str]) {
+        for table in ["sync_jobs", "mapping_jobs", "budget_reservations"] {
+            for tenant in tenants {
+                sqlx::query(&format!("DELETE FROM matrix.{table} WHERE tenant_id = $1"))
+                    .bind(tenant)
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a disposable PostgreSQL fixture"]
+    async fn report_queue_depth_decodes_once_jobs_exist() {
+        // PostgreSQL 14 and later return `numeric` from EXTRACT. Decoded as a
+        // float, the query failed whenever the tenant had any job at all.
+        let (store, tenant) = store().await;
+        assert!(store.queue_depth(&tenant).await.unwrap().is_empty());
+
+        store
+            .enqueue_sync(&tenant, "fixture", "records")
+            .await
+            .unwrap();
+        store
+            .enqueue_mapping(&tenant, "fixture-mapping", "")
+            .await
+            .unwrap();
+        let other = format!("{tenant}-other");
+        store
+            .enqueue_sync(&other, "fixture", "records")
+            .await
+            .unwrap();
+
+        let rows = store.queue_depth(&tenant).await;
+        remove_tenants(&store, &[&tenant, &other]).await;
+        let rows = rows.unwrap();
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|r| (r.queue.as_str(), r.state.as_str(), r.count))
+            .collect();
+        assert_eq!(
+            summary,
+            [("reconcile", "queued", 1), ("sync", "queued", 1)],
+            "one queued job per queue, and none of the other tenant's"
+        );
+        for row in &rows {
+            let age = row
+                .oldest_age_seconds
+                .expect("a queue with a job has an age");
+            assert!((0..3600).contains(&age), "age {age}s for a job just queued");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a disposable PostgreSQL fixture"]
+    async fn report_budget_ledger_decodes_summed_units() {
+        // SUM over a BIGINT column is `numeric`; decoded as i64, the ledger
+        // failed as soon as one reservation existed in the current window.
+        let (store, tenant) = store().await;
+        assert!(store.budget_ledger(&tenant).await.unwrap().is_empty());
+
+        let reserve = |units: i64| {
+            let (store, tenant) = (&store, &tenant);
+            async move {
+                match store
+                    .reserve_budget(tenant, "fixture", units, Some(1_000))
+                    .await
+                    .unwrap()
+                {
+                    BudgetOutcome::Granted(r) => r,
+                    other => panic!("expected a reservation, got {other:?}"),
+                }
+            }
+        };
+        reserve(7).await;
+        let settled = reserve(5).await;
+        store.settle_budget(&settled, Some(3)).await.unwrap();
+        let released = reserve(11).await;
+        store.release_budget(&released).await.unwrap();
+        let other = format!("{tenant}-other");
+        store
+            .reserve_budget(&other, "fixture", 13, Some(1_000))
+            .await
+            .unwrap();
+
+        // The ledger reports the current hour, so a run that straddles the
+        // hour boundary would see an empty window; that is the only way this
+        // assertion can fail other than the defect.
+        let rows = store.budget_ledger(&tenant).await;
+        remove_tenants(&store, &[&tenant, &other]).await;
+        let rows = rows.unwrap();
+        assert_eq!(rows.len(), 1, "one source, and none of the other tenant's");
+        let row = &rows[0];
+        assert_eq!(row.source_name, "fixture");
+        assert_eq!((row.held, row.settled, row.released), (7, 3, 11));
     }
 }

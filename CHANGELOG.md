@@ -6,6 +6,17 @@
 
 - Update `serde_json` to 1.0.157.
 
+### Fixed
+
+- The operator console's queue report no longer fails once a sync or
+  reconcile job exists. PostgreSQL 14 and later return `numeric` for the
+  oldest-job age, which the store decoded as a float; the age is now cast to
+  `float8`.
+- The current hour's budget ledger no longer fails once a reservation exists.
+  `SUM` over the `BIGINT` units column returns `numeric`, which the store
+  decoded as a 64-bit integer; each total is now cast to `bigint`.
+- `./test.ps1 -Postgres` runs both report queries against PostgreSQL 16.
+
 ## 1.5.3 — unreleased
 
 Matrix 1.5.3 is prepared for release and is not yet published; the published
