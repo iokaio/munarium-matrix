@@ -272,8 +272,9 @@ Matrix was developed inside `iokaio/munarium`, beside Munarium Server.
 
 The 1.5.2 release notes list the fixes and the one known limit: interactive
 mode B selects the first declared class when permitted classes have the same
-access level. Matrix 1.5.3 refuses such a request instead
-(`class_selection_ambiguous`) and does not yet offer explicit class selection. Before upgrading from 1.5.0 or 1.5.1, drain queued sync jobs;
+access level. Matrix 1.5.3, prepared and not yet published, refuses such a
+request instead (`class_selection_ambiguous`) and does not yet offer explicit
+class selection. Before upgrading from 1.5.0 or 1.5.1, drain queued sync jobs;
 see the [upgrade guide](ops/upgrade-1.5.md). Live qualification against AWS,
 Cosmos DB and the cloud document vendors remains pending
 ([support matrix](adapters/build-matrix.md)).

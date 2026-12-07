@@ -10,11 +10,11 @@ with app version `1.5.3`. The 1.5.3 Python, .NET and Java clients support the
 operations they expose on Matrix 1.0 and 1.5. Matrix 1.5.1 and 1.5.0 are
 superseded.
 
-When upgrading from 1.5.0 or 1.5.1, drain queued sync jobs first. Jobs
+When upgrading to 1.5.2 from 1.5.0 or 1.5.1, drain queued sync jobs first. Jobs
 created before class selection was recorded are refused after the upgrade and
-must be submitted again. Matrix 1.5.2 added the additive
-[migrations](../../src/munarium-matrix-store/migrations/) 0011 through 0016,
-applied at startup; see the [release notes](../../CHANGELOG.md).
+must be submitted again. Matrix 1.5.2 adds the additive
+[migrations](../../src/munarium-matrix-store/migrations/) 0011 through 0016 at
+startup; see the [release notes](../../CHANGELOG.md).
 
 Matrix 1.5.3 adds no migration. Before moving to it from 1.5.2 or earlier, check
 each `per_class_principals` DataSource for classes that share its highest access
