@@ -1,11 +1,17 @@
 # Munarium Matrix — release notes
 
-## 1.5.3 — unreleased
+## 1.5.3 — released 2026-12-07
 
-Matrix 1.5.3 is prepared for release and is not yet published; the published
-image is still 1.5.2. It changes how an authorization class is chosen and
-nothing else. The asset grammar, the REST and gRPC shapes and the wire contract
-(`0.1.0`) are unchanged, and the default Server target stays 1.5.2.
+Matrix 1.5.3 is published as `docker.io/iokaio/munarium-matrix:1.5.3` for
+`linux/amd64` and `linux/arm64`, built from `main` at `a4ed512` and signed by
+this repository's release workflow. [CONTAINER.md](CONTAINER.md#published-image-153)
+records the digest and how to verify it. The Python, .NET and Java clients are
+published at 1.5.3 (see the [client notes](clients/CHANGELOG.md)).
+
+It changes how an authorization class is chosen and nothing else, which
+resolves the class-selection limit recorded for 1.5.2. The asset grammar, the
+REST and gRPC shapes and the wire contract (`0.1.0`) are unchanged, and the
+default Server target stays 1.5.2.
 
 ### Fixed
 

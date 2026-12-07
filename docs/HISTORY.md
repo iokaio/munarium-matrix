@@ -63,18 +63,18 @@ describes every document; the [move map](reorg-map.md) records what moved.
 ### Release channels and current versions
 
 One version number names the service, its image, the Helm chart's `appVersion`
-and the three clients. The checked-in version is **1.5.3**, prepared for release
-and not yet published. The latest published release is **1.5.2**, which
-supersedes 1.5.1 and 1.5.0; the table lists what is published.
+and the three clients. The checked-in version and the latest published release
+are both **1.5.3**. Matrix 1.5.1 and 1.5.0 are superseded; the table lists what
+is published.
 
 | Channel | Name | Latest | Source |
 |---|---|---|---|
-| Container image | `docker.io/iokaio/munarium-matrix` | `1.5.2` (also tagged `1.5` and `latest`), index digest `sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0` | [CONTAINER.md](../CONTAINER.md#published-image-152); the `1.5.2` tag resolved to this digest when pulled on 2026-12-06 |
-| Python client | `munarium-matrix` on PyPI | 1.5.2 | [clients/README.md](../clients/README.md#installation-and-publication), checked 2026-12-06 |
-| .NET client | `Ioka.Munarium.Matrix.Client` on NuGet | 1.5.2 | The same record |
-| Java client | `io.ioka.munarium:munarium-matrix-client` on Maven Central | 1.5.1; 1.5.2 pending | The same record |
-| Helm chart | `deploy/helm/munarium-matrix` in this repository | chart `0.3.3`, app `1.5.3` (checked in, for the unpublished 1.5.3) | `Chart.yaml`. **Uncertain:** whether the chart is published outside this repository. |
-| Wire contract | `contract/`, vendored by the Server | `0.1.0`, unchanged by 1.5.2 | `contract/VERSION` |
+| Container image | `docker.io/iokaio/munarium-matrix` | `1.5.3` (also tagged `1.5` and `latest`), index digest `sha256:87f90cd6e427bc3fa136209ec796925295df48925a57d2cae09c27d7bdb93c2a` | [CONTAINER.md](../CONTAINER.md#published-image-153); the `1.5.3` tag resolved to this digest when pulled on 2026-12-07 |
+| Python client | `munarium-matrix` on PyPI | 1.5.3 | [clients/README.md](../clients/README.md#installation-and-publication), checked 2026-12-07 |
+| .NET client | `Ioka.Munarium.Matrix.Client` on NuGet | 1.5.3 | The same record |
+| Java client | `io.ioka.munarium:munarium-matrix-client` on Maven Central | 1.5.3 | The same record |
+| Helm chart | `deploy/helm/munarium-matrix` in this repository | chart `0.3.3`, app `1.5.3` | `Chart.yaml`. **Uncertain:** whether the chart is published outside this repository. |
+| Wire contract | `contract/`, vendored by the Server | `0.1.0`, unchanged by 1.5.3 | `contract/VERSION` |
 
 Images are published by the manual
 [`matrix-release` workflow](../.github/workflows/matrix-release.yml), described
@@ -84,12 +84,13 @@ tags in this repository.
 
 Three things are worth knowing when reading the other documents:
 
-- [CONTAINER.md](../CONTAINER.md) says the `1.5.0` and `1.5.1` image tags are
-  being withdrawn from Docker Hub. Use `1.5.2` or its digest.
+- [CONTAINER.md](../CONTAINER.md) says the `1.5.0` and `1.5.1` image tags were
+  removed from Docker Hub on 2026-12-07. Use `1.5.3` or its digest.
 - This repository has no GitHub Releases and no service version tags. The only
-  tags are the three client tags named below.
-- Matrix 1.5.2 targets Munarium Server 1.5.2 by default. The Server consumer
-  contract did not change, so the wire-contract pin stays at `0.1.0`.
+  tags are the four client tags named below.
+- Matrix 1.5.3 targets Munarium Server 1.5.2 by default and reports `exact` for
+  any Server 1.5.x, including Server 1.5.3. The Server consumer contract did
+  not change, so the wire-contract pin stays at `0.1.0`.
 
 ## Chronology
 
@@ -271,12 +272,44 @@ Matrix was developed inside `iokaio/munarium`, beside Munarium Server.
 
 The 1.5.2 release notes list the fixes and the one known limit: interactive
 mode B selects the first declared class when permitted classes have the same
-access level. Matrix 1.5.3, prepared and not yet published, refuses such a
-request instead (`class_selection_ambiguous`) and does not yet offer explicit
-class selection. Before upgrading from 1.5.0 or 1.5.1, drain queued sync jobs;
+access level. Matrix 1.5.3 refuses such a request instead
+(`class_selection_ambiguous`) and does not yet offer explicit class selection. Before upgrading from 1.5.0 or 1.5.1, drain queued sync jobs;
 see the [upgrade guide](ops/upgrade-1.5.md). Live qualification against AWS,
 Cosmos DB and the cloud document vendors remains pending
 ([support matrix](adapters/build-matrix.md)).
+
+### Matrix 1.5.3 (7 December 2026)
+
+- **[#18](https://github.com/iokaio/munarium-matrix/pull/18) Refuse ambiguous
+  class selection (Matrix 1.5.3)** (commit `a4ed512`, merged 7 December 06:18
+  UTC). When two or more permitted authorization classes share the highest
+  access level, interactive mode B refuses with the new
+  `class_selection_ambiguous` code before it connects to the source, and
+  contract, MetricView and DataView verification refuse the same way. Matrix
+  1.5.2 read under the first class declared. A single highest class is chosen
+  as before. The change resolves the known limit recorded for 1.5.2; see
+  [how a class is chosen](guides/mode-b-query.md#how-a-class-is-chosen) and the
+  [refusal registry](errors.md). It adds no migration and leaves the asset
+  grammar, the REST and gRPC shapes and the wire contract unchanged. The
+  service, image and clients moved to 1.5.3 and the Helm chart to `0.3.3`.
+- **Image `1.5.3` published**, 7 December:
+  [workflow run 47764652156](https://github.com/iokaio/munarium-matrix/actions/runs/47764652156)
+  built `main` at `a4ed512`, pushed and signed the image for `linux/amd64` and
+  `linux/arm64`, and finished at 06:47 UTC. The index digest is
+  `sha256:87f90cd6e427bc3fa136209ec796925295df48925a57d2cae09c27d7bdb93c2a`.
+  [CONTAINER.md](../CONTAINER.md#published-image-153) records the tags and the
+  signature check.
+- **Tag `matrix-clients-v1.5.3`** on commit `a4ed512`. The 1.5.3 clients were
+  on PyPI, NuGet and Maven Central when checked on 7 December.
+- **Munarium Server 1.5.3 and Munarium Lens 1.5.3** were published the same
+  day from their own repositories. Matrix 1.5.3 still targets Server 1.5.2 by
+  default and reports `exact` for Server 1.5.3. The fictional
+  [local folder example](../fixtures/local-folder/README.md) ran with the
+  published Matrix 1.5.3 and Server 1.5.3 images on 7 December.
+
+Explicit class selection is not available yet. Before upgrading, check each
+`per_class_principals` DataSource for classes that share its highest access
+level; see the [upgrade guide](ops/upgrade-1.5.md).
 
 ### Documentation reorganization (December 2026)
 

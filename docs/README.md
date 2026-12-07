@@ -14,7 +14,7 @@ Pick the path that matches why you are reading.
 
 | You are | Read, in order |
 |---|---|
-| **Evaluating** whether Matrix fits | [Repository README](../README.md) → [use cases](guides/maximizing-munarium.md) → [architecture](concepts/architecture.md) → [adapter support matrix](adapters/build-matrix.md) → known limits ([1.5.2](../CHANGELOG.md#known-limits), [1.5.0](../CHANGELOG.md#known-limitations)) → [technical guide](guides/technical/matrix-technical-guide.md) |
+| **Evaluating** whether Matrix fits | [Repository README](../README.md) → [use cases](guides/maximizing-munarium.md) → [architecture](concepts/architecture.md) → [adapter support matrix](adapters/build-matrix.md) → known limits ([1.5.3](../CHANGELOG.md#known-limits), [1.5.2](../CHANGELOG.md#known-limits-1), [1.5.0](../CHANGELOG.md#known-limitations)) → [technical guide](guides/technical/matrix-technical-guide.md) |
 | **Operating** a deployment | [Helm chart](../deploy/helm/munarium-matrix/README.md) → [user guide](getting-started/user-guide.md) → [operator console](guides/admin-ui.md) → [runbooks](ops/runbooks.md) → [upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) |
 | **Developing or integrating** against Matrix | [User guide](getting-started/user-guide.md) → [mode B guide](guides/mode-b-query.md) → [query documents](guides/query-documents.md) → [REST reference](api/rest.md) → [refusal registry](errors.md) → [client libraries](../clients/README.md) → [wire contract](../contract/README.md) |
 | **Reviewing security** | [SECURITY.md](../SECURITY.md) → [architecture](concepts/architecture.md) → [console threat model](security/admin-ui.md) → [refusal registry](errors.md) → [MCP reference](api/mcp.md) → [conformance scenarios](../conformance/SCENARIOS.md) |

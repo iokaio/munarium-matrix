@@ -1,22 +1,22 @@
 # Upgrade Matrix from 1.0 to 1.5
 
 This page describes the 1.0 to 1.5 upgrade. The current release is Matrix
-1.5.2: replace `1.5.0` with `1.5.2` in the steps below. Matrix 1.5.2 targets
-Server 1.5.2 by default. Pull `docker.io/iokaio/munarium-matrix:1.5.2` and
+1.5.3: replace `1.5.0` with `1.5.3` in the steps below. Matrix 1.5.3 targets
+Server 1.5.2 by default and reports `exact` for any Server 1.5.x. Pull
+`docker.io/iokaio/munarium-matrix:1.5.3` and
 [verify its signature](../../CONTAINER.md#verify-the-signature), or build the
-Matrix service and `mxctl` from this checkout. The 1.5.2 Helm chart is `0.3.2`
-with app version `1.5.2`. The 1.5.2 Python, .NET and Java clients support the
+Matrix service and `mxctl` from this checkout. The 1.5.3 Helm chart is `0.3.3`
+with app version `1.5.3`. The 1.5.3 Python, .NET and Java clients support the
 operations they expose on Matrix 1.0 and 1.5. Matrix 1.5.1 and 1.5.0 are
 superseded.
 
-When upgrading to 1.5.2 from 1.5.0 or 1.5.1, drain queued sync jobs first. Jobs
+When upgrading from 1.5.0 or 1.5.1, drain queued sync jobs first. Jobs
 created before class selection was recorded are refused after the upgrade and
-must be submitted again. Matrix 1.5.2 adds the additive
-[migrations](../../src/munarium-matrix-store/migrations/) 0011 through 0016 at
-startup; see the [release notes](../../CHANGELOG.md).
+must be submitted again. Matrix 1.5.2 added the additive
+[migrations](../../src/munarium-matrix-store/migrations/) 0011 through 0016,
+applied at startup; see the [release notes](../../CHANGELOG.md).
 
-Matrix 1.5.3 is prepared and not yet published; its Helm chart is `0.3.3` and
-it still targets Server 1.5.2. It adds no migration. Before moving to it, check
+Matrix 1.5.3 adds no migration. Before moving to it from 1.5.2 or earlier, check
 each `per_class_principals` DataSource for classes that share its highest access
 level. Verification of that source's contracts and views is refused with
 `class_selection_ambiguous` after the upgrade, and so is an interactive query
