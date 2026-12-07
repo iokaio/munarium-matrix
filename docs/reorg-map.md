@@ -5,7 +5,9 @@ what moved, what stayed and why, and how to re-apply the moves on a branch that
 predates them. The reader-facing index is [README.md](README.md).
 
 The reorganization changed file locations and links only. No document was
-reworded, merged, split or deleted.
+reworded, merged, split or deleted. It was written before Matrix 1.5.2 and
+refreshed after it; [What landed with Matrix 1.5.2](#what-landed-with-matrix-152)
+records where each 1.5.2 document went.
 
 ## Sections
 
@@ -22,7 +24,7 @@ code ownership (see [Kept in place](#kept-in-place)).
 | reference | `docs/api/`, `docs/adapters/`, `docs/errors.md`, `contract/`, `conformance/SCENARIOS.md` | Index grouping; paths unchanged |
 | operations | `docs/ops/`, the Helm chart README | Index grouping; paths unchanged |
 | security | `docs/security/`, root `SECURITY.md` | Unchanged |
-| release | `docs/ops/image-release.md`, `docs/contract-publication.md`, the changelogs | Index grouping; paths unchanged |
+| release | `docs/ops/image-release.md`, `docs/contract-publication.md`, the changelogs, root `CONTAINER.md` | Index grouping; paths unchanged |
 | design | `docs/design/` | New directory |
 | history | `docs/HISTORY.md` | New file |
 | ai | `docs/ai/`, root `llms.txt` | New directory |
@@ -34,6 +36,7 @@ code ownership (see [Kept in place](#kept-in-place)).
 | `docs/user-guide.md` | `docs/getting-started/user-guide.md` | It is the first document a new user follows: author an asset, apply it, read the answer. |
 | `docs/architecture.md` | `docs/concepts/architecture.md` | It explains the model (modes, guarantees, roles, ground rules) and belongs with concepts, not at the top level beside the index. |
 | `docs/clearview-transfer.md` | `docs/design/clearview-transfer.md` | It is a point-in-time transfer inventory, a design record and not a guide or reference. |
+| `docs/guides/query-document-design.md` | `docs/design/query-document-design.md` | It records declaration and history names agreed between two efforts, a design record and not a task guide. It arrived with Matrix 1.5.2 and moved when `main` was merged in. |
 
 The exact commands, run from the repository root:
 
@@ -42,6 +45,7 @@ mkdir -p docs/getting-started docs/concepts docs/design
 git mv docs/user-guide.md docs/getting-started/user-guide.md
 git mv docs/architecture.md docs/concepts/architecture.md
 git mv docs/clearview-transfer.md docs/design/clearview-transfer.md
+git mv docs/guides/query-document-design.md docs/design/query-document-design.md
 ```
 
 ### Re-applying the moves after a rebase
@@ -49,17 +53,20 @@ git mv docs/clearview-transfer.md docs/design/clearview-transfer.md
 The moves and the link edits are separate commits so that each can be replayed.
 When a branch that changes documentation lands first:
 
-1. Rebase this work onto the new `main`. Git follows the three renames, so edits
-   made to the old paths carry over to the new ones.
-2. Fix links: every relative link *inside* a moved file gains one `../` (the
-   three files each moved one directory deeper), and every link *to* a moved
-   file uses its new path.
+1. Rebase this work onto the new `main`, or merge `main` into it. Git follows
+   the renames, so edits made to the old paths carry over to the new ones.
+2. Fix links: every relative link *inside* one of the first three moved files
+   gains one `../` (each moved one directory deeper), a link inside the
+   query-document design note that named a sibling guide gains `../guides/`,
+   and every link *to* a moved file uses its new path.
 3. Add any new document to [README.md](README.md) under its section.
 4. Run `python scripts/doclint.py`. It fails on any relative link that no longer
    resolves, which is the check that the re-mapping is complete.
 
 Absolute `https://github.com/iokaio/munarium-matrix/blob/main/docs/...` URLs to
-the three old paths are not caught by doclint; search for them by hand.
+the three old paths are not caught by doclint; search for them by hand. None
+remained when `main` was merged in: the absolute Matrix links in `CONTAINER.md`
+are pinned to commits, where the old paths still resolve.
 
 ## Kept in place
 
@@ -80,17 +87,16 @@ stays where it is for the reason given.
 | `docs/contract-publication.md` | Protected by path in `.github/CODEOWNERS`. |
 | `docs/README.md` | Protected by path in `.github/CODEOWNERS`, and the conventional location of the index. |
 | `docs/adapters/build-matrix.md` | A conformance message printed at run time and two code comments name this path (`conformance/src/scenarios.rs`), and `AGENTS.md` and `CLAUDE.md` link to it. |
-| `docs/adapters/*.md` (the per-source pages) | Already one consistent section, named for the adapter or connector kind an asset declares. Five unmerged branches add or change pages here. |
+| `docs/adapters/*.md` (the per-source pages) | Already one consistent section, named for the adapter or connector kind an asset declares. |
+| `docs/guides/query-documents.md`, `dynamodb-query-documents.md`, `maximizing-munarium.md` | Task guides in the right section. `CONTAINER.md`, the changelog and the root README link to them by path. |
+| `CONTAINER.md` | The Docker Hub README. The image release guide names this path as the text to paste into Docker Hub, and its links are absolute because Docker Hub cannot resolve relative ones. |
 | `docs/security/admin-ui.md` | Already in the right section; a module comment names this path (`src/munarium-matrix-server/src/admin/mod.rs`). |
 | `contract/` (including `contract/README.md`) | Normative, versioned and published byte for byte into the Server repository. |
 | `conformance/SCENARIOS.md` | Generated; a test fails if it drifts. |
 | `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `SUPPORT.md`, `CODE_OF_CONDUCT.md`, `TRADEMARK.md`, `THIRD_PARTY_NOTICES.md`, `LICENSE`, `NOTICE`, `AGENTS.md`, `CLAUDE.md`, `.github/*` | Location is a GitHub or ecosystem convention, or the licence gate checks the path. |
 | `clients/README.md`, `clients/CHANGELOG.md`, `clients/python/README.md`, `clients/dotnet/README.md`, `clients/java/README.md` | Package READMEs that PyPI, NuGet and Maven Central publish, and the clients' own front door. |
 | `deploy/helm/munarium-matrix/README.md` | The chart's README, by Helm convention. |
-| `fixtures/*/README.md` | Each describes the fixture directory it sits in. |
-
-No Docker Hub README source (`CONTAINER.md`) exists on `main` yet. One is added
-on the unmerged `docs/matrix-use-cases` branch and should stay at the root.
+| `fixtures/*/README.md`, `fixtures/local-folder/documents/report.md` | Each README describes the fixture directory it sits in; `report.md` is the sample document the folder example syncs. Tests and scripts name fixture paths. |
 
 ## References in code that now point at an old path
 
@@ -115,25 +121,33 @@ each is a maintainer decision.
 | Rename `docs/security/admin-ui.md` to `admin-ui-threat-model.md`, so it no longer shares a file name with the guide. | An update to the module comment that names it. |
 | Move the technical guide to `docs/concepts/`. | A change to the output directory in `scripts/diagrams.py`, or an images path that crosses sections. |
 
-No document is recommended for removal. Two status statements have gone stale
-and are left as written, because this change does not edit prose: the root
-README and the client READMEs describe 1.5.1 as "prepared for release" and quote
-registry versions as of 2026-09-15, while the registries listed 1.5.1 on
-2026-12-06 (see [HISTORY.md](HISTORY.md)). `CHANGELOG.md` and
-`clients/CHANGELOG.md` likewise still head 1.5.1 as "unreleased".
+No document is recommended for removal. The stale 1.5.1 status statements that
+an earlier version of this map listed were corrected on `main` by pull request
+#15. Two statements now disagree with the 1.5.2 mode A guide and are left as
+written, because this change does not edit prose or code: the user guide's
+command table and the `mxctl` usage text both say a sync enqueues one job per
+authorization class, while the [mode A guide](guides/mode-a-materialize.md)
+says a multi-class source is refused. The Java client pages will need a
+one-line update when 1.5.2 reaches Maven Central.
 
-## Unmerged branches that need re-mapping
+## What landed with Matrix 1.5.2
 
-Five branches change documentation and were unmerged when this map was written.
+The reorganization was written before Matrix 1.5.2. Five documentation branches
+were unmerged then; all of them reached `main` through pull requests #13, #14
+and #15 before this work merged. `main` was merged into the reorganization
+branch, and each new or changed document was placed as follows.
 
-| Branch | What needs attention after it lands |
-|---|---|
-| `docs/matrix-use-cases` | Edits `docs/clearview-transfer.md` (now in `design/`; the link it adds needs `../`). Adds `docs/guides/maximizing-munarium.md`, which links `../architecture.md` and `../user-guide.md`. Adds root `CONTAINER.md` with an absolute `blob/main/docs/user-guide.md` URL. Edits the index and root README. |
-| `feat/local-folder-source` | Edits `docs/user-guide.md` (now in `getting-started/`). Adds `docs/adapters/local-folder.md`. Edits the index and root README. |
-| `feat/query-documents` | Edits `docs/user-guide.md` and adds a relative link inside it. Adds `docs/guides/query-documents.md` and `docs/guides/query-document-design.md`; the second is a design document and fits `docs/design/`. Edits the index and root README. |
-| `feat/nosql-query-contracts` | Edits `docs/user-guide.md` and adds relative links inside it. Adds `docs/guides/dynamodb-query-documents.md`. Edits the index and root README. |
-| `feat/cosmos-query-contracts` | Touches no moved file. Its edits to `docs/adapters/` and `docs/errors.md` apply unchanged. |
+| Document from `main` | Placement | Link changes |
+|---|---|---|
+| `docs/user-guide.md` (edited) | Edits carried into `docs/getting-started/user-guide.md`. | The links it added gained one `../`. |
+| `docs/clearview-transfer.md` (edited) | Edits carried into `docs/design/clearview-transfer.md`. | The link it added to the use-case guide gained one `../`. |
+| `docs/guides/maximizing-munarium.md` (new) | Stays in `docs/guides/`. | Its links to the architecture and the user guide use the new paths. |
+| `docs/guides/query-documents.md`, `docs/guides/dynamodb-query-documents.md` (new) | Stay in `docs/guides/`. | None. |
+| `docs/guides/query-document-design.md` (new) | Moved to `docs/design/query-document-design.md`; see [Moves](#moves). | Its one relative link gained `../guides/`. |
+| `docs/adapters/local-folder.md` (new); `docs/adapters/dynamodb.md`, `cosmos.md`, `document-sources.md`, `build-matrix.md` (edited) | Stay in `docs/adapters/`. | None. |
+| `docs/errors.md`, `docs/api/`, `docs/ops/`, the mode guides, the technical guide (edited) | Unchanged paths. | None. |
+| `CONTAINER.md` (new) | Stays at the repository root; see [Kept in place](#kept-in-place). | None. Its links are absolute and pinned to commits, and none names a moved path at `main`. |
+| `fixtures/local-folder/`, `fixtures/query-documents/`, `fixtures/dynamodb-query-document/`, `fixtures/cosmos-query/` (new) | Not moved; tests and scripts name their paths. | None. Their READMEs are listed in the index. |
 
-Every new document from these branches also needs an entry in
-[README.md](README.md), and the agent pages under [ai/](ai/README.md) and
-[HISTORY.md](HISTORY.md) need the new release described once it ships.
+Every new document has an entry in [README.md](README.md). The agent pages
+under [ai/](ai/README.md) and [HISTORY.md](HISTORY.md) describe 1.5.2.

@@ -4,18 +4,20 @@
 > governed access to structured data. It registers data sources, materializes
 > record collections, runs pre-declared query contracts, and seals the exact
 > typed evidence behind an answer into Munarium Server. It answers anything it
-> cannot do with a typed refusal. Published image:
-> `docker.io/iokaio/munarium-matrix:1.5.1`.
+> cannot do with a typed refusal. From 1.5.2 it also syncs a mounted local
+> folder and publishes dated query documents. Published image:
+> `docker.io/iokaio/munarium-matrix:1.5.2`.
 
 These pages are written for an AI agent that must use Matrix from another
 project or change this repository. They are short, factual and cite the file
 each claim comes from. Where a page and the code disagree, the code is right;
 report the difference.
 
-**Versions.** These pages describe Matrix **1.5.1**, the current published
-version (image and clients observed on their registries on 2026-12-06). Work
-towards 1.5.2 is in progress on unmerged branches and is not described here as
-released.
+**Versions.** These pages describe Matrix **1.5.2**, published on 2026-12-06
+from `main` at `8e6d43d`. It supersedes 1.5.1 and 1.5.0. The Python and .NET
+clients are published at 1.5.2; the Java client's 1.5.2 was pending on Maven
+Central when checked that day. The wire contract shared with the Server is
+unchanged at `0.1.0`.
 
 ## Pages
 
@@ -29,7 +31,7 @@ released.
   commands, and exact commands for common tasks.
 - [Integration, limits and known gaps](integration.md): how Matrix works with
   Munarium Server and Munarium Lens, what Matrix does not do, and the gaps in
-  1.5.1.
+  1.5.2.
 
 ## Authoritative references
 
@@ -41,6 +43,10 @@ Use these when a task needs more detail than the pages above.
 - [gRPC reference](../api/grpc.md) and [`matrix.proto`](../../proto/matrix/v1/matrix.proto).
 - [MCP reference](../api/mcp.md).
 - [Refusal registry](../errors.md): every refusal class and code.
+- [Query documents](../guides/query-documents.md): declaration, runs, and the rules for past slices.
+- [Local folder source](../adapters/local-folder.md): mounting and syncing a read-only folder.
+- [Docker Hub README](../../CONTAINER.md): the published image, its digest and how to verify its signature.
+- [Use cases](../guides/maximizing-munarium.md): what to materialize and why, with limits.
 - [Adapter support matrix](../adapters/build-matrix.md): what each adapter can and cannot do.
 - [Wire contract](../../contract/README.md): the JSON Schemas shared with the Server.
 - [Conformance scenarios](../../conformance/SCENARIOS.md): the behaviour that is tested.

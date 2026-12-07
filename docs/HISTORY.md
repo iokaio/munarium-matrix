@@ -3,10 +3,12 @@
 This page records where the code and documentation stand and how they got
 there. It is written from public sources only: this repository's Git history,
 tags, merged pull requests, changelogs and documents, and the public package
-registries. Dates are UTC. Statements that the sources do not settle are marked
+registries. Statements that the sources do not settle are marked
 **Uncertain**.
 
-Last updated 6 December 2026, at `main` commit `db9eb6a`.
+Last updated 6 December 2026, at `main` commit `ca85443`. Release dates follow
+the repository's own records; pull request merge times are given in UTC where
+the two differ.
 
 ## Current state
 
@@ -26,16 +28,18 @@ observations the Server reconciles. See the
 | Kernel | `src/munarium-matrix-core` | Evidence identity (`canon@1`), refusals, the SQL and semantic compilers. No runtime or driver dependency. |
 | Types | `src/munarium-matrix-types` | The asset grammar, contract data types and validators. |
 | Adapter interface | `src/munarium-matrix-adapter` | The public `SourceAdapter` seam that every adapter implements. |
-| Adapters | `src/munarium-matrix-adapter-landing`, `-postgres`, `-mysql`, `-sqlserver` | The adapter crates in this repository. Version 1.5.0 added Cosmos DB and DynamoDB sources and the document connectors; the [support matrix](adapters/build-matrix.md) lists what each can do. |
+| Adapters | `src/munarium-matrix-adapter-landing`, `-postgres`, `-mysql`, `-sqlserver`, `-cosmos`, `-dynamodb` | The adapter crates in this repository. Version 1.5.0 added Cosmos DB and DynamoDB as mode A sources; 1.5.2 added mode B queries for both. The [support matrix](adapters/build-matrix.md) lists what each can do. |
+| Document connectors | `src/munarium-matrix-docsource` and `-docsource-box`, `-confluence`, `-dropbox`, `-folder`, `-gdrive`, `-msgraph`, `-objstore` | The connector interface and the ten [document connectors](adapters/document-sources.md). Six are registered: Dropbox, Confluence Cloud, Azure Blob Storage, Amazon S3, Google Cloud Storage and, from 1.5.2, the [local folder](adapters/local-folder.md). |
 | Server client | `src/munarium-matrix-server-client` | A thin REST client for Munarium Server, with a mock. |
-| Store | `src/munarium-matrix-store` | PostgreSQL persistence in schema `matrix`; ten additive migrations. |
-| Workers | `src/munarium-matrix-workers` | The sync (mode A), query (mode B) and reconcile (mode C) roles. |
+| Store | `src/munarium-matrix-store` | PostgreSQL persistence in schema `matrix`; sixteen additive migrations. |
+| Workers | `src/munarium-matrix-workers` | The sync (mode A), query (mode B) and reconcile (mode C) roles, document sync and query-document capture. |
 | Service | `src/munarium-matrix-server` | The `munarium-matrix` binary: REST, gRPC, MCP, the operator console and the ops listener. |
 | Rust client and CLI | `src/munarium-matrix-client`, `src/munarium-matrix-cli` | The Rust client and `mxctl`. |
 | Wire contract | `contract/` | JSON Schemas and examples shared with the Server; contract version `0.1.0`. |
 | Conformance | `conformance/` | The scenario registry; [SCENARIOS.md](../conformance/SCENARIOS.md) is generated from it. |
 | Clients | `clients/python`, `clients/dotnet`, `clients/java` | REST clients for Python, .NET and Java. |
-| Deployment | `Dockerfile`, `docker-compose.yml`, `deploy/helm/munarium-matrix` | The container image, the development stack and the Helm chart (chart `0.3.1`). |
+| Fixtures | `fixtures/` | The adversarial T0 fixture, annotated assets, and runnable examples for the local folder source, query documents, DynamoDB query documents and Cosmos queries. All data is fictional. |
+| Deployment | `Dockerfile`, `docker-compose.yml`, `deploy/helm/munarium-matrix` | The container image, the development stack and the Helm chart (chart `0.3.2`). |
 
 ### Documentation layout
 
@@ -46,28 +50,30 @@ describes every document; the [move map](reorg-map.md) records what moved.
 |---|---|
 | `docs/README.md` | The index, with reading paths by role. |
 | `docs/getting-started/` | The user guide. |
-| `docs/guides/` | The three mode guides, the operator console guide and the technical guide. |
+| `docs/guides/` | The use-case guide, the three mode guides, the query-document guides, the operator console guide and the technical guide. |
 | `docs/concepts/` | The architecture. |
 | `docs/api/`, `docs/adapters/`, `docs/errors.md` | Reference: the API surfaces, the adapters and connectors, and the refusal registry. |
 | `docs/ops/` | Operations and release: runbooks, the upgrade guide and the image release guide. |
 | `docs/security/` | The operator console threat model. |
-| `docs/design/` | Design records. |
+| `docs/design/` | Design records: the ClearView transfer inventory and the query-document coordination note. |
 | `docs/ai/` | Pages written for AI agents, also indexed by the root `llms.txt`. |
 | `docs/HISTORY.md`, `docs/reorg-map.md` | This page and the move map. |
+| `CONTAINER.md` (repository root) | The Docker Hub README for the image. Its path is fixed and its links are absolute, because its text is pasted into Docker Hub. |
 
 ### Release channels and current versions
 
 One version number names the service, its image, the Helm chart's `appVersion`
-and the three clients. The checked-in version is **1.5.1**.
+and the three clients. The checked-in version is **1.5.2**, which supersedes
+1.5.1 and 1.5.0.
 
-| Channel | Name | Latest | Observed |
+| Channel | Name | Latest | Source |
 |---|---|---|---|
-| Container image | `docker.io/iokaio/munarium-matrix` | `1.5.1` (also tagged `1.5` and `latest`); `1.5.0` is also published | Docker Hub, 2026-12-06 |
-| Python client | `munarium-matrix` on PyPI | 1.5.1 | PyPI, 2026-12-06 |
-| .NET client | `Ioka.Munarium.Matrix.Client` on NuGet | 1.5.1 | NuGet, 2026-12-06 |
-| Java client | `io.ioka.munarium:munarium-matrix-client` on Maven Central | 1.5.1 | Maven Central, 2026-12-06 |
-| Helm chart | `deploy/helm/munarium-matrix` in this repository | chart `0.3.1`, app `1.5.1` | `Chart.yaml`. **Uncertain:** whether the chart is published outside this repository. |
-| Wire contract | `contract/`, vendored by the Server | `0.1.0` | `contract/VERSION` |
+| Container image | `docker.io/iokaio/munarium-matrix` | `1.5.2` (also tagged `1.5` and `latest`), index digest `sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0` | [CONTAINER.md](../CONTAINER.md#published-image-152); the `1.5.2` tag resolved to this digest when pulled on 2026-12-06 |
+| Python client | `munarium-matrix` on PyPI | 1.5.2 | [clients/README.md](../clients/README.md#installation-and-publication), checked 2026-12-06 |
+| .NET client | `Ioka.Munarium.Matrix.Client` on NuGet | 1.5.2 | The same record |
+| Java client | `io.ioka.munarium:munarium-matrix-client` on Maven Central | 1.5.1; 1.5.2 pending | The same record |
+| Helm chart | `deploy/helm/munarium-matrix` in this repository | chart `0.3.2`, app `1.5.2` | `Chart.yaml`. **Uncertain:** whether the chart is published outside this repository. |
+| Wire contract | `contract/`, vendored by the Server | `0.1.0`, unchanged by 1.5.2 | `contract/VERSION` |
 
 Images are published by the manual
 [`matrix-release` workflow](../.github/workflows/matrix-release.yml), described
@@ -75,16 +81,14 @@ in the [image release guide](ops/image-release.md). Client packages are
 published from `iokaio/munarium-clients-publish`, from `matrix-clients-v<version>`
 tags in this repository.
 
-Two things are worth knowing when reading the other documents:
+Three things are worth knowing when reading the other documents:
 
-- `CHANGELOG.md`, the root README and the client READMEs still describe 1.5.1 as
-  unreleased or "prepared for release". The registries listed 1.5.1 on
-  2026-12-06, so those statements predate the publication.
+- [CONTAINER.md](../CONTAINER.md) says the `1.5.0` and `1.5.1` image tags are
+  being withdrawn from Docker Hub. Use `1.5.2` or its digest.
 - This repository has no GitHub Releases and no service version tags. The only
-  tags are the two client tags below.
-
-Work towards 1.5.2 is in progress on unmerged branches. It is not released and
-is not described here.
+  tags are the three client tags named below.
+- Matrix 1.5.2 targets Munarium Server 1.5.2 by default. The Server consumer
+  contract did not change, so the wire-contract pin stays at `0.1.0`.
 
 ## Chronology
 
@@ -197,11 +201,88 @@ Matrix was developed inside `iokaio/munarium`, beside Munarium Server.
   verification seconds after signing, before the registry listed the signature;
   a rerun succeeded. The change adds a bounded retry for that case only.
 
+### Matrix 1.5.2 (6 December 2026)
+
+- **[#13](https://github.com/iokaio/munarium-matrix/pull/13) Matrix 1.5.2: local
+  folder source and point-in-time query documents** (commit `9b5c4e6`, merged
+  6 December). It added:
+  - the [local folder source](adapters/local-folder.md): the `folder` document
+    connector syncs files from a directory mounted read-only under
+    `MUNARIUM_MATRIX_FOLDER_ROOT`. Reads are confined to that root, a file's
+    version is the SHA-256 of its bytes, and a deletion is inferred only after
+    a complete scan and left as a pending denial for an operator to apply. It
+    is the tenth document connector and the sixth registered one;
+  - [query documents](guides/query-documents.md): a `QueryDocument` asset runs
+    one or more reviewed contracts for a declared date and publishes one
+    immutable Markdown document per time slice, with separately sealed evidence
+    for each section. Sections can use SQL over PostgreSQL, MySQL and SQL
+    Server, [DynamoDB PartiQL](adapters/dynamodb.md#mode-b-queries) or
+    [Cosmos SQL](adapters/cosmos.md). It added REST routes under
+    `/v1/query-documents`, two gRPC control operations, `mxctl query-documents`
+    and client helpers;
+  - mode B queries for DynamoDB (PartiQL, key-bounded or an explicitly
+    declared, budgeted scan) and Cosmos DB (partition-bound aggregates and
+    cross-partition projections). Both were mode A only in 1.5.0;
+  - per-class source credentials: an authorization class can name its own
+    credential, Matrix selects the class before it connects, and queries, sync
+    and reconcile read the source with that class's credential. A class or
+    credential that cannot be used is refused
+    (`policy_delegation_unavailable`). PostgreSQL CDC refuses a class
+    credential (`cdc_class_credentials_not_supported`);
+  - the refusal of multi-class mode A: a source with several authorization
+    classes is refused with `sync_destination_not_isolated`, because this
+    release cannot verify a separate Server destination for each class.
+    Single-class sync is unchanged. See the
+    [mode A guide](guides/mode-a-materialize.md);
+  - additive migrations 0011 to 0016, and folder and query-document helpers in
+    the Python, .NET and Java clients.
+- **[#14](https://github.com/iokaio/munarium-matrix/pull/14) Bound historical
+  query documents by source** (commit `8e6d43d`, merged 7 December 00:51 UTC).
+  The past-slice statement guard. A slice for an earlier date runs only when
+  the contract declares preserved history and its `effectiveTimeFields` map
+  bounds every source table by the slice date. A past-slice statement must stay
+  inside an allowlisted grammar, and comments are refused. Matrix checks both
+  the reviewed statement and the compiled one. A statement that fails is
+  refused with `query_document_history_required`; the rules are in
+  [Historical slices](guides/query-documents.md#historical-slices) and the
+  [refusal registry](errors.md).
+- **Image `1.5.2` published**, recorded as 6 December 2026:
+  [workflow run 47726338458](https://github.com/iokaio/munarium-matrix/actions/runs/47726338458)
+  built `main` at `8e6d43d`, pushed and signed the image for `linux/amd64` and
+  `linux/arm64`. The index digest is
+  `sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0`.
+  [CONTAINER.md](../CONTAINER.md#published-image-152) records the tags and the
+  signature check. The run started at 01:02 UTC on 7 December, which was still
+  6 December where the release was cut.
+- **Tag `matrix-clients-v1.5.2`** on commit `8e6d43d`. The 1.5.2 clients are on
+  PyPI and NuGet. The Java client's Maven Central release was pending when
+  checked on 6 December; Maven Central held 1.5.1.
+- **[#15](https://github.com/iokaio/munarium-matrix/pull/15) Record Matrix 1.5.2
+  and document its use cases** (commit `ca85443`, merged 7 December 02:35 UTC).
+  Documentation and checks only; it changed no version, API or image. It
+  recorded the release in the changelogs and READMEs, added the use-case guide
+  [Getting the most from Munarium Server with Matrix](guides/maximizing-munarium.md),
+  added [CONTAINER.md](../CONTAINER.md) as the Docker Hub README, pinned Server
+  links to the Server `v1.5.2` tag, and added one guard test,
+  `past_slices_refuse_select_into_before_execution` in
+  `src/munarium-matrix-workers/src/query_document.rs`, which asserts that a
+  past-slice `SELECT ... INTO` is refused before it can run.
+
+The 1.5.2 release notes list the fixes and the one known limit: interactive
+mode B selects the first declared class when permitted classes have the same
+access level. Before upgrading from 1.5.0 or 1.5.1, drain queued sync jobs;
+see the [upgrade guide](ops/upgrade-1.5.md). Live qualification against AWS,
+Cosmos DB and the cloud document vendors remains pending
+([support matrix](adapters/build-matrix.md)).
+
 ### Documentation reorganization (December 2026)
 
 Three documents moved into new `getting-started`, `concepts` and `design`
 sections; this page, a rewritten [index](README.md), the [move map](reorg-map.md)
-and the [agent pages](ai/README.md) were added. No document was reworded.
+and the [agent pages](ai/README.md) were added. The work was written before
+1.5.2 and then merged with it: the 1.5.2 documents were placed in the same
+layout, and the query-document coordination note moved to `design`. No document
+was reworded; only links changed.
 
 ## How to extend this page
 

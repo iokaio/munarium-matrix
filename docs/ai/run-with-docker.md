@@ -1,22 +1,25 @@
 # Run the Docker image
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.1.
+Part of the [agent documentation](README.md). Describes Matrix 1.5.2.
 
 ## Image
 
 | Fact | Value | Source |
 |---|---|---|
 | Repository | `docker.io/iokaio/munarium-matrix` | [image release guide](../ops/image-release.md) |
-| Current version tag | `1.5.1` | Docker Hub, observed 2026-12-06 |
-| Other tags | `1.5` and `latest` (both pointed at 1.5.1 on 2026-12-06), `1.5.0`, and `sha-<full commit>` per release | Docker Hub; [image release guide](../ops/image-release.md#rehearse-and-publish) |
+| Current version tag | `1.5.2`, published 2026-12-06 | [CONTAINER.md](../../CONTAINER.md#published-image-152) |
+| Index digest | `sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0` | [CONTAINER.md](../../CONTAINER.md#published-image-152); the `1.5.2` tag resolved to it when pulled on 2026-12-06 |
+| Other tags | `1.5` and `latest` (both 1.5.2), and `sha-<full commit>` per release. The `1.5.0` and `1.5.1` tags are superseded and are being withdrawn. | [CONTAINER.md](../../CONTAINER.md#image-tags) |
 | Platforms | `linux/amd64`, `linux/arm64` | `Dockerfile` |
 | Base | Distroless static, user `nonroot`. No shell, no `curl`. | `Dockerfile` |
 | Binaries | `/munarium-matrix` (entrypoint) and `/mxctl` | `Dockerfile` |
 | Exposed ports | 8180, 9190, 50151 | `Dockerfile` |
 | Licences | `/usr/share/licenses/munarium-matrix/` | `Dockerfile` |
 
-Pin `1.5.1` or a digest in anything you build; `latest` moves. To verify the
-signature, follow [Verify an image signature](../ops/image-release.md#verify-an-image-signature).
+Pin `1.5.2` or the digest in anything you build; `latest` moves. To verify the
+signature, follow [Verify an image signature](../ops/image-release.md#verify-an-image-signature);
+it needs cosign v3 or later. [CONTAINER.md](../../CONTAINER.md) is the page
+published on Docker Hub.
 
 ## What it needs
 
@@ -31,10 +34,13 @@ signature, follow [Verify an image signature](../ops/image-release.md#verify-an-
 
 ## Minimal Compose example
 
-This file was run against `iokaio/munarium-matrix:1.5.1` on 2026-12-06: the
+This file was run against `iokaio/munarium-matrix:1.5.2` on 2026-12-06: the
 service started, migrated, and answered `/healthz`, `/readyz`, `/version`, an
-authenticated `GET /v1/datasources` and an MCP `tools/list`. Replace every
-`change-me` value. Ports are bound to loopback on purpose.
+authenticated `GET /v1/datasources` and `GET /v1/query-documents`, an MCP
+`tools/list`, and `/mxctl version` inside the container. That run mapped the
+three ports to other host ports, because the host reserved 50151; the container
+ports were as written here. Replace every `change-me` value. Ports are bound to
+loopback on purpose.
 
 `compose.yaml`:
 
@@ -56,7 +62,7 @@ services:
       retries: 20
 
   munarium-matrix:
-    image: docker.io/iokaio/munarium-matrix:1.5.1
+    image: docker.io/iokaio/munarium-matrix:1.5.2
     depends_on:
       matrix-db:
         condition: service_healthy
@@ -100,7 +106,8 @@ curl -fsS -H "authorization: Bearer $MUNARIUM_MATRIX_TOKEN" http://127.0.0.1:818
 docker compose exec -e MUNARIUM_MATRIX_TOKEN="$MUNARIUM_MATRIX_TOKEN" munarium-matrix /mxctl version
 ```
 
-With no Server configured, `/version` reports `"server_compatibility":"unknown"`.
+With no Server configured, `/version` reports `"version":"1.5.2"`,
+`"contract_version":"0.1.0"` and `"server_compatibility":"unknown"`.
 
 ## Ports
 
@@ -131,6 +138,8 @@ only for:
 
 - a read-only export directory for filesystem `landing` sources, named by
   `MUNARIUM_MATRIX_FILE_ROOT` ([mode A guide](../guides/mode-a-materialize.md#materializing-a-filesystem-export));
+- a read-only directory for `folder` document sources, named by
+  `MUNARIUM_MATRIX_FOLDER_ROOT` (see [Mounting a local folder](#mounting-a-local-folder));
 - files that `file:` secret references or `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` read.
 
 ## Authentication
@@ -165,9 +174,11 @@ port is bound. Defaults are from `src/munarium-matrix-server/src/config.rs`.
 | `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` | none | A file holding the same list; read when `STATIC_TOKENS` is unset. |
 | `MUNARIUM_MATRIX_SERVER_URL` | none | Munarium Server base URL. Unset: the version check is skipped and sealing is unavailable. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | none | A reference to the Server token, resolved at call time. |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.1` | The Server version this build targets. A different major stops startup. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.2` | The Server version this build targets. A different major stops startup. |
 | `MUNARIUM_MATRIX_SECRET_<NAME>` | none | The value a bare credential reference resolves to: `credentialRef: matrix-crm` reads `MUNARIUM_MATRIX_SECRET_MATRIX_CRM`. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | none | Root mount for filesystem `landing` manifests and export files. |
+| `MUNARIUM_MATRIX_FOLDER_ROOT` | none | Absolute path of the allowlisted base directory for `folder` document sources. Each source names a directory relative to it. Added in 1.5.2. |
+| `MUNARIUM_MATRIX_DYNAMODB_LOCAL` | none | Set to `1` to allow a DataSource to use DynamoDB Local through `connection.emulatorEndpoint`. Development only. Added in 1.5.2. |
 | `MUNARIUM_MATRIX_ADMIN` | `enabled` | `disabled` removes every `/admin` route. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | `64` | Per-role concurrency ceiling. |
 | `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | `true` | DataSource egress is denied unless allowed; only the literal `false` turns it off. |
@@ -195,9 +206,40 @@ the same tenant Matrix's callers use:
       MATRIX_SEAL_TOKEN: change-me-server-rw-token
 ```
 
-Matrix 1.5.1 targets Server 1.5.1 and reports `exact` for a Server 1.5.x peer.
+Matrix 1.5.2 targets Server 1.5.2 and reports `exact` for a Server 1.5.x peer.
 The repository's `docker-compose.yml` shows a complete pairing under its
 `server` and `server-source` profiles. See [integration](integration.md).
+
+## Mounting a local folder
+
+Added in 1.5.2. To sync documents from a directory, mount it read-only and name
+the mount as the folder root:
+
+```yaml
+    environment:
+      MUNARIUM_MATRIX_FOLDER_ROOT: /folder-root
+    volumes:
+      - /srv/matrix-files:/folder-root:ro
+```
+
+Then apply a `DocumentSource` with `spec.connector: folder` whose
+`spec.connection.settings.path` is a directory relative to that root. Things to
+get right in code you build:
+
+- The image's `nonroot` user must be able to read the directory and its files.
+- Mount only material the source is authorized to read. The connector does not
+  read file ACLs; one Server class applies to every eligible file.
+- A folder sync uploads into a Munarium Server, so it needs the Server pairing
+  below and a Server ingest target in the asset.
+- A deleted file becomes a pending denial that an operator applies in the
+  Server. Matrix does not delete the Server copy.
+- Keep cloud-synced files available offline.
+
+A complete runnable example, with Matrix, a Server, a Compose file and a script
+that syncs and retrieves one fictional report, is in
+[`fixtures/local-folder/`](../../fixtures/local-folder/README.md). It was not
+re-run for this page. Every asset field and limit is in
+[Local folder document source](../adapters/local-folder.md).
 
 ## Other ways to run it
 

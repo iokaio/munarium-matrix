@@ -1,6 +1,6 @@
 # Overview for AI agents
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.1.
+Part of the [agent documentation](README.md). Describes Matrix 1.5.2.
 
 ## What Matrix is
 
@@ -36,6 +36,20 @@ construction:
 Guides: [mode A](../guides/mode-a-materialize.md), [mode B](../guides/mode-b-query.md),
 [mode C](../guides/mode-c-reconcile.md).
 
+Two further ways to deliver documents sit beside the modes:
+
+- **Document sync** uploads files from a document source as version-pinned
+  documents. From 1.5.2 the registered `folder` connector reads a directory
+  mounted read-only under `MUNARIUM_MATRIX_FOLDER_ROOT`
+  ([local folder](../adapters/local-folder.md)).
+- **Query documents** (1.5.2) run reviewed mode B contracts for a declared date
+  and publish one immutable Markdown document per time slice
+  ([query documents](../guides/query-documents.md)). See
+  [Point-in-time query documents](#point-in-time-query-documents).
+
+Why and when to use each is in the
+[use-case guide](../guides/maximizing-munarium.md).
+
 ## Architecture
 
 ```text
@@ -52,7 +66,8 @@ PostgreSQL schema `matrix`   customer sources          Munarium Server
 - **Roles.** `control` serves the registry, validation, journal and the `/admin`
   console. `query` serves execute, verify, gRPC and `/mcp`. `sync` runs mode A
   jobs. `reconcile` runs mode C passes. `all` runs everything in one process. A
-  role does not mount routes it does not serve, so they answer 404.
+  role does not mount routes it does not serve, so they answer 404. The sync
+  worker also runs document sync and query-document slices.
   Source: `src/munarium-matrix-server/src/config.rs`, [architecture](../concepts/architecture.md#runtime-roles).
 - **Adapters** read sources through one public interface, the `SourceAdapter`
   trait in `src/munarium-matrix-adapter`.
@@ -74,6 +89,80 @@ REST, gRPC and MCP all call the same execution path
 (`src/munarium-matrix-server/src/execute.rs`), so policy cannot differ by
 transport. Source: [architecture](../concepts/architecture.md#how-a-query-actually-flows).
 
+## Point-in-time query documents
+
+Added in 1.5.2. A `QueryDocument` names 1 to 16 sections, each a reviewed
+contract pinned as `name@version`, and 1 to 366 explicit slice dates. Running a
+slice queues a job on the sync worker:
+
+```text
+run (document, slice date) → sync job
+       → each section: execute its contract (mode B path) → seal its own evidence
+       → render one Markdown document
+       → reserve the path <outputPrefix>/<name>/<date>.md → bulk ingest into the Server
+```
+
+- **Sources.** A section's contract can be SQL over PostgreSQL, MySQL or SQL
+  Server, DynamoDB PartiQL or Cosmos SQL. A shared date is not an atomic
+  snapshot across sections.
+- **A slice is immutable.** A rerun with the same result keeps the first
+  capture. A different result for a reserved path is refused with
+  `query_document_slice_changed`. A future date is refused with
+  `query_document_future_slice`.
+- **Nothing is scheduled.** A caller submits each date. A job id is not proof of
+  publication; read the slice status until it reports `published: true`.
+- **Current date by default.** Without a history declaration, a section runs
+  only for the current UTC date and every Date parameter must bind to the slice.
+
+The **past-slice statement guard** decides whether an earlier date may run. A
+contract must declare `spec.history.preservesHistory: true` and an
+`effectiveTimeFields` map from each source table to its effective-time field.
+Then, in both the reviewed statement and the compiled one:
+
+- every table reference is bounded by a direct comparison between its
+  effective-time field and a slice-bound Date parameter, at or before the slice;
+- filters stay inside an allowlisted grammar: comparisons, `AND`, parentheses,
+  `IS NULL`, `IS NOT NULL` and `IN` with a literal list. `OR`, `BETWEEN`,
+  `CASE`, `LIKE`, functions, arithmetic, subqueries, set operations, `HAVING`
+  and outer or cross joins are refused;
+- comments are refused in every form, along with string escapes and quoting
+  forms that engines read differently.
+
+A statement that fails is refused with `query_document_history_required`. The
+declaration is an assertion by the contract's reviewer; Matrix does not prove
+that the source really preserves its history. Do not paraphrase these rules when
+writing a contract: read
+[Historical slices](../guides/query-documents.md#historical-slices).
+
+Sources: [query documents](../guides/query-documents.md),
+`src/munarium-matrix-core/src/query_document.rs`,
+`src/munarium-matrix-workers/src/query_document.rs`.
+
+## Authorization classes and credentials
+
+A source declares its authorization classes, each with an access level and
+compartments. From 1.5.2:
+
+- **A class can name its own credential.** Matrix selects the class before it
+  connects, and queries, sync and reconcile read the source with that class's
+  credential. A class or credential that cannot be used is refused with
+  `policy_delegation_unavailable`; there is no fallback to a source-wide
+  credential.
+- **Support differs by adapter.** PostgreSQL, MySQL and SQL Server open a
+  separate connection per class. Cosmos DB and DynamoDB use class credentials
+  for mode B only. PostgreSQL CDC refuses one
+  (`cdc_class_credentials_not_supported`), and `landing` refuses class
+  credential binding. Probe and introspection describe the DataSource principal.
+- **Multi-class mode A to a shared destination is refused.** A collection
+  carries one class, and this release cannot verify a separate Server
+  destination for each class of one source, so a multi-class mode A sync is
+  refused with `sync_destination_not_isolated`. Give each class its own
+  destination or split the source. Single-class sync is unchanged.
+
+Sources: [support matrix](../adapters/build-matrix.md),
+[mode A guide](../guides/mode-a-materialize.md), [errors.md](../errors.md),
+`src/munarium-matrix-workers/src/classes.rs`.
+
 ## Assets
 
 All behaviour is declared as YAML assets with `apiVersion: munarium.ioka.io/v1`.
@@ -83,7 +172,8 @@ An applied version is immutable; a correction is a new version.
 |---|---|
 | `DataSource` | Adapter kind, connection metadata, a credential reference, egress allowlist, required role posture, limits, sync policy. |
 | `DocumentSource` | A document connector, credential references, egress, scope, byte limit and Server ingest targets. |
-| `QueryContract` | One reviewed SQL statement per dialect, typed parameters, the tables and columns it may read, the result schema, verified questions. |
+| `QueryContract` | One reviewed statement per dialect (SQL, DynamoDB PartiQL or Cosmos SQL), typed parameters, the tables and columns it may read, the result schema, verified questions and, optionally, a history declaration. |
+| `QueryDocument` | Ordered sections that each pin a contract, parameter bindings, explicit slice dates, an output prefix and an authorization class. |
 | `DataView`, `MetricView` | Closed lists of measures and dimensions. |
 | `ClaimMapping` | Row identity and how source rows map to claims, in shadow or authoritative mode. |
 
@@ -144,8 +234,11 @@ Sources: [README.md](../../README.md#the-five-ideas-worth-knowing),
 | Evidence identity | `src/munarium-matrix-core/src/canon.rs`, `contract/canonicalization.schema.json` |
 | Asset grammar and validators | `src/munarium-matrix-types/` |
 | Adapter interface | `src/munarium-matrix-adapter/` |
-| Adapters | `src/munarium-matrix-adapter-landing/`, `-postgres/`, `-mysql/`, `-sqlserver/` |
-| Document connectors | `src/munarium-matrix-server/src/document_sources/`, [document sources](../adapters/document-sources.md) |
+| Adapters | `src/munarium-matrix-adapter-landing/`, `-postgres/`, `-mysql/`, `-sqlserver/`, `-cosmos/`, `-dynamodb/` |
+| Document connectors | `src/munarium-matrix-docsource/` (interface) and `src/munarium-matrix-docsource-*/`, wired in `src/munarium-matrix-server/src/document_sources/`; [document sources](../adapters/document-sources.md) |
+| Local folder source | `src/munarium-matrix-docsource-folder/`, [local folder](../adapters/local-folder.md), example in `fixtures/local-folder/` |
+| Query documents | `src/munarium-matrix-core/src/query_document.rs`, `src/munarium-matrix-server/src/query_documents.rs`, `src/munarium-matrix-workers/src/query_document.rs`; examples in `fixtures/query-documents/` and `fixtures/dynamodb-query-document/` |
+| Class selection and class credentials | `src/munarium-matrix-workers/src/classes.rs` |
 | Mode A, B and C workers | `src/munarium-matrix-workers/` |
 | Persistence and migrations | `src/munarium-matrix-store/` |
 | Wire contract | `contract/*.schema.json`, `contract/examples/`, `contract/VERSION` |
