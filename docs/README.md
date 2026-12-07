@@ -140,7 +140,7 @@ Running, upgrading and recovering a deployment.
 | Document | What it covers |
 |---|---|
 | [ClearView transfer inventory](design/clearview-transfer.md) | A pinned source inventory, the Matrix destinations and the remaining Server cutover evidence. |
-| [Query-document coordination design](guides/query-document-design.md) | Declaration and history names shared with the NoSQL work. |
+| [Query-document coordination design](design/query-document-design.md) | Declaration and history names shared with the NoSQL work. |
 | [History](HISTORY.md) | The current state of the code and documentation, and each significant effort and release. |
 | [Reorganization map](reorg-map.md) | What moved in the December 2026 documentation reorganization, what stayed and why. |
 

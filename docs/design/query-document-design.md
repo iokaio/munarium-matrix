@@ -70,7 +70,7 @@ attribute or column used by a versioned-record or event-item design. A past slic
 requires each field in `reads.columns` and a direct, top-level comparison to a
 slice-bound Date parameter for each source alias in every reviewed statement.
 Both reviewed and compiled filters must match
-the allowlisted grammar in the [query-document guide](query-documents.md#historical-slices).
+the allowlisted grammar in the [query-document guide](../guides/query-documents.md#historical-slices).
 Comments are refused in past-slice statements, in every form and for every
 dialect, together with string escapes and quoting forms that engines read
 differently. The guard cannot tokenize such text exactly as each engine does,
