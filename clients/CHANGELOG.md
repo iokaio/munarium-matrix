@@ -4,12 +4,24 @@ The Python, .NET and Java clients for Munarium Matrix. Releases before 1.5.0
 were cut from `iokaio/munarium`, where these clients lived beside the Server
 clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
-## 1.5.1 — maintenance release (unreleased)
+## 1.5.2 — folder sources and query documents, released 2026-12-06
+
+Published to PyPI (`munarium-matrix`) and NuGet (`Ioka.Munarium.Matrix.Client`)
+at 1.5.2. The Maven Central release of `io.ioka.munarium:munarium-matrix-client`
+1.5.2 was pending when checked on 2026-12-06; Maven Central held 1.5.1.
+
+Python, .NET and Java add typed folder asset builders and document sync,
+status, skip, denial, acknowledgement and reset operations. The Rust client
+adds folder asset authoring and item and skip status calls. Folder governance
+uses a Server-configured class rather than filesystem ACLs.
+Python, .NET and Java also add typed query-document declaration, run and slice-status helpers.
+
+## 1.5.1 — maintenance release, 2026-12-05 (superseded by 1.5.2)
 
 The Python, .NET and Java packages align with Matrix 1.5.1. Their API and
 supported Matrix minors are unchanged.
 
-## 1.5.0 — unreleased, the standalone repository
+## 1.5.0 — the standalone repository (superseded)
 
 Matrix 1.5.0 aligns with Munarium Server 1.5.0. Matrix 1.1 through 1.4 were
 never released.

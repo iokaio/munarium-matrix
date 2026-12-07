@@ -18,22 +18,28 @@ suspected vulnerabilities go to the private channel in
 | Transport | REST | REST | REST |
 | Runtime dependencies | `httpx` | none beyond the shared framework | Jackson databind |
 
-None of them has a gRPC transport. Matrix's gRPC plane serves
-`MatrixQuery/Execute` alone, a service-to-service call the Server makes while
-answering a turn; see the [release notes](CHANGELOG.md#accepted-limitations).
+None of them has a gRPC transport. Matrix's gRPC plane serves query execution
+and query-document control; see the [gRPC reference](../docs/api/grpc.md).
 
 ## Installation and publication
 
 | Language | Published package | Latest verified version | Installation guide |
 |---|---|---|---|
-| Python | [munarium-matrix on PyPI](https://pypi.org/project/munarium-matrix/) | 1.1.1 | [Python](python/README.md#install) |
-| .NET | [Ioka.Munarium.Matrix.Client on NuGet](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | 1.1.1 | [.NET](dotnet/README.md#install) |
-| Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | 1.0.0 | [Java](java/README.md#install) |
+| Python | [munarium-matrix on PyPI](https://pypi.org/project/munarium-matrix/) | 1.5.2 | [Python](python/README.md#install) |
+| .NET | [Ioka.Munarium.Matrix.Client on NuGet](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | 1.5.2 | [.NET](dotnet/README.md#install) |
+| Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | 1.5.1; 1.5.2 pending | [Java](java/README.md#install) |
 
-Registry versions were verified on **2026-09-15**, when they were published
-from `iokaio/munarium`. The source manifests here are **1.5.1**, prepared for
-release. Installing from a registry is the normal path; each language README also shows how to
-build from a checkout.
+Registry versions were verified on **2026-12-06**. The source manifests here
+are **1.5.2**, which PyPI and NuGet hold. The Java 1.5.2 release had not reached
+Maven Central when checked; 1.5.1 was the newest version there. Versions before
+1.5.2 are superseded. Installing from a registry is the normal path; each
+language README also shows how to build from a checkout.
+
+For a local folder, use the typed helpers shown in the [Python](python/README.md#folder-documents),
+[.NET](dotnet/README.md#use) or [Java](java/README.md#use) guide. Rust callers
+can use `munarium_matrix_client::folder`; its [compiled example test](../src/munarium-matrix-client/src/folder.rs)
+checks the asset against Matrix's grammar. All clients apply a new asset version
+to update a source and use a Server-configured class for governance.
 
 Official packages are published from
 [iokaio/munarium-clients-publish](https://github.com/iokaio/munarium-clients-publish),
@@ -53,7 +59,7 @@ registry already has.
 **[`compatibility.json`](compatibility.json) is the authoritative record.** It
 names the Matrix release the clients target (`target_matrix`, which must be
 the version this checkout builds) and the Matrix minors each client supports:
-**1.5 and 1.0** for the 1.5.1 clients. The window covers the target minor and
+**1.5 and 1.0** for the 1.5.2 clients. The window covers the target minor and
 the previous released Matrix minor. Matrix 1.1 through 1.4 were never
 released. Existing client methods use REST operations available in both minors.
 

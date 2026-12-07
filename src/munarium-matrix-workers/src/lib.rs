@@ -20,6 +20,7 @@ pub mod evidence;
 pub mod genie;
 pub mod observe;
 pub mod query;
+pub mod query_document;
 pub mod reconcile;
 pub mod rollback;
 pub mod semantic;
@@ -30,12 +31,12 @@ pub use classes::{resolve_classes, ResolvedClass};
 pub use evidence::{build_manifest, canonical_csv, count_result, seal, SealContext};
 pub use observe::{observe, ObserveContext, ObserveStats};
 pub use query::{
-    execute, execute_traced, execute_with_result, verify, ExecuteContext, ExecuteTimings, Traced,
-    VerifiedQuestionOutcome,
+    execute, execute_traced, execute_with_result, verify, verify_with_fingerprint, ExecuteContext,
+    ExecuteTimings, Traced, VerifiedQuestionOutcome,
 };
 pub use reconcile::{
-    compare, reconcile, reconcile_with, ProposalLedger, ProposalRecord, ReconcileOptions,
-    ReconcileOutcome, Verdict,
+    compare, reconcile, reconcile_with, reconcile_with_class, ProposalLedger, ProposalRecord,
+    ReconcileOptions, ReconcileOutcome, Verdict,
 };
 pub use rollback::{rollback, rollback_key, RollbackOutcome, RollbackRequest};
 pub use semantic::{

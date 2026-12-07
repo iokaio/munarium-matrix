@@ -62,11 +62,12 @@ listed here.
 
 | Code | Class | Meaning, and what to do |
 |---|---|---|
-| `not_covered` | not_covered | The generic form. A contract, view or collection cannot answer this. |
+| `not_covered` | not_covered | The generic form. A contract, view or collection cannot answer this. For Cosmos, cross-partition aggregation is not supported; pin every partition-key component in the query or derive a total over the sealed cells. Cross-partition `ORDER BY` is also unsupported by the direct gateway path. |
 | `contract_not_found` | not_covered | No asset by that name in this tenant's registry. Check `mxctl list`. |
 | `adapter_not_available` | not_covered | This build has no registered adapter or document connector for the kind named by the asset. See the [adapter support matrix](adapters/build-matrix.md) and [document connector registration](adapters/document-sources.md#registration-in-15). |
 | `policy_denied` | denied | The authorization class does not permit this read. |
-| `policy_delegation_unavailable` | denied | The source resolved no authorization class to act as. |
+| `policy_delegation_unavailable` | denied | The selected authorization class or its credential cannot be used for the operation. Check the source's class declaration and adapter support. |
+| `sync_destination_not_isolated` | denied | Matrix cannot verify separate destinations for a multi-class sync. Give each class its own destination, or split the source. |
 | `too_many_classes` | invalid | A collection carries exactly one class; this asset asked for several. |
 | `required_evidence_not_permitted` | denied | The session cannot see evidence the answer would need. |
 | `egress_denied` | denied | The host is not in the source's allowlist. Default-deny is working. |
@@ -86,13 +87,16 @@ listed here.
 | `budget_exceeded` | exhausted | `budgetPerHour` is spent for this source. `retry_after_seconds` says when. |
 | `rate_limited` | exhausted | The engine pushed back. |
 | `result_too_large` | exhausted | A result exceeds its row or byte budget, or a document-source cursor exceeds 65,536 UTF-8 bytes. |
-| `result_truncated` | incomplete | Rows came back, and they are not all of them. **Never equal to a complete result** — the logical hash differs by construction. |
+| `result_truncated` | incomplete | Rows came back, and they are not all of them. **Never equal to a complete result** — the logical hash differs by construction. Cosmos also refuses an aggregate when direct execution reports continuation or distribution; narrow the partition query or derive a total over sealed cells. |
 | `partial_result` | incomplete | Some part of a multi-part read did not complete. |
 | `statement_refused` | invalid | The compiler's allowlist walk refused the statement. |
 | `schema_drift` | invalid | The source's schema is not the one the contract was verified against. Spends budget: the ENGINE rejected it, so the source was reached. |
 | `snapshot_expired` | unavailable | The snapshot the read pinned is gone. Re-read. |
 | `seal_failed` | invalid | munarium-server refused the evidence. The message carries its answer. |
 | `result_not_identifiable` | invalid | The result declares neither key columns nor a total ordering, so it cannot be sealed at all. |
+| `query_document_history_required` | invalid | Bind Date parameters to the slice for current captures without preserved history. For past slices, declare preserved history and use `effectiveTimeFields` to name an effective-time field in `reads.columns` for each source. Bound each table alias directly to a slice-bound Date parameter and use the [historical filter allowlist](guides/query-documents.md#historical-slices) in reviewed and compiled statements. A past-slice statement must also follow the guide's [text rules](guides/query-documents.md#historical-slices), in the reviewed and the compiled statement. Comments are refused in every form (`--`, `/* */`, `#`), and those markers are refused anywhere, including inside a string. Quoting: a string is a plain single-quoted literal with no prefix, dollar quoting or embedded quote; a quoted identifier uses double quotes for PostgreSQL and DynamoDB PartiQL or backticks for MySQL, and SQL Server and Cosmos use bare identifiers. Numbers are digits with an optional decimal fraction; hexadecimal and exponent forms are refused. Grammar: filters accept comparisons, `AND`, parentheses, `IS NULL`, `IS NOT NULL` and `IN` with a literal list; `OR`, `BETWEEN`, `CASE`, `LIKE`, functions, arithmetic, subqueries, set operations, `HAVING` and outer or cross joins are refused, as are backslashes, brackets, semicolons and non-ASCII text outside string literals. A capture for the current date keeps the ordinary contract rules. |
+| `query_document_future_slice` | invalid | A query-document slice is in the future. Run it on or after the slice date. |
+| `query_document_slice_changed` | invalid | A slice path is already reserved for a different result. Preserve it and choose a new document name for a revised capture. |
 
 ### Semantic views
 
@@ -108,6 +112,7 @@ listed here.
 | `sync_not_covered` | not_covered | The adapter cannot materialize in the mode asked for. |
 | `checkpoint_gap` | incomplete | The checkpoint is behind what the source can still replay. Resnapshot. |
 | `cdc_checkpoint_gap` | incomplete | The Delta/WAL position is no longer available. The worker resnapshots rather than report coverage it lacks. |
+| `cdc_class_credentials_not_supported` | invalid | PostgreSQL CDC does not support class-specific credentials. Use source-native authorization or another sync mode. |
 | `cdc_slot_missing` | not_covered | No replication slot. The message carries the statement that creates one — Matrix will not create it, because a slot retains WAL until something consumes it and creating one implicitly would make Matrix the author of a full disk. |
 | `cdc_slot_wrong_plugin` | invalid | The slot decodes with `test_decoding`, which **bypasses RLS and column privileges entirely**. Only `pgoutput` with a publication is accepted. |
 | `cdc_role_lacks_replication` | denied | The principal cannot read the stream. |
@@ -198,13 +203,15 @@ Document connector failures use the shared refusal classes and codes.
 | Service or transport unavailable, including throttling | `source_unavailable`. Throttling includes `retry_after_seconds`, rounded up and capped at 900 seconds. |
 | Invalid connector configuration, cursor, request or vendor response | `invalid_asset` |
 | File, page or cursor exceeds a byte limit | `result_too_large` |
-| Unsupported media | `not_covered` |
+| Unsupported media, an empty file, or a temporary file | `not_covered` |
 | Listed version cannot be pinned | `source_stale` |
 
 An item-level skip is recorded in the sync journal instead of failing the job
 when the connector or worker can safely proceed. Skip reasons such as
-`unsupported_media`, `too_large` and `version_changed` describe individual
-items. `deleted`, `moved` and `acl_removed` are pending denial event reasons.
+`unsupported_media`, `too_large`, `empty`, `temporary`, `unavailable`,
+`out_of_scope` and `version_changed` describe individual items. Folder skips
+are also available through the source skips endpoint. `deleted`, `moved` and
+`acl_removed` are pending denial event reasons.
 See the [worker and operator workflow](adapters/document-sources.md#sync-and-apply-pending-denials).
 
 Apply errors can return an `asset-invalid` HTTP problem with status `400`
@@ -225,6 +232,7 @@ immutable version or Confluence grant key change returns `409` with the
 | `document-source.acl-mapping`, `document-source.source-class` | Declare one source class or map proven grants as required by the connector. |
 | `document-source.targets` | Give each Server target a distinct credential, principal and disjoint relative `pathPrefix` of at most 900 UTF-8 bytes. The same reserved paths and character rules apply as for `scope.pathPrefix`. |
 | `document-source.confluence` | Check the Confluence site, space, identity, auth mode, credential references and required hosts. |
+| `document-source.folder` | Use a relative folder path, an empty host allowlist and credential list, a derived scope ID, and a configured source class; see the [folder configuration](adapters/local-folder.md#source-configuration). |
 | `datasource.cosmos-no-database`, `datasource.cosmos-no-origin` | Declare the database and the account or emulator origin for the selected auth mode. |
 | `datasource.dynamodb-scan` | Check the region and supported scan declaration, including the typed attributes, sync mode and watermark options. |
 

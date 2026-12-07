@@ -113,6 +113,19 @@ async fn non_mgmt_callers_cannot_read_document_provenance() {
     }
 }
 
+#[tokio::test]
+async fn non_mgmt_callers_cannot_read_document_skips() {
+    let path = "/v1/document-sources/manuals/skips";
+    for (token, expected) in [
+        ("mxrw", StatusCode::FORBIDDEN),
+        ("mxro", StatusCode::FORBIDDEN),
+        ("invalid", StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, _, _) = send(state(Role::All, true), get(path, Some(token))).await;
+        assert_eq!(status, expected);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // reachability
 // ---------------------------------------------------------------------------

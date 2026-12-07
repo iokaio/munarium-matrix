@@ -40,9 +40,15 @@ class SurfaceTest {
         // one would be the first crack.
         for (Class<?> type : new Class<?>[] {MatrixClient.class, AsyncMatrixClient.class}) {
             Set<String> offending = publicMethodNames(type).stream()
-                    .filter(n -> n.contains("sql") || n.contains("query") || n.contains("statement"))
+                    .filter(n -> n.contains("sql") || n.contains("statement")
+                            || (n.contains("query") && !n.contains("querydocument")))
                     .collect(Collectors.toCollection(TreeSet::new));
             assertTrue(offending.isEmpty(), type.getSimpleName() + " grew " + offending);
+            var freeForm = Arrays.stream(type.getMethods()).flatMap(method -> Arrays.stream(method.getParameters()))
+                    .map(parameter -> parameter.getName().toLowerCase(Locale.ROOT))
+                    .filter(name -> name.equals("query") || name.contains("sql") || name.contains("statement"))
+                    .toList();
+            assertTrue(freeForm.isEmpty(), type.getSimpleName() + " grew " + freeForm);
         }
     }
 

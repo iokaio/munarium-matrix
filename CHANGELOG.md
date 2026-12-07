@@ -1,6 +1,78 @@
 # Munarium Matrix — release notes
 
-## 1.5.1 — maintenance release (unreleased)
+## 1.5.2 — released 2026-12-06
+
+Matrix 1.5.2 is published as `docker.io/iokaio/munarium-matrix:1.5.2` for
+`linux/amd64` and `linux/arm64`, built from `main` at `8e6d43d` and signed by
+this repository's release workflow. [CONTAINER.md](CONTAINER.md#published-image-152)
+records the digest and how to verify it. The Python and .NET clients are
+published at 1.5.2; the Java client's Maven Central release was still pending
+when this record was written (see the [client notes](clients/CHANGELOG.md)).
+1.5.2 supersedes 1.5.1 and 1.5.0.
+
+### Added
+
+- Add the Cosmos SQL contract compiler and a
+  [runnable emulator capture fixture](fixtures/cosmos-query/README.md). The
+  compiler and adapter check partition predicates; the adapter refuses
+  cross-partition aggregation and ordering, and refuses partition-bound
+  aggregates that need continuation or distribution. Cosmos Mode B uses class-bound credentials and the shared backfill guard.
+- Add DynamoDB PartiQL query contracts with key-bounded reads and explicitly
+  declared, budgeted scans. DynamoDB Local covers
+  typed paginated reads and verified questions sealed through a mock Server.
+  The query-document fixture exercises search with a local Server; live AWS
+  qualification remains pending. See
+  [DynamoDB Mode B](docs/adapters/dynamodb.md#mode-b-queries).
+
+- Add dated [query documents](docs/guides/query-documents.md) with ordered
+  contract sections, sealed evidence, history declarations and immutable
+  publication reservations. Add Matrix control APIs and client helpers.
+- Add the [folder document source](docs/adapters/local-folder.md) for local and
+  mounted documents, with confined reads, content-hash versions, polling,
+  skip diagnostics and operator-reviewed deletion denials. A fictional
+  [Docker example](fixtures/local-folder/README.md) demonstrates sync and
+  Server retrieval. Cloud-synced files must be available offline.
+- Add folder asset helpers and document operations to the Matrix clients.
+  The service, image and client packages move to 1.5.2. The Server consumer
+  contract remains unchanged.
+
+### Fixed
+
+- Query-document backfills require a slice bound for each source table and an allowlisted filter in both the reviewed and compiled statements.
+- Past-slice query-document statements refuse comments, and string escapes and quoting forms that engines read differently, in both the reviewed and compiled statements.
+- Pending query-document uploads resume their stored capture; active jobs for a slice are deduplicated.
+- Query-document rendering escapes Markdown, distinguishes nulls and orders rows deterministically (`query-documents@2`).
+- Probe, introspection and reconciliation apply the source's class restrictions.
+- Drain queued sync jobs before upgrading; jobs created before class selection was recorded must be submitted again.
+- DynamoDB Local requires an explicit development opt-in outside tests.
+- Compile MySQL and SQL Server contracts using their declared dialect names.
+- Query-document captures check Date bindings and historical effective-time filters.
+- Mode B queries, DataView and MetricView reads, sync and reconcile use the authorization class's own credential.
+- Mode A sync refuses multiple authorization classes when separate destinations cannot be verified.
+- Bind query parameters in the order the statement uses them.
+
+### Known limits
+
+- Interactive Mode B selects the first declared class when permitted classes have the same access level; an explicit tie-break policy is deferred to a later release.
+
+### Documentation added after publication
+
+These pages describe 1.5.2 and were added after the image was built. They
+change no version, API or image.
+
+- Add [Getting the most from Munarium Server with Matrix](docs/guides/maximizing-munarium.md):
+  why materialized and dated documents, thirteen use cases, a source-to-answer
+  how-to, Lens retrieval, choosing what to capture, limitations, and five
+  Mermaid diagrams.
+- Add "Why Matrix" and "Use cases" to the README and link the guide from the
+  documentation index.
+- Add [CONTAINER.md](CONTAINER.md), the Docker Hub README for
+  `docker.io/iokaio/munarium-matrix`. Publishing it to Docker Hub stays manual.
+- Pin Server links in the README, the guide and the document-source page to
+  the Server `v1.5.2` tag.
+- State the past-slice text rules in the [refusal registry](docs/errors.md).
+
+## 1.5.1 — maintenance release, 2026-12-05 (superseded by 1.5.2)
 
 Matrix 1.5.1 prepares the first image release from this repository’s signed
 workflow. The image release process now builds and certifies both architectures

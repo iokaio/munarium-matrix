@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 import httpx
+
+from ._query_documents import QueryDocument, QueryDocumentSlice, decode_slices
 
 if TYPE_CHECKING:
     # `Self` is `typing.Self` only from 3.11, and this package's floor is
@@ -19,6 +24,16 @@ if TYPE_CHECKING:
 DEFAULT_TIMEOUT = 30.0
 """Seconds. Long enough for a verify that runs a contract's whole suite
 against a cold warehouse, short enough that a wedged call is not forever."""
+
+
+def _query_document_name(name: str) -> str:
+    if (
+        len(name) > 140
+        or name in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:@[1-9][0-9]*)?", name)
+    ):
+        raise ValueError("invalid query-document name")
+    return name
 
 
 class MatrixError(Exception):
@@ -376,6 +391,29 @@ class MatrixClient(_Base):
             unchanged=bool(raw.get("unchanged", False)),
         )
 
+    def apply_query_document(self, document: QueryDocument) -> ApplyOutcome:
+        """Apply a typed declaration; Matrix remains the validation authority."""
+        return self.apply(json.dumps(document.as_dict()))
+
+    def run_query_document(self, name: str, slice: date) -> JobAccepted:
+        raw = self._request(
+            "POST",
+            f"/v1/query-documents/{_query_document_name(name)}/runs",
+            json={"slice": slice.isoformat()},
+        ).json()
+        return JobAccepted(
+            accepted=int(raw["accepted"]),
+            jobs=list(raw["jobs"]),
+            detail=str(raw["detail"]),
+        )
+
+    def query_document_slices(self, name: str) -> list[QueryDocumentSlice]:
+        return decode_slices(
+            self._request(
+                "GET", f"/v1/query-documents/{_query_document_name(name)}/slices"
+            ).json()
+        )
+
     def validate(self, yaml: str) -> Validation:
         """Matrix's own verdict and its findings.
 
@@ -427,6 +465,49 @@ class MatrixClient(_Base):
             jobs=list(raw.get("jobs", [])),
             detail=str(raw.get("detail", "")),
         )
+
+    def sync_documents(self, source: str) -> JobAccepted:
+        """Enqueue a document source sync with an rw credential."""
+        raw = self._request("POST", f"/v1/document-sources/{source}/sync").json()
+        return JobAccepted(
+            accepted=int(raw.get("accepted", 0)),
+            jobs=list(raw.get("jobs", [])),
+            detail=str(raw.get("detail", "")),
+        )
+
+    def document_status(self, source: str, item_id: str) -> dict[str, Any]:
+        """Read the last committed status for an item with a mgmt credential."""
+        return self._request(
+            "GET", f"/v1/document-sources/{source}/status", params={"itemId": item_id}
+        ).json()
+
+    def document_denials(
+        self, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """List pending Server denials with a mgmt credential."""
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return self._request("GET", "/v1/document-denials", params=params).json()
+
+    def document_skips(
+        self, source: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """List skipped source items with a mgmt credential."""
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return self._request(
+            "GET", f"/v1/document-sources/{source}/skips", params=params
+        ).json()
+
+    def acknowledge_document_denial(self, denial_id: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/v1/document-denials/{denial_id}/acknowledge"
+        ).json()
+
+    def reset_document_pass(self, source: str) -> dict[str, Any]:
+        return self._request("POST", f"/v1/document-sources/{source}/reset-pass").json()
 
     def verify(self, contract: str) -> VerifyOutcome:
         """Run a query contract's verified questions — its regression suite.
@@ -589,6 +670,32 @@ class AsyncMatrixClient(_Base):
             unchanged=bool(raw.get("unchanged", False)),
         )
 
+    async def apply_query_document(self, document: QueryDocument) -> ApplyOutcome:
+        return await self.apply(json.dumps(document.as_dict()))
+
+    async def run_query_document(self, name: str, slice: date) -> JobAccepted:
+        raw = (
+            await self._request(
+                "POST",
+                f"/v1/query-documents/{_query_document_name(name)}/runs",
+                json={"slice": slice.isoformat()},
+            )
+        ).json()
+        return JobAccepted(
+            accepted=int(raw["accepted"]),
+            jobs=list(raw["jobs"]),
+            detail=str(raw["detail"]),
+        )
+
+    async def query_document_slices(self, name: str) -> list[QueryDocumentSlice]:
+        return decode_slices(
+            (
+                await self._request(
+                    "GET", f"/v1/query-documents/{_query_document_name(name)}/slices"
+                )
+            ).json()
+        )
+
     async def validate(self, yaml: str) -> Validation:
         raw = (
             await self._request(
@@ -633,6 +740,57 @@ class AsyncMatrixClient(_Base):
             jobs=list(raw.get("jobs", [])),
             detail=str(raw.get("detail", "")),
         )
+
+    async def sync_documents(self, source: str) -> JobAccepted:
+        raw = (
+            await self._request("POST", f"/v1/document-sources/{source}/sync")
+        ).json()
+        return JobAccepted(
+            accepted=int(raw.get("accepted", 0)),
+            jobs=list(raw.get("jobs", [])),
+            detail=str(raw.get("detail", "")),
+        )
+
+    async def document_status(self, source: str, item_id: str) -> dict[str, Any]:
+        return (
+            await self._request(
+                "GET",
+                f"/v1/document-sources/{source}/status",
+                params={"itemId": item_id},
+            )
+        ).json()
+
+    async def document_denials(
+        self, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return (
+            await self._request("GET", "/v1/document-denials", params=params)
+        ).json()
+
+    async def document_skips(
+        self, source: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return (
+            await self._request(
+                "GET", f"/v1/document-sources/{source}/skips", params=params
+            )
+        ).json()
+
+    async def acknowledge_document_denial(self, denial_id: str) -> dict[str, Any]:
+        return (
+            await self._request("POST", f"/v1/document-denials/{denial_id}/acknowledge")
+        ).json()
+
+    async def reset_document_pass(self, source: str) -> dict[str, Any]:
+        return (
+            await self._request("POST", f"/v1/document-sources/{source}/reset-pass")
+        ).json()
 
     async def verify(self, contract: str) -> VerifyOutcome:
         return _verify(

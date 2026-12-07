@@ -28,6 +28,7 @@ pub struct ClaimedJob {
     pub entity: String,
     pub attempts: i32,
     pub is_document: bool,
+    pub is_query_document: bool,
 }
 
 impl MatrixStore {
@@ -38,7 +39,94 @@ impl MatrixStore {
     }
 
     pub async fn enqueue_document_sync(&self, tenant: &str, asset_ref: &str) -> Result<String> {
-        self.enqueue_sync_job(tenant, asset_ref, "", true).await
+        let mut tx = self.pool().begin().await?;
+        let scheduled: Option<(String,)> = sqlx::query_as(
+            "SELECT source_name FROM matrix.folder_poll_schedules
+              WHERE tenant_id = $1 AND source_name || '@' || asset_version::text = $2
+              FOR UPDATE",
+        )
+        .bind(tenant)
+        .bind(asset_ref)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if scheduled.is_some() {
+            let pending: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM matrix.sync_jobs WHERE tenant_id = $1 AND source_name = $2
+                   AND is_document AND state IN ('queued', 'running') ORDER BY created_at LIMIT 1",
+            )
+            .bind(tenant)
+            .bind(asset_ref)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((id,)) = pending {
+                tx.commit().await?;
+                return Ok(id);
+            }
+        }
+        let id = new_id("sjb");
+        sqlx::query("INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, is_document) VALUES ($1,$2,$3,'',true)")
+            .bind(&id).bind(tenant).bind(asset_ref).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Queue one due folder poll, without duplicating active work across replicas.
+    pub async fn enqueue_due_folder_poll(&self, interval_seconds: i64) -> Result<bool> {
+        let mut tx = self.pool().begin().await?;
+        let due: Option<(String, String, i32)> = sqlx::query_as(
+            "SELECT tenant_id, source_name, asset_version FROM matrix.folder_poll_schedules
+              WHERE next_poll_at <= now() ORDER BY next_poll_at
+              LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((tenant, name, version)) = due else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        sqlx::query("UPDATE matrix.folder_poll_schedules SET next_poll_at = now() + make_interval(secs => $3) WHERE tenant_id = $1 AND source_name = $2")
+            .bind(&tenant).bind(&name).bind(interval_seconds.max(1) as f64).execute(&mut *tx).await?;
+        let asset_ref = format!("{name}@{version}");
+        let pending: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM matrix.sync_jobs WHERE tenant_id = $1 AND source_name = $2
+             AND is_document AND state IN ('queued', 'running') LIMIT 1",
+        )
+        .bind(&tenant)
+        .bind(&asset_ref)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if pending.is_none() {
+            let id = new_id("sjb");
+            sqlx::query("INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, is_document) VALUES ($1,$2,$3,'',true)")
+                .bind(id).bind(&tenant).bind(&asset_ref).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn enqueue_query_document(
+        &self,
+        tenant: &str,
+        asset_ref: &str,
+        slice: chrono::NaiveDate,
+    ) -> Result<String> {
+        let mut tx = self.pool().begin().await?;
+        let lock_key = format!("query-document:{tenant}:{asset_ref}:{slice}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+        let existing: Option<String> = sqlx::query_scalar("SELECT id FROM matrix.sync_jobs WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND is_query_document AND state IN ('queued', 'running') ORDER BY created_at, id LIMIT 1")
+            .bind(tenant).bind(asset_ref).bind(slice.to_string()).fetch_optional(&mut *tx).await?;
+        if let Some(id) = existing {
+            tx.commit().await?;
+            return Ok(id);
+        }
+        let id = new_id("sjb");
+        sqlx::query("INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, is_query_document) VALUES ($1,$2,$3,$4,true)")
+            .bind(&id).bind(tenant).bind(asset_ref).bind(slice.to_string()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     async fn enqueue_sync_job(
@@ -78,7 +166,7 @@ impl MatrixStore {
         worker: &str,
         lease_secs: i64,
     ) -> Result<Option<ClaimedJob>> {
-        let row: Option<(String, String, String, String, i32, bool)> = sqlx::query_as(
+        let row: Option<(String, String, String, String, i32, bool, bool)> = sqlx::query_as(
             "UPDATE matrix.sync_jobs SET state = 'running', claimed_by = $1, claimed_at = now(),
                                         attempts = attempts + 1, updated_at = now()
               WHERE id = (
@@ -90,22 +178,41 @@ impl MatrixStore {
                      ORDER BY scheduled_at
                      FOR UPDATE SKIP LOCKED
                      LIMIT 1)
-             RETURNING id, tenant_id, source_name, entity, attempts, is_document",
+             RETURNING id, tenant_id, source_name, entity, attempts, is_document, is_query_document",
         )
         .bind(worker)
         .bind(lease_secs as f64)
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(
-            |(id, tenant_id, target, entity, attempts, is_document)| ClaimedJob {
-                id,
-                tenant_id,
-                target,
-                entity,
-                attempts,
-                is_document,
+            |(id, tenant_id, target, entity, attempts, is_document, is_query_document)| {
+                ClaimedJob {
+                    id,
+                    tenant_id,
+                    target,
+                    entity,
+                    attempts,
+                    is_document,
+                    is_query_document,
+                }
             },
         ))
+    }
+
+    /// A reclaimed lease must not be finalized by the earlier worker.
+    pub async fn finish_query_document_job(
+        &self,
+        job: &ClaimedJob,
+        refusal: Option<&munarium_matrix_core::Refusal>,
+    ) -> Result<bool> {
+        let refusal = refusal
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| crate::StoreError::Conflict(format!("cannot encode refusal: {e}")))?;
+        let state = if refusal.is_some() { "failed" } else { "done" };
+        let result = sqlx::query("UPDATE matrix.sync_jobs SET state = $3, refusal_json = $4, updated_at = now() WHERE id = $1 AND attempts = $2 AND state = 'running' AND is_query_document")
+            .bind(&job.id).bind(job.attempts).bind(state).bind(refusal).execute(self.pool()).await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn finish_sync_job(
@@ -130,18 +237,22 @@ impl MatrixStore {
         tenant: &str,
         source: &str,
         entity: &str,
+        version: &str,
+        class: &str,
         mode: &str,
     ) -> Result<String> {
         let id = new_id("srn");
         sqlx::query(
-            "INSERT INTO matrix.sync_runs (id, tenant_id, source_name, entity, state, mode)
-             VALUES ($1,$2,$3,$4,'running',$5)",
+            "INSERT INTO matrix.sync_runs (id, tenant_id, source_name, entity, state, mode, source_version, class_name)
+             VALUES ($1,$2,$3,$4,'running',$5,$6,$7)",
         )
         .bind(&id)
         .bind(tenant)
         .bind(source)
         .bind(entity)
         .bind(mode)
+        .bind(version)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(id)
@@ -206,16 +317,18 @@ impl MatrixStore {
         source: &str,
         entity: &str,
         version: &str,
+        class: &str,
     ) -> Result<Option<Checkpoint>> {
         let row: Option<CheckpointRow> = sqlx::query_as(
             "SELECT watermark, tie_break, event_position, schema_fingerprint
-                   FROM matrix.sync_checkpoints
-                  WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4",
+                   FROM matrix.class_sync_checkpoints
+                  WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4 AND class_name = $5",
         )
         .bind(tenant)
         .bind(source)
         .bind(entity)
         .bind(version)
+        .bind(class)
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(
@@ -231,13 +344,13 @@ impl MatrixStore {
         ))
     }
 
-    pub async fn save_checkpoint(&self, tenant: &str, cp: &Checkpoint) -> Result<()> {
+    pub async fn save_checkpoint(&self, tenant: &str, class: &str, cp: &Checkpoint) -> Result<()> {
         sqlx::query(
-            "INSERT INTO matrix.sync_checkpoints
+            "INSERT INTO matrix.class_sync_checkpoints
                (tenant_id, source_name, entity, version, watermark, tie_break, event_position,
-                schema_fingerprint)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-             ON CONFLICT (tenant_id, source_name, entity, version)
+                schema_fingerprint, class_name)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             ON CONFLICT (tenant_id, source_name, entity, version, class_name)
              DO UPDATE SET watermark = EXCLUDED.watermark,
                            tie_break = EXCLUDED.tie_break,
                            event_position = EXCLUDED.event_position,
@@ -252,6 +365,7 @@ impl MatrixStore {
         .bind(&cp.tie_break)
         .bind(&cp.event_position)
         .bind(&cp.schema_fingerprint)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -265,15 +379,17 @@ impl MatrixStore {
         source: &str,
         entity: &str,
         version: &str,
+        class: &str,
     ) -> Result<()> {
         sqlx::query(
-            "DELETE FROM matrix.sync_checkpoints
-              WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4",
+            "DELETE FROM matrix.class_sync_checkpoints
+              WHERE tenant_id = $1 AND source_name = $2 AND entity = $3 AND version = $4 AND class_name = $5",
         )
         .bind(tenant)
         .bind(source)
         .bind(entity)
         .bind(version)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -329,14 +445,20 @@ impl MatrixStore {
 
     // ---- mapping ------------------------------------------------------------
 
-    pub async fn enqueue_mapping(&self, tenant: &str, mapping: &str) -> Result<String> {
+    pub async fn enqueue_mapping(
+        &self,
+        tenant: &str,
+        mapping: &str,
+        class: &str,
+    ) -> Result<String> {
         let id = new_id("mjb");
         sqlx::query(
-            "INSERT INTO matrix.mapping_jobs (id, tenant_id, mapping_name) VALUES ($1,$2,$3)",
+            "INSERT INTO matrix.mapping_jobs (id, tenant_id, mapping_name, class_name) VALUES ($1,$2,$3,$4)",
         )
         .bind(&id)
         .bind(tenant)
         .bind(mapping)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(id)
@@ -356,7 +478,7 @@ impl MatrixStore {
         worker: &str,
         lease_secs: i64,
     ) -> Result<Option<ClaimedJob>> {
-        let row: Option<(String, String, String, i32)> = sqlx::query_as(
+        let row: Option<(String, String, String, String, i32)> = sqlx::query_as(
             "UPDATE matrix.mapping_jobs SET state = 'running', claimed_by = $1, claimed_at = now(),
                                            attempts = attempts + 1, updated_at = now()
               WHERE id = (
@@ -368,20 +490,23 @@ impl MatrixStore {
                      ORDER BY scheduled_at
                      FOR UPDATE SKIP LOCKED
                      LIMIT 1)
-             RETURNING id, tenant_id, mapping_name, attempts",
+             RETURNING id, tenant_id, mapping_name, COALESCE(class_name, ''), attempts",
         )
         .bind(worker)
         .bind(lease_secs as f64)
         .fetch_optional(self.pool())
         .await?;
-        Ok(row.map(|(id, tenant_id, target, attempts)| ClaimedJob {
-            id,
-            tenant_id,
-            target,
-            entity: String::new(),
-            attempts,
-            is_document: false,
-        }))
+        Ok(
+            row.map(|(id, tenant_id, target, entity, attempts)| ClaimedJob {
+                id,
+                tenant_id,
+                target,
+                entity,
+                attempts,
+                is_document: false,
+                is_query_document: false,
+            }),
+        )
     }
 
     pub async fn finish_mapping_job(
@@ -401,15 +526,21 @@ impl MatrixStore {
         Ok(())
     }
 
-    pub async fn start_mapping_run(&self, tenant: &str, mapping: &str) -> Result<String> {
+    pub async fn start_mapping_run(
+        &self,
+        tenant: &str,
+        mapping: &str,
+        class: &str,
+    ) -> Result<String> {
         let id = new_id("mrn");
         sqlx::query(
-            "INSERT INTO matrix.mapping_runs (id, tenant_id, mapping_name, state)
-             VALUES ($1,$2,$3,'running')",
+            "INSERT INTO matrix.mapping_runs (id, tenant_id, mapping_name, state, class_name)
+             VALUES ($1,$2,$3,'running',$4)",
         )
         .bind(&id)
         .bind(tenant)
         .bind(mapping)
+        .bind(class)
         .execute(self.pool())
         .await?;
         Ok(id)

@@ -1,9 +1,20 @@
 # Amazon DynamoDB
 
-The DynamoDB adapter implements Matrix Mode A for a single DynamoDB table.
+The DynamoDB adapter supports Mode A and bounded Mode B queries for a single DynamoDB table.
 Use `spec.adapter: dynamodb` in a `DataSource`. Matrix opens it directly as a
 core adapter.
 [Example DataSource](../../fixtures/assets/valid/dynamodb-datasource.yaml).
+
+For DynamoDB Local on the same host as Matrix, set `MUNARIUM_MATRIX_DYNAMODB_LOCAL=1`
+in the Matrix process for development or testing, and set `connection.emulatorEndpoint`
+to an HTTP origin such as `http://127.0.0.1:8000/`, set
+`egress.allowHosts: [127.0.0.1]`, and set `egress.allowPrivateRanges: true`.
+Matrix accepts only a literal `127.0.0.1` address with an explicit port.
+Source-native reads use fictional emulator credentials; class-bound reads use
+the selected class credential, so configure fictional credentials for local
+tests. Keep `connection.fips` false. Omit `emulatorEndpoint` for AWS.
+The [fictional local fixture](../../fixtures/dynamodb-query-document/README.md)
+includes setup commands, a DataSource, and a verified query contract.
 
 ## Table and projection
 
@@ -100,22 +111,144 @@ set its kind to `unsupported`. Discovering an absent key requires comparing two
 full scans. The adapter emits no tombstone and
 provides no deletion or ACL lag bound. Coverage freshness depends on scan
 cadence and duration. DynamoDB Streams and export to S3 are future design
-options. Mode B returns `not_covered`. PartiQL needs a separate decision.
+options.
+
+## Mode B queries
+
+```mermaid
+flowchart LR
+    A[Reviewed QueryContract] --> B[Allowlist compiler]
+    B --> C[Bound PartiQL parameters]
+    C --> D[DynamoDB pages]
+    D --> E[Typed result and derivations]
+    E --> F[Sealed evidence in Server]
+```
+
+The [local fixture](../../fixtures/dynamodb-query-document/README.md) gives
+commands for a fresh DynamoDB Local container, seeds fictional rows and
+validates the source and contract. Its emulator test runs the verified
+question and seals the answer to a Server test double. It does not establish
+that a real Server indexed the answer. The fixture also includes a separate
+[Server search walkthrough](../../fixtures/dynamodb-query-document/README.md#run-through-server-search),
+run with the integrated query-document feature and a local Server.
+
+Declare a reviewed statement under `statementByDialect.dynamodb-partiql`, with
+exactly one table in `reads.tables`. The current compiler accepts simple,
+case-sensitive ASCII identifiers, an explicit projection, and `=`, `<`, `<=`,
+`>` or `>=` comparisons joined by `AND`. Every value in a predicate must be a declared
+named parameter. By default the query must constrain the configured partition
+key by equality. A reviewed contract can opt into a budgeted full scan by
+starting its statement with the exact annotation `/* matrix:allow-scan */ `,
+including the space after it. Matrix checks that annotation as part of the
+reviewed plan and removes it before sending the statement to DynamoDB.
+Wildcards, joins, functions, ordering, aggregates, writes and other PartiQL
+constructs are refused. Results must use the source projection's
+declared names and types in the contract's column order. Compute totals with
+Matrix derivations over the sealed cells.
+
+For example, this statement opts into a scan of the table declared in
+`reads.tables` and is still subject to the contract's effective limits:
+
+```yaml
+statementByDialect:
+  dynamodb-partiql:
+    inline: '/* matrix:allow-scan */ SELECT id, version, amount FROM Inventory'
+```
+
+The fictional [customer balance contract](../../fixtures/assets/valid/contract.dynamodb-customer-balance.yaml)
+shows a date parameter and a `total_balance` derivation. Its verified question
+uses the data seeded by the DynamoDB Local adapter test. A date predicate on
+current items alone does not reconstruct deleted or overwritten items; use it
+for a capture-now slice unless the source and reviewed contract preserve the
+history needed for a backfill.
+
+The adapter sends positional parameters separately from the statement. It
+requests one evaluated item per page, because `ExecuteStatement` does not
+report the number evaluated. The effective row limit therefore bounds page
+requests conservatively, and a continuation without a usable token refuses
+with `partial_result`. A byte or deadline limit refuses the result instead of
+sealing a partial answer. `connection.consistentRead` chooses strong or
+eventual item reads; neither gives snapshot isolation across pages. The
+manifest records the consistency choice, execution times and no snapshot
+marker. DynamoDB offers no query time travel. Historical query-document
+backfills require the separately declared and reviewed history capability.
+Past-slice PartiQL queries must use one flat table scope, with its declared
+effective-time attribute directly bounded by the slice; subqueries and joins
+are refused. Comments are refused in past-slice statements; the
+`/* matrix:allow-scan */ ` annotation at the start of the statement remains
+accepted. Match identifier case exactly. See the
+[historical-slice rules](../guides/query-documents.md#historical-slices).
+
+### Query configuration reference
+
+The following fields affect this adapter's query path. The
+[Mode B guide](../guides/mode-b-query.md) describes shared contract fields and
+the [source example](../../fixtures/dynamodb-query-document/source.yaml)
+shows a complete declaration.
+
+| Field | Default | Requirement or limit |
+|---|---|---|
+| `connection.region` | Required | AWS region containing the table; also required for DynamoDB Local. |
+| `connection.attributes` | Required | Typed top-level attributes in exactly the order of `sync.projection`. The partition key and optional sort key must be non-null. |
+| `connection.consistentRead` | `false` | `true` requests strongly consistent item reads; it does not isolate a multi-page result. |
+| `connection.fips` | `false` | Selects supported AWS FIPS endpoints. Must be `false` with `emulatorEndpoint`. |
+| `connection.emulatorEndpoint` | Absent | Optional literal loopback HTTP origin with an explicit port. Requires `MUNARIUM_MATRIX_DYNAMODB_LOCAL=1`; egress must allow `127.0.0.1` and private ranges. |
+| `connection.segments` | `1` | Range 1–16; applies to Mode A scans, not PartiQL. |
+| `connection.watermarkLookbackSeconds` | `300` | Mode A timestamp watermark overlap, in seconds; does not change query snapshots. |
+| `connection.allowMaxObservedWatermark` | `false` | Opts into Mode A non-timestamp watermark behavior; does not change query snapshots. |
+| `sync.entity.table`, `sync.entity.key` | Required | One configured table and one partition key, with an optional sort key. |
+| `sync.projection` | Required | Must match the ordered attribute declarations. The generated projection expression is limited to 4 KiB. |
+| `statementByDialect.dynamodb-partiql` | Required for DynamoDB queries | Use a reviewed inline statement in the supported subset. Prefix `/* matrix:allow-scan */ ` only when a full scan is reviewed. A file-backed declaration also requires a hash and a caller that loads its contents before execution. |
+| `parameters` | Empty | Declare every named predicate parameter and its Matrix type; mark mandatory values `required: true`. Values are bound separately. |
+| `reads.tables`, `reads.columns` | Empty | Declare one table and every source attribute used in the statement, including filters. |
+| `result.columns`, `result.columnOrder` | Columns required; order defaults to sorted column names | Use the projected source names and types in statement order; identify rows with keys or a total order. Declare `columnOrder` when statement order differs from sorted names. |
+| `result.derivations` | Empty | Declare calculations such as `sum` over sealed result columns. |
+| `policy.deniedColumns` | Empty | Denied attributes cannot appear in any clause, even if listed in `reads.columns`. |
+| `limits.maxRows`, `limits.maxBytes`, `limits.timeoutMs` | `500`, `1048576`, `6000` | Effective limits are the smallest of the source, contract and request limits. For PartiQL, each page consumes one row of the conservative page budget. |
+| `evidence.retentionDays`, `evidence.replayLevel` | `400`, `sealed_result` | Govern sealed evidence retention and replay; they do not create source time travel. |
+| `verifiedQuestions` | Empty | Optional parameter sets and expected invariants. A contract with questions is verified before use and when its declared source fingerprint changes. |
+
+### Troubleshooting query refusals
+
+| Refusal | What to check |
+|---|---|
+| `not_covered` | Use one declared table, an explicit projection and supported comparisons; include partition-key equality or explicitly declare a reviewed scan, and declare all parameters and attributes. Writes are refused. |
+| `policy_denied` | Remove the denied attribute from every clause, or review the policy and source scope before changing it. For an endpoint refusal, check the egress allowlist. |
+| `schema_drift` | Compare the table keys and the contract's result names, types and nullability with the source projection. Reverify after correcting the declaration. |
+| `partial_result` | The source did not provide a usable continuation. Retry the complete query; do not treat returned pages as a complete result. |
+| `budget_exceeded`, `result_too_large`, `result_truncated` | Narrow the reviewed query or adjust authorized limits. A truncated result cannot substantiate a derivation total. |
+| `deadline_exceeded` | Retry with an appropriate deadline or reduce the amount read. |
+| `credential_unresolved` | Check the configured AWS credential provider and its access to the table. DynamoDB Local uses its own fictional credentials. |
+
+See the [refusal registry](../errors.md) for the complete definitions. A
+failed verified question requires correcting its fixture or contract and
+running verification again; a passing expectation is not proof of historical
+completeness.
 
 ## AWS access
 
-Grant the process role `dynamodb:Scan` and `dynamodb:DescribeTable` on the
+Grant the process role `dynamodb:Scan`, `dynamodb:PartiQLSelect` and `dynamodb:DescribeTable` on the
 declared table ARN. For tables encrypted with a customer-managed key,
 authorize the required KMS use, including `kms:Decrypt` on that key through
-DynamoDB, in the IAM and KMS key policies. One adapter uses one ambient AWS
-identity. `DescribeTable` verifies the table key. The operator controls the IAM grant.
+DynamoDB, in the IAM and KMS key policies. `DescribeTable` verifies the table
+key. The operator controls the IAM grant.
 Matrix refuses declarations that require it to prove read-only IAM privileges,
 non-ownership, or row-level authorization from DynamoDB. The example explicitly
 waives those IAM posture checks and uses a single `source_native` collection.
-All DynamoDB sources in the process share its IAM grant. The runtime refuses
+Mode A uses the ambient IAM grant. Mode B can instead bind a separate credential
+to each declared authorization class. The runtime refuses
 multiple configured Matrix tenants. Use separate Matrix instances and database
 scopes for tenants with distinct AWS permissions. Matrix sends only
-`DescribeTable` and `Scan` to DynamoDB in production.
+`DescribeTable`, `Scan` and read-only `ExecuteStatement` requests to DynamoDB in production.
+
+For Mode B class-specific access, declare `authorization.strategy` as
+`per_class_principals` and set each class's `credentialRef` to an `env:` or
+`file:` secret reference. Each secret resolves to a JSON object with nonempty
+`accessKeyId` and `secretAccessKey` strings and an optional `sessionToken`.
+Keep these values in the secret store or local environment, not in the asset.
+Matrix opens a separate client for the selected class and refuses an unresolved
+or invalid secret rather than using ambient credentials. Replace temporary
+credentials before they expire. Mode A does not support per-class credentials.
 
 Matrix selects the first configured provider in this order. This gives
 explicitly provisioned workload identity precedence over inherited static
@@ -179,9 +312,9 @@ separate two-retry limit. Retry delays respect `Retry-After` and AWS's
 `Retry-After` longer than the adapter's per-retry limit stops the current
 operation. Successful JSON responses require no checksum or request-ID header.
 
-Mode B and unsupported scan configurations return `not_covered`. A key type
+Unsupported query and scan configurations return `not_covered`. A key type
 that disagrees with the table description returns `schema_drift`.
-Expect `policy_delegation_unavailable` for per-class or multi-tenant use,
+Expect `policy_delegation_unavailable` for per-class Mode A or multi-tenant use,
 `policy_denied` for endpoints blocked by the egress policy and `credential_unresolved` when the
 selected credential provider cannot supply a usable identity. An expired
 batch deadline returns `deadline_exceeded`. See the [refusal registry](../errors.md).
@@ -209,21 +342,22 @@ on amd64 and `sha256:446231fef0b932e294c58f308f83ba8a582eb87837c3d4a45b25a7994c6
 on arm64. Local qualification covers protocol behavior.
 
 The [conformance registry](../../conformance/SCENARIOS.md) includes DynamoDB's
-sealed replay declaration (G2) and refusals for Mode B and per-class
-credentials (G7). The `dynamodb-fake` tier runs in the adapter crate and
+sealed replay declaration (G2), a verified query sealed through the worker (G3),
+and refusals for unverified statements and unsupported Mode A delegation (G7). The
+`dynamodb-fake` tier runs in the adapter crate and
 exercises stable record identity (G1), paginated row coverage (G4), and exact
 typed cells used in Matrix derivations (G5). Run it with
 `cargo test -p munarium-matrix-adapter-dynamodb` or `cargo test --workspace`.
-The conformance crate verifies the three fake scenario registrations against
+The conformance crate verifies the four fake scenario registrations against
 the adapter's test functions. The existing renderer and sealing suites cover
 the shared parts of those guarantees.
 
 | Guarantee | DynamoDB scope |
 |---|---|
-| G2 source time travel | Scan has no point-in-time snapshot. Only sealed-result replay applies. |
-| G3 native query provenance | Mode B is unavailable. Mode A uses the worker's collection evidence, and live AWS identity and coverage evidence remain open qualification. |
+| G2 source time travel | Scan and PartiQL have no point-in-time snapshot or source query time travel. Only sealed-result replay applies. |
+| G3 native query provenance | Mode B records the reviewed plan and bound parameter hashes. DynamoDB Local tests seal a verified question through a mock Server, and the query-document fixture indexes results in a local Server. Live AWS qualification remains open. |
 | G5 native derivations | Scan returns typed cells. Matrix's shared derivation checks apply to sealed cells. |
-| G6 native row authorization | A single ambient role reads the table. Scan provides no row policies or per-class delegation, and live IAM and KMS policy remain open qualification. |
+| G6 native row authorization | Mode A Scan uses one ambient role. Mode B can bind a class-specific credential; live IAM and KMS policy remain open qualification. |
 
 Capacity units are available in adapter telemetry. Adding units to sealed
 coverage would require the worker and evidence format to carry those values.

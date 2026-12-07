@@ -231,6 +231,18 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "offline",
     },
     ScenarioInfo {
+        name: "query_document.each_section_requires_history_for_backfill",
+        guarantee: "G4",
+        phase: "3",
+        tier: "offline",
+    },
+    ScenarioInfo {
+        name: "query_document.refuses_incomplete_or_denied_sections",
+        guarantee: "G6",
+        phase: "3",
+        tier: "offline",
+    },
+    ScenarioInfo {
         name: "evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation",
         guarantee: "G5",
         phase: "3",
@@ -243,10 +255,22 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "offline",
     },
     ScenarioInfo {
+        name: "verification.query_contract_records_are_scoped_and_append_only",
+        guarantee: "G3",
+        phase: "3",
+        tier: "postgres",
+    },
+    ScenarioInfo {
         name: "dynamodb.scan_declares_sealed_replay_without_a_source_snapshot",
         guarantee: "G2",
         phase: "2",
         tier: "offline",
+    },
+    ScenarioInfo {
+        name: "dynamodb.verified_partiql_question_runs_through_worker_and_seals_evidence",
+        guarantee: "G3",
+        phase: "3",
+        tier: "dynamodb-fake",
     },
     ScenarioInfo {
         name: "dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key",
@@ -267,7 +291,7 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "dynamodb-fake",
     },
     ScenarioInfo {
-        name: "dynamodb.refuses_mode_b_and_per_class_credentials",
+        name: "dynamodb.refuses_unverified_statements_and_per_class_credentials",
         guarantee: "G7",
         phase: "2",
         tier: "offline",
@@ -484,6 +508,12 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
     },
     ScenarioInfo {
         name: "mysql.watermark_advances_by_the_declared_columns",
+        guarantee: "G4",
+        phase: "6",
+        tier: "mysql",
+    },
+    ScenarioInfo {
+        name: "mysql.a_past_slice_refuses_comment_text_the_server_executes",
         guarantee: "G4",
         phase: "6",
         tier: "mysql",

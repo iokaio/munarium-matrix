@@ -14,11 +14,11 @@ Pick the path that matches why you are reading.
 
 | You are | Read, in order |
 |---|---|
-| **Evaluating** whether Matrix fits | [Repository README](../README.md) → [architecture](concepts/architecture.md) → [adapter support matrix](adapters/build-matrix.md) → [known limitations](../CHANGELOG.md#known-limitations) → [technical guide](guides/technical/matrix-technical-guide.md) |
+| **Evaluating** whether Matrix fits | [Repository README](../README.md) → [use cases](guides/maximizing-munarium.md) → [architecture](concepts/architecture.md) → [adapter support matrix](adapters/build-matrix.md) → [known limitations](../CHANGELOG.md#known-limitations) → [technical guide](guides/technical/matrix-technical-guide.md) |
 | **Operating** a deployment | [Helm chart](../deploy/helm/munarium-matrix/README.md) → [user guide](getting-started/user-guide.md) → [operator console](guides/admin-ui.md) → [runbooks](ops/runbooks.md) → [upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) |
-| **Developing or integrating** against Matrix | [User guide](getting-started/user-guide.md) → [mode B guide](guides/mode-b-query.md) → [REST reference](api/rest.md) → [refusal registry](errors.md) → [client libraries](../clients/README.md) → [wire contract](../contract/README.md) |
+| **Developing or integrating** against Matrix | [User guide](getting-started/user-guide.md) → [mode B guide](guides/mode-b-query.md) → [query documents](guides/query-documents.md) → [REST reference](api/rest.md) → [refusal registry](errors.md) → [client libraries](../clients/README.md) → [wire contract](../contract/README.md) |
 | **Reviewing security** | [SECURITY.md](../SECURITY.md) → [architecture](concepts/architecture.md) → [console threat model](security/admin-ui.md) → [refusal registry](errors.md) → [MCP reference](api/mcp.md) → [conformance scenarios](../conformance/SCENARIOS.md) |
-| **Reviewing a release** | [Release notes](../CHANGELOG.md) → [image release guide](ops/image-release.md) → [contract publication](contract-publication.md) → [client release notes](../clients/CHANGELOG.md) → [history](HISTORY.md) |
+| **Reviewing a release** | [Release notes](../CHANGELOG.md) → [image release guide](ops/image-release.md) → [Docker Hub README](../CONTAINER.md) → [contract publication](contract-publication.md) → [client release notes](../clients/CHANGELOG.md) → [history](HISTORY.md) |
 | **Contributing** | [CONTRIBUTING.md](../CONTRIBUTING.md) → [AGENTS.md](../AGENTS.md) → [architecture](concepts/architecture.md) → [conformance scenarios](../conformance/SCENARIOS.md) |
 
 ## Getting started
@@ -32,12 +32,15 @@ The first document to follow once Matrix is running.
 
 ## Guides
 
-Task-oriented explanations of each mode and of the operator console.
+Task-oriented explanations of each mode, of query documents and of the operator console.
 
 | Document | What it covers |
 |---|---|
+| [Getting the most from Munarium Server](guides/maximizing-munarium.md) | Why materialized and dated documents, thirteen use cases, a source-to-answer how-to, Lens retrieval, what to materialize, and honest limits. |
 | [Mode A: materialize](guides/mode-a-materialize.md) | Render source rows into a governed collection, and why a watermark cannot see a delete. |
 | [Mode B: verified query](guides/mode-b-query.md) | Contracts, metric views and native data views on one execution path, and what makes a result sealable. |
+| [Query documents](guides/query-documents.md) | Declare dated, multi-section documents, run slices, inspect evidence and understand publication limits. |
+| [DynamoDB query documents](guides/dynamodb-query-documents.md) | Capture a reviewed DynamoDB query, understand history and consistency, and run the local Server search fixture. |
 | [Mode C: reconcile](guides/mode-c-reconcile.md) | Shadow first, the two promotion gates, and why rollback is supersession. |
 | [Operator console](guides/admin-ui.md) | The `/admin` console: every page, the configure loop, and why exporting a bundle is the default path. |
 
@@ -59,7 +62,7 @@ Exact behaviour: APIs, adapters, refusals, the contract and the tested scenarios
 | Document | What it covers |
 |---|---|
 | [REST](api/rest.md) | The REST surface by role, beside the generated [openapi.json](api/openapi.json). |
-| [gRPC](api/grpc.md) | The gRPC data plane: one server-streaming `Execute`, and why a refusal rides the stream as a message. |
+| [gRPC](api/grpc.md) | The gRPC query stream and query-document control operations. |
 | [MCP](api/mcp.md) | The MCP toolset: pre-declared tools from the assets, no free SQL, an evidence id on every answer. |
 | [Conversational planners](api/planner.md) | The planner seam: the planner proposes, Matrix decides. |
 
@@ -69,8 +72,9 @@ Exact behaviour: APIs, adapters, refusals, the contract and the tested scenarios
 |---|---|
 | [Adapter support matrix](adapters/build-matrix.md) | What each adapter can do and what it refuses: mode A and B support, replay level, the run behind each row, and which adapters are in this repository. |
 | [Azure Cosmos DB](adapters/cosmos.md) | Materialization, partition scope and watermark coverage for Cosmos DB for NoSQL. |
-| [DynamoDB](adapters/dynamodb.md) | Table projection, scan checkpoints, credential setup and local qualification. |
+| [DynamoDB](adapters/dynamodb.md) | Table projection, scan checkpoints, PartiQL query configuration and refusals, credential setup and local qualification. |
 | [Document sources](adapters/document-sources.md) | Binary document sync, class-specific ingest and operator denials; the connector interface. |
+| [Local folder](adapters/local-folder.md) | Mount a read-only folder, sync documents and retrieve the fictional example. |
 | [Object stores](adapters/document-object-stores.md) | Setup and coverage for Azure Blob Storage, Amazon S3 and Google Cloud Storage. |
 | [Box](adapters/box.md) | Setup, download qualification, coverage and ACL lag. |
 | [Confluence Cloud](adapters/confluence.md) | Space configuration, read-only credentials, and content, ACL and deletion coverage. |
@@ -93,6 +97,10 @@ Exact behaviour: APIs, adapters, refusals, the contract and the tested scenarios
 |---|---|
 | [T0 fixture](../fixtures/t0/README.md) | The adversarial fixture and every trap planted in it. See also its [landing export](../fixtures/t0/landing/README.md). |
 | [ClearView fixtures](../fixtures/clearview/README.md) | Fictional mode A, B and C evaluation inputs. |
+| [Local folder example](../fixtures/local-folder/README.md) | A fictional Docker example that syncs a mounted folder and retrieves it through Server. Its sample document is [report.md](../fixtures/local-folder/documents/report.md). |
+| [Query-document example](../fixtures/query-documents/README.md) | A dated, multi-section query document over PostgreSQL, run slice by slice. |
+| [DynamoDB query-document example](../fixtures/dynamodb-query-document/README.md) | The DynamoDB Local walkthrough behind the DynamoDB query-document guide. |
+| [Cosmos query fixture](../fixtures/cosmos-query/README.md) | A Cosmos SQL contract captured against the emulator. |
 
 `fixtures/assets/` is documentation in its own right: `valid/` holds complete,
 annotated assets, and `invalid/` holds one file per fail-closed rule, named for
@@ -123,6 +131,7 @@ Running, upgrading and recovering a deployment.
 | [Release notes](../CHANGELOG.md) | What each version adds, changes and leaves open. |
 | [Client release notes](../clients/CHANGELOG.md) | The same for the client libraries. |
 | [Image release](ops/image-release.md) | Rehearse, publish and verify Matrix container images. |
+| [Docker Hub README](../CONTAINER.md) | The source of the repository page for `docker.io/iokaio/munarium-matrix`: the published image, its digest and how to verify its signature. |
 | [Contract publication](contract-publication.md) | Publish and verify the Server consumer profile. |
 | [Third-party notices](../THIRD_PARTY_NOTICES.md) | Licences of the dependencies in the shipping graph. Generated. |
 
@@ -131,6 +140,7 @@ Running, upgrading and recovering a deployment.
 | Document | What it covers |
 |---|---|
 | [ClearView transfer inventory](design/clearview-transfer.md) | A pinned source inventory, the Matrix destinations and the remaining Server cutover evidence. |
+| [Query-document coordination design](guides/query-document-design.md) | Declaration and history names shared with the NoSQL work. |
 | [History](HISTORY.md) | The current state of the code and documentation, and each significant effort and release. |
 | [Reorganization map](reorg-map.md) | What moved in the December 2026 documentation reorganization, what stayed and why. |
 

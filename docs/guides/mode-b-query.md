@@ -8,6 +8,12 @@ Nobody writes SQL at question time. That is the whole design: a model never
 composes a statement, and the surface a caller reaches has no field that
 becomes one.
 
+A [query document](query-documents.md) runs one or more reviewed contracts for
+a declared date and publishes their separately sealed results as a dated
+Markdown document.
+
+For DynamoDB, see the supported [PartiQL subset and limits](../adapters/dynamodb.md#mode-b-queries).
+
 ## Three shapes, one execution path
 
 | Asset | What it is | When |
@@ -69,15 +75,26 @@ declaring neither key columns nor a total ordering has no stable identity, and
 **`deniedColumns` is refused in every clause**, not just the projection — a
 column you cannot return is also a column you cannot filter on.
 
+The [Cosmos monthly orders contract](../../fixtures/assets/valid/contract.cosmos-monthly-orders.yaml)
+shows a `cosmos` grouped statement pinned to one partition and a date range.
+The [order cells contract](../../fixtures/assets/valid/contract.cosmos-order-cells.yaml)
+shows a cross-partition projection with a total derived from the sealed cells.
+The Cosmos adapter executes these reviewed statements under the selected class credential.
+
 ## Verified questions are the regression suite
 
 ```
 mxctl verify open-pipeline-by-region     # exit 3 if any question failed
 ```
 
-They run on apply, and again whenever the source's schema fingerprint moves. A
-failure means the contract **no longer means what it claimed when it was
-reviewed** — which is a different and more serious thing than a broken query.
+Verification reads the source fingerprint before and after the questions. If it
+changes during the run, Matrix refuses the verification; otherwise the response
+includes the observed fingerprint. A query contract with verified questions is
+verified before its first execution and again when its source fingerprint
+changes. Matrix reserves additional source budget for those questions before
+running them. A failed latest verification refuses execution until a passing
+verification is recorded or the fingerprint changes. A failed question means
+the contract's declared expectation did not hold for that run.
 
 `verify` answers 200 with per-question outcomes even when questions fail: a
 failed question is a result, not a transport error. The exit code is what lets

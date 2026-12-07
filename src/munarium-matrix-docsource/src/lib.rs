@@ -502,7 +502,11 @@ impl DocumentSyncPage {
                 || skip.id.as_deref().is_none_or(str::is_empty)
                 || !matches!(
                     skip.reason,
-                    DocError::Invalid | DocError::UnsupportedMedia | DocError::TooLarge
+                    DocError::Invalid
+                        | DocError::UnsupportedMedia
+                        | DocError::TooLarge
+                        | DocError::Empty
+                        | DocError::Temporary
                 )
             {
                 return Err(DocError::Invalid);
@@ -579,6 +583,12 @@ pub struct KnownDocument {
 #[async_trait]
 pub trait KnownDocumentLookup: Send {
     async fn lookup(&mut self, item_id: &str) -> Result<Option<KnownDocument>>;
+
+    /// Metadata of a previously ingested folder item, when available.
+    /// Connectors must read and hash the file when this information is absent.
+    async fn folder_metadata(&mut self, _item_id: &str) -> Result<Option<(u64, DateTime<Utc>)>> {
+        Ok(None)
+    }
 
     /// Check whether an earlier committed page marked this present item as
     /// seen in the active enumeration pass. Returns false without an
@@ -664,6 +674,10 @@ pub enum DocError {
     OutOfScope,
     #[error("document media type is unsupported")]
     UnsupportedMedia,
+    #[error("document is empty")]
+    Empty,
+    #[error("document is a temporary or partial file")]
+    Temporary,
     #[error("the listed document version could not be pinned")]
     VersionChanged,
 }
@@ -688,6 +702,8 @@ impl DocError {
             Self::TooLarge => "too_large",
             Self::OutOfScope => "out_of_scope",
             Self::UnsupportedMedia => "unsupported_media",
+            Self::Empty => "empty",
+            Self::Temporary => "temporary",
             Self::VersionChanged => "version_changed",
         }
     }
@@ -705,7 +721,7 @@ impl DocError {
             Self::Unavailable => Refusal::source_unavailable(message),
             Self::Invalid => Refusal::invalid("invalid_asset", message),
             Self::TooLarge => Refusal::result_too_large(message),
-            Self::UnsupportedMedia => Refusal::not_covered(message),
+            Self::UnsupportedMedia | Self::Empty | Self::Temporary => Refusal::not_covered(message),
             Self::VersionChanged => Refusal::source_stale(message),
         }
     }
@@ -723,6 +739,12 @@ pub trait DocumentSource: Send + Sync {
     /// completed enumeration.
     fn stable_identity_across_renames(&self) -> bool {
         true
+    }
+
+    /// Carry an item-level failure across a paged enumeration. Connectors
+    /// that support partial pages override this for their own cursor format.
+    fn incomplete_cursor(&self, _cursor: &Cursor) -> Result<Cursor> {
+        Err(DocError::Invalid)
     }
 
     async fn probe(&self) -> Result<DocPosture>;

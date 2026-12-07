@@ -57,6 +57,9 @@ This guide uses four evidence labels deliberately:
 | **Compose-tested** | Black-box scenarios exercise real local services over the network. |
 | **Live-proven** | A recorded, reviewable cycle exercised the actual managed provider or a deployed Matrix. |
 
+For dated, multi-section contract results, see the [query-document guide](../query-documents.md)
+for the publication boundary, history declaration and current qualification.
+
 ## 1. Executive technical evaluation
 
 ### 1.1 What Matrix is
@@ -348,6 +351,10 @@ text.
 | Databricks, Snowflake, BigQuery, Cube, dbt | — | — | Not in this repository — Munarium Matrix Enterprise; a core build refuses them by name with `adapter_not_available` | Registered through `adapters::AdapterRegistry`. |
 | SQL Server | Snapshot, watermark | SQL | Compose 7/7 | No CDC; certificate mode must be chosen deliberately. |
 | MySQL | Snapshot, watermark | SQL | Compose 7/7 | No binlog CDC; cancellation capability is false. |
+| [DynamoDB](../../adapters/dynamodb.md#mode-b-queries) | Snapshot and watermark Scan | PartiQL with a partition key or declared, budgeted scan | DynamoDB Local and mock Server | No point-in-time query isolation; live AWS and real Server remain unqualified. |
+
+The [DynamoDB query-document guide](../dynamodb-query-documents.md) documents
+the local Server search exercise and the outstanding shared-feature integration.
 
 The full evidence and cycle record is maintained in
 [`build-matrix.md`](../../adapters/build-matrix.md). Treat that file, not the
@@ -427,6 +434,11 @@ that is not sealed must be replayable.*
 
 ### 6.2 The durable sequence
 
+Binary document sources use a separate document-sync worker. The
+[folder connector](../../adapters/local-folder.md) reads version-pinned bytes
+from a confined mount and records document provenance and skips in Matrix. It
+does not seal the record-source count and coverage described below.
+
 The sync worker in
 [`sync.rs`](../../../src/munarium-matrix-workers/src/sync.rs) performs these
 steps per authorization class:
@@ -437,15 +449,15 @@ steps per authorization class:
 3. Read a bounded batch through the declared mode and effective identity.
 4. Validate schema and stable row identity; render row records or deletion
    tombstones to deterministic paths.
-5. Bulk upload to the class-specific Server collection.
+5. Bulk upload to the configured Server destination.
 6. Seal coverage and counts, including excluded rows and truncation.
 7. Persist uploaded-document/event idempotency state and **then** advance the
    checkpoint.
 
-The class-specific collection name prevents one RLS/authorization view from
-being overwritten by another. Source-native authorization uses a declared or
-default source-native class; per-class authorization requires an explicit
-class-to-principal mapping. Classification has no permissive fallback.
+Source-native authorization uses a declared or default source-native class;
+per-class authorization requires an explicit class-to-principal mapping.
+Matrix 1.5.2 refuses multi-class Mode A sync because it cannot verify distinct
+destinations. Class-specific record paths are not supported in this release.
 
 ### 6.3 Identity, replay, and deletion
 
@@ -1364,7 +1376,7 @@ from a secret provider; this table names references and nonsecret controls.
 | `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` | Used when `MUNARIUM_MATRIX_STATIC_TOKENS` is unset or blank | Path to a file with the same comma-separated entries. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | Optional reference | Server bearer secret reference. |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.1` | Lockstep target. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.2` | Lockstep target. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | `64` | Process work ceiling. |
 | `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | true | Require asset host admission. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | None | Root for landing `file` objects. |

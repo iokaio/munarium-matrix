@@ -44,8 +44,11 @@ mod offline {
     }
 
     #[tokio::test]
-    async fn dynamodb_refuses_mode_b_and_per_class_credentials() {
+    async fn dynamodb_refuses_unverified_statements_and_per_class_credentials() {
         let adapter = dynamodb_snapshot_fixture();
+        let caps = adapter.capabilities();
+        assert!(caps.query_contracts);
+        assert_eq!(caps.dialect.as_deref(), Some("dynamodb-partiql"));
         let identity = EffectiveIdentity {
             principal: "fictional-role".into(),
             class: None,
@@ -66,6 +69,22 @@ mod offline {
             .await
             .unwrap_err();
         assert_eq!(error.code, "not_covered");
+        let schema = ResultSchema {
+            columns: vec![Column::new("item", "item", ColumnType::String).key()],
+            row_id_rule: RowIdRule::Keys,
+            order_by: vec![],
+        };
+        let error = adapter
+            .execute_with_schema(
+                "SELECT \"item\" FROM \"Inventory\" WHERE \"item\" = ?",
+                &BoundParameters::default(),
+                &identity,
+                limits,
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "policy_delegation_unavailable");
         let error = adapter
             .read_batch(
                 "Inventory",
@@ -78,6 +97,102 @@ mod offline {
             .await
             .unwrap_err();
         assert_eq!(error.code, "policy_delegation_unavailable");
+    }
+
+    #[test]
+    fn query_document_each_section_requires_history_for_backfill() {
+        use munarium_matrix_types::Asset;
+        use munarium_matrix_workers::query_document::prepare_section;
+
+        let Asset::QueryDocument(document) = munarium_matrix_types::parse_asset(include_str!(
+            "../../fixtures/query-documents/document.yaml"
+        ))
+        .unwrap() else {
+            panic!("query document fixture")
+        };
+        let Asset::QueryContract(historical) = munarium_matrix_types::parse_asset(include_str!(
+            "../../fixtures/query-documents/joined-contract.yaml"
+        ))
+        .unwrap() else {
+            panic!("historical contract fixture")
+        };
+        let Asset::QueryContract(mut current_only) = munarium_matrix_types::parse_asset(
+            include_str!("../../fixtures/query-documents/events-contract.yaml"),
+        )
+        .unwrap() else {
+            panic!("current-state contract fixture")
+        };
+        current_only.spec.history = None;
+        let slice = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let run_date = chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        assert!(prepare_section(
+            &document,
+            &document.spec.sections[0],
+            &historical,
+            "fixture",
+            slice,
+            run_date,
+        )
+        .is_ok());
+        assert_eq!(
+            prepare_section(
+                &document,
+                &document.spec.sections[1],
+                &current_only,
+                "fixture",
+                slice,
+                run_date,
+            )
+            .unwrap_err()
+            .code,
+            "query_document_history_required"
+        );
+    }
+
+    #[test]
+    fn query_document_refuses_incomplete_or_denied_sections() {
+        use munarium_matrix_core::query_document::{
+            render_query_document, QueryDocumentRenderError, QueryDocumentSection,
+        };
+        let slice = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let parameters = std::collections::BTreeMap::new();
+        let captured = chrono::DateTime::parse_from_rfc3339("2026-09-30T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let render = |result: &TypedResult, complete: bool| {
+            render_query_document(
+                "reports/fictional",
+                "pipeline",
+                slice,
+                &[QueryDocumentSection {
+                    title: "joined",
+                    description: "Fictional amount by region",
+                    parameters: &parameters,
+                    result,
+                    complete,
+                    derivations: &[],
+                    evidence_id: "ev-fixture",
+                    snapshot: "fixture-snapshot",
+                    captured_at: captured,
+                }],
+            )
+        };
+        let mut result = table(vec![row("west", "10.00")], false);
+        assert_eq!(
+            render(&result, false).unwrap_err(),
+            QueryDocumentRenderError::Truncated
+        );
+        result.truncated = true;
+        assert_eq!(
+            render(&result, true).unwrap_err(),
+            QueryDocumentRenderError::Truncated
+        );
+        result.truncated = false;
+        result.denied_columns.push("region".into());
+        assert_eq!(
+            render(&result, true).unwrap_err(),
+            QueryDocumentRenderError::DeniedColumn
+        );
     }
 
     fn table(rows: Vec<Row>, truncated: bool) -> TypedResult {
@@ -777,6 +892,73 @@ mod postgres {
         )
     }
 
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL"]
+    async fn verification_query_contract_records_are_scoped_and_append_only() {
+        use munarium_matrix_store::MetricVerificationRecord;
+        let Some(store) = store().await else {
+            eprintln!("SKIP: no database url");
+            return;
+        };
+        let other_tenant = tenant("query-verify-other");
+        let tenant = tenant("query-verify");
+        fn make_record(
+            fingerprint: &str,
+            passed: usize,
+            failed: usize,
+        ) -> MetricVerificationRecord<'_> {
+            MetricVerificationRecord {
+                kind: "QueryContract",
+                view_name: "customer-balances",
+                view_version: 1,
+                fingerprint,
+                passed,
+                failed,
+            }
+        }
+        store
+            .record_metric_verification(&tenant, &make_record("sha256:first", 2, 0))
+            .await
+            .unwrap();
+        let first = store
+            .latest_metric_verification(&tenant, "QueryContract", "customer-balances", 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (first.fingerprint.as_str(), first.passed, first.failed),
+            ("sha256:first", 2, 0)
+        );
+        store
+            .record_metric_verification(&tenant, &make_record("sha256:second", 1, 1))
+            .await
+            .unwrap();
+        let latest = store
+            .latest_metric_verification(&tenant, "QueryContract", "customer-balances", 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (latest.fingerprint.as_str(), latest.passed, latest.failed),
+            ("sha256:second", 1, 1)
+        );
+        assert!(store
+            .latest_metric_verification(&other_tenant, "QueryContract", "customer-balances", 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .latest_metric_verification(&tenant, "DataView", "customer-balances", 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .latest_metric_verification(&tenant, "QueryContract", "customer-balances", 2)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     /// Two appliers of the same NEW version at once must not produce a 500.
     /// A deployment smoke measured exactly that: two gRPC scenarios
     /// called `ensure_contract` for a contract version the long-lived
@@ -839,7 +1021,7 @@ mod postgres {
         let mut job = None;
         for _ in 0..5 {
             let enqueued = store
-                .enqueue_mapping(&t, "captable-holdings")
+                .enqueue_mapping(&t, "captable-holdings", "source-native")
                 .await
                 .unwrap();
             match store.claim_mapping_job("worker-a", 300).await.unwrap() {
@@ -3481,13 +3663,20 @@ mod mysql {
             .positional
             .push(munarium_matrix_core::Value::String("EMEA".into()));
         params.index.insert("region".into(), 0);
+        let scope = munarium_matrix_core::compile::CompileScope::new(
+            &["crm.opportunities".into()],
+            &["region".into()],
+            &["region".into()],
+        );
+        let compiled = munarium_matrix_core::compile(
+            "SELECT COUNT(*) AS n FROM crm.opportunities WHERE region = :region",
+            "mysql",
+            &scope,
+        )
+        .expect("the MySQL contract compiles");
+        assert_eq!(compiled.parameter_order, ["region"]);
         let out = a
-            .execute(
-                "SELECT COUNT(*) AS n FROM `crm`.`opportunities` WHERE `region` = $1",
-                &params,
-                &identity(),
-                limits(),
-            )
+            .execute(&compiled.sql, &params, &identity(), limits())
             .await
             .expect("the parameterised statement runs");
         assert_eq!(out.result.rows.len(), 1);
@@ -3542,6 +3731,89 @@ mod mysql {
              could be compared against, got {:?}",
             batch.snapshot_marker
         );
+    }
+
+    /// A past slice holds nothing dated after it. The contract compiler's
+    /// parser reads a comment as whitespace and the adapter sends the text as
+    /// written, but this server reads `--1` as `- -1` and executes the body of
+    /// `/*! ... */`. The server's reading is measured here, on a slice older
+    /// than every fixture row, and the past-slice guard must refuse the text in
+    /// both its reviewed and its compiled form before it reaches the adapter.
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_MYSQL"]
+    async fn mysql_a_past_slice_refuses_comment_text_the_server_executes() {
+        use munarium_matrix_core::query_document::{
+            compiled_history_sources_compare_to_slice, history_sources_compare_to_slice,
+        };
+        let Some(a) = adapter().await else { return };
+        let fields = std::collections::BTreeMap::from([(
+            "crm.opportunities".to_string(),
+            "updated_at".to_string(),
+        )]);
+        let names = vec!["as_of".to_string()];
+        let scope = munarium_matrix_core::compile::CompileScope::new(
+            &["crm.opportunities".into()],
+            &["id".into(), "updated_at".into()],
+            &names,
+        );
+        let slice = chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let mut params = BoundParameters::default();
+        params
+            .positional
+            .push(munarium_matrix_core::Value::Date(slice));
+        params.index.insert("as_of".into(), 0);
+        let bounded = "SELECT id, updated_at FROM crm.opportunities WHERE updated_at <= :as_of";
+
+        let plain = munarium_matrix_core::compile(bounded, "mysql", &scope).expect("compiles");
+        assert!(history_sources_compare_to_slice(
+            bounded, "mysql", &fields, &names
+        ));
+        assert!(compiled_history_sources_compare_to_slice(
+            &plain.sql,
+            "mysql",
+            &fields,
+            &names,
+            &plain.parameter_order
+        ));
+        let out = a
+            .execute(&plain.sql, &params, &identity(), limits())
+            .await
+            .expect("the bounded statement runs");
+        assert!(
+            out.result.rows.is_empty(),
+            "every fixture row is dated after the 2020 slice"
+        );
+
+        for suffix in [" --1 OR 1=1", " /*! OR 1=1 */"] {
+            let reviewed = format!("{bounded}{suffix}");
+            let compiled = munarium_matrix_core::compile(&reviewed, "mysql", &scope)
+                .expect("the contract compiler reads the comment as whitespace");
+            let out = a
+                .execute(&compiled.sql, &params, &identity(), limits())
+                .await
+                .expect("the server runs the text");
+            assert_eq!(
+                out.result.rows.len(),
+                5,
+                "the server executes the comment text and returns rows dated after the \
+                 slice: {reviewed}"
+            );
+            assert!(
+                !history_sources_compare_to_slice(&reviewed, "mysql", &fields, &names),
+                "reviewed: {reviewed}"
+            );
+            assert!(
+                !compiled_history_sources_compare_to_slice(
+                    &compiled.sql,
+                    "mysql",
+                    &fields,
+                    &names,
+                    &compiled.parameter_order
+                ),
+                "compiled: {}",
+                compiled.sql
+            );
+        }
     }
 
     /// The posture this engine can actually prove — and the one it cannot.
@@ -3743,13 +4015,20 @@ mod sqlserver {
             .positional
             .push(munarium_matrix_core::Value::String("EMEA".into()));
         params.index.insert("region".into(), 0);
+        let scope = munarium_matrix_core::compile::CompileScope::new(
+            &["dbo.opportunities".into()],
+            &["region".into()],
+            &["region".into()],
+        );
+        let compiled = munarium_matrix_core::compile(
+            "SELECT COUNT(*) AS n FROM dbo.opportunities WHERE region = :region",
+            "sqlserver",
+            &scope,
+        )
+        .expect("the SQL Server contract compiles");
+        assert_eq!(compiled.parameter_order, ["region"]);
         let out = a
-            .execute(
-                "SELECT COUNT(*) AS n FROM [dbo].[opportunities] WHERE [region] = $1",
-                &params,
-                &identity(),
-                limits(),
-            )
+            .execute(&compiled.sql, &params, &identity(), limits())
             .await
             .expect("the parameterised statement runs");
         assert_eq!(out.result.rows.len(), 1);

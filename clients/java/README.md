@@ -12,7 +12,7 @@ in your application's Gradle build (Java 21+):
 ```kotlin
 // build.gradle.kts
 repositories { mavenCentral() }
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.0.0") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.2") }
 ```
 
 For Maven:
@@ -21,12 +21,13 @@ For Maven:
 <dependency>
   <groupId>io.ioka.munarium</groupId>
   <artifactId>munarium-matrix-client</artifactId>
-  <version>1.0.0</version>
+  <version>1.5.2</version>
 </dependency>
 ```
 
-Maven Central had **1.0.0** as of 2026-09-15. The checkout is **1.5.1**,
-prepared for release with no API changes. See the
+The checkout is **1.5.2**, with folder-source and query-document helpers.
+Version 1.5.2 had not reached Maven Central when checked on 2026-12-06; until
+it does, these coordinates do not resolve there, so install from source. See the
 [clients front door](../README.md#installation-and-publication) for all packages.
 
 ### Install from source
@@ -37,7 +38,7 @@ Or use a composite build, adjusting the path for your checkout:
 // settings.gradle.kts
 includeBuild("path/to/munarium-matrix/clients/java")
 // build.gradle.kts
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.1") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.2") }
 ```
 
 **One runtime dependency: Jackson databind.** REST rides `java.net.http`,
@@ -49,6 +50,23 @@ Bytecode targets **Java 21** via `options.release`, so it builds on any newer
 JDK.
 
 ## Use
+
+For a mounted folder, create a `FolderSource` and apply its JSON. Configure
+the target class's access level, compartments and tenant in Server; Matrix
+does not infer filesystem ACLs.
+
+```java
+var target = new FolderSource.FolderTarget("documents", "uploads/documents", "loader", "env:INGEST_TOKEN");
+var source = new FolderSource("docs", 1, "documents", "readers", target);
+rwClient.apply(source.toJson());
+rwClient.syncDocuments("docs");
+// After the job completes, use a management credential:
+var item = mgmtClient.documentStatus("docs", "report.md");
+var skips = mgmtClient.documentSkips("docs", null, 100);
+```
+
+See the [folder guide](../../docs/adapters/local-folder.md) and the compiled
+[folder client tests](src/test/java/io/ioka/munarium/matrix/FolderSourceTest.java).
 
 ```java
 try (var mx = MatrixClient.of("https://matrix.example", "token")) {
@@ -91,6 +109,14 @@ the scalable primitive, and a second path would be free to disagree with the
 first about what a refusal means. A test asserts the two twins are
 **method-for-method** the same, because a method that exists on one and not the
 other is a trap for a caller porting between them.
+
+### Query documents
+
+The [query-document example](examples/QueryDocumentExample.java) declares two
+sections, queues a date and reads slice status. Apply its referenced query
+contracts and configure their source first. Both clients expose
+`applyQueryDocument`, `runQueryDocument` and `queryDocumentSlices`. Check the
+slice status for publication or a refusal; queueing only accepts the job.
 
 ### Refusals are typed
 
@@ -186,7 +212,12 @@ this client, or invent a union that nothing on the wire writes.
 
 ## Versioning
 
-This library targets Matrix `1.5.1` and supports the existing client operations
+The [Cosmos capture contract](../../fixtures/cosmos-query/contract.yaml) is an
+example of the YAML accepted by `apply`; the client forwards it unchanged.
+Its [emulator fixture](../../fixtures/cosmos-query/README.md) exercises the
+class-bound adapter through the query worker.
+
+This library targets Matrix `1.5.2` and supports the existing client operations
 on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
 assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source
 and denial operations require Matrix 1.5 and direct REST calls. See the

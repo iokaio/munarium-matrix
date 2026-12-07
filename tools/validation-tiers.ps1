@@ -25,11 +25,36 @@ function Invoke-MatrixTests {
     Write-Host "Matrix: $passed passed; $ignored ignored (not executed)."
 }
 
+function Assert-MatrixLocalImage {
+    param([string]$Image)
+    # Inspect the exact digest reference without pulling an image.
+    $ids = @(Invoke-ValidationCommand docker @('image','inspect',$Image,'--format','{{.Id}}') -Capture -AcceptExitCodes @(0,1))
+    if ($script:Validation.Current.commands[-1].exit_code -ne 0) { throw 'missing_image' }
+    if ($ids.Count -ne 1 -or $ids[0] -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
+}
+
+function Test-MatrixPinnedImage {
+    param([string]$Image, [string[]]$RepoDigests)
+    return (($Image -replace ':pg16@','@') -in $RepoDigests)
+}
+
+function Assert-MatrixValidationImage([string]$image) {
+    # Inspect the exact digest reference. Docker Desktop's image list can show
+    # a platform manifest digest instead of the pinned multi-platform digest.
+    try { $imageId = (Invoke-ValidationCommand docker @('image','inspect',$image,'--format','{{.Id}}') -Capture) -join '' }
+    catch { throw 'missing_image' }
+    if ($imageId -notmatch '^sha256:[a-f0-9]{64}$') { throw 'malformed_output' }
+}
+
+function Test-MatrixPinnedImage {
+    param([string]$Image, [string[]]$RepoDigests)
+    return (($Image -replace ':pg16@','@') -in $RepoDigests)
+}
+
 function Start-MatrixValidationPostgres {
     $image = 'pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b'
     Invoke-ValidationCommand docker @('info','--format','{{.ServerVersion}}')
-    $images = @(Invoke-ValidationCommand docker @('image','ls','--digests','--format','{{.Repository}}@{{.Digest}}','--filter','reference=pgvector/pgvector') -Capture)
-    if (($image -replace ':pg16@','@') -notin $images) { throw 'missing_image' }
+    Assert-MatrixLocalImage $image
     # Copy only tracked public fixture SQL; never mount a local untracked addition.
     $fixture = Join-Path $script:Validation.Directory 'matrix-sql'
     [void][IO.Directory]::CreateDirectory($fixture)
@@ -125,6 +150,26 @@ function Add-MatrixValidationTiers {
         Add-ValidationStep 'matrix.postgres' { Invoke-MatrixPostgresTests 'scenarios::postgres::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         Add-ValidationStep 'matrix.cdc' { Invoke-MatrixPostgresTests 'scenarios::cdc::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         if ($Postgres) {
+            Add-ValidationStep 'matrix.query-document-publication' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','query_document','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.class-connections' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','class_connections_use_their_own_postgres_principals','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.class-state' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','class_state_backfills_once_and_keeps_checkpoints_separate','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.class-execution' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','two_classes_use_their_own_rows_and_evidence','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
             Add-ValidationStep 'matrix.document-sync' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-workers','--test','document_sync','--','--ignored')
@@ -134,6 +179,11 @@ function Add-MatrixValidationTiers {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     # The commit-failure case installs a deferred trigger on the test table.
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','document_sources::confluence_oauth::','--','--ignored','--test-threads=1')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.query-reverification' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','changed_fingerprint_reverifies_and_failed_result_blocks_execution','--','--ignored')
                 }
             } -Requires cargo -DependsOn 'matrix.postgres.setup'
         }

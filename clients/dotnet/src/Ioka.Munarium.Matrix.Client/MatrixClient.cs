@@ -48,12 +48,8 @@ public sealed record MatrixClientOptions
 /// <remarks>
 /// <para>
 /// <b>REST only — there is no gRPC transport here.</b> Matrix's gRPC plane
-/// serves <c>Execute</c> alone, and <c>Execute</c> is service-to-service: the
-/// munarium-server calls it while answering a turn, so that the evidence an
-/// answer cites is sealed by the same process that ran the query. An
-/// application is on the other side of the server, asking for an answer. If
-/// that ever changes, this client grows a transport rather than acquiring a
-/// sibling.
+/// also serves query execution and query-document control. This client uses
+/// the REST control API.
 /// </para>
 /// <para>
 /// Three absences, each a decision rather than a missing feature.
@@ -72,7 +68,7 @@ public sealed record MatrixClientOptions
 public sealed class MatrixClient : IDisposable
 {
     /// <summary>The Matrix release this REST client targets.</summary>
-    public const string TargetVersion = "1.5.1";
+    public const string TargetVersion = "1.5.2";
 
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
@@ -167,6 +163,24 @@ public sealed class MatrixClient : IDisposable
             HttpMethod.Post, "/v1/assets", Yaml(yaml),
             MatrixJsonContext.Default.ApplyOutcome, ct);
 
+    /// <summary>Apply a typed query-document declaration.</summary>
+    public Task<ApplyOutcome> ApplyQueryDocumentAsync(QueryDocument document, CancellationToken ct = default) =>
+        ApplyAsync(JsonSerializer.Serialize(document, MatrixJsonContext.Default.QueryDocument), ct);
+
+    /// <summary>Queue a declared date; completion is reported separately.</summary>
+    public Task<JobAccepted> RunQueryDocumentAsync(string name, DateOnly slice, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Post, $"/v1/query-documents/{Seg(name)}/runs",
+            Json(new QueryDocumentRun { Slice = slice }, MatrixJsonContext.Default.QueryDocumentRun),
+            MatrixJsonContext.Default.JobAccepted, ct);
+
+    /// <summary>List slice jobs, publication state and typed refusals.</summary>
+    public async Task<IReadOnlyList<QueryDocumentSlice>> QueryDocumentSlicesAsync(string name, CancellationToken ct = default)
+    {
+        var page = await SendAsync(HttpMethod.Get, $"/v1/query-documents/{Seg(name)}/slices", null,
+            MatrixJsonContext.Default.QueryDocumentSliceList, ct).ConfigureAwait(false);
+        return page.Slices;
+    }
+
     /// <summary>Matrix's own findings, from the same validators
     /// <c>mxctl validate</c> uses, without applying anything.</summary>
     public Task<ValidationOutcome> ValidateAsync(string yaml, CancellationToken ct = default) =>
@@ -221,6 +235,36 @@ public sealed class MatrixClient : IDisposable
         SendAsync(
             HttpMethod.Post, $"/v1/datasources/{Seg(source)}/sync", null,
             MatrixJsonContext.Default.JobAccepted, ct);
+
+    /// <summary>Queue a document-source sync (rw).</summary>
+    public Task<JobAccepted> SyncDocumentsAsync(string source, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Post, $"/v1/document-sources/{Seg(source)}/sync", null,
+            MatrixJsonContext.Default.JobAccepted, ct);
+
+    /// <summary>Read a committed document item (mgmt).</summary>
+    public Task<JsonElement> DocumentStatusAsync(string source, string itemId, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Get, $"/v1/document-sources/{Seg(source)}/status?itemId={Seg(itemId)}", null,
+            MatrixJsonContext.Default.JsonElement, ct);
+
+    /// <summary>List skipped source items (mgmt).</summary>
+    public Task<JsonElement> DocumentSkipsAsync(string source, string? after = null, int limit = 100, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Get, $"/v1/document-sources/{Seg(source)}/skips?limit={limit}" +
+            (after is null ? "" : $"&after={Seg(after)}"), null, MatrixJsonContext.Default.JsonElement, ct);
+
+    /// <summary>List pending document denials (mgmt).</summary>
+    public Task<JsonElement> DocumentDenialsAsync(string? after = null, int limit = 100, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Get, $"/v1/document-denials?limit={limit}" +
+            (after is null ? "" : $"&after={Seg(after)}"), null, MatrixJsonContext.Default.JsonElement, ct);
+
+    /// <summary>Acknowledge a document denial after applying it in Server (mgmt).</summary>
+    public Task<JsonElement> AcknowledgeDocumentDenialAsync(string id, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Post, $"/v1/document-denials/{Seg(id)}/acknowledge", null,
+            MatrixJsonContext.Default.JsonElement, ct);
+
+    /// <summary>Discard an incomplete document enumeration (mgmt).</summary>
+    public Task<JsonElement> ResetDocumentPassAsync(string source, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Post, $"/v1/document-sources/{Seg(source)}/reset-pass", null,
+            MatrixJsonContext.Default.JsonElement, ct);
 
     /// <summary>Run a query contract's verified questions — its regression
     /// suite.</summary>

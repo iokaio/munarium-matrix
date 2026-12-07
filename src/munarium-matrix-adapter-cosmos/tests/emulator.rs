@@ -4,7 +4,7 @@ mod support;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use munarium_matrix_adapter::{ReadMode, SourceAdapter};
+use munarium_matrix_adapter::{BoundParameters, ReadMode, SourceAdapter};
 use munarium_matrix_adapter_cosmos::CosmosAdapter;
 use munarium_matrix_core::checkpoint::SyncMode;
 use reqwest::{Client, StatusCode};
@@ -17,16 +17,31 @@ const ARM64: &str = "sha256:33e45798d0e7a6cfbeeb9585e63f91245f227f800b4edf725f81
 
 struct Container(String);
 
+fn docker_command() -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut command = Command::new("docker");
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("docker")
+    }
+}
+
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["stop", &self.0]).output();
+        let _ = docker_command().args(["stop", &self.0]).output();
     }
 }
 
 #[tokio::test]
 #[ignore = "opt in with --ignored --nocapture to start the Microsoft Linux emulator"]
 async fn official_emulator_snapshot_and_watermark() {
-    let Ok(info) = Command::new("docker")
+    let Ok(info) = docker_command()
         .args(["info", "--format", "{{.OSType}}/{{.Architecture}}"])
         .output()
     else {
@@ -50,7 +65,7 @@ async fn official_emulator_snapshot_and_watermark() {
     };
     let name = format!("cv-cosmos-nosql-{}", std::process::id());
     let image = format!("{MCR}@{digest}");
-    let result = Command::new("docker")
+    let result = docker_command()
         .args([
             "run",
             "--rm",
@@ -68,7 +83,7 @@ async fn official_emulator_snapshot_and_watermark() {
         "could not start the pinned Cosmos emulator container"
     );
     let container = Container(name);
-    let port = Command::new("docker")
+    let port = docker_command()
         .args(["port", &container.0, "8081/tcp"])
         .output()
         .unwrap();
@@ -143,7 +158,7 @@ async fn official_emulator_snapshot_and_watermark() {
     let docs_url = format!("{container_url}/{CONTAINER}/docs");
     for (id, region) in [("a", "west"), ("b", "west"), ("a", "east")] {
         insert_fixture(&client, &docs_url, region,
-            &json!({"id":id,"region":region,"units":5,"amount":0.125,"active":null,"undeclared":"ignored"}),
+            &json!({"id":id,"region":region,"units":5,"amount":0.125,"active":null,"undeclared":"ignored","event_date":chrono::Utc::now().date_naive().to_string()}),
         ).await;
     }
 
@@ -224,6 +239,523 @@ async fn official_emulator_snapshot_and_watermark() {
     assert!(resumed.next_checkpoint.is_none());
 
     check_undefined_composite_positions(&client, &origin, &docs_url).await;
+    check_query_captures(&client, &origin, &docs_url).await;
+}
+
+async fn check_query_captures(client: &Client, origin: &str, docs_url: &str) {
+    use munarium_matrix_core::{
+        artifact_hash, logical_result_hash, AuthorizationClass, Column, ColumnType, ResultSchema,
+        RowIdRule, Value as Cell,
+    };
+    use munarium_matrix_server_client::MockServer;
+    use munarium_matrix_types::{contract::EvidenceBlock, Asset};
+    use munarium_matrix_workers::{execute_with_result, verify, ExecuteContext};
+    let adapter = support::query_client(&source(origin, true)).unwrap();
+    let schema = ResultSchema {
+        columns: vec![
+            Column::new("id", "id", ColumnType::String).key(),
+            Column::new("units", "units", ColumnType::Int64),
+        ],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let parameters = BoundParameters {
+        positional: vec![Cell::String("west".into())],
+        index: [("region".into(), 0)].into_iter().collect(),
+    };
+    let statement = "SELECT c.id, c.units FROM orders c WHERE c.region = @region";
+    // The emulator does not enforce RBAC. The protocol fake separately checks
+    // each class's signature; this exercises both bound clients end to end.
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use munarium_matrix_adapter::EffectiveIdentity;
+        use munarium_matrix_types::assets::{AuthorizationClassSpec, AuthorizationStrategy};
+        let mut declaration = source(origin, true);
+        declaration.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+        declaration.spec.authorization.max_authorization_classes = 2;
+        declaration.spec.authorization.classes =
+            [("alpha", "fixture:alpha"), ("beta", "fixture:beta")]
+                .into_iter()
+                .map(|(name, reference)| AuthorizationClassSpec {
+                    name: name.into(),
+                    access_level: 0,
+                    compartments: vec![],
+                    credential_ref: Some(reference.into()),
+                })
+                .collect();
+        let alpha =
+            CosmosAdapter::from_source_for_class(&declaration, "alpha", "fixture:alpha", |_| {
+                Ok::<_, ()>(fictional_key())
+            })
+            .unwrap();
+        let beta =
+            CosmosAdapter::from_source_for_class(&declaration, "beta", "fixture:beta", |_| {
+                Ok::<_, ()>(STANDARD.encode([9; 32]))
+            })
+            .unwrap();
+        let identity_for = |name: &str, reference: &str| EffectiveIdentity {
+            class: Some(name.into()),
+            credential_ref: Some(reference.into()),
+            principal: name.into(),
+        };
+        let a = alpha
+            .execute_with_schema(
+                statement,
+                &parameters,
+                &identity_for("alpha", "fixture:alpha"),
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap();
+        let b = beta
+            .execute_with_schema(
+                statement,
+                &parameters,
+                &identity_for("beta", "fixture:beta"),
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            logical_result_hash(&a.result),
+            logical_result_hash(&b.result)
+        );
+        let mismatch = alpha
+            .execute_with_schema(
+                statement,
+                &parameters,
+                &identity_for("beta", "fixture:beta"),
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.code, "policy_delegation_unavailable");
+    }
+    let first = adapter
+        .execute_with_schema(
+            statement,
+            &parameters,
+            &support::query_identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.result.rows.len(), 2);
+    let mut worker_source = source(origin, true);
+    worker_source.spec.connection["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"event_date","type":"string"}));
+    worker_source
+        .spec
+        .sync
+        .as_mut()
+        .unwrap()
+        .projection
+        .push("event_date".into());
+    let worker_adapter = support::query_client(&worker_source).unwrap();
+    let asset = munarium_matrix_types::parse_asset(include_str!(
+        "../../../fixtures/cosmos-query/contract.yaml"
+    ))
+    .unwrap();
+    assert!(asset
+        .validate()
+        .iter()
+        .all(|finding| !munarium_matrix_types::validate::is_error(finding)));
+    let Asset::QueryContract(contract) = asset else {
+        panic!("expected query contract")
+    };
+    let today = chrono::Utc::now().date_naive();
+    let yesterday = today.pred_opt().unwrap();
+    let document_yaml = format!(
+        r#"apiVersion: munarium.ioka.io/v1
+kind: QueryDocument
+metadata: {{name: cosmos-capture-document, version: 1}}
+spec:
+  outputPrefix: reports/cosmos-capture
+  authorizationClass: {{accessLevel: 2, compartments: [sales]}}
+  slices: {{dates: ["{today}", "{yesterday}"]}}
+  sections:
+    - name: orders
+      contract: cosmos-capture@1
+      sourceClass: restricted
+      parameters:
+        region: {{type: string, value: west}}
+        as_of: {{slice: true}}
+"#
+    );
+    let Asset::QueryDocument(document) =
+        munarium_matrix_types::parse_asset(&document_yaml).unwrap()
+    else {
+        panic!("expected query document")
+    };
+    let section = &document.spec.sections[0];
+    let backfill = munarium_matrix_workers::query_document::prepare_section(
+        &document, section, &contract, "fixture", yesterday, today,
+    )
+    .unwrap_err();
+    assert_eq!(backfill.code, "query_document_history_required");
+    let mut intent = munarium_matrix_workers::query_document::prepare_section(
+        &document, section, &contract, "fixture", today, today,
+    )
+    .unwrap();
+    let domains = std::collections::BTreeMap::new();
+    let query_identity = support::query_identity();
+    let ctx = ExecuteContext {
+        source_id: "fictional-cosmos",
+        source_version: 1,
+        dialect: "cosmos",
+        pinned_domains: &domains,
+        identity: &query_identity,
+        authorization_class: AuthorizationClass {
+            name: Some(support::QUERY_CLASS.into()),
+            access_level: 2,
+            compartments: vec!["sales".into()],
+        },
+        source_limits: limits(),
+    };
+    let server = MockServer::new();
+    let (first_block, first_sealed) =
+        execute_with_result(&worker_adapter, &server, &contract, &intent, &ctx)
+            .await
+            .unwrap();
+    let EvidenceBlock::CompleteTable {
+        evidence_id,
+        manifest: first_manifest,
+        ..
+    } = first_block
+    else {
+        panic!("expected sealed table")
+    };
+    assert_eq!(
+        first_manifest.logical_result_hash,
+        logical_result_hash(&first_sealed)
+    );
+    assert_eq!(
+        first_manifest.artifact_hash,
+        artifact_hash(&server.evidence_bytes(&evidence_id).unwrap())
+    );
+    let verified = verify(&worker_adapter, &server, &contract, "fixture", &ctx).await;
+    assert_eq!(verified.len(), 1);
+    assert!(verified[0].ok, "{:?}", verified[0].failures);
+    assert_eq!(
+        verified[0].logical_result_hash.as_deref(),
+        Some(first_manifest.logical_result_hash.as_str())
+    );
+    let before_fingerprint = worker_adapter.introspect().await.unwrap().1.fingerprint;
+    let mut changed_source = worker_source;
+    changed_source.spec.connection["columns"][4]["scale"] = json!(6);
+    let changed_adapter = support::query_client(&changed_source).unwrap();
+    let after_fingerprint = changed_adapter.introspect().await.unwrap().1.fingerprint;
+    assert_ne!(before_fingerprint, after_fingerprint);
+    let reverified = verify(&changed_adapter, &server, &contract, "fixture", &ctx).await;
+    assert!(reverified[0].ok, "{:?}", reverified[0].failures);
+    assert_eq!(
+        reverified[0].logical_result_hash.as_deref(),
+        Some(first_manifest.logical_result_hash.as_str())
+    );
+    insert_fixture(
+        client,
+        docs_url,
+        "west",
+        &json!({"id":"capture-new","region":"west","units":7,"amount":0.125,"active":true,"event_date":chrono::Utc::now().date_naive().to_string()}),
+    )
+    .await;
+    let second = adapter
+        .execute_with_schema(
+            statement,
+            &parameters,
+            &support::query_identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.result.rows.len(), 3);
+    intent.parameters.get_mut("as_of").unwrap().value =
+        json!(chrono::Utc::now().date_naive().to_string());
+    let (second_block, second_sealed) =
+        execute_with_result(&worker_adapter, &server, &contract, &intent, &ctx)
+            .await
+            .unwrap();
+    let EvidenceBlock::CompleteTable {
+        evidence_id: second_evidence_id,
+        manifest: second_manifest,
+        ..
+    } = second_block
+    else {
+        panic!("expected sealed table")
+    };
+    assert_eq!(
+        second_manifest.logical_result_hash,
+        logical_result_hash(&second_sealed)
+    );
+    assert_eq!(
+        second_manifest.artifact_hash,
+        artifact_hash(&server.evidence_bytes(&second_evidence_id).unwrap())
+    );
+    assert!(!second_manifest.completeness.truncated);
+    assert_ne!(
+        first_manifest.logical_result_hash,
+        second_manifest.logical_result_hash
+    );
+    assert_eq!(
+        second_manifest.snapshot_vector[0].isolation.as_deref(),
+        Some("session requested; session token carried across pages only; no cross-request read-your-writes; no snapshot isolation")
+    );
+    assert_ne!(
+        munarium_matrix_core::logical_result_hash(&first.result),
+        munarium_matrix_core::logical_result_hash(&second.result)
+    );
+    let ordered = adapter
+        .execute_with_schema(
+            "SELECT c.id, c.units FROM orders c WHERE c.region = @region ORDER BY c.units",
+            &parameters,
+            &support::query_identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    let units: Vec<_> = ordered
+        .result
+        .rows
+        .iter()
+        .map(|row| &row.cells[1])
+        .collect();
+    assert!(units
+        .windows(2)
+        .all(|pair| matches!(pair, [Cell::Int64(a), Cell::Int64(b)] if a <= b)));
+    assert_eq!(units.len(), 3);
+    let mut tight = limits();
+    tight.max_rows = 1;
+    let error = adapter
+        .execute_with_schema(
+            statement,
+            &parameters,
+            &support::query_identity(),
+            tight,
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "result_too_large");
+
+    let cross = support::query_client(&source(origin, false)).unwrap();
+    let ordered_by_predicate = cross
+        .execute_with_schema(
+            "SELECT c.id, c.units FROM orders c WHERE c.region = @region ORDER BY c.units",
+            &parameters,
+            &support::query_identity(),
+            limits(),
+            &schema,
+        )
+        .await
+        .unwrap();
+    let predicate_units: Vec<_> = ordered_by_predicate
+        .result
+        .rows
+        .iter()
+        .map(|row| &row.cells[1])
+        .collect();
+    assert_eq!(predicate_units, units);
+    let cross_schema = ResultSchema {
+        columns: vec![
+            Column::new("id", "id", ColumnType::String).key(),
+            Column::new("region", "region", ColumnType::String).key(),
+            Column::new("units", "units", ColumnType::Int64),
+        ],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let all = cross
+        .execute_with_schema(
+            "SELECT c.id, c.region, c.units FROM orders c WHERE c.units >= 0",
+            &BoundParameters::default(),
+            &support::query_identity(),
+            limits(),
+            &cross_schema,
+        )
+        .await
+        .unwrap();
+    assert!(all.result.rows.len() >= 4);
+
+    for units in 100..112 {
+        insert_fixture(
+            client,
+            docs_url,
+            "west",
+            &json!({"id":format!("group-{units}"),"region":"west","units":units,"amount":0.125,"active":true}),
+        )
+        .await;
+    }
+
+    // A GROUP BY response cannot be assumed complete merely because the REST
+    // gateway omitted a continuation. The request uses the direct-execution
+    // flags used by the Cosmos SDK; observe the pinned emulator separately;
+    // the adapter continues to refuse grouped queries until completeness is
+    // established for the supported gateway path.
+    let grouped = client.post(docs_url)
+        .header("x-ms-version", "2018-12-31")
+        .header("x-ms-documentdb-isquery", "true")
+        .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
+        .header("x-ms-max-item-count", "1")
+        .header("x-ms-documentdb-query-iscontinuationexpected", "false")
+        .header("x-ms-cosmos-query-optimisticdirectexecute", "true")
+        .header("content-type", "application/query+json")
+        .json(&json!({"query":"SELECT c.units, COUNT(1) AS n FROM orders c WHERE c.region = @region GROUP BY c.units","parameters":[{"name":"@region","value":"west"}]}))
+        .send().await.unwrap();
+    let grouped_status = grouped.status();
+    let continuation = grouped
+        .headers()
+        .get("x-ms-continuation")
+        .is_some_and(|v| !v.is_empty());
+    let body: Value = grouped.json().await.unwrap();
+    let groups = body
+        .get("Documents")
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    println!("GROUP BY gateway probe: status={grouped_status}, groups={groups:?}, continuation={continuation}");
+    assert_eq!(grouped_status, StatusCode::OK);
+    assert_eq!(groups, Some(14));
+    let total: u64 = body["Documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["n"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 15);
+    assert!(!continuation);
+    let aggregates = client.post(docs_url)
+        .header("x-ms-version", "2018-12-31")
+        .header("x-ms-documentdb-isquery", "true")
+        .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
+        .header("content-type", "application/query+json")
+        .json(&json!({"query":"SELECT COUNT(c.units) AS n, SUM(c.units) AS total, MIN(c.units) AS lowest, MAX(c.units) AS highest, AVG(c.units) AS average FROM orders c WHERE c.region = @region","parameters":[{"name":"@region","value":"west"}]}))
+        .send().await.unwrap();
+    assert_eq!(aggregates.status(), StatusCode::OK);
+    assert!(!aggregates
+        .headers()
+        .get("x-ms-continuation")
+        .is_some_and(|v| !v.is_empty()));
+    let aggregate_body: Value = aggregates.json().await.unwrap();
+    let aggregate_rows = aggregate_body["Documents"].as_array().unwrap();
+    assert_eq!(aggregate_rows.len(), 1);
+    assert_eq!(aggregate_rows[0]["n"], 15);
+    assert_eq!(aggregate_rows[0]["total"], 1283);
+    assert_eq!(aggregate_rows[0]["lowest"], 5);
+    assert_eq!(aggregate_rows[0]["highest"], 111);
+    assert!((aggregate_rows[0]["average"].as_f64().unwrap() - 1283.0 / 15.0).abs() < 1e-10);
+    let grouped_schema = ResultSchema {
+        columns: vec![
+            Column::new("units", "units", ColumnType::Int64).key(),
+            Column::new("n", "n", ColumnType::Int64),
+        ],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let mut grouped_limits = limits();
+    grouped_limits.max_rows = 20;
+    let grouped_result = adapter
+        .execute_with_schema(
+            "SELECT c.units, COUNT(c.units) AS n FROM orders c WHERE c.region = @region GROUP BY c.units",
+            &parameters,
+            &support::query_identity(),
+            grouped_limits,
+            &grouped_schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(grouped_result.result.rows.len(), 14);
+    let grouped_count: i64 = grouped_result
+        .result
+        .rows
+        .iter()
+        .map(|row| match row.cells[1] {
+            Cell::Int64(n) => n,
+            _ => panic!("expected integer count"),
+        })
+        .sum();
+    assert_eq!(grouped_count, 15);
+    let refusal = adapter
+        .execute_with_schema(
+            "SELECT c.units, COUNT(1) AS n FROM orders c GROUP BY c.units",
+            &BoundParameters::default(),
+            &support::query_identity(),
+            limits(),
+            &grouped_schema,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "not_covered");
+
+    // Probe a grouped response larger than the gateway's usual page size.
+    for index in 0..125 {
+        let bucket = format!("{index:03}{}", "x".repeat(36_000));
+        insert_fixture(
+            client,
+            docs_url,
+            "west",
+            &json!({"id":format!("large-group-{index}"),"region":"west","bucket":bucket}),
+        )
+        .await;
+    }
+    let large = client
+        .post(docs_url)
+        .header("x-ms-version", "2018-12-31")
+        .header("x-ms-documentdb-isquery", "true")
+        .header("x-ms-documentdb-partitionkey", json!(["west"]).to_string())
+        .header("x-ms-max-item-count", "1")
+        .header("content-type", "application/query+json")
+        .json(&json!({"query":"SELECT c.bucket, COUNT(1) AS n FROM orders c WHERE c.region = @region GROUP BY c.bucket","parameters":[{"name":"@region","value":"west"}]}))
+        .send()
+        .await
+        .unwrap();
+    let large_status = large.status();
+    let large_continuation = large
+        .headers()
+        .get("x-ms-continuation")
+        .is_some_and(|v| !v.is_empty());
+    assert_eq!(large_status, StatusCode::OK);
+    let large_body: Value = large.json().await.unwrap();
+    let large_groups = large_body["Documents"].as_array().unwrap().len();
+    println!(
+        "Large GROUP BY gateway probe: groups={large_groups}, continuation={large_continuation}"
+    );
+    assert_eq!(large_groups, 126); // 125 buckets and the undefined bucket.
+    assert!(!large_continuation);
+
+    // More than the adapter's 1,000-item request cap forces continuation.
+    for index in 0..1001 {
+        let region = if index % 2 == 0 { "east" } else { "west" };
+        insert_fixture(
+            client,
+            docs_url,
+            region,
+            &json!({"id":format!("page-{index}"),"region":region,"units":index + 2000}),
+        )
+        .await;
+    }
+    let mut page_budget = limits();
+    page_budget.max_rows = 1100;
+    page_budget.max_bytes = 1024 * 1024;
+    page_budget.timeout_ms = 30_000;
+    let paged = cross
+        .execute_with_schema(
+            "SELECT c.id, c.region, c.units FROM orders c WHERE c.units >= 2000",
+            &BoundParameters::default(),
+            &support::query_identity(),
+            page_budget,
+            &cross_schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(paged.result.rows.len(), 1001);
+    assert!(!paged.result.truncated);
 }
 
 async fn insert_fixture(client: &Client, docs_url: &str, partition: &str, document: &Value) {

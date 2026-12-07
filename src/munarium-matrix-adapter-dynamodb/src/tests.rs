@@ -40,6 +40,7 @@ fn config() -> DynamoConfig {
         ],
         consistent_read: true,
         fips: false,
+        emulator_endpoint: None,
         watermark_lookback_seconds: 300,
         allow_max_observed_watermark: true,
         segments: 1,
@@ -58,6 +59,85 @@ fn identity() -> EffectiveIdentity {
         credential_ref: None,
         principal: "aws-environment".into(),
     }
+}
+
+#[test]
+fn local_emulator_requires_an_explicit_allowlisted_loopback_origin() {
+    let valid = DynamoConfig {
+        emulator_endpoint: Some("http://127.0.0.1:8000/".into()),
+        ..config()
+    };
+    let adapter = DynamoAdapter::new(valid.clone()).unwrap();
+    assert_eq!(adapter.transport.principal(), "dynamodb-local");
+    for endpoint in [
+        "http://192.0.2.1:8000/",
+        "http://localhost:8000/",
+        "http://127.1:8000/",
+        "https://127.0.0.1:8000/",
+        "http://127.0.0.1:8000/path",
+        "http://127.0.0.1:8000/?target=elsewhere",
+        "http://127.0.0.1:8000/#fragment",
+        "http://user@127.0.0.1:8000/",
+        "http://127.0.0.1/",
+    ] {
+        let mut changed = valid.clone();
+        changed.emulator_endpoint = Some(endpoint.into());
+        assert!(DynamoAdapter::new(changed).is_err(), "{endpoint}");
+    }
+    let mut changed = valid.clone();
+    changed.egress.allow_private_ranges = false;
+    assert!(DynamoAdapter::new(changed).is_err());
+    let mut changed = valid.clone();
+    changed.egress.allow_hosts.clear();
+    assert!(DynamoAdapter::new(changed).is_err());
+    let mut changed = valid;
+    changed.fips = true;
+    assert!(DynamoAdapter::new(changed).is_err());
+}
+
+#[test]
+fn fictional_query_document_source_wires_the_adapter() {
+    let yaml = include_str!("../../../fixtures/dynamodb-query-document/source.yaml");
+    let munarium_matrix_types::Asset::DataSource(source) =
+        munarium_matrix_types::parse_asset(yaml).unwrap()
+    else {
+        panic!("data source");
+    };
+    let _: Connection =
+        serde_json::from_value(serde_json::Value::Object(source.spec.connection.clone())).unwrap();
+    DynamoConfig::from_data_source(&source).unwrap();
+}
+
+#[test]
+fn class_query_configuration_requires_a_declared_unambiguous_credential() {
+    let yaml = include_str!("../../../fixtures/dynamodb-query-document/source.yaml");
+    let munarium_matrix_types::Asset::DataSource(mut source) =
+        munarium_matrix_types::parse_asset(yaml).unwrap()
+    else {
+        panic!("data source");
+    };
+    source.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
+    source.spec.authorization.classes[0].name = "low".into();
+    source.spec.authorization.classes[0].credential_ref = Some("env:LOW_CLASS".into());
+    let mut high = source.spec.authorization.classes[0].clone();
+    high.name = "high".into();
+    high.credential_ref = Some("env:HIGH_CLASS".into());
+    source.spec.authorization.classes.push(high);
+    assert!(DynamoConfig::from_data_source(&source).is_err());
+    assert!(DynamoConfig::from_data_source_for_class(&source, "low", "env:LOW_CLASS").is_ok());
+    assert!(DynamoConfig::from_data_source_for_class(&source, "high", "env:HIGH_CLASS").is_ok());
+    for (class, reference) in [
+        ("low", "env:HIGH_CLASS"),
+        ("missing", "env:LOW_CLASS"),
+        ("low", ""),
+    ] {
+        assert!(matches!(
+            DynamoConfig::from_data_source_for_class(&source, class, reference),
+            Err(refusal) if refusal.code == "policy_delegation_unavailable"
+        ));
+    }
+    source.spec.authorization.classes[1].name = "low".into();
+    assert!(DynamoConfig::from_data_source_for_class(&source, "low", "env:LOW_CLASS").is_err());
 }
 
 fn description() -> JsonValue {
@@ -138,7 +218,9 @@ impl Fake {
                         .is_some_and(|path| path.as_str() == "/")
                     && matches!(
                         target,
-                        "DynamoDB_20120810.DescribeTable" | "DynamoDB_20120810.Scan"
+                        "DynamoDB_20120810.DescribeTable"
+                            | "DynamoDB_20120810.Scan"
+                            | "DynamoDB_20120810.ExecuteStatement"
                     ),
                 "unexpected DynamoDB operation {method} {uri} {target}"
             );
@@ -184,9 +266,248 @@ impl Fake {
     }
 }
 
+#[tokio::test]
+async fn partiql_execution_binds_values_and_decodes_declared_schema() {
+    use munarium_matrix_core::{ResultSchema, RowIdRule};
+    let sql = "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?";
+    let value = "customer'; DELETE FROM Inventory";
+    let fake = Fake::new(vec![
+        describe_step(),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            json!({
+                "Statement": sql, "ConsistentRead": true, "Limit": 1,
+                "Parameters": [{"S": value}]
+            }),
+            json!({"Items": [{"id": {"S": value}}]}),
+        ),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let parameters = BoundParameters {
+        positional: vec![Value::String(value.into())],
+        index: [("id".into(), 0)].into_iter().collect(),
+    };
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let result = adapter
+        .execute_with_schema(
+            sql,
+            &parameters,
+            &identity(),
+            Limits {
+                max_rows: 10,
+                max_bytes: 10000,
+                timeout_ms: 10000,
+            },
+            &schema,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.result.rows[0].cells,
+        vec![Value::String(value.into())]
+    );
+    assert!(result.isolation.unwrap().contains("no snapshot isolation"));
+    assert!(result.snapshot_marker.is_none());
+    fake.complete();
+}
+
+#[tokio::test]
+async fn partiql_execution_resumes_empty_pages_and_refuses_unresumable_keys() {
+    use munarium_matrix_core::{ResultSchema, RowIdRule};
+    let sql = "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?";
+    let request = json!({"Statement": sql, "ConsistentRead": true, "Limit": 1, "Parameters": [{"S": "item"}]});
+    let mut next = request.clone();
+    next["NextToken"] = json!("next-page");
+    let fake = Fake::new(vec![
+        describe_step(),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            request.clone(),
+            json!({"Items": [], "NextToken": "next-page"}),
+        ),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            next,
+            json!({"Items": [{"id": {"S": "item"}}]}),
+        ),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            request,
+            json!({"Items": [], "LastEvaluatedKey": {"id": {"S": "item"}}}),
+        ),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let parameters = BoundParameters {
+        positional: vec![Value::String("item".into())],
+        index: [("id".into(), 0)].into_iter().collect(),
+    };
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let limits = Limits {
+        max_rows: 10,
+        max_bytes: 10000,
+        timeout_ms: 10000,
+    };
+    let result = adapter
+        .execute_with_schema(sql, &parameters, &identity(), limits, &schema)
+        .await
+        .unwrap();
+    assert_eq!(result.result.rows.len(), 1);
+    let refusal = adapter
+        .execute_with_schema(sql, &parameters, &identity(), limits, &schema)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "partial_result");
+    fake.complete();
+}
+
+#[tokio::test]
+async fn partiql_execution_refuses_statements_outside_the_configured_scope() {
+    use munarium_matrix_core::{ResultSchema, RowIdRule};
+    let fake = Fake::new(vec![]).await;
+    let adapter = fake.adapter(config());
+    let params = BoundParameters {
+        positional: vec![Value::String("item".into())],
+        index: [("id".into(), 0)].into_iter().collect(),
+    };
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let limits = Limits {
+        max_rows: 10,
+        max_bytes: 10000,
+        timeout_ms: 10000,
+    };
+    for statement in [
+        "DELETE FROM \"Inventory\" WHERE \"id\" = ?",
+        "SELECT \"id\" FROM \"Other\" WHERE \"id\" = ?",
+        "SELECT \"id\" FROM \"Inventory\" WHERE \"missing\" = ?",
+        "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?; DELETE FROM \"Inventory\"",
+    ] {
+        assert!(
+            adapter
+                .execute_with_schema(statement, &params, &identity(), limits, &schema)
+                .await
+                .is_err(),
+            "{statement}"
+        );
+    }
+    fake.complete();
+}
+
+#[tokio::test]
+async fn verified_partiql_question_runs_through_worker_and_seals_evidence() {
+    use munarium_matrix_core::AuthorizationClass;
+    use munarium_matrix_server_client::MockServer;
+    use munarium_matrix_workers::{verify_with_fingerprint, ExecuteContext};
+
+    let yaml = r#"
+apiVersion: munarium.ioka.io/v1
+kind: QueryContract
+metadata: { name: customer-query, version: 1 }
+spec:
+  source: fictional
+  parameters:
+    customer: { type: string, required: true }
+  statementByDialect:
+    dynamodb-partiql:
+      inline: 'SELECT id FROM Inventory WHERE id = :customer'
+  reads:
+    tables: [Inventory]
+    columns: [id]
+  result:
+    columns:
+      id: { type: string, key: true }
+    columnOrder: [id]
+  verifiedQuestions:
+    - question: customer exists
+      parameters: { customer: customer-1 }
+      expect: { rows: 1 }
+"#;
+    let munarium_matrix_types::Asset::QueryContract(contract) =
+        munarium_matrix_types::parse_asset(yaml).unwrap()
+    else {
+        panic!("contract fixture");
+    };
+    assert!(munarium_matrix_types::validate::is_valid(
+        &munarium_matrix_types::validate::validate_query_contract(&contract)
+    ));
+    let sql = "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?";
+    let fake = Fake::new(vec![
+        describe_step(),
+        response(
+            "DynamoDB_20120810.ExecuteStatement",
+            json!({
+                "Statement":sql, "Parameters":[{"S":"customer-1"}], "ConsistentRead":true, "Limit":1
+            }),
+            json!({"Items":[{"id":{"S":"customer-1"}}]}),
+        ),
+    ])
+    .await;
+    let adapter = fake.adapter(config());
+    let server = MockServer::new();
+    let identity = identity();
+    let domains = std::collections::BTreeMap::new();
+    let ctx = ExecuteContext {
+        source_id: "fictional",
+        source_version: 1,
+        dialect: "dynamodb-partiql",
+        pinned_domains: &domains,
+        identity: &identity,
+        authorization_class: AuthorizationClass::default(),
+        source_limits: Limits {
+            max_rows: 10,
+            max_bytes: 100_000,
+            timeout_ms: 10_000,
+        },
+    };
+    let (results, fingerprint) =
+        verify_with_fingerprint(&adapter, &server, &contract, "fixture-tenant", &ctx)
+            .await
+            .unwrap();
+    assert_eq!(fingerprint, adapter.fingerprint.fingerprint);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].ok, "{:?}", results[0].failures);
+    assert_eq!(results[0].rows, Some(1));
+    assert!(results[0].logical_result_hash.is_some());
+    assert_eq!(server.evidence_count(), 1);
+    fake.complete();
+}
+
+#[tokio::test]
+async fn dynamodb_declared_projection_changes_the_schema_fingerprint() {
+    let fake = Fake::new(vec![]).await;
+    let original = config();
+    let baseline = fake
+        .adapter(original.clone())
+        .fingerprint
+        .fingerprint
+        .clone();
+    let mut changed = original;
+    changed.projection[1].column.nullable = true;
+    let revised = fake.adapter(changed).fingerprint.fingerprint.clone();
+    assert_ne!(baseline, revised);
+    fake.complete();
+}
+
 // Verify the raw HTTP body and request headers independently of production's
 // ring signer. The two signers share neither key derivation nor canonicalizer.
 fn valid_fake_signature(headers: &HeaderMap, body: &[u8]) -> bool {
+    valid_signature_for(headers, body, "FictionalLocalKey", "local-emulator-only")
+}
+
+fn valid_signature_for(headers: &HeaderMap, body: &[u8], access: &str, secret: &str) -> bool {
     fn mac(key: &[u8], message: &[u8]) -> [u8; 32] {
         let mut inner_pad = [0x36; 64];
         let mut outer_pad = [0x5c; 64];
@@ -220,12 +541,12 @@ fn valid_fake_signature(headers: &HeaderMap, body: &[u8]) -> bool {
         "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
         hex::encode(Sha256::digest(canonical))
     );
-    let day = mac(b"AWS4local-emulator-only", &date.as_bytes()[..8]);
+    let day = mac(format!("AWS4{secret}").as_bytes(), &date.as_bytes()[..8]);
     let region = mac(&day, b"us-east-1");
     let service = mac(&region, b"dynamodb");
     let signing = mac(&service, b"aws4_request");
     let expected = hex::encode(mac(&signing, text.as_bytes()));
-    header("authorization") == format!("AWS4-HMAC-SHA256 Credential=FictionalLocalKey/{scope}, SignedHeaders={ordered}, Signature={expected}")
+    header("authorization") == format!("AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={ordered}, Signature={expected}")
 }
 
 impl Drop for Fake {
@@ -327,6 +648,14 @@ async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_ident
     else {
         panic!("expected a DynamoDB DataSource");
     };
+    let mut local_doc = doc.clone();
+    local_doc
+        .spec
+        .connection
+        .insert("emulatorEndpoint".into(), json!("http://127.0.0.1:8000/"));
+    local_doc.spec.egress = egress();
+    let local = DynamoConfig::from_data_source(&local_doc).unwrap();
+    assert!(DynamoAdapter::new(local).is_ok());
     let wiring = DynamoConfig::from_data_source(&doc).unwrap();
     assert_eq!(wiring.source_id, "inventory");
     assert_eq!(wiring.table, "Inventory");
@@ -339,19 +668,17 @@ async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_ident
         ["dynamodb.us-east-1.amazonaws.com"]
     );
     let adapter = DynamoAdapter::new(wiring).unwrap();
-    assert_eq!(
-        adapter
-            .execute(
-                "select *",
-                &BoundParameters::default(),
-                &identity(),
-                limits()
-            )
-            .await
-            .unwrap_err()
-            .code,
-        "not_covered"
-    );
+    let no_schema = adapter
+        .execute(
+            "select *",
+            &BoundParameters::default(),
+            &identity(),
+            limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_schema.code, "not_covered");
+    assert!(no_schema.message.contains("declared result schema"));
 
     doc.spec.credential_ref = Some("env:FICTIONAL_AWS".into());
     assert!(
@@ -368,6 +695,22 @@ async fn data_source_wiring_uses_the_declared_table_projection_and_ambient_ident
     assert!(
         matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
     );
+    doc.spec.authorization.classes[0].credential_ref = None;
+    assert!(DynamoConfig::from_data_source(&doc).is_ok());
+    assert!(!validate_data_source(&doc)
+        .iter()
+        .any(|finding| finding.code == "authorization.classes-ignored"));
+    doc.spec.authorization.classes.push(AuthorizationClassSpec {
+        name: "another".into(),
+        compartments: vec![],
+        access_level: 1,
+        credential_ref: None,
+    });
+    assert!(
+        matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
+    );
+    doc.spec.authorization.classes.pop();
+    doc.spec.authorization.classes[0].credential_ref = Some("env:FICTIONAL_AWS".into());
     doc.spec.authorization.strategy = AuthorizationStrategy::PerClassPrincipals;
     assert!(
         matches!(DynamoConfig::from_data_source(&doc), Err(r) if r.code == "policy_delegation_unavailable")
@@ -1500,6 +1843,183 @@ async fn mode_b_egress_identity_and_posture_refuse_before_remote_reads() {
         assert_eq!(adapter.probe().await.unwrap_err().code, "policy_denied");
     }
     fake.complete();
+}
+
+#[tokio::test]
+async fn mode_b_class_credentials_never_fall_back_to_the_ambient_client() {
+    use munarium_matrix_core::result::{ResultSchema, RowIdRule};
+
+    // No fake requests are installed: either class must be refused before
+    // DescribeTable or ExecuteStatement can reach the ambient transport.
+    let fake = Fake::new(vec![]).await;
+    let adapter = fake.adapter(config());
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let parameters = BoundParameters {
+        positional: vec![Value::String("customer-1".into())],
+        index: [("customer".into(), 0)].into_iter().collect(),
+    };
+    for (class, reference) in [
+        ("low", "env:FICTIONAL_LOW_READER"),
+        ("high", "env:FICTIONAL_HIGH_READER"),
+    ] {
+        let principal = EffectiveIdentity {
+            class: Some(class.into()),
+            credential_ref: Some(reference.into()),
+            principal: class.into(),
+        };
+        let refusal = adapter
+            .execute_with_schema(
+                "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?",
+                &parameters,
+                &principal,
+                limits(),
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "policy_delegation_unavailable");
+    }
+    fake.complete();
+}
+
+#[tokio::test]
+async fn mode_b_class_bound_clients_use_only_their_own_credentials() {
+    use munarium_matrix_core::result::{ResultSchema, RowIdRule};
+
+    async fn handle(
+        State(seen): State<Arc<Mutex<Vec<String>>>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let authorization = headers["authorization"].to_str().unwrap();
+        let (class, access, secret) = if authorization.contains("FixtureLowKey/") {
+            ("low", "FixtureLowKey", "local-only-low")
+        } else if authorization.contains("FixtureHighKey/") {
+            ("high", "FixtureHighKey", "local-only-high")
+        } else {
+            panic!("unexpected credential identity");
+        };
+        assert!(valid_signature_for(&headers, &body, access, secret));
+        let target = headers["x-amz-target"].to_str().unwrap();
+        seen.lock().unwrap().push(format!("{class}:{target}"));
+        match target {
+            "DynamoDB_20120810.DescribeTable" => Json(description()).into_response(),
+            "DynamoDB_20120810.ExecuteStatement" => {
+                let request: JsonValue = serde_json::from_slice(&body).unwrap();
+                if request["Parameters"][0]["S"] == "expired" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"__type": "ExpiredTokenException"})),
+                    )
+                        .into_response();
+                }
+                Json(json!({"Items": [{"id": {"S": class}}]})).into_response()
+            }
+            _ => panic!("unexpected operation"),
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().fallback(handle).with_state(seen.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = DynamoConfig {
+        emulator_endpoint: Some(endpoint),
+        ..config()
+    };
+    let low_secret =
+        json!({"accessKeyId":"FixtureLowKey", "secretAccessKey":"local-only-low"}).to_string();
+    let high_secret =
+        json!({"accessKeyId":"FixtureHighKey", "secretAccessKey":"local-only-high"}).to_string();
+    let low =
+        DynamoAdapter::new_for_class(source.clone(), "low", "env:LOW_CLASS", &low_secret).unwrap();
+    let high = DynamoAdapter::new_for_class(source.clone(), "high", "env:HIGH_CLASS", &high_secret)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&low.transport, &high.transport));
+    let identity_for = |class: &str, reference: &str| EffectiveIdentity {
+        class: Some(class.into()),
+        credential_ref: Some(reference.into()),
+        principal: class.into(),
+    };
+    let low_identity = identity_for("low", "env:LOW_CLASS");
+    let high_identity = identity_for("high", "env:HIGH_CLASS");
+    let schema = ResultSchema {
+        columns: vec![Column::new("id", "id", ColumnType::String).key()],
+        row_id_rule: RowIdRule::Keys,
+        order_by: vec![],
+    };
+    let parameters = BoundParameters {
+        positional: vec![Value::String("customer-1".into())],
+        index: [("customer".into(), 0)].into_iter().collect(),
+    };
+    let statement = "SELECT \"id\" FROM \"Inventory\" WHERE \"id\" = ?";
+    for (adapter, identity, expected) in [
+        (&low, &low_identity, "low"),
+        (&high, &high_identity, "high"),
+    ] {
+        let result = adapter
+            .execute_with_schema(statement, &parameters, identity, limits(), &schema)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.result.rows[0].cells[0],
+            Value::String(expected.into())
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    for wrong in [&high_identity, &identity()] {
+        assert_eq!(
+            low.execute_with_schema(statement, &parameters, wrong, limits(), &schema)
+                .await
+                .unwrap_err()
+                .code,
+            "policy_delegation_unavailable"
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    assert_eq!(
+        low.read_batch(
+            "Inventory",
+            &["id".into(), "modified.on".into()],
+            &start(),
+            ReadMode::of(SyncMode::Snapshot),
+            &identity(),
+            limits(),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "policy_delegation_unavailable"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    let expired = BoundParameters {
+        positional: vec![Value::String("expired".into())],
+        ..parameters.clone()
+    };
+    assert_eq!(
+        low.execute_with_schema(statement, &expired, &low_identity, limits(), &schema)
+            .await
+            .unwrap_err()
+            .code,
+        "credential_unresolved"
+    );
+    // Rejected static class credentials do not refresh from the ambient chain.
+    assert_eq!(seen.lock().unwrap().len(), 5);
+    for invalid in ["not-json", "{}", r#"{"accessKeyId":"FixtureLowKey"}"#] {
+        let refusal =
+            match DynamoAdapter::new_for_class(source.clone(), "low", "env:LOW_CLASS", invalid) {
+                Ok(_) => panic!("invalid class secret was accepted"),
+                Err(refusal) => refusal,
+            };
+        assert_eq!(refusal.code, "credential_unresolved");
+        assert!(!refusal.message.contains(invalid));
+    }
+    task.abort();
 }
 
 #[tokio::test]

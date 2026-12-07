@@ -25,11 +25,12 @@ pub enum DocumentConnector {
     Azblob,
     S3,
     Gcs,
+    Folder,
 }
 
 impl DocumentConnector {
     pub(crate) fn requires_source_class(self) -> bool {
-        matches!(self, Self::Azblob | Self::S3 | Self::Gcs)
+        matches!(self, Self::Azblob | Self::S3 | Self::Gcs | Self::Folder)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -43,6 +44,7 @@ impl DocumentConnector {
             Self::Azblob => "azblob",
             Self::S3 => "s3",
             Self::Gcs => "gcs",
+            Self::Folder => "folder",
         }
     }
 }
@@ -254,6 +256,40 @@ spec:
                 .iter()
                 .any(|finding| { finding.code == "document-source.source-class" }));
         }
+    }
+
+    #[test]
+    fn folder_requires_a_confined_relative_path_and_source_class() {
+        let yaml = SOURCE
+            .replace("connector: onedrive", "connector: folder")
+            .replace(
+                "settings: {baseUrl: \"https://example.com\"}",
+                "settings: {path: documents}",
+            )
+            .replace(
+                "credentialRefs: {clientSecret: env:DOCSRC_SECRET}",
+                "credentialRefs: {}",
+            )
+            .replace("allowHosts: [example.com]", "allowHosts: []")
+            .replace(
+                "aclMapping: {\"group:example-readers\": readers}",
+                "sourceClass: readers",
+            );
+        assert!(parse_asset(&yaml).unwrap().validate().is_empty());
+        for path in ["../outside", "/absolute", "C:/outside", "a/../b"] {
+            let invalid = yaml.replace("path: documents", &format!("path: '{path}'"));
+            assert!(parse_asset(&invalid)
+                .unwrap()
+                .validate()
+                .iter()
+                .any(|f| f.code == "document-source.folder"));
+        }
+        let no_class = yaml.replace("sourceClass: readers", "sourceClass: unknown");
+        assert!(parse_asset(&no_class)
+            .unwrap()
+            .validate()
+            .iter()
+            .any(|f| f.code == "document-source.source-class"));
     }
 
     #[test]

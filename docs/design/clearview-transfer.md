@@ -66,5 +66,9 @@ original configuration and vendored bundle until the relevant receipts pass.
 
 The [Lens repository](https://github.com/iokaio/munarium-lens/tree/8cf7f040c06bd215cb536b9e06ec3e8f3415bdfb)
 has the CPU-only scaffold described in the plan. Its locked offline suite passed
-the loopback, typed HTTP 503 and shutdown checks on 19 November 2026. Model serving
-and Lens qualification remain open.
+the loopback, typed HTTP 503 and shutdown checks on 19 November 2026. That link
+is the pinned scaffold revision. Lens `v1.5.2` has since added bundled 768-dimension
+embedding and reranking models behind an OpenAI-compatible endpoint, and its
+production qualification remains pending. See
+[Lens `v1.5.2`](https://github.com/iokaio/munarium-lens/blob/v1.5.2/README.md)
+and [Lens with Matrix documents](../guides/maximizing-munarium.md#lens-better-retrieval-over-matrix-documents).

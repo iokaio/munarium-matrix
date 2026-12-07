@@ -196,6 +196,24 @@ def cargo_feature_failures() -> list[str]:
     return failures
 
 
+def migration_version_failures(paths: list[pathlib.Path]) -> list[str]:
+    """SQLx migration versions are numbers, including when names have leading zeroes."""
+    seen: dict[int, pathlib.Path] = {}
+    failures = []
+    for path in sorted(paths):
+        match = re.match(r"^(\d+)_.*\.sql$", path.name)
+        if match is None:
+            continue
+        version = int(match.group(1))
+        if version in seen:
+            failures.append(
+                f"duplicate migration version {version}: {seen[version].name} and {path.name}"
+            )
+        else:
+            seen[version] = path
+    return failures
+
+
 def main() -> int:
     failures: list[str] = []
 
@@ -235,7 +253,9 @@ def main() -> int:
         r"\b(drop\s+table|drop\s+column|alter\s+column\s+\w+\s+type|rename\s+to)\b",
         re.IGNORECASE,
     )
-    for path in sorted((ROOT / "src/munarium-matrix-store/migrations").glob("*.sql")):
+    migrations = sorted((ROOT / "src/munarium-matrix-store/migrations").glob("*.sql"))
+    failures.extend(migration_version_failures(migrations))
+    for path in migrations:
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if bad_sql.search(line):
                 failures.append(f"non-additive migration: {path.name}:{n} {line.strip()}")

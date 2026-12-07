@@ -16,6 +16,7 @@
 // in a plain `dotnet test` run without a verbosity flag.
 
 using System.Runtime.CompilerServices;
+using Ioka.Munarium.Matrix.Client.Examples;
 using Xunit;
 
 namespace Ioka.Munarium.Matrix.Client.Tests;
@@ -65,5 +66,11 @@ public class LiveTests
 
         // The registry answers, and a listing is a list even when empty.
         Assert.NotNull(await client.ListAssetsAsync("datasources"));
+        if (Environment.GetEnvironmentVariable("MUNARIUM_MATRIX_QUERY_DOCUMENT_FIXTURE") == "1")
+        {
+            await QueryDocumentExample.RunAsync(client);
+            var slices = await client.QueryDocumentSlicesAsync("fictional-pipeline-dotnet");
+            Assert.Contains(slices, slice => slice.Slice == new DateOnly(2026, 9, 30) && slice.JobId is not null);
+        }
     }
 }

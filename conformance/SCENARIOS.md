@@ -25,13 +25,17 @@ is a claim with no test.
 | `landing.declared_projection_bounds_rendered_records` | G6 | 2 | offline |
 | `landing.unavailable_capabilities_refuse` | G7 | 2 | offline |
 | `landing.separate_exports_bind_separate_class_principals` | G6 | 2 | offline |
+| `query_document.each_section_requires_history_for_backfill` | G4 | 3 | offline |
+| `query_document.refuses_incomplete_or_denied_sections` | G6 | 3 | offline |
 | `evaluation.mode_b_seals_exact_keyed_rows_and_marks_truncation` | G5 | 3 | postgres |
 | `evaluation.mode_c_shadows_then_rolls_back_a_promoted_claim` | G1 | 4 | offline |
+| `verification.query_contract_records_are_scoped_and_append_only` | G3 | 3 | postgres |
 | `dynamodb.scan_declares_sealed_replay_without_a_source_snapshot` | G2 | 2 | offline |
+| `dynamodb.verified_partiql_question_runs_through_worker_and_seals_evidence` | G3 | 3 | dynamodb-fake |
 | `dynamodb.timestamp_overlap_recovers_the_a_b_interleaving_and_upserts_by_key` | G1 | 2 | dynamodb-fake |
 | `dynamodb.service_data_limit_can_end_a_page_before_the_requested_limit` | G4 | 2 | dynamodb-fake |
 | `dynamodb.fake_returns_exact_decimals_and_rejects_lossy_or_wrong_values_by_name` | G5 | 2 | dynamodb-fake |
-| `dynamodb.refuses_mode_b_and_per_class_credentials` | G7 | 2 | offline |
+| `dynamodb.refuses_unverified_statements_and_per_class_credentials` | G7 | 2 | offline |
 | `postgres.watermark_advances_and_an_unchanged_source_reads_nothing` | G4 | 2 | postgres |
 | `postgres.watermark_reads_the_columns_the_source_declared` | G4 | 2 | postgres |
 | `policy.denied_column_never_appears_anywhere` | G6 | 2 | offline |
@@ -68,6 +72,7 @@ is a claim with no test.
 | `mysql.a_snapshot_read_reports_no_marker_when_the_server_has_none` | G2 | 6 | mysql |
 | `mysql.introspect_reports_row_security_as_absent_rather_than_omitting_it` | G6 | 6 | mysql |
 | `mysql.watermark_advances_by_the_declared_columns` | G4 | 6 | mysql |
+| `mysql.a_past_slice_refuses_comment_text_the_server_executes` | G4 | 6 | mysql |
 | `cdc.a_missing_slot_is_refused_with_the_statement_that_creates_it` | G7 | 6 | postgres |
 | `cdc.a_slot_that_decodes_with_test_decoding_is_refused` | G6 | 6 | postgres |
 | `cdc.a_publication_without_a_row_filter_on_a_secured_table_is_refused` | G6 | 6 | postgres |
@@ -114,20 +119,20 @@ is a claim with no test.
 
 - **G1**: 15 scenario(s)
 - **G2**: 4 scenario(s)
-- **G3**: 5 scenario(s)
-- **G4**: 17 scenario(s)
+- **G3**: 7 scenario(s)
+- **G4**: 19 scenario(s)
 - **G5**: 4 scenario(s)
-- **G6**: 19 scenario(s)
+- **G6**: 20 scenario(s)
 - **G7**: 27 scenario(s)
 
 ## Tiers, and whether they have ever run
 
 | Tier | Scenarios | Run against a real thing? |
 |---|---|---|
-| `dynamodb-fake` | 3 | local AWS protocol fake — adapter and workspace tests, $0 |
+| `dynamodb-fake` | 4 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
 | `http` | 7 | yes — compose, $0 |
-| `mysql` | 7 | yes — compose, $0, behind a profile and a variable |
-| `offline` | 53 | yes — every push, $0 |
-| `postgres` | 18 | yes — compose, $0 |
+| `mysql` | 8 | yes — compose, $0, behind a profile and a variable |
+| `offline` | 55 | yes — every push, $0 |
+| `postgres` | 19 | yes — compose, $0 |
 | `sqlserver` | 7 | yes — compose, $0, behind a profile and a variable |
