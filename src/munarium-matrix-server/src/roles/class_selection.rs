@@ -239,6 +239,7 @@ async fn classes_tied_at_the_highest_level_are_refused_before_the_source_is_reac
     };
     let state = AppState::new(config, store.clone());
     let intent = |contract: &str, level: i32, compartments: &[&str]| json!({"contract_version":"0.1.0", "kind":"structured_query", "contract":contract, "parameters":{}, "authorization":{"tenant":tenant,"access_level":level,"compartments":compartments}, "limits":{"max_rows":100,"max_bytes":100000}});
+    let semantic_intent = |view: &str, level: i32, compartments: &[&str]| json!({"contract_version":"0.1.0", "kind":"semantic", "semantic":{"provider":view,"measures":["row_count"],"dimensions":["segment"]}, "authorization":{"tenant":tenant,"access_level":level,"compartments":compartments}, "limits":{"max_rows":100,"max_bytes":100000}});
     let verifications = || async {
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM matrix.metric_view_verifications WHERE tenant_id=$1",
@@ -261,6 +262,15 @@ async fn classes_tied_at_the_highest_level_are_refused_before_the_source_is_reac
     let (status, body) = post_json(&state, "/v1/contracts/tied-query/verify", None).await;
     assert_ambiguous(status, &body);
     let (status, body) = post_json(&state, "/v1/dataviews/tied-view/verify", None).await;
+    assert_ambiguous(status, &body);
+    // A semantic intent takes the other execute path (`execute_metric_intent`),
+    // which chooses its class the same way.
+    let (status, body) = post_json(
+        &state,
+        "/v1/dataviews/tied-view/execute",
+        Some(semantic_intent("tied-view", 2, &["east", "west"])),
+    )
+    .await;
     assert_ambiguous(status, &body);
     // The gRPC plane executes through the same function and gets the same refusal.
     let typed: munarium_matrix_types::contract::QueryIntent =
@@ -316,6 +326,16 @@ async fn classes_tied_at_the_highest_level_are_refused_before_the_source_is_reac
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["passed"], 1, "{body}");
     assert_eq!(body["failed"], 0, "{body}");
+    // The verified view then executes under that same single highest class.
+    let (status, body) = post_json(
+        &state,
+        "/v1/dataviews/ranked-view/execute",
+        Some(semantic_intent("ranked-view", 3, &["east", "west"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["manifest"]["authorization_class"]["name"], "both");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 3, "{body}");
     assert!(connections("both") > 0);
     assert_eq!(connections("east"), east_before);
     assert_eq!(connections("west"), 0);

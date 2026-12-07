@@ -113,6 +113,10 @@ schema, derived content provenance, and operator denial workflow.
 the caller inspects `failed`. `mxctl verify` exits **3** on a non-zero `failed`,
 which is what lets CI tell a broken contract from a broken command.
 
+Execute and verify answer **403** with `class_selection_ambiguous` when the
+classes they would choose between tie at the highest access level; see
+[how a class is chosen](../guides/mode-b-query.md#how-a-class-is-chosen).
+
 A semantic view executes only after a **passing verification on record**, and
 the definition fingerprint is re-read before every execute: a definition that
 moved is `metric_view_changed` until someone verifies it again.

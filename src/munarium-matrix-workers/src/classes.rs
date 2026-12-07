@@ -51,8 +51,12 @@ impl ResolvedClass {
 /// and an order is not a decision about either. A tie below the highest level
 /// changes nothing, because those classes were never going to be chosen.
 ///
-/// The refusal names the tied classes, so pass only classes the requester may
-/// know about.
+/// # Callers must pass only classes the requester may know about
+///
+/// The refusal message names every tied class. This function cannot tell who
+/// is asking, so the caller is responsible for the candidate set: for a
+/// session, filter to the classes that session dominates before calling; pass
+/// every declared class only for an operator action on the source itself.
 pub fn highest_class<'a>(
     candidates: impl IntoIterator<Item = &'a ResolvedClass>,
 ) -> Result<Option<&'a ResolvedClass>, Refusal> {
