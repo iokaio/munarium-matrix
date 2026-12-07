@@ -875,6 +875,66 @@ mod tests {
         }
     }
 
+    /// The past-slice text guard works on tokens and reads `INTO name` as
+    /// ordinary words. The refusal comes from the contract compiler, which
+    /// asset validation and the compiled-history check both run before a
+    /// statement can execute.
+    #[test]
+    fn past_slices_refuse_select_into_before_execution() {
+        let (document, mut contract) = inputs();
+        contract.spec.history = Some(munarium_matrix_types::assets::QueryHistorySpec {
+            preserves_history: true,
+            effective_time_fields: BTreeMap::from([("opportunities".into(), "updated_at".into())]),
+        });
+        let statement = contract.spec.statement_by_dialect["postgres"].clone();
+        let section = &document.spec.sections[0];
+        let slice = document.spec.slices.dates[0];
+        let run_date = slice.succ_opt().unwrap();
+        for dialect in ["postgres", "mysql", "sqlserver"] {
+            let mut check = |sql: &str| {
+                let mut candidate = statement.clone();
+                candidate.inline = Some(sql.into());
+                contract.spec.statement_by_dialect.clear();
+                contract
+                    .spec
+                    .statement_by_dialect
+                    .insert(dialect.into(), candidate);
+                (
+                    munarium_matrix_types::validate::is_valid(
+                        &munarium_matrix_types::validate::validate_query_contract(&contract),
+                    ),
+                    prepare_section(&document, section, &contract, "tenant", slice, run_date)
+                        .and_then(|_| check_compiled_history(&contract, section, dialect))
+                        .map_err(|refusal| refusal.code),
+                )
+            };
+            // The same statement without INTO is applied and runs for a past slice.
+            assert_eq!(
+                check("SELECT region FROM opportunities WHERE updated_at <= :as_of"),
+                (true, Ok(())),
+                "{dialect}"
+            );
+            for sql in [
+                "SELECT region INTO scratch FROM opportunities WHERE updated_at <= :as_of",
+                "SELECT region INTO TEMP scratch FROM opportunities WHERE updated_at <= :as_of",
+                "SELECT region INTO @scratch FROM opportunities WHERE updated_at <= :as_of",
+                "SELECT region FROM opportunities WHERE updated_at <= :as_of INTO OUTFILE 'scratch'",
+            ] {
+                let (applies, past_slice) = check(sql);
+                assert!(!applies, "asset validation {dialect}: {sql}");
+                let code = past_slice.expect_err(sql);
+                assert!(
+                    code == "not_covered" || code == "query_document_history_required",
+                    "{dialect}: {sql}: {code}"
+                );
+            }
+            // Where the text guard reads INTO as ordinary words, the compiler refuses.
+            let (_, past_slice) =
+                check("SELECT region INTO scratch FROM opportunities WHERE updated_at <= :as_of");
+            assert_eq!(past_slice, Err("not_covered".into()), "{dialect}");
+        }
+    }
+
     #[test]
     fn refuses_unlisted_slice_or_wrong_contract() {
         let (document, mut contract) = inputs();
