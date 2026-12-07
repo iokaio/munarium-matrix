@@ -159,7 +159,7 @@ Running, upgrading and recovering a deployment.
 | Document | What it covers |
 |---|---|
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | The contribution process, the sign-off requirement and the gates. |
-| [AGENTS.md](../AGENTS.md) | Instructions for AI agents changing this repository; [CLAUDE.md](../CLAUDE.md) is identical. |
+| [AGENTS.md](../AGENTS.md) | Instructions for AI agents changing this repository; Claude Code reads it directly. |
 | [SUPPORT.md](../SUPPORT.md) | What support exists and what does not. |
 | [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | The code of conduct. |
 | [TRADEMARK.md](../TRADEMARK.md) | The trademark policy. |

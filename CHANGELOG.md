@@ -5,6 +5,8 @@
 ### Changed
 
 - Update `serde_json` to 1.0.157.
+- `AGENTS.md` is now the only agent instruction file and points to the AI
+  documentation in `docs/ai/`. `CLAUDE.md` is removed.
 
 ## 1.5.3 — unreleased
 
