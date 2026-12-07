@@ -521,6 +521,105 @@ async fn a_console_session_is_labelled_shared_and_grants_nothing() {
     }
 }
 
+/// `X-Munarium-Console-Session` is labelling only. For every credential
+/// (each role, another tenant's, a wrong one, none) and every kind of route
+/// (meta, read, mgmt read, write, promote), with operator auth off and on,
+/// the answer with a valid session header is the answer without it: same
+/// status, same refusal code, same tenant and roles. Only the journal label
+/// differs.
+#[tokio::test]
+async fn a_console_session_never_changes_an_authorization_decision() {
+    let issuer = TestIssuer::new("k1");
+    let routes: [(&str, &str, &str); 8] = [
+        ("GET", "/v1/whoami", ""),
+        ("GET", "/v1/datasources", ""),
+        ("GET", "/v1/journal", ""),
+        ("POST", "/v1/assets/validate", "not: [valid"),
+        ("POST", "/v1/assets", "not: [valid"),
+        ("POST", "/v1/datasources/crm/sync", ""),
+        (
+            "POST",
+            "/v1/mappings/m/promote",
+            r#"{"decision_id":"d-1","actor":"somebody-else"}"#,
+        ),
+        ("GET", "/v1/document-sources", ""),
+    ];
+    let credentials: [Option<String>; 6] = [
+        Some(bearer(SVC_RO)),
+        Some(bearer(SVC_RW)),
+        Some(bearer(SVC_MGMT)),
+        Some(bearer(SVC_GLOBEX)),
+        Some(bearer("not-a-token")),
+        None,
+    ];
+    let mut compared = 0;
+    for operator_auth in [false, true] {
+        for credential in &credentials {
+            for (method, path, body) in routes {
+                for session in ["legacy", "mcs1_0123abcd"] {
+                    let state = || {
+                        if operator_auth {
+                            operator_state(&issuer, MatrixStore::disconnected_for_tests())
+                        } else {
+                            plain_state()
+                        }
+                    };
+                    let mut bare: Vec<(&str, &str)> = Vec::new();
+                    if let Some(c) = credential {
+                        bare.push(("authorization", c));
+                    }
+                    let mut labelled = bare.clone();
+                    labelled.push(("x-munarium-console-session", session));
+                    let (s1, b1) = call(state(), method, path, &bare, body).await;
+                    let (s2, b2) = call(state(), method, path, &labelled, body).await;
+                    let what = format!(
+                        "{method} {path} credential={credential:?} operator_auth={operator_auth}"
+                    );
+                    assert_eq!(s1, s2, "{what}: {b1} vs {b2}");
+                    assert_eq!(code(&b1), code(&b2), "{what}");
+                    if path == "/v1/whoami" && s1 == StatusCode::OK {
+                        assert_eq!(b1["tenant"], b2["tenant"], "{what}");
+                        assert_eq!(b1["roles"], b2["roles"], "{what}");
+                        assert_eq!(b2["operator"], false, "{what}");
+                        assert_eq!(b2["via"], "server-console-shared", "{what}");
+                    }
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 2 * 6 * 8 * 2);
+}
+
+/// Operator-identity messages read as sentences: a string literal broken
+/// across source lines without `\` keeps the indentation as a run of spaces
+/// in the log or the startup error.
+#[test]
+fn operator_messages_have_no_runs_of_spaces() {
+    let sources = [
+        ("lib.rs", include_str!("../lib.rs")),
+        ("config.rs", include_str!("../config.rs")),
+        ("operator.rs", include_str!("../operator.rs")),
+    ];
+    let mut checked = 0;
+    for (file, src) in sources {
+        for (n, line) in src.lines().enumerate() {
+            if !line.to_lowercase().contains("operator") || line.contains("\\n") {
+                continue;
+            }
+            for literal in line.split('"').skip(1).step_by(2) {
+                checked += 1;
+                assert!(
+                    !literal.trim().contains("   "),
+                    "{file}:{}: a message with a run of spaces: {literal:?}",
+                    n + 1
+                );
+            }
+        }
+    }
+    assert!(checked > 20, "the scan found only {checked} literals");
+}
+
 /// With operator auth off, a static caller is what it was in 1.5, and its
 /// actor is now recorded rather than left empty.
 #[tokio::test]

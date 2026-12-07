@@ -391,14 +391,49 @@ impl Claims {
     }
 }
 
-/// A display name is for people: no control characters, bounded length.
+/// A display name is for people: no control characters, no bidirectional
+/// formatting characters (an embedded override can make a name render as
+/// someone else's in the console or a terminal), bounded length.
 fn clean_display(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
         .take(MAX_DISPLAY_CHARS)
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// The Unicode bidirectional formatting characters: the marks (U+061C,
+/// U+200E, U+200F), the embeddings and overrides (U+202A..U+202E) and the
+/// isolates (U+2066..U+2069).
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Whether a key can be used with an algorithm at all: an RSA key for
+/// `RS*`/`PS*`, a P-256 or P-384 key for `ES256`/`ES384`, an Ed25519 key for
+/// `EdDSA`. Checked before the key reaches the library, so a header can never
+/// steer a key into another family.
+fn key_fits(jwk: &Jwk, alg: Algorithm) -> bool {
+    use jsonwebtoken::jwk::{AlgorithmParameters as P, EllipticCurve as C};
+    match (&jwk.algorithm, alg) {
+        (
+            P::RSA(_),
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512,
+        ) => true,
+        (P::EllipticCurve(k), Algorithm::ES256) => k.curve == C::P256,
+        (P::EllipticCurve(k), Algorithm::ES384) => k.curve == C::P384,
+        (P::OctetKeyPair(k), Algorithm::EdDSA) => k.curve == C::Ed25519,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -471,11 +506,20 @@ pub struct HttpKeySource {
 
 impl HttpKeySource {
     pub fn new(settings: &OperatorSettings) -> Self {
+        Self::with_timeouts(settings, Duration::from_secs(5), Duration::from_secs(10))
+    }
+
+    /// As [`Self::new`], with explicit connect and whole-request timeouts.
+    pub fn with_timeouts(
+        settings: &OperatorSettings,
+        connect: Duration,
+        request: Duration,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .dns_resolver(Arc::new(HickoryResolver::default()))
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
+            .connect_timeout(connect)
+            .timeout(request)
             .build()
             .map_err(|e| format!("HTTP client: {e}"));
         Self {
@@ -579,6 +623,7 @@ pub enum TokenError {
     Malformed,
     TooLarge,
     UnsupportedAlgorithm,
+    KeyMismatch,
     NoKeyId,
     UnknownKey,
     KeysUnavailable,
@@ -587,6 +632,7 @@ pub enum TokenError {
     NotYetValid,
     WrongIssuer,
     WrongAudience,
+    WrongAuthorizedParty,
     MissingClaim,
 }
 
@@ -596,6 +642,7 @@ impl TokenError {
             Self::Malformed => "malformed",
             Self::TooLarge => "too large",
             Self::UnsupportedAlgorithm => "unsupported algorithm",
+            Self::KeyMismatch => "the key does not fit the algorithm",
             Self::NoKeyId => "no key id",
             Self::UnknownKey => "unknown key id",
             Self::KeysUnavailable => "issuer keys unavailable",
@@ -604,6 +651,7 @@ impl TokenError {
             Self::NotYetValid => "not yet valid",
             Self::WrongIssuer => "wrong issuer",
             Self::WrongAudience => "wrong audience",
+            Self::WrongAuthorizedParty => "wrong authorized party",
             Self::MissingClaim => "missing claim",
         }
     }
@@ -771,6 +819,9 @@ impl OperatorVerifier {
                 return Err(TokenError::UnsupportedAlgorithm);
             }
         }
+        if !key_fits(&jwk, header.alg) {
+            return Err(TokenError::KeyMismatch);
+        }
         let key = DecodingKey::from_jwk(&jwk).map_err(|_| TokenError::UnknownKey)?;
         let mut validation = Validation::new(header.alg);
         validation.leeway = LEEWAY_SECONDS;
@@ -799,6 +850,15 @@ impl OperatorVerifier {
                 _ => TokenError::Malformed,
             }
         })?;
+        // OpenID Connect Core 1.0 section 3.1.3.7: when `azp` is present it
+        // names the client the token was issued to, and that must be the
+        // configured audience. A token issued to another client that merely
+        // lists this one among its audiences is not this proxy's sign-in.
+        if let Some(azp) = data.claims.get("azp") {
+            if azp.as_str() != Some(self.settings.audience.as_str()) {
+                return Err(TokenError::WrongAuthorizedParty);
+            }
+        }
         let claims = Claims::from_map(&data.claims).map_err(|_| TokenError::MissingClaim)?;
         Ok((self.settings.issuer.clone(), claims))
     }
@@ -1132,6 +1192,9 @@ operators:
 
 #[cfg(test)]
 mod router_tests;
+
+#[cfg(test)]
+mod security_tests;
 
 #[cfg(test)]
 mod tests {

@@ -50,7 +50,7 @@ Two request headers apply to every authenticated `/v1` route:
 | Header | |
 |---|---|
 | `X-Munarium-Operator-Token` | An operator's OIDC ID token, sent beside the service bearer. With `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc` Matrix verifies it, maps it to a tenant and roles, and runs the request as that operator; the bearer's own role grants nothing. Without that setting the request is refused with `400 operator_auth_not_configured`. Refusals: `401 operator_token_invalid`; `403 operator_not_mapped`, `operator_groups_overage`, `operator_mapping_ambiguous`, `operator_tenant_mismatch`. |
-| `X-Munarium-Console-Session` | Server's console session id under token sign-in. Grants nothing; labels the journal row `via = server-console-shared`, `actor = shared:<tenant>:<roles>`. Ignored when an operator token is present. A malformed value is `400 console_session_invalid`. |
+| `X-Munarium-Console-Session` | Server's console session id under token sign-in. **Labelling only**: it never grants, removes or changes a role, a tenant or any authorization decision; every route answers exactly as it would for the bearer alone. It labels the journal row `via = server-console-shared`, `actor = shared:<tenant>:<roles>`, which is honest that the call was not verified as a person. Ignored when an operator token is present. A malformed value is `400 console_session_invalid`. |
 
 Plain identity headers (`X-Forwarded-User`, `X-Forwarded-Email`,
 `X-Forwarded-Groups`, `X-Forwarded-Access-Token`, `X-Auth-Request-*`,
@@ -166,7 +166,7 @@ server-side turn with the execute it triggered.
 | `POST /v1/mappings/{name}/run` | Enqueue one pass for each source authorization class. |
 | `GET /v1/mappings/{name}/promotion` | Mode, state, the two gates with their minimums, and the latest run. |
 | `GET /v1/mappings/{name}/gate-history` | The gates over time — the monitoring surface for the thresholds. |
-| `POST /v1/mappings/{name}/promote` \| `/demote` | Every gate is checked **at the moment of the decision**, against the latest completed run — not at reconcile time, where a slipping number would silently turn writes off and on. A decision id is required. |
+| `POST /v1/mappings/{name}/promote` \| `/demote` | Every gate is checked **at the moment of the decision**, against the latest completed run — not at reconcile time, where a slipping number would silently turn writes off and on. A decision id is required. With `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`, the body's `actor` is ignored for every caller and the promotion records the verified operator, or the credential (`<tenant>:<roles>`, or the shared console label). With operator identity off, as in 1.5.3, a caller may name the actor. |
 | `POST /v1/mappings/{name}/rollback` | Undo by **supersession**, never deletion. History is not rewritten, and the rollback claims carry `origin.kind = "rollback"` so a reviewer sees both moves. |
 
 ## Audit — `mgmt`

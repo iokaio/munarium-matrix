@@ -227,7 +227,7 @@ pub async fn run() {
         );
         if settings.map.matrix_rules() == 0 {
             tracing::warn!(
-                "the operator mapping grants no Matrix role to anyone; every operator token                  will be refused as not mapped"
+                "the operator mapping grants no Matrix role to anyone; every operator token will be refused as not mapped"
             );
         }
         verifier.clone().spawn_refresh();

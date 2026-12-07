@@ -37,8 +37,8 @@ never a Matrix credential on its own.
 | Step | Check | On failure |
 |---|---|---|
 | 1 | The service token authenticates, as in 1.5 | `401 unauthenticated` |
-| 2 | The operator token is a JWT signed with an asymmetric algorithm (`RS*`, `PS*`, `ES256`, `ES384`, `EdDSA`) by a key in the issuer's published key set, found by its `kid` | `401 operator_token_invalid` |
-| 3 | `iss` equals `MUNARIUM_MATRIX_OPERATOR_ISSUER` exactly; `aud` contains `MUNARIUM_MATRIX_OPERATOR_AUDIENCE` exactly; `exp` and `nbf` hold with 60 s of skew; `sub` is present | `401 operator_token_invalid` |
+| 2 | The operator token is at most 64 KiB and is a JWT signed with an asymmetric algorithm (`RS*`, `PS*`, `ES256`, `ES384`, `EdDSA`) by a key in the issuer's published key set, found by its `kid`. The key must be published for signatures (not `use: enc`), must be of the algorithm's type (RSA for `RS*`/`PS*`, P-256 for `ES256`, P-384 for `ES384`, Ed25519 for `EdDSA`), and, if it declares an `alg`, that `alg` | `401 operator_token_invalid` |
+| 3 | `iss` equals `MUNARIUM_MATRIX_OPERATOR_ISSUER` exactly; `aud` contains `MUNARIUM_MATRIX_OPERATOR_AUDIENCE` exactly; `azp`, if present, equals that audience; `exp` and `nbf` hold with 60 s of skew; `sub` is present | `401 operator_token_invalid` |
 | 4 | The mapping file grants the identity Matrix roles in exactly one tenant | `403 operator_not_mapped`, `operator_groups_overage` or `operator_mapping_ambiguous` |
 | 5 | That tenant is the service token's tenant | `403 operator_tenant_mismatch` |
 | 6 | The route's own role check, against the mapped roles | `403 forbidden` |
@@ -52,6 +52,23 @@ headers are refused. Every code is in the [refusal registry](../errors.md#operat
 The 403 answers are content-free: they name no subject, group, tenant or
 rule. The 401 detail names the reason category (expired, wrong audience,
 unknown key id, issuer keys unavailable) and never the token.
+
+A symmetric algorithm is refused before the key set is consulted, so the
+classic confusion (an `HS256` token keyed with the issuer's public key) never
+reaches a key. `alg: none` does not parse as a header at all.
+
+**Why `azp`.** OpenID Connect lets an ID token carry several audiences, with
+`azp` naming the client it was actually issued to. A token issued to another
+application that merely lists this proxy's client id among its audiences is
+not a sign-in to this proxy, so Matrix refuses it. Tokens without `azp`
+(Entra's ID tokens, for example) are judged on `aud` alone.
+
+**Why two 403 codes for "not allowed here".** `operator_not_mapped` and
+`operator_tenant_mismatch` are kept apart as the 1.6.0 console plan
+specifies. Both answer only a caller that already holds a valid service
+token, which in this path is Server, and they call for different fixes: a
+missing mapping rule, or a service token for the wrong tenant. Neither body
+names the subject, the tenant or the rule.
 
 **Plain identity headers grant nothing.** Matrix never reads
 `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Preferred-Username`,
@@ -175,10 +192,17 @@ flag, as the 1.5 console's `admin-ui` did, and a later apply by any other
 plane clears it. Rows written by the 1.5 console keep `via = admin-ui`; they
 are not rewritten.
 
-`PromoteRequest.actor` is ignored when the caller is an operator or a shared
-console call: the promotion is recorded against the caller, so an operator
-cannot name somebody else. A static caller may still name the person it acts
-for, as in 1.5.
+**Promotions.** With operator identity on (`MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`),
+`PromoteRequest.actor` is ignored for **every** caller: a verified operator
+is recorded as themself, a shared console call as its shared label, and a
+static token as `<tenant>:<roles>`. Nobody can name somebody else. With
+operator identity off, the 1.5.3 behaviour is kept: a caller may name the
+person it acts for, and the promotion defaults to the credential.
+
+Display names are cleaned before they are stored or shown: control
+characters and Unicode bidirectional formatting characters (overrides,
+embeddings, isolates and marks) are removed, so a name cannot be made to
+render as somebody else's, and the result is capped at 200 characters.
 
 ## Shared-credential mode
 
@@ -186,9 +210,13 @@ Under token sign-in, Server's console has no operator token. It then calls
 Matrix with a static token and `X-Munarium-Console-Session: <console session
 id or "legacy">`. Matrix records `via = server-console-shared`,
 `actor = shared:<tenant>:<roles>`, and the session id in the row's payload
-(the row stays marked redacted: the session id is not request data). The
-header grants nothing beyond the bearer's own role, and the label is honest
-about being unverified. A value that is not 1 to 128 letters, digits, `.`,
+(the row stays marked redacted: the session id is not request data).
+
+**The header is labelling only.** It grants no role, removes none, and
+changes no authorization decision: every route answers a request with it
+exactly as it answers the same bearer without it, apart from the refusal of
+a malformed value below. Its only effect is that the journal row says
+honestly that a shared credential, not a verified person, made the call. A value that is not 1 to 128 letters, digits, `.`,
 `_`, `:` or `-` is refused with `console_session_invalid`. When an operator
 token is present, the session header is ignored.
 
@@ -201,6 +229,34 @@ Any authenticated caller, on every role. It returns what Matrix resolved:
 thinks of them and which actions to offer. It is a description, not an
 authorization: every route still checks the caller itself. See the
 [REST reference](../api/rest.md#identity).
+
+## Scope and known limits
+
+These are deliberate in 1.6.0 and recorded so nobody mistakes them for
+coverage:
+
+- **REST and MCP only.** Operator identity is read on the REST `/v1` routes
+  and the MCP endpoint, which share one authentication path. The gRPC plane
+  and the 1.5 built-in admin console (`/admin`) do not read
+  `X-Munarium-Operator-Token`: a gRPC call is authorized by its static token
+  alone, exactly as in 1.5, and is journaled as that credential. Server's
+  console calls REST. The built-in admin console is removed in 1.6.0 by the
+  console plan's unit M-07.
+- **A static token is named by its credential.** Its `actor` is
+  `<tenant>:<roles>`, which identifies the token's grant, not a person or a
+  particular token. Two tokens with the same tenant and role journal the
+  same actor. Per-person audit needs operator identity.
+- **The header without operator identity is refused, not ignored.** A
+  request carrying `X-Munarium-Operator-Token` to a Matrix with operator
+  identity off is `400 operator_auth_not_configured`, so a misconfigured
+  deployment fails loudly instead of quietly running the console as the
+  service token.
+- **Stale keys.** If every refresh fails, Matrix keeps verifying against the
+  last key set it loaded, for as long as refreshes keep failing. A key the
+  issuer has withdrawn stays trusted until a refresh succeeds. The refresh
+  failures are logged at `warn` on every retry. An issuer key compromise is
+  handled at the issuer and by restarting Matrix once its keys are
+  reachable.
 
 ## What this does not defend against
 
@@ -220,7 +276,11 @@ authorization: every route still checks the caller itself. See the
 
 The verification cases run against a locally generated issuer and key on
 every test run: `cargo test -p munarium-matrix-server --lib operator`. The
-journal case runs on PostgreSQL in `test.ps1 -Postgres`. Two black-box
+token checks (size, algorithm, key type, key use, `azp`, the refetch limit)
+and the key fetch (body cap, redirects, timeout, the discovery issuer, the
+`jwks_uri` scheme, against a local stub issuer) are in
+`operator::security_tests`; each was checked to fail with its guard
+removed. The journal case runs on PostgreSQL in `test.ps1 -Postgres`. Two black-box
 scenarios check the deployed service:
 `identity.plain_forwarded_headers_grant_nothing` and
 `identity.an_operator_token_is_never_a_credential_alone` in the

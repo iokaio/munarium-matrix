@@ -1679,7 +1679,7 @@ pub(crate) async fn op_promote(
         )
         .into());
     }
-    let actor = promotion_actor(caller, req);
+    let actor = promotion_actor(state.operator.is_some(), caller, req);
     state
         .store
         .promote_mapping(
@@ -1708,11 +1708,14 @@ pub(crate) async fn op_promote(
 
 /// Who the promotion record names.
 ///
-/// An operator is always themself: a request body cannot name someone else
-/// once the caller has a verified subject (1.6.0). A static caller may still
-/// name the person it acts for, as in 1.5, and defaults to its credential.
-fn promotion_actor(caller: &Caller, req: &PromoteRequest) -> String {
-    if caller.subject().is_some() || caller.console_session.is_some() {
+/// With operator identity configured, the request body never names the
+/// actor, for any caller: a verified operator is recorded as themself and
+/// every other caller as its credential (`<tenant>:<roles>`, or the shared
+/// console label). Only with operator identity off does the 1.5.3 behaviour
+/// remain, where a caller may name the person it acts for and defaults to
+/// its credential.
+fn promotion_actor(operator_auth: bool, caller: &Caller, req: &PromoteRequest) -> String {
+    if operator_auth || caller.subject().is_some() || caller.console_session.is_some() {
         caller.actor()
     } else {
         req.actor.clone().unwrap_or_else(|| caller.actor())
@@ -2013,8 +2016,10 @@ mod tests {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// `PromoteRequest.actor` names someone only for a static caller. An
-    /// operator, or a shared console call, is recorded as itself.
+    /// `PromoteRequest.actor` names someone only while operator identity is
+    /// off, and only for a static caller. An operator, or a shared console
+    /// call, is always recorded as itself; with operator identity on, so is
+    /// every static caller.
     #[test]
     fn a_promotion_by_an_operator_cannot_name_someone_else() {
         let req = PromoteRequest {
@@ -2030,17 +2035,30 @@ mod tests {
             }),
             ..Caller::new("acme", "rw")
         };
-        assert_eq!(promotion_actor(&operator, &req), "https://issuer.test#op-1");
         let shared = Caller {
             console_session: Some("mcs1_x".into()),
             ..Caller::new("acme", "rw")
         };
-        assert_eq!(promotion_actor(&shared, &req), "shared:acme:rw");
-        // A static caller keeps the 1.5 behaviour.
         let api = Caller::new("acme", "rw");
-        assert_eq!(promotion_actor(&api, &req), "somebody-else");
-        let unnamed = PromoteRequest { actor: None, ..req };
-        assert_eq!(promotion_actor(&api, &unnamed), "acme:rw");
+        let unnamed = PromoteRequest {
+            actor: None,
+            ..req.clone()
+        };
+        for operator_auth in [false, true] {
+            assert_eq!(
+                promotion_actor(operator_auth, &operator, &req),
+                "https://issuer.test#op-1"
+            );
+            assert_eq!(
+                promotion_actor(operator_auth, &shared, &req),
+                "shared:acme:rw"
+            );
+            assert_eq!(promotion_actor(operator_auth, &api, &unnamed), "acme:rw");
+        }
+        // Operator identity on: a static caller cannot name anyone either.
+        assert_eq!(promotion_actor(true, &api, &req), "acme:rw");
+        // Operator identity off: the 1.5.3 behaviour.
+        assert_eq!(promotion_actor(false, &api, &req), "somebody-else");
     }
 
     #[tokio::test]

@@ -30,9 +30,10 @@
 ### Changed
 
 - Update `serde_json` to 1.0.157.
-- **Behaviour change:** `PromoteRequest.actor` is ignored when the caller is
-  an operator or a shared console call; the promotion is recorded against
-  the caller. A static-token caller may still set it.
+- **Behaviour change:** with `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`,
+  `PromoteRequest.actor` is ignored for every caller; the promotion records
+  the verified operator or the calling credential. With operator identity
+  off, a caller may still set it, as in 1.5.3.
 - A journal row written for a static token now names it as
   `<tenant>:<roles>`; before, `actor` was empty on every row except
   promote's.
