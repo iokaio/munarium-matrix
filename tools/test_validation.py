@@ -158,6 +158,12 @@ function Invoke-ValidationCommand {
 function Invoke-MatrixTests {
     param($Arguments)
     if ($Arguments -contains '--ignored') {
+        if ($Arguments -contains 'reports::') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost report database' }
+            $script:Validation.Current['fixture_filter'] = 'reports::'
+            $script:Validation.Current['fixture_arguments'] = @($Arguments)
+            return
+        }
         if ($Arguments -contains 'query_document') {
             if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost query-document database' }
             $script:Validation.Current['fixture_filter'] = 'query_document'
@@ -226,6 +232,7 @@ Add-MatrixValidationTiers $true $false $false $false $false
         filters = [s["fixture_filter"] for s in receipt["steps"] if "fixture_filter" in s]
         self.assertEqual(filters, [
             "scenarios::postgres::", "scenarios::cdc::",
+            "reports::",
             "query_document",
             "operator_writes_are_journaled_as_the_operator",
             "class_connections_use_their_own_postgres_principals",
@@ -243,6 +250,9 @@ Add-MatrixValidationTiers $true $false $false $false $false
         self.assertEqual(steps["matrix.query-reverification"]["fixture_arguments"], [
             "test", "-p", "munarium-matrix-server", "--lib",
             "changed_fingerprint_reverifies_and_failed_result_blocks_execution", "--", "--ignored",
+        ])
+        self.assertEqual(steps["matrix.report-queries"]["fixture_arguments"], [
+            "test", "-p", "munarium-matrix-store", "--lib", "reports::", "--", "--ignored",
         ])
 
 

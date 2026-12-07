@@ -150,6 +150,11 @@ function Add-MatrixValidationTiers {
         Add-ValidationStep 'matrix.postgres' { Invoke-MatrixPostgresTests 'scenarios::postgres::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         Add-ValidationStep 'matrix.cdc' { Invoke-MatrixPostgresTests 'scenarios::cdc::' } -Requires cargo -DependsOn 'matrix.postgres.setup'
         if ($Postgres) {
+            Add-ValidationStep 'matrix.report-queries' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-store','--lib','reports::','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
             Add-ValidationStep 'matrix.query-document-publication' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','query_document','--','--ignored')

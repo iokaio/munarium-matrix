@@ -12,12 +12,10 @@ provider, never writes a server table, and never issues DDL or DML against a
 customer source.
 
 
-> **Status.** This checkout is Munarium Matrix **1.5.3**, prepared for release and
-> not yet published. It refuses a class selection that 1.5.2 resolved by
-> declaration order; see the [release notes](CHANGELOG.md).
-> Munarium Matrix **1.5.2** was published on 2026-12-06 as
-> `docker.io/iokaio/munarium-matrix:1.5.2`; [CONTAINER.md](CONTAINER.md) records its
-> digest and signature check. It adds a local folder source, dated query documents
+> **Status.** Munarium Matrix **1.5.3** was published on 2026-12-07 as
+> `docker.io/iokaio/munarium-matrix:1.5.3`; [CONTAINER.md](CONTAINER.md) records its
+> digest and signature check. It refuses a class selection that 1.5.2 resolved by
+> declaration order. Matrix 1.5.2 added a local folder source, dated query documents
 > and per-class source credentials to 1.5’s Mode A data sources and document sync
 > worker, alongside the `control`, `query`, `sync` and `reconcile` roles. See the
 > [release notes](CHANGELOG.md), [1.0 to 1.5 upgrade guide](docs/ops/upgrade-1.5.md)
@@ -112,7 +110,7 @@ This repository holds Matrix, its contract, and its Python, .NET and Java
 clients ([clients/](clients/README.md)). They moved from
 [iokaio/munarium](https://github.com/iokaio/munarium) beside Munarium Server,
 which stays there. The service, container image, Helm app version and clients
-share one version: 1.5.3 in this checkout, and 1.5.2 as last published.
+share one version, now 1.5.3.
 
 `iokaio/munarium` includes this repository as a Git submodule at `matrix/`, so
 Server and Matrix can be read side by side from one checkout
@@ -122,9 +120,10 @@ still developed, reviewed, versioned and released here, under this repository's
 contribution rules and CI. Matrix and Server still share no crate or path
 dependency; they meet only at the versioned wire contract in [contract/](contract/).
 
-Matrix is versioned and released here. This release aligns with Munarium Server
-1.5.2 (see
-[Server versions and verification](https://github.com/iokaio/munarium/blob/v1.5.2/server/CONTAINER.md#versions-and-verification)).
+Matrix is versioned and released here. This release targets Munarium Server
+1.5.2 by default (see
+[Server versions and verification](https://github.com/iokaio/munarium/blob/v1.5.2/server/CONTAINER.md#versions-and-verification))
+and reports `exact` for any Server 1.5.x, including Server 1.5.3.
 
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
 Server's `iokaio/munarium` image contains Server and `mmctl`; it does not contain
@@ -229,7 +228,7 @@ evidence fail without that peer. The optional Server publishes port 18080. To bu
 instead, clone [iokaio/munarium](https://github.com/iokaio/munarium) beside this
 repository and use the `server-source` profile (`MUNARIUM_SERVER_SOURCE` names
 another `server/` directory).
-Matrix 1.5.2 reports `exact` for a Server 1.5.x peer.
+Matrix 1.5.3 reports `exact` for a Server 1.5.x peer.
 
 ## The five ideas worth knowing
 

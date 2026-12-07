@@ -81,9 +81,9 @@ https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@r
 ```
 
 Use cosign v3 or later; cosign v2 cannot read the signature format. Matrix
-1.5.2 was published on 2026-12-06 from `main` at `8e6d43d` with index digest
-`sha256:ca2ef662b4070eb619fe64497c90eda0d90baf23c86339f252eabc071b0cc4b0`. To
-check it yourself, resolve `docker.io/iokaio/munarium-matrix:1.5.2` and replace
+1.5.3 was published on 2026-12-07 from `main` at `a4ed512` with index digest
+`sha256:87f90cd6e427bc3fa136209ec796925295df48925a57d2cae09c27d7bdb93c2a`. To
+check it yourself, resolve `docker.io/iokaio/munarium-matrix:1.5.3` and replace
 `<digest>` with the resolved digest:
 
 ```sh
@@ -92,6 +92,6 @@ cosign verify --certificate-identity 'https://github.com/iokaio/munarium-matrix/
   'docker.io/iokaio/munarium-matrix@<digest>'
 ```
 
-Matrix 1.5.2 supersedes 1.5.1 and 1.5.0. The legacy identity applies only to
+Matrix 1.5.1 and 1.5.0 are superseded. The legacy identity applies only to
 1.5.0; keep the legacy workflow history available for verification of existing
 signatures.

@@ -4,7 +4,11 @@ The Python, .NET and Java clients for Munarium Matrix. Releases before 1.5.0
 were cut from `iokaio/munarium`, where these clients lived beside the Server
 clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
-## 1.5.3 — maintenance release (unreleased)
+## 1.5.3 — maintenance release, 2026-12-07
+
+Published to PyPI (`munarium-matrix`), NuGet (`Ioka.Munarium.Matrix.Client`)
+and Maven Central (`io.ioka.munarium:munarium-matrix-client`) at 1.5.3; each
+registry served it when checked on 2026-12-07.
 
 The Python, .NET and Java packages align with Matrix 1.5.3, because the
 service, image and clients share one version. Their API and supported Matrix
