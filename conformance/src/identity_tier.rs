@@ -17,8 +17,8 @@
 
 #![cfg(test)]
 
+use crate::transport::http_client as client;
 use crate::Tier;
-use munarium_matrix_server_client::OutboundTls;
 
 fn base() -> Option<(String, String)> {
     match crate::tier() {
@@ -37,18 +37,6 @@ fn base() -> Option<(String, String)> {
 /// identity header would try to raise.
 fn mgmt_token() -> String {
     std::env::var("MUNARIUM_MATRIX_TEST_MGMT_TOKEN").unwrap_or_else(|_| "mxmgmt".into())
-}
-
-fn client() -> reqwest::Client {
-    let transport = OutboundTls::optional();
-    let transport = match std::env::var("MUNARIUM_MATRIX_CA_BUNDLE_FILE") {
-        Ok(path) => transport
-            .with_ca_bundle_file(&path)
-            .expect("Matrix CA bundle"),
-        Err(std::env::VarError::NotPresent) => transport,
-        Err(error) => panic!("MUNARIUM_MATRIX_CA_BUNDLE_FILE: {error}"),
-    };
-    transport.client_builder().build().expect("client")
 }
 
 /// A JWT-shaped value. It verifies nowhere; a header that granted on shape

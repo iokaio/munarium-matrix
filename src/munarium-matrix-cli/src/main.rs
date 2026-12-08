@@ -79,8 +79,12 @@ fn has(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
+fn matrix_url(lookup: impl FnOnce(&str) -> Option<String>) -> String {
+    lookup("MUNARIUM_MATRIX_URL").unwrap_or_else(|| DEFAULT_URL.to_string())
+}
+
 fn client() -> Result<MatrixClient, String> {
-    let url = std::env::var("MUNARIUM_MATRIX_URL").unwrap_or_else(|_| DEFAULT_URL.to_string());
+    let url = matrix_url(|key| std::env::var(key).ok());
     let token = std::env::var("MUNARIUM_MATRIX_TOKEN").ok();
     match std::env::var_os(CA_BUNDLE_ENV) {
         Some(path) => MatrixClient::with_ca_bundle_file(&url, token.as_deref(), path)
@@ -691,6 +695,18 @@ fn print_findings(findings: &[validate::Finding]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_url_defaults_to_https_and_honors_an_explicit_http_url() {
+        assert_eq!(matrix_url(|_| None), "https://localhost:8180");
+        assert_eq!(
+            matrix_url(|key| {
+                assert_eq!(key, "MUNARIUM_MATRIX_URL");
+                Some("http://localhost:8080".into())
+            }),
+            "http://localhost:8080"
+        );
+    }
 
     #[tokio::test]
     async fn query_documents_require_a_slice_and_are_a_registry_kind() {

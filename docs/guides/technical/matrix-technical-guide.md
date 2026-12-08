@@ -818,9 +818,11 @@ mxctl mappings demote captable --decision INC-921
 mxctl mappings rollback captable --decision INC-921
 ```
 
-`MUNARIUM_MATRIX_URL` selects Matrix (default `http://localhost:8180`) and
-`MUNARIUM_MATRIX_TOKEN` carries its bearer. Local `validate` requires no
-service. Exit code 3 means validation findings or failed verified questions;
+`MUNARIUM_MATRIX_URL` selects Matrix and defaults to `https://localhost:8180`
+in 1.6.0. `MUNARIUM_MATRIX_TOKEN` carries the bearer and
+`MUNARIUM_MATRIX_CA_BUNDLE_FILE` adds PEM trust anchors for a private CA.
+Set an explicit `http://` URL for a plaintext listener. Local `validate`
+requires no service. Exit code 3 means validation findings or failed verified questions;
 it distinguishes a broken asset from a broken command.
 
 Munarium Server's existing operator binary also exposes an **`mmctl matrix`**
@@ -831,7 +833,8 @@ binaries and should not be named interchangeably in automation.
 ### 11.5 Client libraries
 
 The Rust [`MatrixClient`](../../../src/munarium-matrix-client/src/lib.rs)
-covers the REST control/query operations. Python, .NET, and Java client trees
+covers the REST control/query operations. Use `MatrixClient::with_ca_bundle_file`
+to add PEM trust anchors for HTTPS. Python, .NET, and Java client trees
 mirror the supported operational contract and have offline/live CI tiers. The
 separate `munarium-matrix-server-client` is internal to Matrix's connection to
 Munarium Server; it is not a replacement for an application Matrix client.

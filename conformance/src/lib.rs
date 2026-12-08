@@ -21,6 +21,8 @@ pub mod identity_tier;
 mod landing;
 pub mod measure;
 pub mod scenarios;
+#[cfg(test)]
+mod transport;
 
 /// Which tier this process can run, decided by the environment rather than by
 /// a flag, so CI and a laptop make the same decision the same way.
@@ -43,14 +45,21 @@ pub fn tier() -> Tier {
     let http = std::env::var("MUNARIUM_MATRIX_TEST_HTTP").ok();
     match (db, http) {
         (Some(db), Some(_)) => Tier::Http {
-            url: std::env::var("MUNARIUM_MATRIX_TEST_URL")
-                .unwrap_or_else(|_| "http://localhost:8180".into()),
+            url: rest_url(),
             token: std::env::var("MUNARIUM_MATRIX_TEST_TOKEN").ok(),
             db,
         },
         (Some(url), None) => Tier::Postgres { url },
         _ => Tier::Offline,
     }
+}
+
+/// The REST endpoint shared by the HTTP, gRPC and measurement scenarios.
+pub fn rest_url() -> String {
+    std::env::var("MUNARIUM_MATRIX_TEST_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| "https://localhost:8180".into())
 }
 
 /// The gRPC plane under test, or `None` when the operator did not ask for

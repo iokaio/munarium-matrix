@@ -5,7 +5,7 @@
 
 use munarium_matrix_types::dto::{ApplyResponse, DriftReport, ValidateResponse};
 use munarium_matrix_types::{parse_asset, Asset};
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use serde_json::Value;
 
 #[tokio::test]
@@ -30,7 +30,7 @@ async fn author_seed_validate_and_apply_over_http() {
         .replace("crm.internal.example.com", &host)
         .replace("database: crm", "database: matrix\n    schema: crm")
         .replace("sslmode: verify-full", "sslmode: disable");
-    let client = Client::new();
+    let client = crate::transport::http_client();
     let apply_url = format!("{url}/v1/assets");
     client
         .post(&apply_url)

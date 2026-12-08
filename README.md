@@ -310,8 +310,16 @@ variables for its children and restores the caller's values afterward.
 and `_SQLSERVER` (each with the `MUNARIUM_MATRIX_TEST` prefix). The database must
 contain the tracked `fixtures/t0/sql` schema and CDC fixtures; Matrix needs a
 Server peer for sealing. The runner does not provision or clean up that caller-owned
-stack. Missing configuration yields an incomplete receipt; a configured broken
-service fails. This replaces automatic mutation of fixed-name Compose resources.
+stack. Register the wire tests' `crm` source before running the parallel
+admin scenarios. For source-native queries, use a source schema containing
+only tables with row-level security. On a local fixture, the existing
+`crm.opportunities` table can be copied with its grants and row policy into a
+separate database for the source credential. Set `MUNARIUM_MATRIX_TEST_SOURCE_DB`
+to that database when preparing the fixture.
+
+To test a TLS Matrix, set the REST and gRPC URLs to `https://` and set
+`MUNARIUM_MATRIX_CA_BUNDLE_FILE` if the listener uses a private CA. Missing
+configuration yields an incomplete receipt. A configured broken service fails. This replaces automatic mutation of fixed-name Compose resources.
 Existing CI provisions its own stack and retains its automatic test gates.
 
 `-MySql` explicitly selects the MySQL tier and requires

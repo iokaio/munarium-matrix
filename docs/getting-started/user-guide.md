@@ -38,8 +38,11 @@ validator refuses a literal secret in an asset.
 
 ## Apply it
 
-`mxctl` talks to a running Matrix through `MUNARIUM_MATRIX_URL` (default
-`http://localhost:8180`) and `MUNARIUM_MATRIX_TOKEN`.
+`mxctl` reads `MUNARIUM_MATRIX_URL` and `MUNARIUM_MATRIX_TOKEN`.
+Starting in 1.6.0 it defaults to `https://localhost:8180`. Set
+`MUNARIUM_MATRIX_CA_BUNDLE_FILE` to the PEM bundle for a private CA.
+Set `MUNARIUM_MATRIX_URL` explicitly for a plaintext listener, including
+the development Compose stack. [Operator runbooks](../ops/runbooks.md#connect-to-matrix)
 
 ```text
 mxctl validate -f datasource.crm.yaml     # local; no service needed
@@ -55,8 +58,8 @@ findings — a broken asset, as distinct from a broken command.
 ### `mxctl` and `mmctl matrix`
 
 `mmctl matrix` is bundled with Munarium Server and forwards commands to the
-Matrix peer. The two clients default to `http://localhost:8180` and use separate
-environment variables.
+Matrix peer. The tools read separate environment variables. Set each peer URL
+explicitly when using both tools in the same deployment.
 
 | Setting | `mxctl` | `mmctl matrix` |
 |---|---|---|

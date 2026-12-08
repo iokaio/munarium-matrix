@@ -22,9 +22,9 @@ python -m pip install ./clients/python
 PyPI had **1.5.3** as of 2026-12-07. Its API is the same as 1.5.2, which added
 folder-source and query-document helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
-One runtime dependency, `httpx` — the same choice the server's Python client
-made, for the same reasons: one library for sync and async, a timeout that is
-not optional, and no transitive surprise.
+`httpx` supplies the synchronous and asynchronous HTTP transports. Starting
+in 1.6.0, `certifi` is also a direct dependency so connections using a private CA
+bundle retain HTTPX's default public roots.
 
 ## Use
 

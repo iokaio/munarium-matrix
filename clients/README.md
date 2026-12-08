@@ -16,7 +16,7 @@ suspected vulnerabilities go to the private channel in
 |---|---|---|---|
 | Package | [`munarium-matrix`](python/) (import `munarium_matrix`) | [`Ioka.Munarium.Matrix.Client`](dotnet/) (net10.0) | [`io.ioka.munarium:munarium-matrix-client`](java/) (Java 21) |
 | Transport | REST | REST | REST |
-| Runtime dependencies | `httpx` | none beyond the shared framework | Jackson databind |
+| Runtime dependencies | `httpx`, plus `certifi` from 1.6.0 | none beyond the shared framework | Jackson databind |
 
 None of them has a gRPC transport. Matrix's gRPC plane serves query execution
 and query-document control; see the [gRPC reference](../docs/api/grpc.md).

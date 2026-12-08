@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The live tier: a real round-trip against a real Matrix, and â€” when there is
-// no Matrix to reach â€” a skip that SAYS SO.
+// The live tier: a real round-trip against a real Matrix, and — when there is
+// no Matrix to reach — a skip that SAYS SO.
 //
 // Why this needs its own attribute. xunit's [Fact(Skip = "...")] is static, so
 // the ordinary way to make a test conditional in .NET is an `if` and an early
@@ -43,7 +43,7 @@ internal static class Live
 }
 
 /// <summary>A fact that runs only against a real Matrix, and is reported as a
-/// genuine skip â€” never a silent pass â€” when there is none.</summary>
+/// genuine skip — never a silent pass — when there is none.</summary>
 internal sealed class LiveFactAttribute : FactAttribute
 {
     public LiveFactAttribute()

@@ -12,7 +12,15 @@ job is claimed. Supply a certificate and key, or set the explicit opt-outs
 `MUNARIUM_MATRIX_TLS=disabled` and `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`.
 See [transport security](docs/security/transport.md).
 
+`mxctl` now defaults to `https://localhost:8180`. Set
+`MUNARIUM_MATRIX_URL` explicitly for a plaintext listener.
+
 ### Added
+
+- **Matrix caller trust.** Set `MUNARIUM_MATRIX_CA_BUNDLE_FILE` for `mxctl`
+  or use `MatrixClient::with_ca_bundle_file` in Rust to add private PEM
+  trust anchors. HTTPS verifies the certificate chain and host name.
+  [Operator runbooks](docs/ops/runbooks.md#connect-to-matrix)
 
 - **Contract authoring API.** Request `?draft=contract` on a data source's
   introspect route to seed a contract from its visible schema. Validation
