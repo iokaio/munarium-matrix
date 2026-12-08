@@ -52,6 +52,14 @@ the exact failure G4 exists to prevent.
 `retry_after_seconds` is present when the service can say *when*. A caller
 pacing an `exhausted` refusal should not have to guess.
 
+### Operator CLI outcomes
+
+`mxctl` prints request failures and REST problem details to stderr and exits
+with status 1. For a completed probe that reports an unreachable source, the
+JSON result goes to stdout and the exit status is also 1. Validation findings
+that invalidate a draft and failed verification questions use status 3.
+See the [operator command table](ops/runbooks.md#operate-matrix-when-server-is-unavailable).
+
 ## The codes
 
 Codes are grouped by the operation that can produce them. The repository's

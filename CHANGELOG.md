@@ -22,6 +22,11 @@ See [transport security](docs/security/transport.md).
   `journal-filters` in `/version`. The filters are available in the Rust
   client and in `mxctl journal`. See the [REST reference](docs/api/rest.md#audit--mgmt).
 
+- **Direct Matrix operation with `mxctl`.** Probe and introspect sources,
+  seed contract drafts, and read jobs, reports, identity and effective
+  configuration over HTTPS. Apply accepts `--request-id` for journal
+  correlation. See the [console fallback table](docs/ops/runbooks.md#operate-matrix-when-server-is-unavailable).
+
 - **Matrix caller trust.** Set `MUNARIUM_MATRIX_CA_BUNDLE_FILE` for `mxctl`
   or use `MatrixClient::with_ca_bundle_file` in Rust to add private PEM
   trust anchors. HTTPS verifies the certificate chain and host name.

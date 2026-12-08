@@ -1,8 +1,8 @@
 # Runbooks
 
-Three operations an operator performs on a running Matrix, each with the
-reasoning that decides *whether* to do it — because in all three cases the
-wrong call is worse than the delay.
+Connect directly to Matrix when the Server console is unavailable. This guide
+maps console actions to `mxctl` and covers resnapshotting, retention and the
+circuit breaker.
 
 ---
 
@@ -27,6 +27,58 @@ clients, see the [Python](../../clients/python/README.md#trust-a-private-ca),
 such as curl can use `--cacert ca.pem` to verify the deployment CA.
 For an explicitly plaintext listener, set the caller's URL to `http://`.
 See [transport security](../security/transport.md) for listener configuration.
+
+## Operate Matrix when Server is unavailable
+
+Set `MUNARIUM_MATRIX_TOKEN` to a Matrix token for the tenant and role you
+need. When roles run separately, send verification to the query listener and
+management reads to the control listener. Point `MUNARIUM_MATRIX_URL` at
+the HTTPS listener for each command. Probe and introspection require Matrix
+to have `MUNARIUM_MATRIX_SERVER_URL` set. Work that seals evidence or updates
+canon still needs a reachable Server.
+
+| Matrix console action | Direct fallback | Matrix role |
+|---|---|---|
+| Probe source | `mxctl probe <source>` | `rw` |
+| Introspect source | `mxctl introspect <source>` | `rw` |
+| Seed a contract draft | `mxctl introspect <source> --draft` prints editable YAML. | `rw` |
+| Sync source | `mxctl sync <source>` | `rw` |
+| Sync document source | `mxctl sync-documents <source>` | `rw` |
+| Reset document enumeration | `mxctl reset-document-pass <source>` | `mgmt` |
+| Acknowledge a document denial | `mxctl document-denials acknowledge <id>` | `mgmt` |
+| Verify a contract | `mxctl verify <contract>` | `rw` |
+| Verify a metric view | `mxctl verify-view <view> --kind metricviews` | `rw` |
+| Verify a data view | `mxctl verify-view <view> --kind dataviews` | `rw` |
+| Run a mapping | `mxctl reconcile <mapping>` | `rw` |
+| Promote a mapping | `mxctl mappings promote <mapping> --decision <id> [--reason <text>]` | `rw` |
+| Demote a mapping | `mxctl mappings demote <mapping> --decision <id>` | `rw` |
+| Roll back a mapping | `mxctl mappings rollback <mapping> --decision <id>` | `rw` |
+| Validate a draft | `mxctl validate -f <file> --remote`. Omit `--remote` to validate locally. | Any authenticated role for remote validation |
+| Export a draft | `mxctl export -f <file>` prints the manifest line. Commit the local YAML and the manifest together. | Local |
+| Apply a draft | `mxctl apply -f <file> [--request-id <id>]` makes an API apply. It does not raise drift and clears an existing flag for the asset. Only the console's apply-in-place action raises drift. | `rw` |
+
+Use `mxctl info <kind> <name>` to retrieve the currently applied YAML for
+comparison with a local draft. Pass a decision or change ID as
+`--request-id` to correlate an API apply with its Matrix journal entry.
+Read the entry with `mxctl journal --kind apply --json` and match
+`request_id`.
+
+| Console panel | Direct reads |
+|---|---|
+| Status and identity | `mxctl ready`, `mxctl version --json`, `mxctl whoami`, `mxctl queues` |
+| Jobs and sync history | `mxctl jobs list`, `mxctl jobs get <id>`, `mxctl reports sync-runs`, `mxctl reports checkpoints` |
+| Document sources | `mxctl document-status <source> --item-id <id>`, `mxctl document-skips <source>`, `mxctl document-denials list`, `mxctl query-documents slices <name>` |
+| Journal and verification history | `mxctl journal --json`, `mxctl reports verifications` |
+| Mapping gates | `mxctl mappings status <name>`, `mxctl mappings history <name>` |
+| Registry and drift | `mxctl list <kind> --all`, `mxctl info <kind> <name>`, `mxctl reports drift` |
+| Activity, refusals and budgets | `mxctl reports activity`, `mxctl reports refusals`, `mxctl reports budgets` |
+| Effective configuration | `mxctl config` |
+
+Jobs, reports, the journal, document status, document skips and effective configuration
+require a `mgmt` credential. Pass a job list's `next_cursor` as
+`mxctl jobs list --cursor <cursor>` with the same filters. See
+[`mxctl` commands](../ai/apis-and-clients.md#mxctl) and the
+[REST reference](../api/rest.md) for related operations.
 
 ## 1. Resnapshot a collection
 
