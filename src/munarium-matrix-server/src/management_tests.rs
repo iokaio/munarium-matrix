@@ -66,6 +66,7 @@ fn config(role: Role, auth: AuthMode) -> Config {
         admin_enabled: false,
         boot_secret: "test-boot-secret".into(),
         operator: None,
+        transport: crate::tls::Transport::plaintext(),
     }
 }
 
@@ -276,6 +277,34 @@ async fn the_effective_configuration_contains_no_secret_value() {
         .all(|a| a["present"].is_boolean() && a.get("value").is_none()));
 }
 
+/// The transport settings appear with their opt-outs as warnings. The test
+/// config is the plaintext transport: both opt-outs in force.
+#[tokio::test]
+async fn the_effective_configuration_reports_transport_and_its_opt_outs() {
+    let (status, body) = get(state(Role::Control), "/v1/config/effective", Some(MGMT)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let value = |name: &str| {
+        body["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {body}"))["value"]
+            .clone()
+    };
+    assert_eq!(value("TLS"), "disabled");
+    assert_eq!(value("TLS_CERT_FILE"), Value::Null);
+    assert_eq!(value("TLS_KEY_FILE"), Value::Null);
+    assert_eq!(value("OUTBOUND_TLS"), "optional");
+    assert_eq!(value("CA_BUNDLE_FILE"), Value::Null);
+    let warnings = body["warnings"].to_string();
+    assert!(
+        warnings.contains("MUNARIUM_MATRIX_TLS=disabled")
+            && warnings.contains("MUNARIUM_MATRIX_OUTBOUND_TLS=optional"),
+        "{warnings}"
+    );
+}
+
 #[test]
 fn credentials_and_query_strings_never_survive_a_url() {
     assert_eq!(
@@ -387,6 +416,59 @@ async fn jobs_and_reports_answer_for_the_callers_tenant_only() {
     if let Err(error) = outcome {
         std::panic::resume_unwind(error.into_panic());
     }
+}
+
+/// At the largest page size a full page still says whether another follows:
+/// the look-ahead row must survive the store's clamp.
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn a_full_page_at_the_largest_limit_still_has_a_next_cursor() {
+    let store = store().await;
+    let tenant = format!("m04-{}", uuid::Uuid::new_v4().simple());
+    let outcome = tokio::spawn(largest_page(store.clone(), tenant.clone())).await;
+    remove(&store, &[&tenant]).await;
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+async fn largest_page(store: MatrixStore, tenant: String) {
+    let max = munarium_matrix_store::reports::JOB_PAGE_MAX;
+    for i in 0..=max {
+        store
+            .enqueue_sync(&tenant, "crm", &format!("entity-{i}"))
+            .await
+            .unwrap();
+    }
+    // Retire them so no worker sharing the database claims them.
+    sqlx::query("UPDATE matrix.sync_jobs SET state = 'done' WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let state = AppState::new(config(Role::All, tokens(&tenant)), store);
+
+    let (status, first) = get(state.clone(), &format!("/v1/jobs?limit={max}"), Some(MGMT)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["jobs"].as_array().unwrap().len(), max as usize);
+    let cursor = first["next_cursor"]
+        .as_str()
+        .expect("a full page of the largest size names the next page")
+        .to_string();
+
+    let (status, second) = get(
+        state.clone(),
+        &format!("/v1/jobs?limit={max}&cursor={cursor}"),
+        Some(MGMT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["jobs"].as_array().unwrap().len(), 1);
+    assert!(second.get("next_cursor").is_none(), "{second}");
+
+    // One past the largest page is refused, not clamped.
+    let (status, body) = get(state, &format!("/v1/jobs?limit={}", max + 1), Some(MGMT)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 async fn jobs_and_reports(store: MatrixStore, tenant: String, other: String) {

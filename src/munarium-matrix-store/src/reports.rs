@@ -104,7 +104,14 @@ pub struct JobRow {
     pub created_us: i64,
 }
 
+/// The largest page of jobs a caller may ask for.
+pub const JOB_PAGE_MAX: i64 = 200;
+
 /// Filters for [`MatrixStore::list_jobs`]. Every filter is optional.
+///
+/// `limit` is the number of rows fetched, at most [`JOB_PAGE_MAX`] + 1: a
+/// caller serving pages of `n` asks for `n + 1` to learn whether another page
+/// follows, so the extra row must survive the clamp at the largest page.
 #[derive(Debug, Clone, Default)]
 pub struct JobQuery {
     pub queue: Option<String>,
@@ -215,7 +222,7 @@ impl MatrixStore {
             .bind(&q.source)
             .bind(before_us)
             .bind(before_id)
-            .bind(q.limit.clamp(1, 200))
+            .bind(q.limit.clamp(1, JOB_PAGE_MAX + 1))
             .fetch_all(self.pool())
             .await?;
         Ok(rows.into_iter().map(JobRow::from).collect())

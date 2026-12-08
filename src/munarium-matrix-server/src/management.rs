@@ -394,7 +394,13 @@ async fn list_jobs(
     headers: HeaderMap,
 ) -> Result<Json<JobListResponse>> {
     let caller = manager(&state, &headers).await?;
-    let limit = integer("limit", &p.limit, 50, 1, 200)?;
+    let limit = integer(
+        "limit",
+        &p.limit,
+        50,
+        1,
+        munarium_matrix_store::reports::JOB_PAGE_MAX,
+    )?;
     let q = munarium_matrix_store::reports::JobQuery {
         queue: one_of("queue", &p.queue, QUEUES)?,
         kind: one_of("kind", &p.kind, JOB_KINDS)?,
@@ -618,7 +624,16 @@ fn asset_references(yaml: &str) -> Vec<String> {
                     .map(|t| t.credential_ref.clone()),
             );
         }
-        _ => {}
+        // No credential field in these kinds. A query document reaches a
+        // source only through its sections' query contracts, whose data
+        // sources are listed above. Named one by one so a new kind must be
+        // classified here before it compiles.
+        Ok(Asset::QueryDocument(_))
+        | Ok(Asset::QueryContract(_))
+        | Ok(Asset::ClaimMapping(_))
+        | Ok(Asset::MetricView(_))
+        | Ok(Asset::DataView(_))
+        | Err(_) => {}
     }
     refs
 }
@@ -768,6 +783,29 @@ async fn effective_config(
         Some("0.0.0.0:50151"),
     ));
 
+    // Transport (M-09): the listener mode with its certificate files, and the
+    // outbound policy with its CA bundle. Paths only; no file is read here.
+    let (tls_mode, cert_file, key_file) = match &cfg.transport.listener {
+        crate::tls::ListenerTls::Disabled => ("disabled", None, None),
+        crate::tls::ListenerTls::Enabled(c) => (
+            "enabled",
+            Some(c.cert_file.as_str()),
+            Some(c.key_file.as_str()),
+        ),
+    };
+    settings.push(deploy("TLS", Some(tls_mode.into()), Some("enabled")));
+    settings.push(file("TLS_CERT_FILE", cert_file));
+    settings.push(file("TLS_KEY_FILE", key_file));
+    settings.push(deploy(
+        "OUTBOUND_TLS",
+        Some(cfg.transport.outbound.policy().as_str().into()),
+        Some("required"),
+    ));
+    settings.push(file(
+        "CA_BUNDLE_FILE",
+        cfg.transport.outbound.ca_bundle_file(),
+    ));
+
     settings.push(url_setting("SERVER_URL", cfg.server_url.as_deref()));
     settings.push(deploy(
         "TARGET_SERVER_VERSION",
@@ -842,11 +880,17 @@ async fn effective_config(
         Some("300"),
     ));
 
-    let warnings = TEST_HOOKS
+    let mut warnings: Vec<String> = TEST_HOOKS
         .iter()
         .filter(|h| is_set(h))
         .map(|h| format!("{PREFIX}{h} is set: it is a test hook and does not belong in production"))
         .collect();
+    warnings.extend(
+        cfg.transport
+            .opt_out_warnings()
+            .into_iter()
+            .map(String::from),
+    );
 
     // Secret references named by this tenant's applied assets. A store
     // failure leaves the settings above complete and says so here.
