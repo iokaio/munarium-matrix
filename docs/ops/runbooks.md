@@ -6,6 +6,28 @@ wrong call is worse than the delay.
 
 ---
 
+## Connect to Matrix
+
+Starting in 1.6.0, `mxctl` uses `https://localhost:8180` by default. Set
+`MUNARIUM_MATRIX_URL` to use another endpoint. Use a host name covered by
+the Matrix certificate and set `MUNARIUM_MATRIX_CA_BUNDLE_FILE` to the PEM
+bundle if the endpoint uses a private CA.
+
+```powershell
+$env:MUNARIUM_MATRIX_URL = 'https://matrix.example:8180'
+$env:MUNARIUM_MATRIX_CA_BUNDLE_FILE = 'ca.pem'
+mxctl version
+```
+
+When upgrading automation, configure the URL and trust where the caller
+runs. Rust callers can use `MatrixClient::with_ca_bundle_file`. For other
+clients, see the [Python](../../clients/python/README.md#trust-a-private-ca),
+[.NET](../../clients/dotnet/README.md#trust-a-private-ca) and
+[Java](../../clients/java/README.md#trust-a-private-ca) options. HTTP tools
+such as curl can use `--cacert ca.pem` to verify the deployment CA.
+For an explicitly plaintext listener, set the caller's URL to `http://`.
+See [transport security](../security/transport.md) for listener configuration.
+
 ## 1. Resnapshot a collection
 
 **Symptom.** A sync run refuses `checkpoint_gap`, `cdc_checkpoint_gap` or

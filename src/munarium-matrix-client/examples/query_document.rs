@@ -19,9 +19,12 @@ fn declaration() -> Result<QueryDocumentDoc, Box<dyn std::error::Error>> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::var("MUNARIUM_MATRIX_URL")
-        .unwrap_or_else(|_| "http://localhost:8180".to_string());
+        .unwrap_or_else(|_| "https://localhost:8180".to_string());
     let token = std::env::var("MUNARIUM_MATRIX_TOKEN").ok();
-    let client = MatrixClient::new(&url, token.as_deref());
+    let client = match std::env::var_os("MUNARIUM_MATRIX_CA_BUNDLE_FILE") {
+        Some(path) => MatrixClient::with_ca_bundle_file(&url, token.as_deref(), path)?,
+        None => MatrixClient::new(&url, token.as_deref()),
+    };
     let document = declaration()?;
     client.apply_query_document(&document).await?;
     let job = client

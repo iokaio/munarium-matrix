@@ -222,12 +222,12 @@ def test_no_method_on_this_client_seals_evidence():
     reason="SKIPPED OUT LOUD: set MUNARIUM_MATRIX_TEST_URL to run against a real Matrix",
 )
 def test_live_version_and_registry_round_trip():
-    mx = MatrixClient(
+    with MatrixClient(
         os.environ["MUNARIUM_MATRIX_TEST_URL"],
         token=os.environ.get("MUNARIUM_MATRIX_TEST_TOKEN"),
-    )
-    v = mx.version()
-    assert v.version
-    assert v.contract_version
-    # The registry answers, and a listing is a list even when empty.
-    assert isinstance(mx.list_assets("datasources"), list)
+        ca_bundle_file=os.environ.get("MUNARIUM_MATRIX_CA_BUNDLE_FILE"),
+    ) as mx:
+        v = mx.version()
+        assert v.version
+        assert v.contract_version
+        assert isinstance(mx.list_assets("datasources"), list)

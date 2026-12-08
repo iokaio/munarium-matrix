@@ -19,6 +19,7 @@
 
 #![cfg(test)]
 
+use crate::transport::http_client as client;
 use crate::Tier;
 
 fn base() -> Option<(String, String)> {
@@ -58,10 +59,7 @@ fn mgmt_token() -> String {
 /// than a missing test, so the token is checked once, loudly, and the failure
 /// names the variable to set.
 async fn require_working_mgmt_token(url: &str) {
-    let resp = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("a client")
+    let resp = client()
         .get(format!("{url}/admin"))
         .bearer_auth(mgmt_token())
         .send()
@@ -90,16 +88,6 @@ fn csrf_of(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn client() -> reqwest::Client {
-        // No redirect following: the console's answer to an unauthenticated
-        // request IS the redirect, and a client that followed it would assert
-        // the login page instead of the refusal.
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("a client")
-    }
 
     async fn get_admin(
         path: &str,

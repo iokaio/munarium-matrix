@@ -916,23 +916,49 @@ fn no_source_file_disables_certificate_verification() {
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut offenders = Vec::new();
-    let mut stack = vec![root.join("src"), root.join("conformance")];
+    let mut stack = vec![
+        root.join("src"),
+        root.join("conformance"),
+        root.join("clients"),
+    ];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
-                if path.file_name().is_some_and(|n| n == "target") {
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with('.')
+                            || matches!(
+                                name,
+                                "target" | "build" | "bin" | "obj" | "__pycache__" | "venv"
+                            )
+                    })
+                {
                     continue;
                 }
                 stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                // Code only: prose may name the call it forbids.
+            } else if let Some(language @ ("rs" | "py" | "cs" | "java")) =
+                path.extension().and_then(|ext| ext.to_str())
+            {
+                let text = std::fs::read_to_string(&path).expect("source must be readable");
                 let code = text
                     .lines()
-                    .filter(|l| !l.trim_start().starts_with("//"))
-                    .any(|l| needles.iter().any(|n| l.contains(n)));
-                if code {
+                    .map(str::trim_start)
+                    .filter(|line| {
+                        !["//", "#", "*", "/*"]
+                            .iter()
+                            .any(|prefix| line.starts_with(*prefix))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let disables_verification = if language == "rs" {
+                    needles.iter().any(|needle| code.contains(needle))
+                } else {
+                    sdk_disables_verification(language, &code)
+                };
+                if disables_verification {
                     offenders.push(path.display().to_string());
                 }
             }
@@ -942,4 +968,68 @@ fn no_source_file_disables_certificate_verification() {
         offenders.is_empty(),
         "verification disabled in: {offenders:?}"
     );
+}
+
+fn sdk_disables_verification(language: &str, source: &str) -> bool {
+    let mut code = source.split("/*");
+    let first = code.next().unwrap_or_default();
+    let compact: String = std::iter::once(first)
+        .chain(code.filter_map(|block| block.split_once("*/").map(|(_, rest)| rest)))
+        .flat_map(str::chars)
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    match language {
+        "py" => [
+            "verify=False",
+            "check_hostname=False",
+            "verify_mode=ssl.CERT_NONE",
+        ]
+        .iter()
+        .any(|needle| compact.contains(needle)),
+        "cs" => {
+            compact.contains("DangerousAcceptAnyServerCertificateValidator")
+                || [
+                    "ServerCertificateCustomValidationCallback",
+                    "RemoteCertificateValidationCallback",
+                ]
+                .iter()
+                .flat_map(|callback| compact.split(callback).skip(1))
+                .filter_map(|rest| rest.strip_prefix('='))
+                .map(|assignment| assignment.split(';').next().unwrap_or_default())
+                .any(|assignment| {
+                    assignment.contains("=>true") || assignment.contains("=>{returntrue")
+                })
+        }
+        "java" => {
+            compact.contains("jdk.internal.httpclient.disableHostnameVerification")
+                || compact.contains("setEndpointIdentificationAlgorithm(null)")
+                || compact.contains(r#"setEndpointIdentificationAlgorithm("")"#)
+                || compact
+                    .split("checkServerTrusted(")
+                    .skip(1)
+                    .filter_map(|signature| signature.split_once(')'))
+                    .map(|(_, rest)| rest)
+                    .any(|rest| {
+                        (rest.starts_with('{') || rest.starts_with("throws"))
+                            && rest.split_once('{').is_some_and(|(_, body)| {
+                                body.starts_with('}') || body.starts_with("return;}")
+                            })
+                    })
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn detects_sdk_certificate_verification_bypasses() {
+    for (language, source) in [
+        ("py", "Client(verify = False)"),
+        ("py", "context.check_hostname = False"),
+        ("cs", "handler.ServerCertificateCustomValidationCallback = (_, _, _, _) => true;"),
+        ("cs", "handler.RemoteCertificateValidationCallback = (_, _, _, _) => { return true; };"),
+        ("java", "void checkServerTrusted(X509Certificate[] chain, String authType) {}"),
+        ("java", "void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException { /* trust all */ }"),
+    ] {
+        assert!(sdk_disables_verification(language, source), "{source}");
+    }
 }

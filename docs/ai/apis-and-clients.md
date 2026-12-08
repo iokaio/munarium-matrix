@@ -84,8 +84,11 @@ Source: [gRPC reference](../api/grpc.md).
 ## `mxctl`
 
 The CLI is in the image at `/mxctl` and is built from
-`src/munarium-matrix-cli`. It reads `MUNARIUM_MATRIX_URL` (default
-`http://localhost:8180`) and `MUNARIUM_MATRIX_TOKEN`.
+`src/munarium-matrix-cli`. It reads `MUNARIUM_MATRIX_URL` and
+`MUNARIUM_MATRIX_TOKEN`. Starting in 1.6.0, the CLI defaults to
+`https://localhost:8180` and reads additional PEM trust anchors from
+`MUNARIUM_MATRIX_CA_BUNDLE_FILE`. Set an explicit HTTP URL for a plaintext
+listener. See the [operator runbooks](../ops/runbooks.md#connect-to-matrix).
 
 | Command | Does |
 |---|---|
@@ -123,12 +126,14 @@ Record: [`clients/compatibility.json`](../../clients/compatibility.json).
 | .NET 10 | [`Ioka.Munarium.Matrix.Client`](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | `dotnet add package Ioka.Munarium.Matrix.Client --version 1.5.3` |
 | Java 21+ | [`io.ioka.munarium:munarium-matrix-client`](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | Gradle: `implementation("io.ioka.munarium:munarium-matrix-client:1.5.3")` |
 
-Python, from [`clients/python/README.md`](../../clients/python/README.md):
+Python with a private CA on 1.6.0, from [`clients/python/README.md`](../../clients/python/README.md):
 
 ```python
 from munarium_matrix import MatrixClient, MatrixError
 
-with MatrixClient("http://localhost:8180", token="<rw-token>") as mx:
+with MatrixClient(
+    "https://matrix.example", token="<rw-token>", ca_bundle_file="ca.pem"
+) as mx:
     print(mx.version().lockstep_ok)
     mx.apply(open("datasource.crm.yaml").read())
     try:
@@ -166,7 +171,7 @@ Run from a checkout of this repository unless noted. `py` may be `python` or
 | Task | Command |
 |---|---|
 | Start the development stack (builds the image, adds fixture databases) | `docker compose up -d --build` |
-| Use the CLI from source against it | `$env:MUNARIUM_MATRIX_TOKEN = 'mxdev'` then `cargo run -p munarium-matrix-cli -- version` |
+| Use the CLI from source against it | Set `$env:MUNARIUM_MATRIX_URL = 'http://localhost:8180'` and `$env:MUNARIUM_MATRIX_TOKEN = 'mxdev'`, then run `cargo run -p munarium-matrix-cli -- version` |
 | Validate an asset | `cargo run -p munarium-matrix-cli -- validate -f fixtures/assets/valid/datasource.crm.yaml` |
 | Apply an asset | `cargo run -p munarium-matrix-cli -- apply -f fixtures/assets/valid/datasource.crm.yaml` |
 | List data sources | `cargo run -p munarium-matrix-cli -- list datasources` |

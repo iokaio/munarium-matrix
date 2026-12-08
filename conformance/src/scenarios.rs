@@ -1646,12 +1646,13 @@ spec:
 /// client deadline reaches the server as a native cancellation.
 #[cfg(test)]
 mod grpc {
+    use crate::rest_url;
     use munarium_matrix_proto::v1::execute_event::Event;
     use munarium_matrix_proto::v1::matrix_query_client::MatrixQueryClient;
     use munarium_matrix_proto::v1::{ExecuteEvent, ExecuteRequest};
     use munarium_matrix_types::contract::{EvidenceBlock, QueryIntent};
     use tokio_stream::StreamExt;
-    use tonic::transport::{Channel, ClientTlsConfig};
+    use tonic::transport::Channel;
 
     fn skip() -> Option<String> {
         let Some(url) = crate::grpc_url() else {
@@ -1665,28 +1666,16 @@ mod grpc {
     }
 
     async fn channel(url: &str) -> Channel {
-        // A deployment serves gRPC behind TLS; compose serves it as h2c. That
-        // difference is why one live run failed five scenarios here while
-        // the compose tier was 106/106 green at the same moment: rustls is
-        // only reached over real ingress.
-        munarium_matrix_adapter::install_crypto_provider();
-        let mut endpoint = Channel::from_shared(url.to_string()).expect("a valid gRPC url");
-        if url.starts_with("https://") {
-            endpoint = endpoint
-                .tls_config(ClientTlsConfig::new().with_native_roots())
-                .expect("tls config");
-        }
-        endpoint.connect().await.unwrap_or_else(|e| {
-            panic!("MUNARIUM_MATRIX_TEST_GRPC is set but {url} did not answer: {e}")
-        })
+        crate::transport::grpc_endpoint(url)
+            .connect()
+            .await
+            .unwrap_or_else(|e| {
+                panic!("MUNARIUM_MATRIX_TEST_GRPC is set but {url} did not answer: {e}")
+            })
     }
 
     fn token() -> String {
         std::env::var("MUNARIUM_MATRIX_TEST_TOKEN").unwrap_or_else(|_| "mxdev".into())
-    }
-
-    fn rest_url() -> String {
-        std::env::var("MUNARIUM_MATRIX_TEST_URL").unwrap_or_else(|_| "http://localhost:8180".into())
     }
 
     fn intent(tenant: &str, as_of: &str) -> QueryIntent {
@@ -1809,7 +1798,7 @@ spec:
             eprintln!("SKIP: no gRPC/REST tier configured");
             return;
         }
-        let http = reqwest::Client::new();
+        let http = crate::transport::http_client();
         ensure_contract(&http).await;
         let tenant = std::env::var("MUNARIUM_MATRIX_TEST_TENANT")
             .unwrap_or_else(|_| "tenant-default".into());
@@ -1853,7 +1842,7 @@ spec:
             eprintln!("SKIP: no gRPC/REST tier configured");
             return;
         }
-        let http = reqwest::Client::new();
+        let http = crate::transport::http_client();
         ensure_source(&http).await;
         let yaml = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1946,7 +1935,7 @@ spec:
             eprintln!("SKIP: no tier configured");
             return;
         }
-        let http = reqwest::Client::new();
+        let http = crate::transport::http_client();
         ensure_contract(&http).await;
         let rpc = |method: &str, params: serde_json::Value| {
             let http = http.clone();
@@ -2185,7 +2174,7 @@ spec:
     async fn grpc_execute_streams_the_block_rest_returns() {
         let Some(url) = skip() else { return };
         let tenant = crate::test_tenant();
-        let http = reqwest::Client::new();
+        let http = crate::transport::http_client();
 
         // The contract must be registered; the source (`crm`) and its
         // credential are the deployment's or the black-box tier's to provide.
@@ -2277,7 +2266,7 @@ spec:
     #[ignore = "needs MUNARIUM_MATRIX_TEST_GRPC"]
     async fn grpc_a_past_deadline_is_refused_on_the_stream() {
         let Some(url) = skip() else { return };
-        ensure_contract(&reqwest::Client::new()).await;
+        ensure_contract(&crate::transport::http_client()).await;
         let mut client = MatrixQueryClient::new(channel(&url).await);
         let mut expired = intent(&crate::test_tenant(), "2026-06-30");
         expired.deadline_at = Some(chrono::Utc::now() - chrono::Duration::seconds(5));

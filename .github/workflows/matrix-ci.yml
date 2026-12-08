@@ -316,45 +316,66 @@ jobs:
           for f in fixtures/t0/sql/*.sql; do
             psql -h 127.0.0.1 -p 5434 -U matrix -d matrix -v ON_ERROR_STOP=1 -f "$f"
           done
-      - name: start munarium-matrix from the branch
+      - name: start the branch's Matrix with a generated TLS certificate
         env:
           MUNARIUM_MATRIX_ROLE: all
           MUNARIUM_MATRIX_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
           MUNARIUM_MATRIX_AUTH_MODE: static
           MUNARIUM_MATRIX_STATIC_TOKENS: "mxdev:tenant-default:rw,mxmgmt:tenant-default:mgmt"
+          MUNARIUM_MATRIX_HTTP_ADDR: 127.0.0.1:8180
+          MUNARIUM_MATRIX_OPS_ADDR: 127.0.0.1:9190
           MUNARIUM_MATRIX_GRPC_ADDR: disabled
-          # Plain HTTP on loopback, by explicit setting: 1.6.0 serves TLS by
-          # default. The clients' TLS run arrives with M-10.
-          MUNARIUM_MATRIX_TLS: disabled
           MUNARIUM_MATRIX_LOG: warn
         run: |
-          cargo build -q -p munarium-matrix-server --bin munarium-matrix
+          cargo build --locked -q -p munarium-matrix-server --bin munarium-matrix
+          tls_dir=$(mktemp -d "$RUNNER_TEMP/matrix-tls.XXXXXXXX")
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Matrix CI CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+            -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.pem"
+          openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' \
+            -keyout "$tls_dir/matrix.key" -out "$tls_dir/matrix.csr"
+          printf '%s\n' 'subjectAltName=DNS:localhost' 'extendedKeyUsage=serverAuth' > "$tls_dir/matrix.ext"
+          openssl x509 -req -in "$tls_dir/matrix.csr" -CA "$tls_dir/ca.pem" -CAkey "$tls_dir/ca.key" \
+            -CAcreateserial -days 1 -extfile "$tls_dir/matrix.ext" -out "$tls_dir/matrix.pem"
+          export MUNARIUM_MATRIX_TLS_CERT_FILE="$tls_dir/matrix.pem"
+          export MUNARIUM_MATRIX_TLS_KEY_FILE="$tls_dir/matrix.key"
+          url=https://localhost:8180
           nohup ./target/debug/munarium-matrix > matrix.log 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/matrix-clients.pid"
           for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:8180/healthz >/dev/null && break
+            curl -sf --cacert "$tls_dir/ca.pem" "$url/healthz" >/dev/null && break
             sleep 1
           done
-          curl -sf http://127.0.0.1:8180/version
+          curl -fsS --cacert "$tls_dir/ca.pem" "$url/version"
+          {
+            echo "MUNARIUM_MATRIX_TEST_URL=$url"
+            echo 'MUNARIUM_MATRIX_TEST_TOKEN=mxdev'
+            echo "MUNARIUM_MATRIX_CA_BUNDLE_FILE=$tls_dir/ca.pem"
+          } >> "$GITHUB_ENV"
+      - name: Rust and mxctl (live)
+        run: cargo test --locked -p munarium-matrix-cli --test tls -- private_ca_against_matrix --ignored
       - name: python (live)
         working-directory: clients/python
-        env:
-          MUNARIUM_MATRIX_TEST_URL: http://127.0.0.1:8180
-          MUNARIUM_MATRIX_TEST_TOKEN: mxdev
         run: |
+          set -o pipefail
           python -m pytest tests -q -rs | tee live.txt
           if grep -qi "skipped" live.txt; then echo "::error::a live client test skipped while a Matrix was running"; exit 1; fi
       - name: dotnet (live)
         working-directory: clients/dotnet
-        env:
-          MUNARIUM_MATRIX_TEST_URL: http://127.0.0.1:8180
-          MUNARIUM_MATRIX_TEST_TOKEN: mxdev
-        run: dotnet test tests/Ioka.Munarium.Matrix.Client.Tests --no-build -v n | tee live.txt; ! grep -qi "skipped" live.txt
+        run: |
+          set -o pipefail
+          dotnet test tests/Ioka.Munarium.Matrix.Client.Tests --no-build -v n | tee live.txt
+          ! grep -qi "skipped" live.txt
       - name: java (live)
         working-directory: clients/java
-        env:
-          MUNARIUM_MATRIX_TEST_URL: http://127.0.0.1:8180
-          MUNARIUM_MATRIX_TEST_TOKEN: mxdev
         run: ./gradlew test --no-daemon --rerun-tasks -q
       - name: matrix log on failure
         if: failure()
         run: tail -100 matrix.log || true
+      - name: stop the clients job's Matrix
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/matrix-clients.pid"; then
+            kill "$(cat "$RUNNER_TEMP/matrix-clients.pid")" || true
+          fi

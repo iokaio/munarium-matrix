@@ -67,7 +67,11 @@ public final class MatrixClient implements AutoCloseable {
     private final String uid;
 
     public MatrixClient(MatrixClientOptions options) {
-        this.http = HttpClient.newBuilder().connectTimeout(options.connectTimeout()).build();
+        var builder = HttpClient.newBuilder().connectTimeout(options.connectTimeout());
+        if (options.caBundleFile() != null) {
+            builder.sslContext(MatrixTrust.withCaBundle(options.caBundleFile()));
+        }
+        this.http = builder.build();
         this.base = options.endpoint().replaceAll("/+$", "");
         this.requestTimeout = options.requestTimeout();
         this.token = options.token();

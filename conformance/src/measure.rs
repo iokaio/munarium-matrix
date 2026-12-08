@@ -43,14 +43,11 @@
 
 #[cfg(test)]
 mod harness {
+    use crate::rest_url;
     use std::time::Instant;
 
     fn env(name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-    }
-
-    fn rest_url() -> String {
-        env("MUNARIUM_MATRIX_TEST_URL").unwrap_or_else(|| "http://localhost:8180".into())
     }
 
     fn token() -> String {
@@ -174,7 +171,7 @@ mod harness {
         let contract = env("MUNARIUM_MATRIX_MEASURE_CONTRACT")
             .unwrap_or_else(|| "open-pipeline-by-region".into());
         let as_of = env("MUNARIUM_MATRIX_MEASURE_AS_OF").unwrap_or_else(|| "2026-06-30".into());
-        let http = reqwest::Client::new();
+        let http = crate::transport::http_client();
 
         // ---- 1. N executes, straight at Matrix ------------------------------
         let mut wall = Vec::with_capacity(n);

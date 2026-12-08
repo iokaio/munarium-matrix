@@ -46,7 +46,9 @@ def declaration() -> QueryDocument:
 
 def main() -> None:
     with MatrixClient(
-        os.environ["MUNARIUM_MATRIX_URL"], token=os.environ["MUNARIUM_MATRIX_TOKEN"]
+        os.environ["MUNARIUM_MATRIX_URL"],
+        token=os.environ["MUNARIUM_MATRIX_TOKEN"],
+        ca_bundle_file=os.environ.get("MUNARIUM_MATRIX_CA_BUNDLE_FILE"),
     ) as client:
         client.apply_query_document(declaration())
         print(

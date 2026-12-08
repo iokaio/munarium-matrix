@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
+import certifi
 import httpx
 
 from ._query_documents import QueryDocument, QueryDocumentSlice, decode_slices
@@ -306,9 +309,22 @@ class _Base:
         token: str | None = None,
         uid: str | None = None,
         timeout: float = DEFAULT_TIMEOUT,
+        ca_bundle_file: str | os.PathLike[str] | None = None,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._timeout = timeout
+        self._verify: bool | ssl.SSLContext = True
+        if ca_bundle_file is not None:
+            # Start with the roots httpx uses by default, including its
+            # environment overrides, before adding the Matrix trust anchors.
+            if cafile := os.environ.get("SSL_CERT_FILE"):
+                context = ssl.create_default_context(cafile=cafile)
+            elif capath := os.environ.get("SSL_CERT_DIR"):
+                context = ssl.create_default_context(capath=capath)
+            else:
+                context = ssl.create_default_context(cafile=certifi.where())
+            context.load_verify_locations(cafile=os.fspath(ca_bundle_file))
+            self._verify = context
         headers: dict[str, str] = {}
         if token:
             headers["authorization"] = f"Bearer {token}"
@@ -328,7 +344,9 @@ class MatrixClient(_Base):
 
     def __init__(self, base_url: str, **kwargs: Any) -> None:
         super().__init__(base_url, **kwargs)
-        self._http = httpx.Client(timeout=self._timeout, headers=self._headers)
+        self._http = httpx.Client(
+            timeout=self._timeout, headers=self._headers, verify=self._verify
+        )
 
     def __enter__(self) -> Self:
         return self
@@ -618,7 +636,9 @@ class AsyncMatrixClient(_Base):
 
     def __init__(self, base_url: str, **kwargs: Any) -> None:
         super().__init__(base_url, **kwargs)
-        self._http = httpx.AsyncClient(timeout=self._timeout, headers=self._headers)
+        self._http = httpx.AsyncClient(
+            timeout=self._timeout, headers=self._headers, verify=self._verify
+        )
 
     async def __aenter__(self) -> Self:
         return self

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import io.ioka.munarium.matrix.examples.QueryDocumentExample;
+import java.nio.file.Path;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
@@ -34,8 +35,10 @@ class LiveMatrixTest {
         }
 
         System.out.println("LIVE: " + URL_VAR + "=" + url);
-        try (var mx = new MatrixClient(
-                MatrixClientOptions.of(url).withToken(System.getenv(TOKEN_VAR)))) {
+        var options = MatrixClientOptions.of(url).withToken(System.getenv(TOKEN_VAR));
+        String bundle = System.getenv("MUNARIUM_MATRIX_CA_BUNDLE_FILE");
+        if (bundle != null) options = options.withCaBundleFile(Path.of(bundle));
+        try (var mx = new MatrixClient(options)) {
             Version version = mx.version();
             assertNotNull(version.version());
             assertFalse(version.version().isBlank());

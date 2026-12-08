@@ -22,9 +22,9 @@ python -m pip install ./clients/python
 PyPI had **1.5.3** as of 2026-12-07. Its API is the same as 1.5.2, which added
 folder-source and query-document helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
-One runtime dependency, `httpx` — the same choice the server's Python client
-made, for the same reasons: one library for sync and async, a timeout that is
-not optional, and no transitive surprise.
+`httpx` supplies the synchronous and asynchronous HTTP transports. Starting
+in 1.6.0, `certifi` is also a direct dependency so connections using a private CA
+bundle retain HTTPX's default public roots.
 
 ## Use
 
@@ -53,6 +53,19 @@ from munarium_matrix import AsyncMatrixClient
 async with AsyncMatrixClient("https://matrix.example", token="...") as mx:
     await mx.sync("crm")
 ```
+
+### Trust a private CA
+
+Starting in 1.6.0, both clients accept `ca_bundle_file` as a path to a PEM
+bundle. The certificates extend HTTPX's usual roots. The URL host must match
+the server certificate.
+
+```python
+with MatrixClient("https://matrix.example", ca_bundle_file="ca.pem") as mx:
+    print(mx.version())
+```
+
+Use an explicit `http://` URL for a Matrix listener configured for plaintext.
 
 ### Query documents
 
@@ -84,10 +97,10 @@ source = FolderSource(
     include=("**/*.md",),
     exclude=("drafts/**",),
 )
-with MatrixClient("http://127.0.0.1:18190", token="rw-token") as mx:
+with MatrixClient("https://matrix.example", token="rw-token") as mx:
     mx.apply(source.to_json())
     mx.sync_documents("docs")
-with MatrixClient("http://127.0.0.1:18190", token="mgmt-token") as mx:
+with MatrixClient("https://matrix.example", token="mgmt-token") as mx:
     print(mx.document_status("docs", "report.md"))
     print(mx.document_skips("docs"))
 ```

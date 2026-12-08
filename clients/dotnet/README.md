@@ -86,6 +86,25 @@ if (outcome.Failed > 0)
 }
 ```
 
+### Trust a private CA
+
+Starting in 1.6.0, set `CaBundleFile` to add PEM certificates to the trust
+used by the Matrix-owned transport. The URL host must match the server
+certificate.
+
+```csharp
+using var mx = new MatrixClient(new MatrixClientOptions
+{
+    Endpoint = "https://matrix.example",
+    CaBundleFile = "ca.pem",
+});
+var version = await mx.VersionAsync();
+```
+
+If you supply an `HttpClient`, configure trust on that client and leave
+`CaBundleFile` unset. Use an explicit `http://` URL for a Matrix listener
+configured for plaintext.
+
 ### Query documents
 
 The [query-document example](examples/QueryDocumentExample.cs) declares two

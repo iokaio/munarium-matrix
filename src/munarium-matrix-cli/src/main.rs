@@ -11,6 +11,9 @@
 use munarium_matrix_client::MatrixClient;
 use munarium_matrix_types::{parse_asset, validate};
 
+const DEFAULT_URL: &str = "https://localhost:8180";
+const CA_BUNDLE_ENV: &str = "MUNARIUM_MATRIX_CA_BUNDLE_FILE";
+
 const USAGE: &str = r#"mxctl — Munarium Matrix operator CLI
 
 USAGE
@@ -44,7 +47,8 @@ COMMANDS
   mappings rollback <name> --decision <id>     Supersede every proposal with its prior value
 
 ENVIRONMENT
-  MUNARIUM_MATRIX_URL        Base URL (default http://localhost:8180)
+  MUNARIUM_MATRIX_URL        Base URL (default https://localhost:8180)
+  MUNARIUM_MATRIX_CA_BUNDLE_FILE  Additional PEM trust anchors
   MUNARIUM_MATRIX_TOKEN      Bearer token
 
 EXIT CODES
@@ -75,11 +79,18 @@ fn has(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-fn client() -> MatrixClient {
-    let url = std::env::var("MUNARIUM_MATRIX_URL")
-        .unwrap_or_else(|_| "http://localhost:8180".to_string());
+fn matrix_url(lookup: impl FnOnce(&str) -> Option<String>) -> String {
+    lookup("MUNARIUM_MATRIX_URL").unwrap_or_else(|| DEFAULT_URL.to_string())
+}
+
+fn client() -> Result<MatrixClient, String> {
+    let url = matrix_url(|key| std::env::var(key).ok());
     let token = std::env::var("MUNARIUM_MATRIX_TOKEN").ok();
-    MatrixClient::new(&url, token.as_deref())
+    match std::env::var_os(CA_BUNDLE_ENV) {
+        Some(path) => MatrixClient::with_ca_bundle_file(&url, token.as_deref(), path)
+            .map_err(|error| format!("{CA_BUNDLE_ENV}: {error}")),
+        None => Ok(MatrixClient::new(&url, token.as_deref())),
+    }
 }
 
 fn kind_path(kind: &str) -> Option<&'static str> {
@@ -101,9 +112,21 @@ async fn run(args: &[String]) -> i32 {
         return 2;
     };
 
+    macro_rules! matrix_client {
+        () => {
+            match client() {
+                Ok(client) => client,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return 1;
+                }
+            }
+        };
+    }
+
     match cmd {
         "query-documents" => {
-            let client = client();
+            let client = matrix_client!();
             match (args.get(1).map(String::as_str), args.get(2)) {
                 (Some("run"), Some(name)) => {
                     let Some(slice) = flag(args, "--slice") else {
@@ -145,7 +168,7 @@ async fn run(args: &[String]) -> i32 {
                 eprintln!("sync-documents needs a document source name");
                 return 2;
             };
-            match client().sync_documents(source).await {
+            match matrix_client!().sync_documents(source).await {
                 Ok(result) => {
                     println!("{}", result.jobs.join("\n"));
                     0
@@ -158,7 +181,7 @@ async fn run(args: &[String]) -> i32 {
         }
 
         "document-denials" => {
-            let client = client();
+            let client = matrix_client!();
             let result = match args.get(1).map(String::as_str) {
                 Some("list") => client
                     .document_denials(flag(args, "--after"), 100)
@@ -192,7 +215,7 @@ async fn run(args: &[String]) -> i32 {
                 eprintln!("reset-document-pass needs a document source name");
                 return 2;
             };
-            match client().reset_document_pass(source).await {
+            match matrix_client!().reset_document_pass(source).await {
                 Ok(result) => {
                     println!("{result}");
                     0
@@ -270,7 +293,7 @@ async fn run(args: &[String]) -> i32 {
                     return 3;
                 }
             }
-            match client().apply(&yaml).await {
+            match matrix_client!().apply(&yaml).await {
                 Ok(r) => {
                     println!(
                         "{} {} {}",
@@ -297,7 +320,7 @@ async fn run(args: &[String]) -> i32 {
                 eprintln!("verify needs a contract name");
                 return 2;
             };
-            match client().verify(name).await {
+            match matrix_client!().verify(name).await {
                 Ok(r) => {
                     for q in &r.questions {
                         println!("{:<6} {}", if q.ok { "ok" } else { "FAIL" }, q.question);
@@ -326,7 +349,7 @@ async fn run(args: &[String]) -> i32 {
                 eprintln!("verify-view needs a metric view name");
                 return 2;
             };
-            match client().verify_view(name).await {
+            match matrix_client!().verify_view(name).await {
                 Ok(r) => {
                     for q in &r.questions {
                         println!("{:<6} {}", if q.ok { "ok" } else { "FAIL" }, q.question);
@@ -358,7 +381,7 @@ async fn run(args: &[String]) -> i32 {
                 eprintln!("sync needs a data source name");
                 return 2;
             };
-            match client().sync(name).await {
+            match matrix_client!().sync(name).await {
                 Ok(r) => {
                     println!("{}", r.detail);
                     for j in &r.jobs {
@@ -414,13 +437,13 @@ async fn run(args: &[String]) -> i32 {
                 }
             };
             let result = match sub {
-                "status" => client().promotion_status(name).await.map(|s| {
+                "status" => matrix_client!().promotion_status(name).await.map(|s| {
                     print_status(&s);
                     0
                 }),
                 "history" => {
                     let limit = flag(args, "--limit").and_then(|s| s.parse::<i64>().ok());
-                    client().gate_history(name, limit).await.map(|h| {
+                    matrix_client!().gate_history(name, limit).await.map(|h| {
                         println!("mapping   {}", h.mapping);
                         println!(
                             "gates     identity >= {:.4}   value >= {:.4}",
@@ -471,7 +494,7 @@ this command to see which past runs                              the new number 
                     if let Some(code) = need_decision("promote") {
                         return code;
                     }
-                    client()
+                    matrix_client!()
                         .promote(name, decision.unwrap(), flag(args, "--reason"))
                         .await
                         .map(|s| {
@@ -483,16 +506,19 @@ this command to see which past runs                              the new number 
                     if let Some(code) = need_decision("demote") {
                         return code;
                     }
-                    client().demote(name, decision.unwrap()).await.map(|s| {
-                        print_status(&s);
-                        0
-                    })
+                    matrix_client!()
+                        .demote(name, decision.unwrap())
+                        .await
+                        .map(|s| {
+                            print_status(&s);
+                            0
+                        })
                 }
                 "rollback" => {
                     if let Some(code) = need_decision("rollback") {
                         return code;
                     }
-                    client().rollback(name, decision.unwrap()).await.map(|r| {
+                    matrix_client!().rollback(name, decision.unwrap()).await.map(|r| {
                         println!(
                             "{}: superseded {}  skipped (no prior value) {}  already rolled back {}  disputed {}",
                             r.mapping, r.superseded, r.skipped_no_prior, r.already_rolled_back, r.disputed
@@ -519,7 +545,7 @@ this command to see which past runs                              the new number 
                 eprintln!("reconcile needs a mapping name");
                 return 2;
             };
-            match client().reconcile(name).await {
+            match matrix_client!().reconcile(name).await {
                 Ok(r) => {
                     println!("{}", r.detail);
                     for j in &r.jobs {
@@ -541,7 +567,7 @@ this command to see which past runs                              the new number 
                 );
                 return 2;
             };
-            match client().list(kind, has(args, "--all")).await {
+            match matrix_client!().list(kind, has(args, "--all")).await {
                 Ok(r) => {
                     if r.assets.is_empty() {
                         println!("(none)");
@@ -569,7 +595,7 @@ this command to see which past runs                              the new number 
                 eprintln!("info needs a kind and a name");
                 return 2;
             };
-            match client().get_yaml(kind, name).await {
+            match matrix_client!().get_yaml(kind, name).await {
                 Ok(y) => {
                     print!("{y}");
                     0
@@ -585,7 +611,7 @@ this command to see which past runs                              the new number 
             let limit = flag(args, "--limit")
                 .and_then(|l| l.parse().ok())
                 .unwrap_or(20);
-            match client().journal(limit).await {
+            match matrix_client!().journal(limit).await {
                 Ok(r) => {
                     for e in r.entries {
                         println!(
@@ -608,7 +634,7 @@ this command to see which past runs                              the new number 
             }
         }
 
-        "health" => match client().healthdata().await {
+        "health" => match matrix_client!().healthdata().await {
             Ok(r) => {
                 for s in r.sources {
                     println!(
@@ -630,7 +656,7 @@ this command to see which past runs                              the new number 
             }
         },
 
-        "version" => match client().version().await {
+        "version" => match matrix_client!().version().await {
             Ok(v) => {
                 println!(
                     "matrix {} (role {}, contract {}, target server {})",
@@ -669,6 +695,18 @@ fn print_findings(findings: &[validate::Finding]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_url_defaults_to_https_and_honors_an_explicit_http_url() {
+        assert_eq!(matrix_url(|_| None), "https://localhost:8180");
+        assert_eq!(
+            matrix_url(|key| {
+                assert_eq!(key, "MUNARIUM_MATRIX_URL");
+                Some("http://localhost:8080".into())
+            }),
+            "http://localhost:8080"
+        );
+    }
 
     #[tokio::test]
     async fn query_documents_require_a_slice_and_are_a_registry_kind() {

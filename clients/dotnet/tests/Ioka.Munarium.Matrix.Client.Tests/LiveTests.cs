@@ -57,8 +57,12 @@ public class LiveTests
     [LiveFact]
     public async Task LiveVersionAndRegistryRoundTrip()
     {
-        using var client = new MatrixClient(
-            Live.Url!, Environment.GetEnvironmentVariable(Live.TokenVar));
+        using var client = new MatrixClient(new MatrixClientOptions
+        {
+            Endpoint = Live.Url!,
+            Token = Environment.GetEnvironmentVariable(Live.TokenVar),
+            CaBundleFile = Environment.GetEnvironmentVariable("MUNARIUM_MATRIX_CA_BUNDLE_FILE"),
+        });
 
         var version = await client.VersionAsync();
         Assert.NotEmpty(version.Version);

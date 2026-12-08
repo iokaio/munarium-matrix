@@ -17,6 +17,7 @@
 
 #![cfg(test)]
 
+use crate::transport::http_client as client;
 use crate::Tier;
 
 fn base() -> Option<(String, String)> {
@@ -36,13 +37,6 @@ fn base() -> Option<(String, String)> {
 /// identity header would try to raise.
 fn mgmt_token() -> String {
     std::env::var("MUNARIUM_MATRIX_TEST_MGMT_TOKEN").unwrap_or_else(|_| "mxmgmt".into())
-}
-
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("client")
 }
 
 /// A JWT-shaped value. It verifies nowhere; a header that granted on shape
