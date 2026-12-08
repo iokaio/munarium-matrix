@@ -674,7 +674,7 @@ pub fn rows_of(block: &EvidenceBlock) -> usize {
 /// Journal a refusal raised before the budget step and hand it back. The row
 /// names the contract or view as the caller asked for it, because the asset
 /// may not have loaded.
-async fn refuse_early(
+pub(crate) async fn refuse_early(
     state: &AppState,
     caller: &Caller,
     name: &str,

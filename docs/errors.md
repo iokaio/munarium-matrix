@@ -273,7 +273,7 @@ From 1.6.0 every refused write leaves a journal row with
 `outcome = refused`, its class and its code, wherever the refusal was
 raised: before the operation started (a source or contract that is not
 registered, an asset that fails validation, an execute refused before the
-budget step) as well as after. `GET /v1/journal?refusals=true` returns those
+budget step on REST, gRPC or MCP) as well as after. `GET /v1/journal?refusals=true` returns those
 rows. See [the journal](api/rest.md#audit--mgmt).
 
 A typed refusal keeps the class and code above. Four HTTP problems that are
@@ -282,7 +282,7 @@ their status:
 
 | Journal code | Class | When |
 |---|---|---|
-| `forbidden` | denied | A role check refused the caller (`403`): `rw` for a write, `mgmt` for a management read or document-source administration. The row is filed under the caller's tenant and names the caller in `actor`. |
+| `forbidden` | denied | A role check refused the caller (`403`, or gRPC `PERMISSION_DENIED`): `rw` for a write, `mgmt` for a management read or document-source administration. The row is filed under the caller's tenant and names the caller in `actor`. |
 | `asset_invalid` | invalid | `POST /v1/assets` with YAML that does not parse (`400`) or fails validation (`422`). The row names the asset when the YAML parsed. |
 | `not_found` | not_covered | A document source or denial that does not exist (`404`). |
 | `conflict` | invalid | An apply that conflicts with an immutable version (`409`). |

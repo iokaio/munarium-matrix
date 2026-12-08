@@ -74,6 +74,7 @@ fn state(store: MatrixStore, tenant: &str, other: &str) -> Arc<AppState> {
         admin_enabled: false,
         boot_secret: "test-boot-secret".into(),
         operator: None,
+        transport: crate::tls::Transport::plaintext(),
     };
     AppState::new(config, store)
 }
@@ -486,4 +487,153 @@ async fn refusal_journal_the_migration_moves_legacy_messages_out_of_run_id() {
             .await
             .unwrap();
     }
+}
+
+async fn all_rows(state: &Arc<AppState>, tenant: &str) -> Vec<JournalEntry> {
+    state
+        .store
+        .list_journal(
+            tenant,
+            &JournalQuery {
+                limit: 500,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// The console matches its own action to Matrix's journal row by the
+/// request id it sends. Every journaled document-source, denial,
+/// query-document and MCP route keeps `x-munarium-request-id` on its row,
+/// refused or ok, and a denial acknowledgement names the denial in
+/// `asset_ref` rather than passing it off as a request id.
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_every_journaled_route_keeps_the_request_id() {
+    let t = tenant("request-id");
+    let state = state(store().await, &t, &tenant("other"));
+    let json = Some("application/json");
+
+    // Document sources: two refused writes, three refused management reads.
+    for (method, path, token) in [
+        ("POST", "/v1/document-sources/missing/sync", RW),
+        ("POST", "/v1/document-sources/missing/reset-pass", MGMT),
+        ("GET", "/v1/document-sources/missing/status?itemId=x", RW),
+        ("GET", "/v1/document-sources/missing/skips", RW),
+        ("GET", "/v1/document-denials", RW),
+    ] {
+        let (status, body) = call(&state, method, path, Some(token), None, "").await;
+        assert!(status.is_client_error(), "{path}: {status} {body}");
+    }
+
+    // Denials: one that is absent (refused) and one that is acknowledged.
+    let absent = format!("ddn-{}", uuid::Uuid::new_v4());
+    let (status, _) = call(
+        &state,
+        "POST",
+        &format!("/v1/document-denials/{absent}/acknowledge"),
+        Some(MGMT),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let denial = format!("ddn-{}", uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO matrix.document_source_cursors (tenant_id, asset_ref) VALUES ($1, 'docs@1')",
+    )
+    .bind(&t)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO matrix.document_source_denials (id, tenant_id, asset_ref, item_id, reason)
+         VALUES ($1, $2, 'docs@1', 'item-1', 'deleted')",
+    )
+    .bind(&denial)
+    .bind(&t)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &state,
+        "POST",
+        &format!("/v1/document-denials/{denial}/acknowledge"),
+        Some(MGMT),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Query documents over REST: a malformed slice and a missing document.
+    for slice in ["not-a-date", "2026-01-01"] {
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/v1/query-documents/missing/runs",
+            Some(RW),
+            json,
+            &serde_json::json!({ "slice": slice }).to_string(),
+        )
+        .await;
+        assert!(status.is_client_error(), "{slice}: {status} {body}");
+    }
+
+    // MCP: a tool that is not declared is refused before execution.
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/mcp",
+        Some(RW),
+        json,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"contract.missing"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("error").is_some(), "{body}");
+
+    let rows = all_rows(&state, &t).await;
+    let find = |kind: &str, outcome: &str, via: &str| {
+        rows.iter()
+            .filter(|r| r.kind == kind && r.outcome == outcome && r.via.as_deref() == Some(via))
+            .collect::<Vec<_>>()
+    };
+    for (kind, outcome, via, count) in [
+        ("enqueue_document_sync", "refused", "api", 1),
+        ("reset_document_pass", "refused", "api", 1),
+        ("read_document_status", "refused", "api", 1),
+        ("read_document_skips", "refused", "api", 1),
+        ("read_document_denials", "refused", "api", 1),
+        ("ack_document_denial", "refused", "api", 1),
+        ("ack_document_denial", "ok", "api", 1),
+        ("enqueue_query_document", "refused", "api", 2),
+        ("execute", "refused", "mcp", 1),
+    ] {
+        let found = find(kind, outcome, via);
+        assert_eq!(found.len(), count, "{kind} {outcome} via {via}: {rows:#?}");
+        for r in found {
+            assert_eq!(
+                r.request_id.as_deref(),
+                Some("rj-request"),
+                "{kind} {outcome}: {r:#?}"
+            );
+        }
+    }
+    assert_eq!(
+        find("ack_document_denial", "refused", "api")[0]
+            .asset_ref
+            .as_deref(),
+        Some(absent.as_str())
+    );
+    assert_eq!(
+        find("ack_document_denial", "ok", "api")[0]
+            .asset_ref
+            .as_deref(),
+        Some(denial.as_str())
+    );
+    let mcp = find("execute", "refused", "mcp")[0];
+    assert_eq!(mcp.refusal_code.as_deref(), Some("contract_not_found"));
+    assert_eq!(mcp.asset_ref.as_deref(), Some("contract.missing"));
 }

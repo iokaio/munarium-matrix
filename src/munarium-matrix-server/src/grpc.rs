@@ -81,10 +81,14 @@ impl MatrixQuery for MatrixQuerySvc {
             .state
             .authenticate(bearer)
             .map_err(|p| Status::unauthenticated(p.detail))?;
-        caller
-            .require_rw()
-            .map_err(|p| Status::permission_denied(p.detail))?;
+        let request_id = metadata_str(&req, "x-munarium-request-id").map(String::from);
         let inner = req.into_inner();
+        // The role check is journaled like REST's (1.6.0).
+        let rec = crate::rest::op_record("enqueue_query_document", request_id.clone(), "grpc")
+            .asset(&inner.name);
+        crate::rest::checked(&self.state, &caller, caller.require_rw(), rec)
+            .await
+            .map_err(|e| Status::permission_denied(e.0.detail))?;
         let date = chrono::NaiveDate::parse_from_str(&inner.slice, "%Y-%m-%d");
         let outcome = match date {
             Ok(date) if date.to_string() == inner.slice => {
@@ -93,14 +97,27 @@ impl MatrixQuery for MatrixQuerySvc {
                     &caller,
                     &inner.name,
                     date,
+                    request_id,
                     "grpc",
                 )
                 .await
             }
-            _ => Err(munarium_matrix_core::Refusal::invalid(
-                "asset_invalid",
-                "slice must use YYYY-MM-DD",
-            )),
+            _ => {
+                let r = munarium_matrix_core::Refusal::invalid(
+                    "asset_invalid",
+                    "slice must use YYYY-MM-DD",
+                );
+                crate::query_documents::journal_refusal(
+                    &self.state,
+                    &caller,
+                    &inner.name,
+                    request_id,
+                    "grpc",
+                    &r,
+                )
+                .await;
+                Err(r)
+            }
         };
         use pb::run_query_document_response::Outcome;
         let outcome = match outcome {
@@ -179,12 +196,15 @@ impl MatrixQuery for MatrixQuerySvc {
             .state
             .authenticate(bearer)
             .map_err(|p| Status::unauthenticated(p.detail))?;
-        caller
-            .require_rw()
-            .map_err(|p| Status::permission_denied(p.detail))?;
         let request_id = metadata_str(&req, "x-munarium-request-id").map(String::from);
 
         let inner = req.into_inner();
+        // The role check is journaled like REST's (1.6.0).
+        let rec =
+            crate::rest::op_record("execute", request_id.clone(), "grpc").asset(&inner.contract);
+        crate::rest::checked(&self.state, &caller, caller.require_rw(), rec)
+            .await
+            .map_err(|e| Status::permission_denied(e.0.detail))?;
         let intent: QueryIntent = inner
             .intent
             .ok_or_else(|| Status::invalid_argument("intent is required"))?
@@ -494,5 +514,106 @@ mod query_document_tests {
             .err()
             .unwrap();
         assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
+
+    /// The gRPC plane journals what it refuses before the shared body runs
+    /// (1.6.0): a role check on RunQueryDocument and Execute, and a slice
+    /// that is not a date, each with the request id the caller sent.
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+    async fn refusal_journal_grpc_refusals_carry_their_code_and_request_id() {
+        use crate::config::StaticToken;
+
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL")
+            .expect("set a disposable test database URL");
+        let store = MatrixStore::connect(&url, 3).await.unwrap();
+        store.migrate().await.unwrap();
+        let tenant = format!("rj-grpc-{}", uuid::Uuid::new_v4().simple());
+        let mut config = service(Role::All).state.config.clone();
+        config.auth = AuthMode::Static(
+            [("rj-grpc-rw", "rw"), ("rj-grpc-ro", "ro")]
+                .map(|(token, role)| StaticToken {
+                    token: token.into(),
+                    tenant: tenant.clone(),
+                    role: role.into(),
+                })
+                .to_vec(),
+        );
+        let grpc = MatrixQuerySvc {
+            state: AppState::new(config, store.clone()),
+        };
+        fn signed<T>(message: T, token: &str) -> Request<T> {
+            let mut req = Request::new(message);
+            let md = req.metadata_mut();
+            md.insert("authorization", format!("Bearer {token}").parse().unwrap());
+            md.insert("x-munarium-request-id", "rj-grpc-request".parse().unwrap());
+            req
+        }
+        let run = |slice: &str| pb::RunQueryDocumentRequest {
+            name: "missing".into(),
+            slice: slice.into(),
+        };
+
+        let denied = grpc
+            .run_query_document(signed(run("2026-01-01"), "rj-grpc-ro"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let Some(pb::run_query_document_response::Outcome::Refusal(r)) = grpc
+            .run_query_document(signed(run("not-a-date"), "rj-grpc-rw"))
+            .await
+            .unwrap()
+            .into_inner()
+            .outcome
+        else {
+            panic!("a malformed slice was not refused")
+        };
+        assert_eq!(r.code, "asset_invalid");
+        let denied = grpc
+            .execute(signed(
+                ExecuteRequest {
+                    contract: "missing".into(),
+                    ..Default::default()
+                },
+                "rj-grpc-ro",
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        let rows = store
+            .list_journal(
+                &tenant,
+                &munarium_matrix_store::journal::JournalQuery {
+                    refusals_only: true,
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut seen: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                assert_eq!(r.via.as_deref(), Some("grpc"), "{r:#?}");
+                assert_eq!(r.request_id.as_deref(), Some("rj-grpc-request"), "{r:#?}");
+                assert_eq!(r.asset_ref.as_deref(), Some("missing"), "{r:#?}");
+                (
+                    r.kind.as_str(),
+                    r.refusal_code.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("enqueue_query_document", "asset_invalid"),
+                ("enqueue_query_document", "forbidden"),
+                ("execute", "forbidden"),
+            ]
+        );
     }
 }

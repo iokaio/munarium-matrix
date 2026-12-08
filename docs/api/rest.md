@@ -188,16 +188,24 @@ are not Matrix's own (see *Where the time went* above).
 | `refusals` | `true` returns only rows with a refusal code. |
 | `limit` | 1 to 500; default 100. |
 
-**Refusals are journaled** from 1.6.0. A write refused anywhere, before or
-after it started, leaves a row with `outcome = refused`, its class and its
+**Refusals are journaled** from 1.6.0. A write refused before or after it
+started leaves a row with `outcome = refused`, its class and its
 `refusal_code`: probe, introspect, sync and mapping-run scheduling, verify,
 apply (`asset_invalid` when the YAML fails), promote, demote, rollback,
-planner questions, query-document runs, document-source administration, and
-execute, including refusals before the budget step on every plane that
-executes. A `403` from a role check is journaled under the caller's tenant
-with the code `forbidden`, on writes and on management reads; that read row's
-kind is `read_journal`, `read_document_status`, `read_document_skips` or
-`read_document_denials`. A `401` is not journaled, because there is no tenant
+planner questions, query-document runs over REST and gRPC (a slice that is
+not a date included), document-source administration, and execute, including
+refusals before the budget step on REST, gRPC and MCP. An MCP `tools/call`
+refused before execution (a tool that is not declared, arguments that do not
+bind) is an `execute` row with `via = mcp`; its JSON-RPC answer is unchanged.
+A `403` from a role check is journaled under the caller's tenant with the
+code `forbidden`, on REST and gRPC writes and on management reads; that read
+row's kind is `read_journal`, `read_document_status`, `read_document_skips`
+or `read_document_denials`.
+
+Every row a REST, gRPC or MCP call journals, `ok` or refused, carries the
+caller's `x-munarium-request-id` as `request_id`, so a console can match its
+own action to Matrix's row. A denial acknowledgement names the denial in
+`asset_ref`; before 1.6.0 it was stored as the request id. A `401` is not journaled, because there is no tenant
 to file it under; it is counted in `munarium_matrix_auth_refused_total`. A
 probe of an unreachable source and a planner answer that admitted nothing now
 carry the refusal's code. The workers journal every refused job and every
@@ -206,9 +214,6 @@ reconcile pass with `via = scheduler` (`sync`, `document_sync`,
 message in its own `error_code` and `error_message` columns rather than in
 `run_id`. The journal codes that are not typed refusals are listed in
 [refusals in the journal](../errors.md#refusals-in-the-journal).
-
-The gRPC plane's own role check answers `PERMISSION_DENIED` without a journal
-row in 1.6.0; its execute refusals are journaled like REST's.
 
 ## Elsewhere
 

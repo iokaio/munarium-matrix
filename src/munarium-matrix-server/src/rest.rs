@@ -129,7 +129,7 @@ pub(crate) async fn auth(state: &AppState, headers: &HeaderMap) -> ApiResult<Cal
 pub(crate) const VIA_API: &str = "api";
 pub(crate) const VIA_ADMIN_UI: &str = "admin-ui";
 
-fn request_id(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-munarium-request-id")
         .and_then(|v| v.to_str().ok())
@@ -1825,7 +1825,11 @@ pub(crate) async fn op_promote(
 ) -> ApiResult<PromotionStatus> {
     let rec = op_record("promote", request_id.clone(), via).asset(name);
     let result = promote_inner(state, caller, name, req, request_id, via).await;
-    journal_on_error(state, caller, rec, result).await
+    journal_on_error(state, caller, rec, result).await?;
+    // Read back after the commit and outside the journaled body: the
+    // promote is already journaled `ok`, so a failed read must not add a
+    // `failed` row for the same operation.
+    op_promotion_status(state, caller, name).await
 }
 
 async fn promote_inner(
@@ -1835,7 +1839,7 @@ async fn promote_inner(
     req: &PromoteRequest,
     request_id: Option<String>,
     via: &str,
-) -> ApiResult<PromotionStatus> {
+) -> ApiResult<()> {
     let name = name.to_string();
     if req.decision_id.trim().is_empty() {
         return Err(Refusal::invalid(
@@ -1939,7 +1943,7 @@ async fn promote_inner(
             .via(via),
     )
     .await;
-    op_promotion_status(state, caller, &name).await
+    Ok(())
 }
 
 /// Who the promotion record names.
@@ -1987,7 +1991,11 @@ pub(crate) async fn op_demote(
 ) -> ApiResult<PromotionStatus> {
     let rec = op_record("demote", request_id.clone(), via).asset(name);
     let result = demote_inner(state, caller, name, req, request_id, via).await;
-    journal_on_error(state, caller, rec, result).await
+    journal_on_error(state, caller, rec, result).await?;
+    // Read back after the commit and outside the journaled body: the
+    // demote is already journaled `ok`, so a failed read must not add a
+    // `failed` row for the same operation.
+    op_promotion_status(state, caller, name).await
 }
 
 async fn demote_inner(
@@ -1997,7 +2005,7 @@ async fn demote_inner(
     req: &DecisionRequest,
     request_id: Option<String>,
     via: &str,
-) -> ApiResult<PromotionStatus> {
+) -> ApiResult<()> {
     let name = name.to_string();
     if req.decision_id.trim().is_empty() {
         return Err(Refusal::invalid("decision_required", "a demotion needs a decision id").into());
@@ -2022,7 +2030,7 @@ async fn demote_inner(
             .via(via),
     )
     .await;
-    op_promotion_status(state, caller, &name).await
+    Ok(())
 }
 
 /// `POST /v1/mappings/{name}/rollback` — supersede every claim this mapping
@@ -2834,24 +2842,202 @@ mod tests {
         assert!(broken.refusal_code.is_none() && broken.refusal_class.is_none());
     }
 
-    /// Every write route checks its role through [`checked`], so a 403 is
-    /// journaled. Read from the source, because a route that calls
-    /// `require_rw()?` directly is exactly the defect (1.5.3 journaled no
-    /// role refusal at all).
+    /// Every role check in the server's shipping code goes through
+    /// [`checked`], so a 403 is journaled. Read from the source, because a
+    /// route that calls `require_rw()?` directly is exactly the defect
+    /// (1.5.3 journaled no role refusal at all). Every `.rs` file under
+    /// `src/` is walked; test-only items and files are left out, and a new
+    /// file is covered without editing this test.
     #[test]
     fn every_role_check_on_a_route_is_journaled() {
-        for (file, src) in [
-            ("rest.rs", include_str!("rest.rs")),
-            ("document_sources.rs", include_str!("document_sources.rs")),
-            ("query_documents.rs", include_str!("query_documents.rs")),
-        ] {
-            let code = src.split("#[cfg(test)]").next().unwrap();
-            for bare in ["caller.require_rw()?", "caller.require_mgmt()?"] {
-                assert!(
-                    !code.contains(bare),
-                    "{file}: a role check that is not journaled: {bare}"
-                );
+        // The role checks that are not route 403s, each with why. A count,
+        // so a new unjournaled check in one of these files still fails.
+        const EXEMPT: &[(&str, usize, &str)] = &[
+            // The definitions of `require_rw` and `require_mgmt`.
+            ("state.rs", 2, "the role checks themselves"),
+            // `admin_auth` and the login form: a missing mgmt role there is
+            // an authentication failure that redirects to the login page,
+            // like a 401. The rw-token form field is a credential the
+            // console asks for, and its refusal is shown on the form.
+            (
+                "admin/mod.rs",
+                3,
+                "console sign-in and its rw credential field",
+            ),
+            // Return a typed refusal that their callers journal:
+            // `enqueue_slice` journals the enqueue, and the query-document
+            // worker journals a refused job.
+            (
+                "query_documents.rs",
+                3,
+                "journaled by enqueue_slice and the worker",
+            ),
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        role_check_sources(&root, &root, &mut files);
+        assert!(files.iter().any(|(f, _)| f == "rest.rs"), "walked {root:?}");
+        let mut seen = std::collections::BTreeMap::new();
+        for (file, code) in &files {
+            // Comments name the checks too (this file's `checked` does), so
+            // they are dropped before matching.
+            let flat: String = code
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or_default())
+                .flat_map(|l| l.chars())
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            for needle in [".require_rw()", ".require_mgmt()", ".has_role("] {
+                for (at, _) in flat.match_indices(needle) {
+                    let statement = flat[..at]
+                        .rfind([';', '{', '}'])
+                        .map_or(&flat[..at], |i| &flat[i + 1..at]);
+                    if !statement.contains("checked(") {
+                        *seen.entry(file.clone()).or_insert(0usize) += 1;
+                    }
+                }
             }
         }
+        for (file, count) in &seen {
+            let allowed = EXEMPT
+                .iter()
+                .find(|(f, _, _)| f == file)
+                .map_or(0, |(_, n, _)| *n);
+            assert!(
+                *count <= allowed,
+                "{file}: {count} role checks not journaled through `checked`, {allowed} exempt"
+            );
+        }
+    }
+
+    /// Every non-test source file under `dir`, as (path relative to `root`
+    /// with `/`, code with its `#[cfg(test)]` items removed). A file a
+    /// `#[cfg(test)] mod name;` declares is test-only and left out.
+    fn role_check_sources(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let mut test_files = std::collections::BTreeSet::new();
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        let mut sources = Vec::new();
+        for path in &entries {
+            if path.extension().is_some_and(|e| e == "rs") {
+                let src = std::fs::read_to_string(path).unwrap();
+                let (code, test_mods) = without_test_items(&src);
+                // `mod x;` in lib.rs, main.rs or mod.rs resolves beside it;
+                // anywhere else, in the directory named after the file.
+                let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+                let base = if ["lib", "main", "mod"].contains(&stem.as_str()) {
+                    dir.to_path_buf()
+                } else {
+                    dir.join(&stem)
+                };
+                for m in test_mods {
+                    test_files.insert(base.join(format!("{m}.rs")));
+                    test_files.insert(base.join(&m));
+                }
+                sources.push((path.clone(), code));
+            }
+        }
+        for (path, code) in sources {
+            if test_files.contains(&path) {
+                continue;
+            }
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+            out.push((rel.replace('\\', "/"), code));
+        }
+        for path in entries {
+            if path.is_dir() && !test_files.contains(&path) {
+                role_check_sources(root, &path, out);
+            }
+        }
+    }
+
+    /// `src` with every `#[cfg(test)]` item removed, and the names of the
+    /// `#[cfg(test)] mod name;` declarations. An item ends at its first
+    /// top-level `;` or at the brace that closes its body; braces inside
+    /// strings, raw strings, character literals and comments do not count.
+    fn without_test_items(src: &str) -> (String, Vec<String>) {
+        const ATTR: &str = "#[cfg(test)]";
+        let b = src.as_bytes();
+        let mut out = String::new();
+        let mut mods = Vec::new();
+        let mut rest = 0;
+        while let Some(found) = src[rest..].find(ATTR) {
+            let at = rest + found;
+            out.push_str(&src[rest..at]);
+            let item = at + ATTR.len();
+            let mut i = item;
+            let mut depth = 0usize;
+            while i < b.len() {
+                match b[i] {
+                    b'/' if b.get(i + 1) == Some(&b'/') => {
+                        while i < b.len() && b[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                    b'/' if b.get(i + 1) == Some(&b'*') => {
+                        i = src[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 1);
+                    }
+                    b'r' if matches!(b.get(i + 1), Some(b'"' | b'#'))
+                        && !b[i.saturating_sub(1)].is_ascii_alphanumeric() =>
+                    {
+                        let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let open = i + 2 + hashes;
+                        i = src[open..]
+                            .find(&close)
+                            .map_or(b.len(), |e| open + e + close.len() - 1);
+                    }
+                    b'"' => {
+                        i += 1;
+                        while i < b.len() && b[i] != b'"' {
+                            i += if b[i] == b'\\' { 2 } else { 1 };
+                        }
+                    }
+                    b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b';' if depth == 0 => {
+                        let decl = src[item..i].trim();
+                        if let Some(name) = decl
+                            .strip_prefix("pub(crate) ")
+                            .or(Some(decl))
+                            .and_then(|d| d.strip_prefix("mod "))
+                        {
+                            mods.push(name.trim().to_string());
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            rest = (i + 1).min(b.len());
+        }
+        out.push_str(&src[rest..]);
+        (out, mods)
+    }
+
+    #[test]
+    fn test_items_are_left_out_of_the_role_check_scan() {
+        let src = "fn a() { caller.require_rw()?; }\n\
+                   #[cfg(test)]\nmod t;\n\
+                   #[cfg(test)]\nmod u { fn x() { let s = \"}\"; let c = '{'; } }\n\
+                   fn b() { checked(s, c, caller.require_mgmt(), r); }\n";
+        let (code, mods) = without_test_items(src);
+        assert_eq!(mods, vec!["t".to_string()]);
+        assert!(code.contains("fn a()") && code.contains("fn b()"), "{code}");
+        assert!(!code.contains("mod u"), "{code}");
     }
 }

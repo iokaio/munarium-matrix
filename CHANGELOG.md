@@ -55,8 +55,10 @@ See [transport security](docs/security/transport.md).
   its class and code, including refusals raised before the operation started
   (an unregistered source or contract, an asset that fails validation, an
   execute refused before the budget step) and a `403` from a role check,
-  which is filed under the caller's tenant with the code `forbidden`.
-  `GET /v1/journal?refusals=true` returns them. A refused probe and a planner
+  which is filed under the caller's tenant with the code `forbidden`. This
+  covers REST, gRPC (its role checks and a malformed query-document slice)
+  and MCP `tools/call` refused before execution, which is journaled as
+  `execute` with `via = mcp`. `GET /v1/journal?refusals=true` returns them. A refused probe and a planner
   answer that admitted nothing now carry their code. A `401` is counted in
   `munarium_matrix_auth_refused_total` instead. See
   [refusals in the journal](docs/errors.md#refusals-in-the-journal).
@@ -114,6 +116,10 @@ See [transport security](docs/security/transport.md).
 - A refused or failed job no longer stores its refusal message as its
   `run_id`; `run_id` names only the run the job opened. Migration 0018 moves
   messages that 1.5 wrote there into `error_message`.
+- Document-source, denial, query-document and MCP journal rows carry the
+  caller's `x-munarium-request-id`, as the other routes' rows do. A denial
+  acknowledgement records the denial id in `asset_ref` instead of
+  `request_id`.
 - The operator console's queue report no longer fails once a sync or
   reconcile job exists. PostgreSQL 14 and later return `numeric` for the
   oldest-job age, which the store decoded as a float; the age is now cast to
