@@ -1089,6 +1089,7 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Calle
             disabled_mode: false,
             operator: Some(operator.identity),
             console_session: None,
+            decision_id: None,
         });
     }
 

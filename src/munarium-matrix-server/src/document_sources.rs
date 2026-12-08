@@ -287,7 +287,7 @@ async fn reset_pass_inner(
         }
         _ => return Err(crate::rest::stale_review().into()),
     };
-    if reset {
+    if reset || caller.decision_id.is_some() {
         state
             .store
             .journal(

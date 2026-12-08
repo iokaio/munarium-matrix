@@ -802,10 +802,12 @@ pub struct DriftedAssetRow {
     /// Registry kind, or null for a legacy apply with no recorded kind.
     pub kind: Option<String>,
     pub asset_ref: String,
-    /// The request id of the in-place apply: the decision id the console
-    /// recorded.
+    /// Caller correlation ID of the in-place apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Operator decision ID recorded separately from the caller correlation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
     pub applied_at: String,
 }
 

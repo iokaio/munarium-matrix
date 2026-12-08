@@ -119,6 +119,7 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
 pub(crate) async fn auth(state: &AppState, headers: &HeaderMap) -> ApiResult<Caller> {
     crate::operator::authenticate(state, headers)
         .await
+        .map(|caller| caller.with_decision_id(decision_id(headers)))
         .map_err(|p| {
             // Refused before there is a caller, so there is no tenant to
             // journal it under. Counted, by status, so a flood of bad tokens
@@ -146,6 +147,15 @@ pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-munarium-request-id")
         .and_then(|v| v.to_str().ok())
+        .map(String::from)
+}
+
+pub(crate) fn decision_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-munarium-decision-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .map(String::from)
 }
 
@@ -321,27 +331,23 @@ fn parse_expected_asset_version(headers: &HeaderMap) -> Result<Option<i32>, Prob
     let Some(value) = values.next() else {
         return Ok(None);
     };
-    let parsed = value
-        .to_str()
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok());
+    let parsed = match value.to_str().ok() {
+        Some("absent") => Some(0),
+        Some(version) => version.parse::<i32>().ok(),
+        None => None,
+    };
     match parsed {
         Some(version) if version >= 0 && values.next().is_none() => Ok(Some(version)),
         _ => Err(Problem::new(
             "asset-invalid",
             400,
             "invalid expected asset version",
-            "X-Munarium-Expected-Asset-Version must be one nonnegative version number",
+            "X-Munarium-Expected-Asset-Version must be one version number or absent",
         )),
     }
 }
 
 /// The body `/v1` and the admin console share. See [`op_probe`].
-///
-/// `request_id` doubles as the console's DECISION id on an apply-in-place: it
-/// is the operator's record of why the repository was not the thing that
-/// changed, and it belongs in the same journal column an API caller's
-/// correlation id would occupy — one place to look, rather than two.
 pub(crate) async fn op_apply_asset(
     state: &Arc<AppState>,
     caller: &Caller,
@@ -1939,7 +1945,9 @@ async fn promote_mapping(
 ) -> ApiResult<Json<PromotionStatus>> {
     let caller = auth(&state, &headers).await?;
     let rid = request_id(&headers);
-    let rec = op_record("promote", rid.clone(), VIA_API).asset("ClaimMapping", &name);
+    let rec = op_record("promote", rid.clone(), VIA_API)
+        .asset("ClaimMapping", &name)
+        .decision(&req.decision_id, None);
     checked(&state, &caller, caller.require_rw(), rec).await?;
     op_promote(&state, &caller, &name, &req, rid, VIA_API)
         .await
@@ -1956,7 +1964,9 @@ pub(crate) async fn op_promote(
     request_id: Option<String>,
     via: &str,
 ) -> ApiResult<PromotionStatus> {
-    let rec = op_record("promote", request_id.clone(), via).asset("ClaimMapping", name);
+    let rec = op_record("promote", request_id.clone(), via)
+        .asset("ClaimMapping", name)
+        .decision(&req.decision_id, None);
     let result = promote_inner(state, caller, name, req, request_id, via).await;
     journal_on_error(state, caller, rec, result).await?;
     // Read back after the commit and outside the journaled body: the
@@ -2129,7 +2139,9 @@ async fn demote_mapping(
 ) -> ApiResult<Json<PromotionStatus>> {
     let caller = auth(&state, &headers).await?;
     let rid = request_id(&headers);
-    let rec = op_record("demote", rid.clone(), VIA_API).asset("ClaimMapping", &name);
+    let rec = op_record("demote", rid.clone(), VIA_API)
+        .asset("ClaimMapping", &name)
+        .decision(&req.decision_id, None);
     checked(&state, &caller, caller.require_rw(), rec).await?;
     op_demote(&state, &caller, &name, &req, rid, VIA_API)
         .await
@@ -2145,7 +2157,9 @@ pub(crate) async fn op_demote(
     request_id: Option<String>,
     via: &str,
 ) -> ApiResult<PromotionStatus> {
-    let rec = op_record("demote", request_id.clone(), via).asset("ClaimMapping", name);
+    let rec = op_record("demote", request_id.clone(), via)
+        .asset("ClaimMapping", name)
+        .decision(&req.decision_id, None);
     let result = demote_inner(state, caller, name, req, request_id, via).await;
     journal_on_error(state, caller, rec, result).await?;
     // Read back after the commit and outside the journaled body: the
@@ -2223,7 +2237,9 @@ async fn rollback_mapping(
     Json(req): Json<DecisionRequest>,
 ) -> ApiResult<Json<RollbackResponse>> {
     let caller = auth(&state, &headers).await?;
-    let rec = op_record("rollback", request_id(&headers), VIA_API).asset("ClaimMapping", &name);
+    let rec = op_record("rollback", request_id(&headers), VIA_API)
+        .asset("ClaimMapping", &name)
+        .decision(&req.decision_id, None);
     checked(&state, &caller, caller.require_rw(), rec.clone()).await?;
     let result = rollback_inner(&state, &caller, name, &headers, req).await;
     journal_on_error(&state, &caller, rec, result).await

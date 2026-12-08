@@ -725,7 +725,8 @@ async fn operator_writes_are_journaled_as_the_operator() {
     let (status, body) = apply(vec![
         ("authorization", svc_ro.clone()),
         ("x-munarium-operator-token", op.clone()),
-        ("x-munarium-request-id", "decision-1".into()),
+        ("x-munarium-request-id", "request-1".into()),
+        ("x-munarium-decision-id", "decision-1".into()),
         ("x-munarium-expected-tenant", tenant.clone()),
     ])
     .await;
@@ -756,7 +757,8 @@ async fn operator_writes_are_journaled_as_the_operator() {
     );
     assert_eq!(rows[0].actor_display.as_deref(), Some("Ada Operator"));
     assert_eq!(rows[0].via.as_deref(), Some("server-console"));
-    assert_eq!(rows[0].request_id.as_deref(), Some("decision-1"));
+    assert_eq!(rows[0].request_id.as_deref(), Some("request-1"));
+    assert_eq!(rows[0].decision_id.as_deref(), Some("decision-1"));
     assert_eq!(rows[0].asset_kind.as_deref(), Some("DataSource"));
     let drifted = state.store.drifted_assets(&tenant).await.unwrap();
     assert_eq!(

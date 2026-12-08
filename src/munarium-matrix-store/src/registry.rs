@@ -226,7 +226,7 @@ impl MatrixStore {
             .bind(&meta.name)
             .fetch_one(&mut *tx)
             .await?;
-            if latest.unwrap_or(0) != expected {
+            if latest != (expected != 0).then_some(expected) {
                 return Err(StoreError::StaleReview);
             }
         }

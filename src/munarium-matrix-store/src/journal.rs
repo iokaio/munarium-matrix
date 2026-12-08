@@ -723,22 +723,29 @@ mod tests {
 /// An asset whose LATEST successful apply came through an operator console
 ///: the deployment holds bytes the repository does not, until the
 /// exported bundle lands and is applied from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DriftedAsset {
     pub kind: Option<String>,
     pub asset_ref: String,
-    /// The decision id the operator gave the console, which the console
-    /// records as the apply's request id.
+    pub request_id: Option<String>,
     pub decision_id: Option<String>,
     pub applied_at: String,
+}
+
+impl DriftedAsset {
+    /// Older consoles carried the decision in the request-id field.
+    pub fn console_decision_id(&self) -> Option<&str> {
+        self.decision_id.as_deref().or(self.request_id.as_deref())
+    }
 }
 
 // Compute both identities over successful applies before filtering to console
 // activity. Windowing the tenant's apply history avoids a separate history
 // lookup for each console row, including when many applies share a reference.
-const DRIFT_QUERY: &str = "SELECT asset_kind, asset_ref, request_id, created_at::text
+const DRIFT_QUERY: &str =
+    "SELECT asset_kind AS kind, asset_ref, request_id, decision_id, created_at::text AS applied_at
        FROM (
-             SELECT asset_kind, asset_ref, request_id, created_at, via,
+             SELECT asset_kind, asset_ref, request_id, decision_id, created_at, via,
                     max(created_at) OVER (PARTITION BY asset_ref, asset_kind) AS latest_typed,
                     max(created_at) OVER (PARTITION BY asset_ref) AS latest_untyped
                FROM matrix.journal
@@ -754,20 +761,10 @@ impl MatrixStore {
     /// A legacy console apply can only be matched by reference, so any kind
     /// clears it and the report retains its unknown kind until then.
     pub async fn drifted_assets(&self, tenant: &str) -> Result<Vec<DriftedAsset>> {
-        let rows: Vec<(Option<String>, String, Option<String>, String)> =
-            sqlx::query_as(DRIFT_QUERY)
-                .bind(tenant)
-                .bind(&CONSOLE_VIAS[..])
-                .fetch_all(self.pool())
-                .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(kind, asset_ref, decision_id, applied_at)| DriftedAsset {
-                kind,
-                asset_ref,
-                decision_id,
-                applied_at,
-            })
-            .collect())
+        Ok(sqlx::query_as(DRIFT_QUERY)
+            .bind(tenant)
+            .bind(&CONSOLE_VIAS[..])
+            .fetch_all(self.pool())
+            .await?)
     }
 }

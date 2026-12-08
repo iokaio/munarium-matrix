@@ -304,7 +304,7 @@ their status:
 | Journal code | Class | When |
 |---|---|---|
 | `forbidden` | denied | A role check refused the caller (`403`, or gRPC `PERMISSION_DENIED`): `rw` for a write, `mgmt` for a management read or document-source administration. The row is filed under the caller's tenant and names the caller in `actor`. |
-| `asset_invalid` | invalid | `POST /v1/assets` with YAML that does not parse (`400`) or fails validation (`422`). The row names the asset when the YAML parsed. |
+| `asset_invalid` | invalid | `POST /v1/assets` with invalid YAML or an invalid `X-Munarium-Expected-Asset-Version` (`400`), or an asset that fails validation (`422`). |
 | `not_found` | not_covered | A document source or denial that does not exist (`404`). |
 | `conflict` | invalid | An apply that conflicts with an immutable version (`409`). |
 

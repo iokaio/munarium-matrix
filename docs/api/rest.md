@@ -23,7 +23,7 @@ Ops (`/metrics`, liveness) is on **9190**, its own listener.
   A [typed refusal](../errors.md) travels in the body when an operation emits one.
   Malformed route or query parameters can be rejected before the handler runs.
 - Writes record redacted journal entries. A pass reset records an entry when
-  it clears an active pass.
+  it clears an active pass or the caller supplies a decision ID.
 - **Role gating is structural.** A `sync` container answers 404 on the
   registry because it does not mount those routes at all.
 
@@ -82,9 +82,11 @@ idempotent by `name@version`, and re-applying identical bytes answers
 | `GET /v1/{kind}/{name}` | The applied YAML, **verbatim** — the bytes Matrix stored, not a re-serialisation of a parse. |
 
 When applying a reviewed draft, send `X-Munarium-Expected-Asset-Version`
-with the latest version you reviewed for that kind and name, or `0` if the
-asset did not exist. A concurrent apply that advances the latest version
-causes `409 stale_review`. Versions remain immutable.
+with the latest version you reviewed for that kind and name. Send `absent`
+for a new asset. Matrix also accepts the original `0` spelling. Matrix
+checks the reviewed state in the apply transaction and returns
+`409 stale_review` if it has changed. Omit the header for an unconditional
+apply. Versions remain immutable.
 
 ## Query documents
 
@@ -251,7 +253,7 @@ an empty parameter is treated as absent.
 | `GET /v1/reports/sync-runs?source=&limit=` | Recent sync runs, newest first; `limit` 1 to 200, default 50. A stopped run carries its refusal's message. |
 | `GET /v1/reports/checkpoints?source=` | Stored sync checkpoints. |
 | `GET /v1/reports/verifications` | The latest verification on record per query contract, metric view and data view: passed, failed, fingerprint and time. |
-| `GET /v1/reports/drift` | Assets whose latest successful apply came from an operator console (`via` `admin-ui`, `server-console` or `server-console-shared`). Each entry includes `kind`, `asset_ref` (`name@version`), `applied_at` and the apply's `request_id` when present. |
+| `GET /v1/reports/drift` | Assets whose latest successful apply came from an operator console (`via` `admin-ui`, `server-console` or `server-console-shared`). Each entry includes `kind`, `asset_ref` (`name@version`), `applied_at` and the apply's `request_id` and `decision_id` when present. |
 | `GET /v1/jobs?queue=&kind=&state=&source=&cursor=&limit=` | Jobs from both queue tables, newest first. `queue` is `sync` or `reconcile`, as in the queue report; `kind` is `sync`, `document`, `query-document` or `mapping`; `state` is `queued`, `running`, `done`, `failed` or `refused`; `source` matches a source, document source, query document or mapping name, with or without `@version`. `limit` 1 to 200, default 50. Pass `next_cursor` back as `cursor` for the next page; it is absent on the last. A failed or refused job carries `error_code` and `error_message` from its own columns (migration 0018), on both queues; a query-document job recorded before 1.6.0 falls back to its stored refusal. |
 | `GET /v1/jobs/{id}` | One job. Another tenant's job is the same `404` as one that does not exist. |
 | `GET /v1/config/effective` | Every `MUNARIUM_MATRIX_` setting the process runs with: `name` without the prefix, `value`, `default`, `source` (`environment` or `default`) and `class`. A `secret` setting's value is only `present` or `absent`: the database URL, the static tokens (with this tenant's token count by role) and `SERVER_TOKEN_REF` (with its reference when it has a reference form, and whether it resolves). A `file` setting shows its configured path. Its `detail` is `present` if the process could open the file for reading at startup and `absent` for missing files, unreadable files, directories and unset paths. The status stays fixed until restart. The response exposes only the path and status for the file. The `FILE_ROOT` and `FOLDER_ROOT` directory mount paths use class `deploy` and have no `detail`. A URL setting loses any user name, password, query string and fragment. `secret_references` lists each secret reference this tenant's applied data sources and document sources name, the assets that name it, and whether it resolves now; a value that does not have a reference form is counted, not shown. `ambient_credentials` names the AWS and Azure variables the adapters read, present or absent. The transport settings (`TLS`, `TLS_CERT_FILE`, `TLS_KEY_FILE`, `OUTBOUND_TLS`, `CA_BUNDLE_FILE`) are reported the same way: a mode, or a file path, never a certificate or key. `warnings` names test hooks that are set and each transport opt-out in force. No secret value is read into the response. |
@@ -323,11 +325,13 @@ row's kind is `read_journal`, `read_document_status`, `read_document_skips`,
 `checkpoints`, `verifications`, `drift`), `read_jobs`, `read_job` or
 `read_effective_config`.
 
-Every row a REST, gRPC or MCP call journals, `ok` or refused, carries the
-caller's `x-munarium-request-id` as `request_id`, so a console can match its
-own action to Matrix's row. A denial acknowledgement names the denial in
-`asset_ref`; before 1.6.0 it was stored as the request id. A `401` is not journaled, because there is no tenant
-to file it under; it is counted in `munarium_matrix_auth_refused_total`. A
+Use `X-Munarium-Request-Id` to correlate a request with its `request_id` in
+the journal. Send `X-Munarium-Decision-Id` on a management write to record
+the operator decision separately as `decision_id`. A route with a
+`decision_id` in its body uses that value. Both fields are available on
+successful and refused operations that reached the journal. A denial
+acknowledgement records the denial ID in `asset_ref`. Matrix counts
+authentication refusals in `munarium_matrix_auth_refused_total`. A
 probe of an unreachable source and a planner answer that admitted nothing now
 carry the refusal's code. The workers journal every refused job and every
 reconcile pass with `via = scheduler` (`sync`, `document_sync`,

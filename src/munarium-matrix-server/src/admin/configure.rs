@@ -67,7 +67,7 @@ pub async fn registry(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
                     "{} <code>{}</code> (decision <code>{}</code>, {})",
                     chrome::esc(d.kind.as_deref().unwrap_or("Unknown kind")),
                     chrome::esc(&d.asset_ref),
-                    chrome::esc(d.decision_id.as_deref().unwrap_or("—")),
+                    chrome::esc(d.console_decision_id().unwrap_or("—")),
                     chrome::esc(&d.applied_at)
                 )
             })
@@ -100,7 +100,7 @@ pub async fn registry(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
                             Some(d) => format!(
                                 r#"{} decision <code>{}</code>"#,
                                 chrome::state_badge("drifted"),
-                                chrome::esc(d.decision_id.as_deref().unwrap_or("—"))
+                                chrome::esc(d.console_decision_id().unwrap_or("—"))
                             ),
                             None => "—".to_string(),
                         };
@@ -166,7 +166,7 @@ pub async fn asset(
         body.push_str(&format!(
             r#"<div class="notice">{} This version was applied in place from the console under decision <code>{}</code> ({}) and is <strong>drifted from git</strong> until the exported bundle is applied from the repository.</div>"#,
             chrome::state_badge("drifted"),
-            chrome::esc(d.decision_id.as_deref().unwrap_or("—")),
+            chrome::esc(d.console_decision_id().unwrap_or("—")),
             chrome::esc(&d.applied_at)
         ));
     }
@@ -320,7 +320,7 @@ pub async fn draft(
             &state,
             &rw,
             form.seed_source.trim(),
-            None,
+            crate::rest::request_id(&headers),
             crate::rest::VIA_ADMIN_UI,
         )
         .await;
@@ -567,11 +567,14 @@ pub async fn apply(
         Ok(c) => c,
         Err(e) => return super::notice(&admin, "author", "apply", &e),
     };
+    let decision = form.decision_id.trim().to_string();
+    let request_id = crate::rest::request_id(&headers).or_else(|| Some(decision.clone()));
+    let rw = rw.with_decision_id(Some(decision));
     match crate::rest::op_apply_asset(
         &state,
         &rw,
         &form.yaml,
-        Some(form.decision_id.trim().to_string()),
+        request_id,
         crate::rest::VIA_ADMIN_UI,
         None,
     )

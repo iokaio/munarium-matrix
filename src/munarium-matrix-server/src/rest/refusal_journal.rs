@@ -904,6 +904,7 @@ async fn refusal_journal_conditional_decisions_pin_the_review_and_record_reason(
             .find(|row| row["decision_id"] == decision_id)
             .unwrap();
         assert_eq!(row["reason"], reason);
+        assert_eq!(row["request_id"], "rj-request");
     }
 
     // Reusing the ticket for a new promotion cannot make an old review current.

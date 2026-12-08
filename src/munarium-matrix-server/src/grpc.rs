@@ -72,9 +72,10 @@ fn authenticate<T>(state: &AppState, req: &Request<T>) -> Result<crate::state::C
     let caller = state
         .authenticate(bearer)
         .map_err(|p| Status::unauthenticated(p.detail))?;
-    crate::operator::check_expected_tenant(&caller, &req.metadata().clone().into_headers())
+    let headers = req.metadata().clone().into_headers();
+    crate::operator::check_expected_tenant(&caller, &headers)
         .map_err(|_| Status::permission_denied("tenant_mismatch"))?;
-    Ok(caller)
+    Ok(caller.with_decision_id(crate::rest::decision_id(&headers)))
 }
 
 #[tonic::async_trait]
@@ -556,6 +557,10 @@ mod query_document_tests {
             let md = req.metadata_mut();
             md.insert("authorization", format!("Bearer {token}").parse().unwrap());
             md.insert("x-munarium-request-id", "rj-grpc-request".parse().unwrap());
+            md.insert(
+                "x-munarium-decision-id",
+                "rj-grpc-decision".parse().unwrap(),
+            );
             req
         }
         let run = |slice: &str| pb::RunQueryDocumentRequest {
@@ -608,6 +613,7 @@ mod query_document_tests {
             .map(|r| {
                 assert_eq!(r.via.as_deref(), Some("grpc"), "{r:#?}");
                 assert_eq!(r.request_id.as_deref(), Some("rj-grpc-request"), "{r:#?}");
+                assert_eq!(r.decision_id.as_deref(), Some("rj-grpc-decision"), "{r:#?}");
                 assert_eq!(r.asset_ref.as_deref(), Some("missing"), "{r:#?}");
                 (
                     r.kind.as_str(),

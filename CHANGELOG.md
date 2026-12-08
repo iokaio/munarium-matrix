@@ -31,9 +31,11 @@ See [transport security](docs/security/transport.md).
   acting principal so consoles can send a typed credential once.
 - Mapping decisions can pin the reviewed promotion or gate run. Document pass
   resets can pin the reviewed enumeration, and asset apply can pin the latest
-  reviewed version. A stale review returns
-  `409 stale_review`. The management journal records mapping decision IDs and
-  reasons.
+  reviewed version or require an absent asset. A stale review returns
+  `409 stale_review`.
+- Management writes can record `X-Munarium-Decision-Id` separately from
+  `X-Munarium-Request-Id`. The journal exposes both IDs and records the
+  optional reason for mapping decisions.
 
 - **Journal filters and paging.** `GET /v1/journal` accepts `from`, `to`,
   `asset`, `request_id` and `cursor`. Control roles advertise

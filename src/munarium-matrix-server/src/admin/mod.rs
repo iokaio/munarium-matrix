@@ -130,7 +130,7 @@ fn admin_auth(state: &AppState, headers: &HeaderMap) -> Result<AdminCtx, Respons
     Ok(AdminCtx {
         csrf: csrf_token(state, headers),
         view_only: view_only_requested(headers),
-        caller,
+        caller: caller.with_decision_id(crate::rest::decision_id(headers)),
     })
 }
 
@@ -152,7 +152,7 @@ fn rw_credential(state: &AppState, admin: &AdminCtx, token: &str) -> Result<Call
     if caller.tenant != admin.caller.tenant {
         return Err("that rw credential belongs to a different tenant".into());
     }
-    Ok(caller)
+    Ok(caller.with_decision_id(admin.caller.decision_id.clone()))
 }
 
 // ---------------------------------------------------------------------------

@@ -59,6 +59,10 @@ match with the bearer credential's tenant. Matrix returns `PERMISSION_DENIED`
 with message `tenant_mismatch` before a query or control operation runs if
 the value differs or appears more than once.
 
+Use `x-munarium-request-id` and `x-munarium-decision-id` request metadata to
+record the request correlation ID and operator decision ID separately in
+the journal.
+
 ## One contract
 
 Execute's contract messages mirror `contract/*.schema.json` field for field. Open

@@ -157,8 +157,15 @@ pub fn document() -> serde_json::Value {
           "schema": { "type": "string" }
         }, "ExpectedAssetVersion": {
           "name": "X-Munarium-Expected-Asset-Version", "in": "header", "required": false,
-          "description": "Latest reviewed version of the asset being applied. Use zero if absent.",
-          "schema": { "type": "integer", "format": "int32", "minimum": 0 }
+          "description": "Latest reviewed version of the kind and name being applied. Send absent for a new asset. Zero is also accepted for absence.",
+          "schema": { "oneOf": [
+            { "type": "integer", "format": "int32", "minimum": 0 },
+            { "type": "string", "enum": ["absent"] }
+          ] }
+        }, "DecisionId": {
+          "name": "X-Munarium-Decision-Id", "in": "header", "required": false,
+          "description": "Operator decision ID stored on the journal row separately from X-Munarium-Request-Id. A decision_id in the request body takes precedence.",
+          "schema": { "type": "string" }
         } },
         "schemas": schemas()
       },
@@ -351,6 +358,20 @@ pub fn document() -> serde_json::Value {
                     json!([{ "$ref": "#/components/parameters/ExpectedAssetVersion" }]);
                 post["responses"]["409"] =
                     json!({ "description": "immutable version conflict or stale_review" });
+            }
+            if let Some(post) = spec
+                .get_mut("post")
+                .filter(|_| path != "/v1/assets/validate")
+            {
+                let parameters = post
+                    .as_object_mut()
+                    .expect("post operation")
+                    .entry("parameters")
+                    .or_insert_with(|| json!([]));
+                parameters
+                    .as_array_mut()
+                    .expect("operation parameters")
+                    .push(json!({ "$ref": "#/components/parameters/DecisionId" }));
             }
             for method in ["get", "post"] {
                 if let Some(op) = spec.get_mut(method) {

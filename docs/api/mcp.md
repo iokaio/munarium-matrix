@@ -80,6 +80,9 @@ Set `X-Munarium-Expected-Tenant` to require an exact match with the credential's
 tenant. Matrix returns HTTP `403 tenant_mismatch` before dispatching the MCP
 method if the value differs or appears more than once.
 
+Use `X-Munarium-Request-Id` and `X-Munarium-Decision-Id` on a tool call to
+record the request correlation ID and decision ID separately in the journal.
+
 ## Use
 
 ```bash

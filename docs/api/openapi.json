@@ -1,15 +1,34 @@
 {
   "components": {
     "parameters": {
+      "DecisionId": {
+        "description": "Operator decision ID stored on the journal row separately from X-Munarium-Request-Id. A decision_id in the request body takes precedence.",
+        "in": "header",
+        "name": "X-Munarium-Decision-Id",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
       "ExpectedAssetVersion": {
-        "description": "Latest reviewed version of the asset being applied. Use zero if absent.",
+        "description": "Latest reviewed version of the kind and name being applied. Send absent for a new asset. Zero is also accepted for absence.",
         "in": "header",
         "name": "X-Munarium-Expected-Asset-Version",
         "required": false,
         "schema": {
-          "format": "int32",
-          "minimum": 0,
-          "type": "integer"
+          "oneOf": [
+            {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "enum": [
+                "absent"
+              ],
+              "type": "string"
+            }
+          ]
         }
       },
       "ExpectedTenant": {
@@ -458,6 +477,13 @@
           "asset_ref": {
             "type": "string"
           },
+          "decision_id": {
+            "description": "Operator decision ID recorded separately from the caller correlation ID.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kind": {
             "description": "Registry kind, or null for a legacy apply with no recorded kind.",
             "type": [
@@ -466,7 +492,7 @@
             ]
           },
           "request_id": {
-            "description": "The request id of the in-place apply: the decision id the console\nrecorded.",
+            "description": "Caller correlation ID of the in-place apply.",
             "type": [
               "string",
               "null"
@@ -2270,6 +2296,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "a JSON-RPC response; a refusal rides it as a tool error"
@@ -2323,6 +2354,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -2433,6 +2467,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -2481,6 +2518,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "evidence block"
@@ -2508,6 +2550,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2554,6 +2601,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -2615,6 +2665,9 @@
               "example": "contract",
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -2642,6 +2695,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "the proposal, its pin, and whether the plan is pinned"
@@ -2663,6 +2721,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2691,6 +2754,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2740,6 +2808,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -2788,6 +2859,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "evidence block"
@@ -2815,6 +2891,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2891,6 +2972,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2940,6 +3026,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -3057,6 +3146,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -3197,6 +3289,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "202": {
             "content": {
@@ -3501,6 +3598,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -3549,6 +3649,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -3615,6 +3720,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -3681,6 +3791,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -3719,6 +3834,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -3765,6 +3885,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -3813,6 +3936,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "evidence block"
@@ -3840,6 +3968,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -3886,6 +4019,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -3934,6 +4070,11 @@
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {

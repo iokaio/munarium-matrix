@@ -314,7 +314,7 @@ pub async fn source(
         body.push_str(&format!(
             r#"<div class="notice">{} applied in place from the console under decision <code>{}</code> — <strong>drifted from git</strong> until the exported bundle is applied from the repository.</div>"#,
             chrome::state_badge("drifted"),
-            chrome::esc(d.decision_id.as_deref().unwrap_or("—"))
+            chrome::esc(d.console_decision_id().unwrap_or("—"))
         ));
     }
     body.push_str(&chrome::pre(&asset.yaml));

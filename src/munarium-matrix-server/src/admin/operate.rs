@@ -72,29 +72,36 @@ pub async fn probe(
     axum::extract::Form(form): axum::extract::Form<ActionForm>,
 ) -> Response {
     let (admin, rw) = prepare!(state, headers, form, "sources", "probe");
-    let panel =
-        match crate::rest::op_probe(&state, &rw, &name, None, crate::rest::VIA_ADMIN_UI).await {
-            // A refusal is an ANSWER to a probe, not an error — "unreachable, and
-            // here is the typed reason" is what was asked. The detail is the
-            // adapter's own message and never a connection string: the validator
-            // refuses an inline secret in the asset, and the credential is
-            // resolved by reference at call time.
-            Ok(p) => chrome::kv(&[
-                (
-                    "reachable",
-                    chrome::state_badge(if p.reachable { "ok" } else { "unreachable" }),
-                ),
-                (
-                    "latency",
-                    p.latency_ms
-                        .map(|m| format!("{m} ms"))
-                        .unwrap_or_else(|| "—".into()),
-                ),
-                ("breaker", chrome::esc(&p.breaker)),
-                ("detail", chrome::opt(p.detail.as_deref())),
-            ]),
-            Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
-        };
+    let panel = match crate::rest::op_probe(
+        &state,
+        &rw,
+        &name,
+        crate::rest::request_id(&headers),
+        crate::rest::VIA_ADMIN_UI,
+    )
+    .await
+    {
+        // A refusal is an ANSWER to a probe, not an error — "unreachable, and
+        // here is the typed reason" is what was asked. The detail is the
+        // adapter's own message and never a connection string: the validator
+        // refuses an inline secret in the asset, and the credential is
+        // resolved by reference at call time.
+        Ok(p) => chrome::kv(&[
+            (
+                "reachable",
+                chrome::state_badge(if p.reachable { "ok" } else { "unreachable" }),
+            ),
+            (
+                "latency",
+                p.latency_ms
+                    .map(|m| format!("{m} ms"))
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            ("breaker", chrome::esc(&p.breaker)),
+            ("detail", chrome::opt(p.detail.as_deref())),
+        ]),
+        Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
+    };
     outcome_page(
         &admin,
         "sources",
@@ -111,68 +118,74 @@ pub async fn introspect(
     axum::extract::Form(form): axum::extract::Form<ActionForm>,
 ) -> Response {
     let (admin, rw) = prepare!(state, headers, form, "sources", "introspect");
-    let panel =
-        match crate::rest::op_introspect(&state, &rw, &name, None, crate::rest::VIA_ADMIN_UI).await
-        {
-            Ok(r) => {
-                let posture: Vec<Vec<String>> = r
-                    .posture
-                    .checks
-                    .iter()
-                    .map(|c| {
-                        vec![
-                            chrome::state_badge(if c.ok { "ok" } else { "failed" }),
-                            chrome::esc(&c.name),
-                            format!("required {} / observed {}", c.required, c.observed),
-                            chrome::opt(c.detail.as_deref()),
-                        ]
-                    })
-                    .collect();
-                let mut schema = Vec::new();
-                for t in &r.tables {
-                    for c in &t.columns {
-                        schema.push(vec![
-                            chrome::esc(&t.name),
-                            // Row security is reported as present or ABSENT, never
-                            // omitted: a missing field reads as "not checked", and
-                            // "this table has no row security" is a fact an
-                            // operator needs stated.
-                            chrome::state_badge(if t.row_security_enabled { "ok" } else { "idle" }),
-                            chrome::esc(&c.name),
-                            chrome::esc(&c.source_type),
-                            c.logical_type
-                                .as_deref()
-                                .map(chrome::esc)
-                                .unwrap_or_else(|| {
-                                    r#"<span class="note">no canon@1 type — unusable</span>"#.into()
-                                }),
-                            if c.nullable {
-                                "null".into()
-                            } else {
-                                String::new()
-                            },
-                        ]);
-                    }
+    let panel = match crate::rest::op_introspect(
+        &state,
+        &rw,
+        &name,
+        crate::rest::request_id(&headers),
+        crate::rest::VIA_ADMIN_UI,
+    )
+    .await
+    {
+        Ok(r) => {
+            let posture: Vec<Vec<String>> = r
+                .posture
+                .checks
+                .iter()
+                .map(|c| {
+                    vec![
+                        chrome::state_badge(if c.ok { "ok" } else { "failed" }),
+                        chrome::esc(&c.name),
+                        format!("required {} / observed {}", c.required, c.observed),
+                        chrome::opt(c.detail.as_deref()),
+                    ]
+                })
+                .collect();
+            let mut schema = Vec::new();
+            for t in &r.tables {
+                for c in &t.columns {
+                    schema.push(vec![
+                        chrome::esc(&t.name),
+                        // Row security is reported as present or ABSENT, never
+                        // omitted: a missing field reads as "not checked", and
+                        // "this table has no row security" is a fact an
+                        // operator needs stated.
+                        chrome::state_badge(if t.row_security_enabled { "ok" } else { "idle" }),
+                        chrome::esc(&c.name),
+                        chrome::esc(&c.source_type),
+                        c.logical_type
+                            .as_deref()
+                            .map(chrome::esc)
+                            .unwrap_or_else(|| {
+                                r#"<span class="note">no canon@1 type — unusable</span>"#.into()
+                            }),
+                        if c.nullable {
+                            "null".into()
+                        } else {
+                            String::new()
+                        },
+                    ]);
                 }
-                format!(
-                    "{}{}<h2>schema</h2>{}",
-                    chrome::kv(&[
-                        ("principal", chrome::esc(&r.posture.principal)),
-                        (
-                            "posture",
-                            chrome::state_badge(if r.posture.ok { "ok" } else { "failed" })
-                        ),
-                        ("fingerprint", chrome::opt(r.schema_fingerprint.as_deref())),
-                    ]),
-                    chrome::table(&["", "check", "", "detail"], &posture),
-                    chrome::table(
-                        &["table", "rls", "column", "source type", "canon@1", ""],
-                        &schema
-                    )
-                )
             }
-            Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
-        };
+            format!(
+                "{}{}<h2>schema</h2>{}",
+                chrome::kv(&[
+                    ("principal", chrome::esc(&r.posture.principal)),
+                    (
+                        "posture",
+                        chrome::state_badge(if r.posture.ok { "ok" } else { "failed" })
+                    ),
+                    ("fingerprint", chrome::opt(r.schema_fingerprint.as_deref())),
+                ]),
+                chrome::table(&["", "check", "", "detail"], &posture),
+                chrome::table(
+                    &["table", "rls", "column", "source type", "canon@1", ""],
+                    &schema
+                )
+            )
+        }
+        Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
+    };
     outcome_page(
         &admin,
         "sources",
@@ -189,25 +202,30 @@ pub async fn sync(
     axum::extract::Form(form): axum::extract::Form<ActionForm>,
 ) -> Response {
     let (admin, rw) = prepare!(state, headers, form, "sources", "sync");
-    let panel =
-        match crate::rest::op_enqueue_sync(&state, &rw, &name, None, crate::rest::VIA_ADMIN_UI)
-            .await
-        {
-            // Enqueued, not run. A sync takes minutes and belongs to the sync
-            // role's queue; the console hands back the job ids and points at the
-            // page that watches them, rather than pretending the click finished
-            // the work.
-            Ok(j) => format!(
-                "{}<div class=\"legend\">{} — watch them on {}</div>",
-                chrome::kv(&[
-                    ("accepted", j.accepted.to_string()),
-                    ("jobs", chrome::esc(&j.jobs.join(", "))),
-                ]),
-                chrome::esc(&j.detail),
-                chrome::link("/admin/runs", "runs")
-            ),
-            Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
-        };
+    let panel = match crate::rest::op_enqueue_sync(
+        &state,
+        &rw,
+        &name,
+        crate::rest::request_id(&headers),
+        crate::rest::VIA_ADMIN_UI,
+    )
+    .await
+    {
+        // Enqueued, not run. A sync takes minutes and belongs to the sync
+        // role's queue; the console hands back the job ids and points at the
+        // page that watches them, rather than pretending the click finished
+        // the work.
+        Ok(j) => format!(
+            "{}<div class=\"legend\">{} — watch them on {}</div>",
+            chrome::kv(&[
+                ("accepted", j.accepted.to_string()),
+                ("jobs", chrome::esc(&j.jobs.join(", "))),
+            ]),
+            chrome::esc(&j.detail),
+            chrome::link("/admin/runs", "runs")
+        ),
+        Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
+    };
     outcome_page(
         &admin,
         "sources",
@@ -236,42 +254,47 @@ pub async fn verify(
             "verification runs on the query role; this container serves the control plane",
         );
     }
-    let panel =
-        match crate::rest::op_verify_contract(&state, &rw, &name, None, crate::rest::VIA_ADMIN_UI)
-            .await
-        {
-            Ok(v) => {
-                let rows: Vec<Vec<String>> = v
-                    .questions
-                    .iter()
-                    .map(|q| {
-                        vec![
-                            chrome::state_badge(if q.ok { "ok" } else { "failed" }),
-                            chrome::esc(&q.question),
-                            q.rows.map(|r| r.to_string()).unwrap_or_default(),
-                            chrome::esc(&q.failures.join("; ")),
-                        ]
-                    })
-                    .collect();
-                format!(
-                    "{}{}",
-                    chrome::kv(&[
-                        ("contract", chrome::esc(&v.contract)),
-                        ("passed", v.passed.to_string()),
-                        (
-                            "failed",
-                            format!(
-                                "{} {}",
-                                v.failed,
-                                chrome::state_badge(if v.failed == 0 { "ok" } else { "failed" })
-                            )
-                        ),
-                    ]),
-                    chrome::table(&["", "question", "rows", "failures"], &rows)
-                )
-            }
-            Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
-        };
+    let panel = match crate::rest::op_verify_contract(
+        &state,
+        &rw,
+        &name,
+        crate::rest::request_id(&headers),
+        crate::rest::VIA_ADMIN_UI,
+    )
+    .await
+    {
+        Ok(v) => {
+            let rows: Vec<Vec<String>> = v
+                .questions
+                .iter()
+                .map(|q| {
+                    vec![
+                        chrome::state_badge(if q.ok { "ok" } else { "failed" }),
+                        chrome::esc(&q.question),
+                        q.rows.map(|r| r.to_string()).unwrap_or_default(),
+                        chrome::esc(&q.failures.join("; ")),
+                    ]
+                })
+                .collect();
+            format!(
+                "{}{}",
+                chrome::kv(&[
+                    ("contract", chrome::esc(&v.contract)),
+                    ("passed", v.passed.to_string()),
+                    (
+                        "failed",
+                        format!(
+                            "{} {}",
+                            v.failed,
+                            chrome::state_badge(if v.failed == 0 { "ok" } else { "failed" })
+                        )
+                    ),
+                ]),
+                chrome::table(&["", "question", "rows", "failures"], &rows)
+            )
+        }
+        Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
+    };
     outcome_page(
         &admin,
         "verification",
@@ -288,17 +311,22 @@ pub async fn run_mapping(
     axum::extract::Form(form): axum::extract::Form<ActionForm>,
 ) -> Response {
     let (admin, rw) = prepare!(state, headers, form, "mappings", "run");
-    let panel =
-        match crate::rest::op_enqueue_mapping(&state, &rw, &name, None, crate::rest::VIA_ADMIN_UI)
-            .await
-        {
-            Ok(j) => chrome::kv(&[
-                ("accepted", j.accepted.to_string()),
-                ("jobs", chrome::esc(&j.jobs.join(", "))),
-                ("detail", chrome::esc(&j.detail)),
-            ]),
-            Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
-        };
+    let panel = match crate::rest::op_enqueue_mapping(
+        &state,
+        &rw,
+        &name,
+        crate::rest::request_id(&headers),
+        crate::rest::VIA_ADMIN_UI,
+    )
+    .await
+    {
+        Ok(j) => chrome::kv(&[
+            ("accepted", j.accepted.to_string()),
+            ("jobs", chrome::esc(&j.jobs.join(", "))),
+            ("detail", chrome::esc(&j.detail)),
+        ]),
+        Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
+    };
     outcome_page(
         &admin,
         "mappings",
@@ -324,20 +352,26 @@ pub async fn promote(
     // Every gate lives inside `op_promote`, checked at the moment of the
     // decision against the latest completed run. This page cannot promote past
     // one, and a refusal arrives naming the gate and the numbers.
-    let panel =
-        match crate::rest::op_promote(&state, &rw, &name, &req, None, crate::rest::VIA_ADMIN_UI)
-            .await
-        {
-            Ok(s) => chrome::kv(&[
-                (
-                    "state",
-                    chrome::state_badge(if s.promoted { "promoted" } else { "shadow" }),
-                ),
-                ("decision", chrome::opt(s.decision_id.as_deref())),
-                ("since", chrome::opt(s.promoted_at.as_deref())),
-            ]),
-            Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
-        };
+    let panel = match crate::rest::op_promote(
+        &state,
+        &rw,
+        &name,
+        &req,
+        crate::rest::request_id(&headers),
+        crate::rest::VIA_ADMIN_UI,
+    )
+    .await
+    {
+        Ok(s) => chrome::kv(&[
+            (
+                "state",
+                chrome::state_badge(if s.promoted { "promoted" } else { "shadow" }),
+            ),
+            ("decision", chrome::opt(s.decision_id.as_deref())),
+            ("since", chrome::opt(s.promoted_at.as_deref())),
+        ]),
+        Err(e) => format!(r#"<div class="notice">{}</div>"#, chrome::esc(&e.0.detail)),
+    };
     outcome_page(
         &admin,
         "mappings",
@@ -367,7 +401,7 @@ pub async fn demote(
         &rw,
         &name,
         &req,
-        None,
+        crate::rest::request_id(&headers),
         crate::rest::VIA_ADMIN_UI,
     )
     .await

@@ -25,6 +25,8 @@ pub struct Caller {
     /// The Server console session a shared-credential call names
     /// (`X-Munarium-Console-Session`). Unverified, and recorded as such.
     pub console_session: Option<String>,
+    /// Optional audit label supplied with this request.
+    pub(crate) decision_id: Option<String>,
 }
 
 /// Who an operator token says the person is, after verification.
@@ -50,7 +52,13 @@ impl Caller {
             disabled_mode: false,
             operator: None,
             console_session: None,
+            decision_id: None,
         }
+    }
+
+    pub(crate) fn with_decision_id(mut self, decision_id: Option<String>) -> Self {
+        self.decision_id = decision_id;
+        self
     }
 
     pub fn has_role(&self, role: &str) -> bool {
@@ -93,7 +101,11 @@ impl Caller {
     /// decided by how the caller authenticated, not by the route. A static
     /// caller keeps an actor the call site chose (promote's recorded actor)
     /// and its `via`.
-    pub fn stamp(&self, rec: JournalRecord) -> JournalRecord {
+    pub fn stamp(&self, mut rec: JournalRecord) -> JournalRecord {
+        // A route with a decision in its body sets that field on the record.
+        if rec.decision_id.is_none() {
+            rec.decision_id = self.decision_id.clone();
+        }
         if let Some(op) = &self.operator {
             rec.actor(Some(self.actor()))
                 .actor_display(op.display.clone())
@@ -420,6 +432,16 @@ mod tests {
         assert_eq!(rec.actor.as_deref(), Some("acme:rw"));
         assert_eq!(rec.via.as_deref(), Some("api"));
         assert!(rec.actor_display.is_none() && rec.console_session.is_none());
+        assert!(rec.decision_id.is_none());
+        let rec = Caller::new("acme", "rw")
+            .with_decision_id(Some("header-decision".into()))
+            .stamp(
+                base()
+                    .request(Some("request".into()))
+                    .decision("body-decision", None),
+            );
+        assert_eq!(rec.request_id.as_deref(), Some("request"));
+        assert_eq!(rec.decision_id.as_deref(), Some("body-decision"));
         // ... and an actor the call site chose (promote's) is kept.
         let rec = Caller::new("acme", "rw").stamp(base().actor(Some("named".into())));
         assert_eq!(rec.actor.as_deref(), Some("named"));

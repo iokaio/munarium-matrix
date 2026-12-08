@@ -3,7 +3,9 @@
 
 #![cfg(test)]
 
-use munarium_matrix_types::dto::{ApplyResponse, DriftReport, ValidateResponse};
+use munarium_matrix_types::dto::{
+    ApplyResponse, DriftReport, JournalListResponse, ValidateResponse,
+};
 use munarium_matrix_types::{parse_asset, Asset};
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -156,6 +158,7 @@ async fn author_seed_validate_and_apply_over_http() {
     };
     let decision = format!("author-decision-{run}");
     let console_apply: ApplyResponse = apply()
+        .header("x-munarium-expected-asset-version", "absent")
         .header("x-munarium-console-session", "legacy")
         .header("x-munarium-request-id", &decision)
         .send()
@@ -190,6 +193,71 @@ async fn author_seed_validate_and_apply_over_http() {
         .find(|row| row.asset_ref == console_apply.asset_ref)
         .expect("console apply raises drift");
     assert_eq!(row.request_id.as_deref(), Some(decision.as_str()));
+    let rejected = apply()
+        .header("x-munarium-expected-asset-version", "absent")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["refusal"]["code"],
+        "stale_review"
+    );
+    assert_eq!(
+        drift()
+            .await
+            .assets
+            .iter()
+            .find(|entry| entry.asset_ref == console_apply.asset_ref),
+        Some(row),
+        "a stale apply leaves the reviewed asset's drift entry unchanged",
+    );
+
+    let request = format!("author-request-{run}");
+    let audited: ApplyResponse = apply()
+        .header("x-munarium-expected-asset-version", "1")
+        .header("x-munarium-console-session", "legacy")
+        .header("x-munarium-request-id", &request)
+        .header("x-munarium-decision-id", &decision)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(audited.unchanged);
+    let journal: JournalListResponse = client
+        .get(format!("{url}/v1/journal"))
+        .bearer_auth(&mgmt)
+        .query(&[("request_id", request.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(journal.entries.len(), 1);
+    let entry = &journal.entries[0];
+    assert_eq!(entry.kind, "apply");
+    assert_eq!(
+        entry.asset_ref.as_deref(),
+        Some(console_apply.asset_ref.as_str())
+    );
+    assert_eq!(entry.request_id.as_deref(), Some(request.as_str()));
+    assert_eq!(entry.decision_id.as_deref(), Some(decision.as_str()));
+    let report = drift().await;
+    let row = report
+        .assets
+        .iter()
+        .find(|row| row.asset_ref == audited.asset_ref)
+        .expect("correlated console apply preserves drift");
+    assert_eq!(row.request_id.as_deref(), Some(request.as_str()));
+    assert_eq!(row.decision_id.as_deref(), Some(decision.as_str()));
+
     let api_apply: ApplyResponse = apply()
         .send()
         .await
