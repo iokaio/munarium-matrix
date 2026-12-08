@@ -637,8 +637,28 @@ mod tests {
             assert_eq!(content["text/yaml"]["schema"]["type"], "string", "{detail}");
         }
 
+        check(
+            "post",
+            "/v1/datasources/{name}/probe",
+            "200",
+            wire::<ProbeResponse>(json!({
+                "principal": principal, "source": "demo-db", "reachable": true, "breaker": "closed"
+            })),
+        );
+        check(
+            "post",
+            "/v1/datasources/{name}/introspect",
+            "200",
+            wire::<IntrospectResponse>(json!({
+                "principal": principal, "source": "demo-db",
+                "posture": {"ok": true, "principal": "source-reader", "checks": []},
+                "tables": []
+            })),
+        );
+
         let verified = wire::<VerifyResponse>(json!({
-            "contract": "demo@1", "passed": 1, "failed": 1, "fingerprint": "sha256:abc",
+            "principal": principal, "contract": "demo@1",
+            "passed": 1, "failed": 1, "fingerprint": "sha256:abc",
             "questions": [
                 {"question": "Count rows", "ok": true, "rows": 1, "logical_result_hash": "sha256:def", "failures": []},
                 {"question": "Count orders", "ok": false, "failures": ["unexpected result"]}
@@ -721,8 +741,9 @@ mod tests {
                 ]
             })),
         );
-        let job =
-            wire::<JobAccepted>(json!({"accepted": 1, "jobs": ["demo-job"], "detail": "queued"}));
+        let job = wire::<JobAccepted>(json!({
+            "principal": principal, "accepted": 1, "jobs": ["demo-job"], "detail": "queued"
+        }));
         check("post", "/v1/datasources/{name}/sync", "200", job.clone());
         check(
             "post",

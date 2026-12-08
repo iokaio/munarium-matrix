@@ -768,6 +768,10 @@
           "posture": {
             "$ref": "#/components/schemas/RolePostureReport"
           },
+          "principal": {
+            "$ref": "#/components/schemas/WhoAmIResponse",
+            "description": "Who Matrix authenticated for this operation."
+          },
           "schema_fingerprint": {
             "type": [
               "string",
@@ -805,6 +809,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/WhoAmIResponse",
+            "description": "Who Matrix authenticated for this operation."
           }
         },
         "required": [
@@ -1352,6 +1360,10 @@
               "integer",
               "null"
             ]
+          },
+          "principal": {
+            "$ref": "#/components/schemas/WhoAmIResponse",
+            "description": "Who Matrix authenticated for this operation."
           },
           "reachable": {
             "type": "boolean"
@@ -2082,6 +2094,10 @@
           "passed": {
             "minimum": 0,
             "type": "integer"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/WhoAmIResponse",
+            "description": "Who Matrix authenticated for this operation."
           },
           "questions": {
             "items": {

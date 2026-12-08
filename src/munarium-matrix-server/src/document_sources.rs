@@ -199,6 +199,7 @@ async fn enqueue_inner(
     Ok((
         StatusCode::ACCEPTED,
         Json(JobAccepted {
+            principal: Some(crate::rest::principal(caller, crate::rest::VIA_API)),
             accepted: 1,
             jobs: vec![job],
             detail: format!("queued document source {asset_ref}"),

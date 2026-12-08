@@ -87,6 +87,10 @@ pub struct AssetListResponse {
 /// What `introspect` proved about the role, plus what it found in the schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct IntrospectResponse {
+    /// Who Matrix authenticated for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub source: String,
     pub posture: RolePostureReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +145,10 @@ pub struct ColumnInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ProbeResponse {
+    /// Who Matrix authenticated for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub source: String,
     pub reachable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +206,10 @@ pub struct HealthDataResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct VerifyResponse {
+    /// Who Matrix authenticated for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub contract: String,
     pub passed: usize,
     pub failed: usize,
@@ -439,6 +451,10 @@ mod tests {
 /// watch — a 202 with no id would leave an operator guessing.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JobAccepted {
+    /// Who Matrix authenticated for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub accepted: usize,
     pub jobs: Vec<String>,
     pub detail: String,

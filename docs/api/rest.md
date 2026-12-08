@@ -69,10 +69,15 @@ Send `X-Munarium-Expected-Tenant` with an authenticated request to require the
 credential to belong to that tenant. Matrix compares the value exactly. A
 different tenant or multiple header values returns `403 tenant_mismatch`.
 With authentication disabled, the header returns `403 tenant_unverified`.
-Both refusals occur before the operation runs. A client can send the credential and the expected
-tenant directly on a write. Successful Tier C writes return a `principal`
-with the same fields as `GET /v1/whoami`, including `tenant`, `roles` and
-`subject` when there is a verified operator.
+Both refusals occur before the operation runs. A client can send the
+credential and expected tenant directly on the action request.
+
+Successful responses for registry apply, mapping promotion, demotion and
+rollback, document pass reset and denial acknowledgement include a
+`principal` in the `GET /v1/whoami` shape. Source probes and introspection,
+contract and view verification, and queued sync, mapping and query-document
+runs also return the acting principal. The field is optional in the response
+schema for compatibility with older producers.
 
 ## Registry — `control`
 

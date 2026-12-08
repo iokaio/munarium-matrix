@@ -141,6 +141,7 @@ async fn enqueue_slice_inner(
         tracing::warn!(error = %e, "could not journal query-document enqueue");
     }
     Ok(munarium_matrix_types::dto::JobAccepted {
+        principal: Some(crate::rest::principal(caller, via)),
         accepted: 1,
         jobs: vec![job],
         detail: format!("queued slice {slice}"),

@@ -33,6 +33,8 @@ See [transport security](docs/security/transport.md).
 - `GET /version` advertises `conditional-decisions`, `expected-tenant`,
   `decision-id-correlation` and `query-document-runs` on the roles that serve
   each feature.
+- Source probes and introspection, contract and view verification, and
+  queued sync, mapping and query-document runs return the acting principal.
 - Mapping decisions can pin the reviewed promotion or gate run. Document pass
   resets can pin the reviewed enumeration, and asset apply can pin the latest
   reviewed version or require an absent asset. A stale review returns
