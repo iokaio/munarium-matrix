@@ -94,11 +94,17 @@ listener. See the [operator runbooks](../ops/runbooks.md#connect-to-matrix).
 |---|---|
 | `mxctl version` | Reads `GET /version`. |
 | `mxctl validate -f <file>` | Validates an asset locally; no service needed. Exit 3 on findings. |
-| `mxctl apply -f <file>` | Validates, then applies. Needs an `rw` token. |
+| `mxctl apply -f <file> [--request-id <id>]` | Validates, then applies through the API. Needs an `rw` token. |
+| `mxctl validate -f <file> --remote` | Runs the same validators on Matrix. |
+| `mxctl export -f <file>` | Prints a SHA-256 manifest entry for the local YAML. |
+| `mxctl probe <source>` | Checks source reachability. Exit 1 if unreachable. |
+| `mxctl introspect <source> [--draft]` | Prints visible schema as JSON or the seeded contract as YAML. |
+| `mxctl ready`, `mxctl whoami` | Read readiness and the caller's identity. |
+| `mxctl queues`, `mxctl jobs`, `mxctl config`, `mxctl reports` | Read management data as JSON. |
 | `mxctl list <kind> [--all]` | Lists `datasources`, `contracts`, `metricviews`, `dataviews`, `mappings`, `document-sources` or `query-documents`. |
 | `mxctl info <kind> <name>` | Prints the stored asset YAML. |
 | `mxctl verify <contract>` | Runs the contract's verified questions. Exit 3 if any fail. |
-| `mxctl verify-view <view>` | The same for a metric view or data view. |
+| `mxctl verify-view <view> [--kind <metricviews\|dataviews>]` | Verifies a view. Supply its kind to select it explicitly. |
 | `mxctl sync <source>` | Queues a mode A sync. |
 | `mxctl reconcile <mapping>` | Queues a mode C pass. |
 | `mxctl sync-documents <name>` | Queues a document sync. |

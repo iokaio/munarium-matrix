@@ -99,6 +99,9 @@ On `control` and `all`, `GET /version` advertises `author-seed`. Call
 The successful response adds `draft_contract_yaml` to the posture and schema
 report. Omit `draft` for the original report.
 
+With `mxctl`, run `introspect <source> --draft` to print the YAML or
+`introspect <source>` to read the report as JSON.
+
 The draft is a starting point for the author to complete. It parses as
 `QueryContract` YAML. Submit it to `POST /v1/assets/validate` and the unedited
 draft returns two findings, `contract.no-statement` and
@@ -109,7 +112,9 @@ applying.
 
 A successful console apply appears in `GET /v1/reports/drift`. A later
 successful API apply of the same asset version clears that entry, including
-when the same bytes are reapplied.
+when the same bytes are reapplied. `mxctl apply -f <file> --request-id <id>`
+sends the ID in `X-Munarium-Request-Id` for journal correlation.
+See the [operator command table](../ops/runbooks.md#operate-matrix-when-server-is-unavailable).
 
 ## Document sources and denials — `control`, Matrix 1.5+
 
