@@ -1,6 +1,6 @@
 # Munarium Matrix — release notes
 
-## Unreleased
+## 1.6.0 — pending publication
 
 ### Breaking deployment change: HTTPS by default
 
@@ -10,10 +10,22 @@ Server and the operator issuer over verified HTTPS only. A 1.5 configuration
 status 2, naming the missing setting and the opt-out; nothing is bound and no
 job is claimed. Supply a certificate and key, or set the explicit opt-outs
 `MUNARIUM_MATRIX_TLS=disabled` and `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`.
-See [transport security](docs/security/transport.md).
+See [transport security](docs/security/transport.md) and the
+[1.6 upgrade guide](docs/ops/upgrade-1.6.md).
 
 `mxctl` now defaults to `https://localhost:8180`. Set
 `MUNARIUM_MATRIX_URL` explicitly for a plaintext listener.
+
+### Removed
+
+- **Built-in Matrix console.** Matrix returns HTTP 404 for `/admin` on all
+  roles. A leftover `MUNARIUM_MATRIX_ADMIN` setting logs one warning at
+  startup. Use Server's console at Server's `/admin` or connect directly
+  with `mxctl`. Upgrade Server first. [Upgrade guide](docs/ops/upgrade-1.6.md)
+### Changed
+
+- The default Server lockstep target is now 1.6.0. Matrix reports Server 1.5.x
+  as one minor behind.
 
 ### Fixed
 

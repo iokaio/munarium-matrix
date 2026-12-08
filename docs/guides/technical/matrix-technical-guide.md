@@ -1384,7 +1384,7 @@ from a secret provider; this table names references and nonsecret controls.
 | `MUNARIUM_MATRIX_OPERATOR_JWKS_URL` | Discovery | Key-set URL for an issuer without OpenID discovery. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server; `https://` unless `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | Optional reference | Server bearer secret reference. |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.2` | Lockstep target. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.6.0` | Lockstep target. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | `64` | Process work ceiling. |
 | `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | true | Require asset host admission. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | None | Root for landing `file` objects. |

@@ -74,4 +74,4 @@ __all__ = [
     "folder_scope_id",
 ]
 
-__version__ = "1.5.3"
+__version__ = "1.6.0"

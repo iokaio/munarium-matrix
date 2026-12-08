@@ -58,9 +58,8 @@ registry already has.
 **[`compatibility.json`](compatibility.json) is the authoritative record.** It
 names the Matrix release the clients target (`target_matrix`, which must be
 the version this checkout builds) and the Matrix minors each client supports:
-**1.5 and 1.0** for the 1.5.3 clients. The window covers the target minor and
-the previous released Matrix minor. Matrix 1.1 through 1.4 were never
-released. Existing client methods use REST operations available in both minors.
+**1.6 and 1.5** for the 1.6.0 clients. Existing client methods use REST
+operations available in both minors.
 
 Matrix 1.5 adds the following to the 1.0.0 wire surface.
 

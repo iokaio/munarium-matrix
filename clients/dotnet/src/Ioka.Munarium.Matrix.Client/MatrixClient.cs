@@ -75,7 +75,7 @@ public sealed record MatrixClientOptions
 public sealed class MatrixClient : IDisposable
 {
     /// <summary>The Matrix release this REST client targets.</summary>
-    public const string TargetVersion = "1.5.3";
+    public const string TargetVersion = "1.6.0";
 
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;

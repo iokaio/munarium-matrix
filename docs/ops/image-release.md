@@ -38,6 +38,18 @@ create tags, or write release notes.
 5. Check the Docker Hub immutable-tag policy and README manually. Review the
    workflow and the evidence produced by a rehearsal before the first publish.
 
+## Prepare 1.6.0
+
+The workspace, image build version, Helm app and image tag, and client
+manifests target 1.6.0. Prepare the Server 1.6.0 pairing before upgrading
+Matrix. [Upgrade guide](upgrade-1.6.md)
+
+The release workflow resolves the publishable digest from the audited build
+of the merged source. Once published, record that digest and the release run
+in CONTAINER.md, and pin its Matrix links to the merged release revision.
+Publish client packages through the client release repository after the
+Matrix and Server images are published.
+
 ## Rehearse and publish
 
 Dispatch from `main` with `version` equal to the checked-in Cargo workspace

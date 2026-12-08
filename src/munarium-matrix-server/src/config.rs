@@ -161,7 +161,7 @@ pub struct Config {
     pub transport: crate::tls::Transport,
 }
 
-const DEFAULT_TARGET_SERVER_VERSION: &str = "1.5.2";
+const DEFAULT_TARGET_SERVER_VERSION: &str = "1.6.0";
 
 fn process_env(key: &str) -> Option<String> {
     std::env::var(format!("MUNARIUM_MATRIX_{key}"))
@@ -417,9 +417,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_server_target_matches_server_1_5_across_patches() {
-        assert_eq!(DEFAULT_TARGET_SERVER_VERSION, "1.5.2");
-        for actual in ["1.5.0", "1.5.1", "1.5.2", "1.5.7"] {
+    fn default_server_target_matches_server_1_6_across_patches() {
+        assert_eq!(DEFAULT_TARGET_SERVER_VERSION, "1.6.0");
+        for actual in ["1.6.0", "1.6.1", "1.6.7"] {
             assert_eq!(
                 crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some(actual)).as_str(),
                 "exact"
@@ -428,8 +428,8 @@ mod tests {
     }
 
     #[test]
-    fn default_server_target_reports_server_1_4_as_minor_behind() {
-        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("1.4.7"));
+    fn default_server_target_reports_server_1_5_as_minor_behind() {
+        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("1.5.3"));
         assert_eq!(verdict, crate::compat::Compatibility::MinorBehind);
         assert_eq!(verdict.as_str(), "minor_behind");
         assert!(!verdict.is_fatal());

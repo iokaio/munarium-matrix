@@ -79,7 +79,6 @@ services:
       # The live-test token (mxserver-rw / matrix-live) is a different tenant
       # on purpose, so the two tiers cannot read each other's evidence.
       MUNARIUM_MATRIX_COMPOSE_SEAL_TOKEN: mxseal-rw
-      MUNARIUM_MATRIX_TARGET_SERVER_VERSION: "1.5.2"
       # The `crm` source's credential, resolved by `credentialRef: matrix-crm`
       # (a bare name reads MUNARIUM_MATRIX_SECRET_<NAME>). `matrix_reader` is
       # the row-level-secured role the fixture defines: it sees EMEA only, so
@@ -104,8 +103,8 @@ services:
   # sibling iokaio/munarium checkout (../munarium/server, or the directory
   # MUNARIUM_SERVER_SOURCE names) and is the one to reach for: it needs no
   # registry and it tests the server you actually have. `server` PULLS a published image instead and
-  # needs MUNARIUM_SERVER_IMAGE set, because there is no published Server image
-  # to default to until the first public release. Both answer to the same name
+  # needs MUNARIUM_SERVER_IMAGE set to the specific Server version under test.
+  # Both answer to the same name
   # on the network, so MUNARIUM_MATRIX_COMPOSE_SERVER_URL is the same either way.
   # Ground rule 1 is about CRATE dependencies -- running a peer's binary in a
   # test is not a dependency edge, and `cargo tree` stays clean.
@@ -121,6 +120,9 @@ services:
         condition: service_healthy
     environment: &munarium-server-env
       MUNARIUM_HTTP_ADDR: 0.0.0.0:8080
+      # The fixture peer uses plain HTTP on the Compose network and loopback.
+      MUNARIUM_TLS: disabled
+      MUNARIUM_OUTBOUND_TLS: optional
       MUNARIUM_GRPC_ADDR: disabled
       MUNARIUM_OPS_ADDR: 0.0.0.0:9090
       MUNARIUM_STORE: postgres
@@ -144,7 +146,7 @@ services:
       MUNARIUM_MATRIX_BASE_URL: http://munarium-matrix:8180
       MUNARIUM_MATRIX_TOKEN: mxdev
     ports:
-      - "${MUNARIUM_SERVER_HOST_HTTP:-18080}:8080"
+      - "127.0.0.1:${MUNARIUM_SERVER_HOST_HTTP:-18080}:8080"
     # No healthcheck: the image is distroless-static and has neither a shell
     # nor wget, so the one that used to be here never passed and the container
     # sat "unhealthy" while serving perfectly (found 2026-08-29). The test
@@ -165,7 +167,7 @@ services:
       default:
         aliases: [munarium-server]
     ports:
-      - "${MUNARIUM_SERVER_HOST_HTTP:-18080}:8080"
+      - "127.0.0.1:${MUNARIUM_SERVER_HOST_HTTP:-18080}:8080"
 
   # --- role profile: proves the pools are genuinely separate ----------------
   matrix-control:

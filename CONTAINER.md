@@ -14,6 +14,7 @@ on this page is absolute because Docker Hub cannot resolve relative links.
 Matrix links are pinned to a commit; links to other repositories use release
 tags.
 
+- [Changes in 1.6.0](#changes-in-160-pending-publication)
 - [What Matrix is](#what-matrix-is)
 - [New in 1.5.3](#new-in-153)
 - [New in 1.5.2](#new-in-152)
@@ -29,6 +30,13 @@ tags.
 - [Pair it with Lens](#pair-it-with-lens)
 - [Documentation](#documentation)
 - [License](#license)
+
+## Changes in 1.6.0, pending publication
+
+Matrix 1.6.0 serves HTTPS by default. Provide a certificate and key, or
+explicitly opt out for a plaintext development deployment. Matrix 1.6.0
+removes its built-in console. Use Server's `/admin` or `mxctl` for direct
+Matrix operation. [Server operator guide](https://github.com/iokaio/munarium/blob/1de0cc86ee42ce4646a6618c8794e644210f047f/server/docs/guides/console.md#matrix)
 
 ## What Matrix is
 
@@ -235,7 +243,7 @@ has a complete PostgreSQL example.
 | `MUNARIUM_MATRIX_AUTH_MODE` | Optional | `static` (default) or `disabled`. `static` needs `MUNARIUM_MATRIX_STATIC_TOKENS` or `MUNARIUM_MATRIX_STATIC_TOKEN_FILE`, as `token:tenant:role,...` with roles `rw`, `ro` and `mgmt`. Replace every demo token. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Sealing, document sync, query documents and Mode A upload | The Munarium Server base URL. Left unset, an execute refuses `source_unavailable` and names this variable. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | With the Server URL | A reference to a Server token scoped to Matrix's tenant, for example `env:NAME`. Matrix's Server token needs the `findings` and `evidence` scopes. Document sync and Mode A uploads use each class's own ingest credential. |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Compatibility check | Defaults to `1.5.2`. A different major refuses startup. A newer Server minor is `minor_drift` and an older one is `minor_behind`. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Compatibility check | Defaults to `1.5.2` in Matrix 1.5.3 and `1.6.0` in Matrix 1.6. A different major refuses startup. A newer Server minor is `minor_drift` and an older one is `minor_behind`. |
 | `MUNARIUM_MATRIX_SECRET_<NAME>` | Source credentials | A source's or a class's `credentialRef: <name>` reads this variable. Prefer your orchestrator's secret mounts. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | `landing` exports | The mounted directory holding each export's `manifest.json` and data. |
 | `MUNARIUM_MATRIX_FOLDER_ROOT` | `folder` document sources | The absolute path of the read-only mount. Each folder asset names a relative directory inside it. |

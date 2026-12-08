@@ -2,8 +2,8 @@
 
 The structured-evidence plane as a Kubernetes release: **one Deployment per
 runtime role** (`control`, `query`, `sync`, `reconcile` — or a single `all`),
-a Service per role, and nothing else. Chart `0.3.3` deploys Matrix `1.5.3` and
-targets Munarium Server `1.5.2` by default (`server.lockstepVersion`).
+a Service per role, and nothing else. Chart `0.4.0` deploys Matrix `1.6.0` and
+targets Munarium Server `1.6.0` by default (`server.lockstepVersion`).
 
 **Historical chart smoke test** (kind, 2026-08-30, with the fixture's
 `matrix_owner` PostgreSQL role). Five pods
@@ -59,38 +59,35 @@ split, not an operator's environment.
 
 ## Composition with the server chart
 
-Install the two charts side by side. Supply images built for Matrix 1.5.3 and
-Munarium Server 1.5.2.
+Install Server 1.6.0 first. Configure its Matrix base URL for the query
+role and its Matrix control URL for management pages. Use hostnames covered
+by the Matrix listener certificate, and configure Server to trust its CA.
+[Server operator guide](https://github.com/iokaio/munarium/blob/1de0cc86ee42ce4646a6618c8794e644210f047f/server/docs/guides/console.md#matrix)
 
-```
-# Server release: the turn path reaches the query role.
-helm upgrade --install munarium server/deploy/helm/munarium \
-  --set image.repository=<your-server-image> --set image.tag=1.5.2 \
-  --set matrix.baseUrl=http://munarium-matrix-query:8180
+With an existing Matrix listener TLS secret and a Server certificate trusted
+by Matrix, install the Matrix chart:
 
-# matrix release: where Matrix seals evidence and reads the ledger.
+```sh
 helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
-  --set image.repository=<your-matrix-image> --set image.tag=1.5.3 \
-  --set server.url=http://munarium-server:8080 \
+  --set image.repository=docker.io/iokaio/munarium-matrix --set image.tag=1.6.0 \
+  --set transport.secretName=munarium-matrix-tls \
+  --set server.url=https://munarium-server:8080 \
   --set database.secretName=munarium-matrix-db \
   --set server.tokenSecretName=munarium-matrix-server-token
 ```
 
-`matrix.baseUrl` points at the **query** role: the server executes contracts
-and nothing else, and a server that could reach the registry would be a server
-that could rewrite its own contracts.
-
-With the default target, Matrix reports `exact` in `/version` for Server 1.5.x.
+With the default target, Matrix reports `exact` in `/version` for Server 1.6.x.
+See the [transport guide](../../../docs/security/transport.md) for CA setup.
 
 ## Values
 
 | Key | Default | What it does |
 |---|---|---|
-| `image.repository` / `image.tag` | _(required)_ / `"1.5.3"` | Matrix image repository and tag |
+| `image.repository` / `image.tag` | _(required)_ / `"1.6.0"` | Matrix image repository and tag |
 | `roles[]` | control 1 · query 2 (grpc) · sync 1 · reconcile 1 | one Deployment + Service each; `grpc: true` exposes 50151 on that role |
 | `database.secretName` / `.key` | `munarium-matrix-db` / `url` | `MUNARIUM_MATRIX_DATABASE_URL` from an existing Secret |
 | `server.url` | `http://munarium-server:8080` | `MUNARIUM_MATRIX_SERVER_URL` |
-| `server.lockstepVersion` | `"1.5.2"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
+| `server.lockstepVersion` | `"1.6.0"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
 | `server.tokenSecretName` / `.tokenKey` | `munarium-matrix-server-token` / `token` | the server token Matrix seals with |
 | `staticTokens` | demo literals | `MUNARIUM_MATRIX_STATIC_TOKENS`; replace them |
 | `credentials[]` | `[]` | Maps `{ref, secretName, key}` to `MUNARIUM_MATRIX_SECRET_<REF>` on each role. Matrix uppercases `ref` and replaces hyphens with underscores. |
