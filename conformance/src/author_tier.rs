@@ -321,3 +321,131 @@ async fn author_seed_validate_and_apply_over_http() {
         .iter()
         .any(|row| row.asset_ref == api_apply.asset_ref));
 }
+
+fn registry_review_fixture() -> Option<(reqwest::Client, String, String, String, String)> {
+    let crate::Tier::Http { url, token, .. } = crate::tier() else {
+        println!("SKIPPED: MUNARIUM_MATRIX_TEST_HTTP is not set.");
+        return None;
+    };
+    let rw = token.unwrap_or_else(|| "mxdev".into());
+    let mgmt = std::env::var("MUNARIUM_MATRIX_TEST_MGMT_TOKEN").unwrap_or_else(|_| "mxmgmt".into());
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("registry-review-{run}");
+    let yaml = include_str!("../../fixtures/assets/valid/datasource.crm.yaml")
+        .replace("name: crm", &format!("name: {name}"));
+    Some((crate::transport::http_client(), url, rw, mgmt, yaml))
+}
+
+#[tokio::test]
+#[ignore = "needs the live Matrix HTTP tier"]
+async fn journal_api_apply_records_console_via_and_reason() {
+    let Some((client, url, rw, mgmt, yaml)) = registry_review_fixture() else {
+        return;
+    };
+    let request_id = parse_asset(&yaml).unwrap().metadata().asset_ref();
+    let applied: ApplyResponse = client
+        .post(format!("{url}/v1/assets"))
+        .bearer_auth(&rw)
+        .header("x-munarium-console-session", "legacy")
+        .header("x-munarium-request-id", &request_id)
+        .header("x-munarium-decision-id", "REVIEW")
+        .header("x-munarium-decision-reason", "Record the reviewed source")
+        .body(yaml)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let journal: JournalListResponse = client
+        .get(format!("{url}/v1/journal"))
+        .bearer_auth(mgmt)
+        .query(&[("request_id", &request_id)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(journal.entries.len(), 1);
+    let entry = &journal.entries[0];
+    assert_eq!(entry.outcome, "ok");
+    assert_eq!(entry.asset_ref.as_deref(), Some(applied.asset_ref.as_str()));
+    assert_eq!(entry.via.as_deref(), Some("server-console-shared"));
+    assert_eq!(entry.request_id.as_deref(), Some(request_id.as_str()));
+    assert_eq!(entry.decision_id.as_deref(), Some("REVIEW"));
+    assert_eq!(entry.reason.as_deref(), Some("Record the reviewed source"));
+}
+
+#[tokio::test]
+#[ignore = "needs the live Matrix HTTP tier"]
+async fn registry_console_apply_sets_drift_and_bundle_apply_clears_it() {
+    let Some((client, url, rw, mgmt, yaml)) = registry_review_fixture() else {
+        return;
+    };
+    let apply = || {
+        client
+            .post(format!("{url}/v1/assets"))
+            .bearer_auth(&rw)
+            .body(yaml.clone())
+    };
+    let drift = || {
+        client
+            .get(format!("{url}/v1/reports/drift"))
+            .bearer_auth(&mgmt)
+    };
+    let applied: ApplyResponse = apply()
+        .header("x-munarium-console-session", "legacy")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let report: DriftReport = drift()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(report
+        .assets
+        .iter()
+        .any(|row| row.asset_ref == applied.asset_ref));
+    let repeated: ApplyResponse = apply()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(repeated.unchanged);
+    assert_eq!(repeated.asset_ref, applied.asset_ref);
+    let report: DriftReport = drift()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(report
+        .assets
+        .iter()
+        .all(|row| row.asset_ref != applied.asset_ref));
+}

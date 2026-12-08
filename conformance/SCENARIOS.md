@@ -4,6 +4,10 @@ Generated from `SCENARIOS` in `conformance/src/lib.rs` — edit the code, not th
 Every guarantee in the plan maps to at least one row here; a guarantee with no scenario
 is a claim with no test.
 
+The 1.6 release removes the seven browser-console scenarios. Two HTTP scenarios
+cover their journal and drift guarantees through the management API. Counts below
+include each registered scenario once.
+
 | Scenario | Guarantee | Phase | Tier |
 |---|---|---|---|
 | `canon.identity_is_stable_under_permutation` | G1 | 0 | offline |
@@ -50,6 +54,8 @@ is a claim with no test.
 | `queue.a_failed_job_keeps_its_error_out_of_run_id` | - | 7 | postgres |
 | `author.seed_validate_and_apply_over_http` | - | 7 | http |
 | `journal.a_refused_write_is_visible_with_its_code` | G3 | 7 | http |
+| `journal.api_apply_records_console_via_and_reason` | G3 | 7 | http |
+| `registry.console_apply_sets_drift_and_bundle_apply_clears_it` | G3 | 7 | http |
 | `identity.plain_forwarded_headers_grant_nothing` | G6 | 7 | http |
 | `identity.an_operator_token_is_never_a_credential_alone` | G6 | 7 | http |
 | `contract.committed_contract_compiles` | G7 | 3 | offline |
@@ -119,7 +125,7 @@ is a claim with no test.
 
 - **G1**: 15 scenario(s)
 - **G2**: 4 scenario(s)
-- **G3**: 8 scenario(s)
+- **G3**: 10 scenario(s)
 - **G4**: 19 scenario(s)
 - **G5**: 4 scenario(s)
 - **G6**: 19 scenario(s)
@@ -131,7 +137,7 @@ is a claim with no test.
 |---|---|---|
 | `dynamodb-fake` | 4 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
-| `http` | 4 | yes — compose, $0 |
+| `http` | 6 | yes — compose, $0 |
 | `mysql` | 8 | yes — compose, $0, behind a profile and a variable |
 | `offline` | 55 | yes — every push, $0 |
 | `postgres` | 22 | yes — compose, $0 |

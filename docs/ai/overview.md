@@ -1,6 +1,6 @@
 # Overview for AI agents
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
+Part of the [agent documentation](README.md). Describes the Matrix 1.6.0 checkout.
 
 ## What Matrix is
 

@@ -7,14 +7,11 @@
 
 use crate::state::AppState;
 use munarium_matrix_core::Refusal;
-use munarium_matrix_store::{MatrixStore, ProposalRow};
+use munarium_matrix_store::ProposalRow;
 use munarium_matrix_workers::{ProposalLedger, ProposalRecord};
-use sqlx::{Postgres, Transaction};
-use tokio::sync::Mutex;
 
 pub struct StoreLedger<'a> {
     pub state: &'a AppState,
-    pub transaction: Option<&'a Mutex<&'a mut Transaction<'static, Postgres>>>,
 }
 
 fn unavailable(e: impl std::fmt::Display) -> Refusal {
@@ -24,18 +21,11 @@ fn unavailable(e: impl std::fmt::Display) -> Refusal {
 #[async_trait::async_trait]
 impl ProposalLedger for StoreLedger<'_> {
     async fn seen(&self, tenant: &str, idempotency_key: &str) -> Result<Option<String>, Refusal> {
-        let found = match self.transaction {
-            Some(tx) => {
-                MatrixStore::find_proposal(&mut ***tx.lock().await, tenant, idempotency_key).await
-            }
-            None => {
-                self.state
-                    .store
-                    .proposal_seen(tenant, idempotency_key)
-                    .await
-            }
-        };
-        found.map_err(unavailable)
+        self.state
+            .store
+            .proposal_seen(tenant, idempotency_key)
+            .await
+            .map_err(unavailable)
     }
 
     async fn record(&self, tenant: &str, rec: &ProposalRecord) -> Result<(), Refusal> {
@@ -55,11 +45,11 @@ impl ProposalLedger for StoreLedger<'_> {
             evidence_id: rec.evidence_id.clone(),
             rolled_back_by: None,
         };
-        let result = match self.transaction {
-            Some(tx) => MatrixStore::insert_proposal(&mut ***tx.lock().await, tenant, &row).await,
-            None => self.state.store.record_proposal(tenant, &row).await,
-        };
-        result.map_err(unavailable)
+        self.state
+            .store
+            .record_proposal(tenant, &row)
+            .await
+            .map_err(unavailable)
     }
 }
 

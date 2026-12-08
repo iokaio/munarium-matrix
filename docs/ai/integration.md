@@ -1,6 +1,6 @@
 # Integration, limits and known gaps
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
+Part of the [agent documentation](README.md). Describes the Matrix 1.6.0 checkout.
 
 ## The three Munarium products
 
@@ -28,14 +28,14 @@ Rules that decide whether the pairing works:
   tenant as the evidence it seals. The Server refuses a manifest whose declared
   tenant differs from the token's.
 - **Version.** At startup Matrix compares `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`
-  (default `1.5.2`) with the Server's `/version`. A different major stops
+  (default `1.6.0`) with the Server's `/version`. A different major stops
   Matrix. A minor difference is logged. `GET /version` on Matrix reports the
   verdict as `server_compatibility`; anything but `exact` means an evidence id
   minted here may not resolve there. An unreachable Server gives `unknown` and
   Matrix still starts.
 - **Citations.** An answer cites `evidence/<id>` with a row id; a reader
   resolves it through the Server's `GET /v1/evidence/{id}/rows`.
-- **Wire contract.** The contract pin is unchanged in 1.5.3: `CONTRACT_VERSION`
+- **Wire contract.** The contract pin is unchanged in 1.6.0: `CONTRACT_VERSION`
   is `0.1.0` (`src/munarium-matrix-core/src/lib.rs`, `contract/VERSION`). The
   query-document and folder APIs are Matrix APIs and add nothing to it.
 - **Query-document destinations.** Bind a Server collection to the document's
@@ -91,8 +91,7 @@ Source: [README.md](../../README.md#matrix-in-the-munarium-governance-platform).
 - It does not include the Databricks, BigQuery, Snowflake, Cube or dbt adapters.
   An asset naming one is refused at execution with `adapter_not_available`.
 - It does not create its database, role or schema.
-- Up to 1.5.3 it does not terminate TLS: gRPC is h2c; put an ingress in front.
-  From 1.6.0 REST and gRPC serve TLS by default
+- REST and gRPC serve TLS by default
   ([transport security](../security/transport.md)).
 - Its image has no shell, so in-container health commands do not work.
 - Its clients have no gRPC transport.
@@ -105,7 +104,7 @@ Source: [README.md](../../README.md#matrix-in-the-munarium-governance-platform).
   Server document when a file disappears; it records a pending denial.
 - It does not run a multi-class mode A sync into a shared destination.
 
-## Known gaps in 1.5.3
+## Known gaps
 
 From the [release notes](../../CHANGELOG.md), the
 [support matrix](../adapters/build-matrix.md) and the
@@ -142,6 +141,5 @@ vulnerabilities privately as [SECURITY.md](../../SECURITY.md) describes.
 
 ## Releases to avoid
 
-Matrix 1.5.0 and 1.5.1 are superseded. Do not build against them; use 1.5.3. Do
-not rely on any capability that is not in the [release notes](../../CHANGELOG.md)
+Matrix 1.5.0 and 1.5.1 are superseded. See the [release notes](../../CHANGELOG.md)
 or the [OpenAPI document](../api/openapi.json).

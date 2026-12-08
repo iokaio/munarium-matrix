@@ -185,6 +185,19 @@ impl MatrixStore {
         self.apply_reviewed_asset(tenant, asset, yaml, None).await
     }
 
+    pub(crate) async fn lock_asset(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tenant: &str,
+        kind: &str,
+        name: &str,
+    ) -> Result<()> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("matrix.assets:{tenant}:{kind}:{name}"))
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     /// Compare the latest version under the same per-asset lock used for every apply.
     /// Expected version zero means the asset is new.
     pub async fn apply_reviewed_asset(
@@ -211,10 +224,7 @@ impl MatrixStore {
         if matches!(asset, Asset::DocumentSource(_)) {
             crate::document_sources::lock_document_asset(&mut tx, tenant, &meta.name).await?;
         } else {
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(format!("matrix.assets:{tenant}:{kind}:{}", meta.name))
-                .execute(&mut *tx)
-                .await?;
+            Self::lock_asset(&mut tx, tenant, kind, &meta.name).await?;
         }
         if let Some(expected) = expected_version {
             let latest = sqlx::query_scalar::<_, Option<i32>>(
@@ -255,6 +265,24 @@ impl MatrixStore {
                  (a version is provenance — sealed evidence cites it)",
                 meta.asset_ref()
             )));
+        }
+
+        // A reviewed apply must be reviewed again if the mapping was promoted
+        // after the operator read the version they intend to replace.
+        if kind == "ClaimMapping"
+            && expected_version.is_some_and(|expected| (meta.version as i32) > expected)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM matrix.mapping_promotions
+                                 WHERE tenant_id = $1 AND mapping_name = $2
+                                   AND mapping_version = $3 AND demoted_at IS NULL)",
+            )
+            .bind(tenant)
+            .bind(&meta.name)
+            .bind(expected_version)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Err(StoreError::StaleReview);
         }
 
         // Preserve idempotence if the row was inserted by an older process

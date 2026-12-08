@@ -1,14 +1,14 @@
 # APIs, clients and common tasks
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
+Part of the [agent documentation](README.md). Describes the Matrix 1.6.0 checkout.
 
 ## Entry points
 
 | Surface | Where | Served by role | Authoritative reference |
 |---|---|---|---|
-| REST | `http://<host>:8180/v1/...` | by route, see below | [REST reference](../api/rest.md), [openapi.json](../api/openapi.json), live at `GET /openapi.json` and `GET /docs` |
+| REST | `https://<host>:8180/v1/...` | by route, see below | [REST reference](../api/rest.md), [openapi.json](../api/openapi.json), live at `GET /openapi.json` and `GET /docs` |
 | gRPC | `<host>:50151`, service `matrix.v1.MatrixQuery`: `Execute`, plus `RunQueryDocument` and `ListQueryDocumentSlices` | `Execute`: `query`, `all`. Query-document control: `control`, `all` | [gRPC reference](../api/grpc.md), [`matrix.proto`](../../proto/matrix/v1/matrix.proto) |
-| MCP | `POST http://<host>:8180/mcp`, JSON-RPC 2.0 | `query`, `all` | [MCP reference](../api/mcp.md) |
+| MCP | `POST https://<host>:8180/mcp`, JSON-RPC 2.0 | `query`, `all` | [MCP reference](../api/mcp.md) |
 | Ops | `http://<host>:9190/healthz`, `/readyz`, `/metrics` | every role | [REST reference](../api/rest.md) |
 
 All take `authorization: Bearer <token>` except the meta routes. Errors use
@@ -55,7 +55,7 @@ Tools are generated from the tenant's applied assets and are named
 no tool that accepts SQL.
 
 ```sh
-curl -sS http://localhost:8180/mcp \
+curl -sS https://localhost:8180/mcp \
   -H 'authorization: Bearer <rw-token>' \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
@@ -119,10 +119,10 @@ questions. Source: [user guide](../getting-started/user-guide.md#apply-it),
 
 ## Client libraries
 
-All three are REST clients at version **1.5.3**. PyPI, NuGet and Maven Central
-held 1.5.3 on 2026-12-07
+The checkout builds **1.6.0** REST clients for Matrix 1.6 and 1.5. The install
+examples use the published packages at 1.5.3
 ([clients/README.md](../../clients/README.md#installation-and-publication)).
-They support Matrix 1.5 and 1.0. None has a gRPC transport.
+The clients use REST.
 Record: [`clients/compatibility.json`](../../clients/compatibility.json).
 
 | Language | Package | Install |
@@ -169,6 +169,9 @@ Usage for each language:
 crate `src/munarium-matrix-client`.
 
 ## Common tasks
+
+The source commands below use the repository’s explicitly plaintext loopback
+Compose stack. Use HTTPS for the default 1.6 deployment.
 
 Run from a checkout of this repository unless noted. `py` may be `python` or
 `python3` on your system.

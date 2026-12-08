@@ -30,6 +30,7 @@ fn schemas() -> serde_json::Value {
     use munarium_matrix_types::dto::*;
     use munarium_matrix_types::validate::Finding;
     put!(
+        Problem,
         ProbeResponse,
         IntrospectResponse,
         RolePostureReport,
@@ -162,6 +163,10 @@ pub fn document() -> serde_json::Value {
             { "type": "integer", "format": "int32", "minimum": 0 },
             { "type": "string", "enum": ["absent"] }
           ] }
+        }, "DecisionReason": {
+          "name": "X-Munarium-Decision-Reason", "in": "header", "required": false,
+          "description": "Reason recorded on the asset apply journal row.",
+          "schema": { "type": "string" }
         }, "DecisionId": {
           "name": "X-Munarium-Decision-Id", "in": "header", "required": false,
           "description": "Operator decision ID stored on the journal row separately from X-Munarium-Request-Id. A decision_id in the request body takes precedence.",
@@ -200,7 +205,15 @@ pub fn document() -> serde_json::Value {
         "/v1/jobs": { "get": { "summary": "Sync, document, query-document and mapping jobs, newest first, one keyset page (control role, mgmt)", "parameters": [{ "name": "queue", "in": "query", "required": false, "schema": { "type": "string", "enum": ["sync", "reconcile"] } }, { "name": "kind", "in": "query", "required": false, "schema": { "type": "string", "enum": ["sync", "document", "query-document", "mapping"] } }, { "name": "state", "in": "query", "required": false, "schema": { "type": "string", "enum": ["queued", "running", "done", "failed", "refused"] } }, { "name": "source", "in": "query", "required": false, "description": "Source, document source, query document or mapping name, with or without @version", "schema": { "type": "string" } }, { "name": "cursor", "in": "query", "required": false, "description": "next_cursor from the previous page", "schema": { "type": "string" } }, { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } }], "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobListResponse" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
         "/v1/jobs/{id}": { "get": { "summary": "One job (control role, mgmt). Another tenant's job is the same 404 as a missing one.", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "the job", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobRow" } } } }, "401": { "description": "no valid token" }, "403": { "description": "management role required" }, "404": { "description": "not found" } } } },
         "/v1/config/effective": { "get": { "summary": "Every setting with its value, default and source; secrets as present or absent only; secret references from this tenant's assets (control role, mgmt)", "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EffectiveConfigResponse" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
-        "/healthdata": { "get": { "summary": "Per-source health (control role)", "responses": { "200": { "description": "sources" } } } },
+        "/healthdata": { "get": {
+          "summary": "Per-source health (control role)",
+          "responses": {
+            "200": json_response("sources", "HealthDataResponse"),
+            "403": { "content": { "application/problem+json": {
+              "schema": { "$ref": "#/components/schemas/Problem" }
+            } } }
+          }
+        } },
         // One path, one verb, because JSON-RPC puts the method in the body.
         // Describing the individual MCP methods here would be inventing an
         // OpenAPI shape for a protocol that already has its own schema, and
@@ -335,7 +348,7 @@ pub fn document() -> serde_json::Value {
       }
     });
     for (path, spec) in document["paths"].as_object_mut().expect("paths object") {
-        if path.starts_with("/v1/") || path == "/mcp" {
+        if path.starts_with("/v1/") || matches!(path.as_str(), "/mcp" | "/healthdata") {
             let spec = spec.as_object_mut().expect("path object");
             let parameters = spec.entry("parameters").or_insert_with(|| json!([]));
             parameters
@@ -354,8 +367,10 @@ pub fn document() -> serde_json::Value {
                     | "/v1/mappings"
             ) {
                 let post = spec.get_mut("post").expect("asset apply operation");
-                post["parameters"] =
-                    json!([{ "$ref": "#/components/parameters/ExpectedAssetVersion" }]);
+                post["parameters"] = json!([
+                    { "$ref": "#/components/parameters/ExpectedAssetVersion" },
+                    { "$ref": "#/components/parameters/DecisionReason" }
+                ]);
                 post["responses"]["200"] = json_response("applied", "ApplyResponse");
                 post["responses"]["409"] =
                     json!({ "description": "immutable version conflict or stale_review" });
@@ -391,6 +406,26 @@ pub fn document() -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn healthdata_documents_expected_tenant_and_problem_response() {
+        let doc = super::document();
+        let path = &doc["paths"]["/healthdata"];
+        assert!(path["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|parameter| { parameter["$ref"] == "#/components/parameters/ExpectedTenant" }));
+        let forbidden = &path["get"]["responses"]["403"];
+        assert_eq!(
+            forbidden["description"],
+            "tenant_mismatch or tenant_unverified"
+        );
+        assert_eq!(
+            forbidden["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/Problem"
+        );
+    }
+
     use super::*;
     use crate::document_sources::{AcknowledgeResponse, ResetPassResponse};
     use crate::rest::ReadyResponse;

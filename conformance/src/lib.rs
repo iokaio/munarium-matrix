@@ -391,6 +391,18 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "http",
     },
     ScenarioInfo {
+        name: "journal.api_apply_records_console_via_and_reason",
+        guarantee: "G3",
+        phase: "7",
+        tier: "http",
+    },
+    ScenarioInfo {
+        name: "registry.console_apply_sets_drift_and_bundle_apply_clears_it",
+        guarantee: "G3",
+        phase: "7",
+        tier: "http",
+    },
+    ScenarioInfo {
         name: "identity.plain_forwarded_headers_grant_nothing",
         guarantee: "G6",
         phase: "7",
@@ -783,6 +795,9 @@ pub fn scenarios_markdown() -> String {
          Generated from `SCENARIOS` in `conformance/src/lib.rs` — edit the code, not this file.\n\
          Every guarantee in the plan maps to at least one row here; a guarantee with no scenario\n\
          is a claim with no test.\n\n\
+         The 1.6 release removes the seven browser-console scenarios. Two HTTP scenarios\n\
+         cover their journal and drift guarantees through the management API. Counts below\n\
+         include each registered scenario once.\n\n\
          | Scenario | Guarantee | Phase | Tier |\n|---|---|---|---|\n",
     );
     for s in SCENARIOS {

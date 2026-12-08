@@ -237,13 +237,9 @@ authorization: every route still checks the caller itself. See the
 These are deliberate in 1.6.0 and recorded so nobody mistakes them for
 coverage:
 
-- **REST and MCP only.** Operator identity is read on the REST `/v1` routes
-  and the MCP endpoint, which share one authentication path. The gRPC plane
-  and the 1.5 built-in admin console (`/admin`) do not read
-  `X-Munarium-Operator-Token`: a gRPC call is authorized by its static token
-  alone, exactly as in 1.5, and is journaled as that credential. Server's
-  console calls REST. The built-in admin console is removed in 1.6.0 by the
-  console plan's unit M-07.
+- **REST and MCP operator identity.** The REST and MCP endpoints share
+  operator authentication. Server's console uses REST. The gRPC query plane
+  authorizes and journals calls using the static credential.
 - **A static token is named by its credential.** Its `actor` is
   `<tenant>:<roles>`, which identifies the token's grant, not a person or a
   particular token. Two tokens with the same tenant and role journal the

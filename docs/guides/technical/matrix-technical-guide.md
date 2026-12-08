@@ -944,15 +944,11 @@ All application objects are fully qualified in schema `matrix`, owned by
 additive-only and the boundary script rejects table/column drops, renames, and
 column retypes. The store uses UUIDv7 identifiers for time-sortable records.
 
-The migration sequence separates concerns:
-
-1. immutable asset registry and checkpoints;
-2. redacted journal and atomic budgets;
-3. queues, leases, runs, and role operations;
-4. promotions, proposals, and rollback metadata;
-5. metric-view verification history;
-6. native data-view asset kind;
-7. source and seal timing columns.
+Migrations 0001–0007 establish the registry, journal, queues, promotions, view
+verification and timing. Migrations 0008–0016 cover document sources and query
+documents. Migrations 0017–0022 extend journal and job records and add reviewed
+rollback tracking. The [1.6 upgrade guide](../../ops/upgrade-1.6.md) lists the
+changes applied when upgrading from 1.5.3.
 
 ### 13.2 Durable invariants
 

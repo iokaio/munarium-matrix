@@ -62,7 +62,7 @@ split, not an operator's environment.
 Install Server 1.6.0 first. Configure its Matrix base URL for the query
 role and its Matrix control URL for management pages. Use hostnames covered
 by the Matrix listener certificate, and configure Server to trust its CA.
-[Server operator guide](https://github.com/iokaio/munarium/blob/1de0cc86ee42ce4646a6618c8794e644210f047f/server/docs/guides/console.md#matrix)
+[Server operator guide](https://github.com/iokaio/munarium/blob/v1.6.0/server/docs/guides/console.md#matrix)
 
 With an existing Matrix listener TLS secret and a Server certificate trusted
 by Matrix, install the Matrix chart:
@@ -86,7 +86,7 @@ See the [transport guide](../../../docs/security/transport.md) for CA setup.
 | `image.repository` / `image.tag` | _(required)_ / `"1.6.0"` | Matrix image repository and tag |
 | `roles[]` | control 1 · query 2 (grpc) · sync 1 · reconcile 1 | one Deployment + Service each; `grpc: true` exposes 50151 on that role |
 | `database.secretName` / `.key` | `munarium-matrix-db` / `url` | `MUNARIUM_MATRIX_DATABASE_URL` from an existing Secret |
-| `server.url` | `http://munarium-server:8080` | `MUNARIUM_MATRIX_SERVER_URL` |
+| `server.url` | `https://munarium-server:8080` | `MUNARIUM_MATRIX_SERVER_URL` |
 | `server.lockstepVersion` | `"1.6.0"` | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION`, checked at boot |
 | `server.tokenSecretName` / `.tokenKey` | `munarium-matrix-server-token` / `token` | the server token Matrix seals with |
 | `staticTokens` | demo literals | `MUNARIUM_MATRIX_STATIC_TOKENS`; replace them |
@@ -117,7 +117,7 @@ Set `egress.allowHosts` on each asset using the
 chart's setting controls application egress checks. Configure pod network
 policy in the cluster. The chart uses the runtime's default pool size of 10.
 If your deployment overlays `MUNARIUM_MATRIX_DB_MAX_CONNS`, use at least 2
-for `sync` or 3 for `all`. See the [upgrade guide](../../../docs/ops/upgrade-1.5.md).
+for `sync` or 3 for `all`. See the [upgrade guide](../../../docs/ops/upgrade-1.6.md).
 
 ## Render it
 
@@ -148,7 +148,8 @@ kubectl -n mx create secret generic munarium-matrix-db `
 kubectl -n mx create secret generic munarium-matrix-server-token --from-literal=token='dev'
 
 helm upgrade --install mx deploy/helm/munarium-matrix -n mx `
-  --set image.repository=munarium-matrix --set image.tag=local
+  --set image.repository=munarium-matrix --set image.tag=local `
+  --set transport.tls=disabled
 kubectl -n mx wait --for=condition=Ready pod --all --timeout=180s
 ```
 

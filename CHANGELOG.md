@@ -19,7 +19,7 @@ See [transport security](docs/security/transport.md) and the
 ### Removed
 
 - **Built-in Matrix console.** Matrix returns HTTP 404 for `/admin` on all
-  roles. A leftover `MUNARIUM_MATRIX_ADMIN` setting logs one warning at
+  roles. A nonblank `MUNARIUM_MATRIX_ADMIN` setting logs one warning at
   startup. Use Server's console at Server's `/admin` or connect directly
   with `mxctl`. Upgrade Server first. [Upgrade guide](docs/ops/upgrade-1.6.md)
 ### Changed
@@ -28,6 +28,11 @@ See [transport security](docs/security/transport.md) and the
   as one minor behind.
 
 ### Fixed
+
+- Reviewed mapping promotions serialize with mapping applies and run completion.
+  The promotion and its journal entry commit together.
+- A reviewed rollback reserves the promotion before calling Server. Retries
+  use the same correction keys and return the saved result after completion.
 
 - **Kind-aware registry drift.** Console applies raise drift for the applied
   kind, name and version. The drift report exposes `kind` and the journal
@@ -53,7 +58,8 @@ See [transport security](docs/security/transport.md) and the
   `409 stale_review`.
 - Management writes can record `X-Munarium-Decision-Id` separately from
   `X-Munarium-Request-Id`. The journal exposes both IDs and records the
-  optional reason for mapping decisions.
+  optional reason for mapping decisions and for asset applies sent with
+  `X-Munarium-Decision-Reason`.
 
 - **Journal filters and paging.** `GET /v1/journal` accepts `from`, `to`,
   `asset`, `request_id` and `cursor`. Control roles advertise

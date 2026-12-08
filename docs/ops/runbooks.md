@@ -43,6 +43,7 @@ canon still needs a reachable Server.
 | Introspect source | `mxctl introspect <source>` | `rw` |
 | Seed a contract draft | `mxctl introspect <source> --draft` prints editable YAML. | `rw` |
 | Sync source | `mxctl sync <source>` | `rw` |
+| Run a query-document slice (`matrix.querydoc.run`) | `mxctl query-documents run <name> --slice <YYYY-MM-DD>` | `rw` |
 | Sync document source | `mxctl sync-documents <source>` | `rw` |
 | Reset document enumeration | `mxctl reset-document-pass <source>` | `mgmt` |
 | Acknowledge a document denial | `mxctl document-denials acknowledge <id>` | `mgmt` |

@@ -102,7 +102,7 @@ impl AdapterRegistry {
     }
 
     /// The kinds this build can serve through the registry, for `/version` and
-    /// for the admin console — so an operator can see what a binary carries
+    /// for status reports, so an operator can see what a binary carries
     /// without provoking a refusal to find out.
     pub fn kinds(&self) -> Vec<AdapterKind> {
         let mut v: Vec<AdapterKind> = self.factories.keys().copied().collect();

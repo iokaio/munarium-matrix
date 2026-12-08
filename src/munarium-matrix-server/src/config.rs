@@ -417,6 +417,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_never_reads_the_removed_admin_setting() {
+        let config = Config::from_lookup(&|key| match key {
+            "ADMIN" => panic!("the retired setting must not affect configuration"),
+            "AUTH_MODE" | "TLS" => Some("disabled".into()),
+            "DATABASE_URL" => Some("postgres://localhost/matrix".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.role, Role::All);
+    }
+
+    #[test]
     fn default_server_target_matches_server_1_6_across_patches() {
         assert_eq!(DEFAULT_TARGET_SERVER_VERSION, "1.6.0");
         for actual in ["1.6.0", "1.6.1", "1.6.7"] {

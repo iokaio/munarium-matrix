@@ -148,6 +148,10 @@ A successful console apply appears in `GET /v1/reports/drift`. A later
 successful apply of the same kind, name and version clears that entry,
 including when the same bytes are reapplied. `mxctl apply -f <file> --request-id <id>`
 sends the ID in `X-Munarium-Request-Id` for journal correlation.
+Send `X-Munarium-Decision-Reason` on an asset apply to record the reason on its
+journal entry, independently of the decision ID and request ID. A conditional
+apply that advances a mapping version returns `409 stale_review` if the
+reviewed version has an active promotion.
 See the [operator command table](../ops/runbooks.md#operate-matrix-when-server-is-unavailable).
 
 ## Document sources and denials — `control`, Matrix 1.5+
@@ -240,11 +244,16 @@ For a conditional demotion or rollback, send `expected_promotion` with
 `mapping_version` copied from `promoted_version` and `promoted_at` copied
 verbatim from `GET /v1/mappings/{name}/promotion`. The timestamp is part of
 the promotion row's primary key, so the review pins a specific row even
-when the same decision ID is reused. A missing or different active row
-returns `409 stale_review` before closing a promotion or sending any rollback
-correction. Conditional rollback uses the reviewed mapping version and holds
-the promotion row through the rollback. Omit `expected_promotion` to use the
-legacy behavior.
+when the same decision ID is reused. A missing or different active promotion
+returns `409 stale_review` before a new decision takes effect.
+
+A conditional rollback reserves the reviewed promotion and its proposal set
+before contacting Server. Retry a partial failure with the same decision ID
+and reviewed promotion to resume the reserved work. A completed retry returns
+the saved result. A different decision ID for the same promotion, or a retry
+while another attempt is running, returns `409 stale_review`. If an attempt
+stops without releasing its claim, retry after its lease expires.
+Omit `expected_promotion` to use the legacy behavior.
 
 ## Management — `control`, `mgmt`
 

@@ -939,6 +939,7 @@ async fn refusal_journal_expected_tenant_rejects_reads_and_writes_before_effects
     assert_eq!(body["refusal"]["code"], "tenant_mismatch");
     for (method, path, body) in [
         ("GET", DECISION_STATUS, ""),
+        ("GET", "/healthdata", ""),
         (
             "POST",
             "/mcp",
@@ -1076,18 +1077,13 @@ async fn refusal_journal_reset_pass_preserves_a_replacement_enumeration() {
         state.store.document_pass_id(&key).await.unwrap().as_deref(),
         Some("replacement")
     );
-    let (status, result) = call(
-        &state,
-        "POST",
-        &reset_path("replacement"),
-        Some(MGMT),
-        None,
-        "",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["reset"], true);
-    assert_eq!(result["principal"]["tenant"], t);
+    let replacement = reset_path("replacement");
+    let winner = assert_one_review_winner(tokio::join!(
+        call(&state, "POST", &replacement, Some(MGMT), None, ""),
+        call(&state, "POST", &replacement, Some(MGMT), None, ""),
+    ));
+    assert_eq!(winner["reset"], true);
+    assert_eq!(winner["principal"]["tenant"], t);
     assert!(state.store.document_pass_id(&key).await.unwrap().is_none());
 }
 
@@ -1194,4 +1190,273 @@ async fn refusal_journal_expected_tenant_requires_authentication() {
     let (status, body) = call(&state, "POST", "/v1/assets", None, None, &yaml).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["principal"]["auth_disabled"], true);
+}
+
+fn assert_one_review_winner((a, b): ((StatusCode, Value), (StatusCode, Value))) -> Value {
+    let (winner, loser) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(winner.0, StatusCode::OK, "{}", winner.1);
+    assert_eq!(loser.0, StatusCode::CONFLICT, "{}", loser.1);
+    assert_eq!(loser.1["refusal"]["code"], "stale_review");
+    winner.1
+}
+
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_concurrent_mapping_promotions_share_the_review() {
+    use serde_json::json;
+
+    let (tenant, state, run) = decision_fixture("promote-race").await;
+    let promote = |id| {
+        json!({
+            "decision_id": id,
+            "expected_run": {"mapping_version":2,"run_id":run}
+        })
+    };
+    let winner = assert_one_review_winner(tokio::join!(
+        decision(&state, DECISION_PROMOTE, promote("FIRST"), Some(&tenant)),
+        decision(&state, DECISION_PROMOTE, promote("SECOND"), Some(&tenant)),
+    ));
+    let (_, journal) = call(&state, "GET", "/v1/journal", Some(MGMT), None, "").await;
+    let successes: Vec<_> = journal["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["kind"] == "promote" && row["outcome"] == "ok")
+        .collect();
+    assert_eq!(successes.len(), 1);
+    assert_eq!(successes[0]["decision_id"], winner["decision_id"]);
+}
+
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_promote_and_apply_serialize_the_review() {
+    use serde_json::json;
+
+    let (tenant, state, run) = decision_fixture("apply-promote-race").await;
+    let yaml = include_str!("../../../../fixtures/clearview/mode-c-authoritative-mapping.yaml")
+        .replacen("  version: 2", "  version: 3", 1);
+    let app = crate::rest::router(state.clone());
+    let apply = async {
+        let resp = app
+            .oneshot(
+                Request::post("/v1/assets")
+                    .header("authorization", format!("Bearer {RW}"))
+                    .header("x-munarium-expected-asset-version", "2")
+                    .header("x-munarium-decision-reason", "Apply the reviewed mapping")
+                    .body(axum::body::Body::from(yaml))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    };
+    assert_one_review_winner(tokio::join!(
+        decision(
+            &state,
+            DECISION_PROMOTE,
+            json!({
+                "decision_id": "PROMOTE",
+                "expected_run": {"mapping_version":2,"run_id":run}
+            }),
+            Some(&tenant)
+        ),
+        apply,
+    ));
+    let (_, journal) = call(&state, "GET", "/v1/journal", Some(MGMT), None, "").await;
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|row| row["outcome"] == "ok" && row["kind"] != "whoami")
+            .count(),
+        1,
+        "{journal}"
+    );
+    let apply = entries.iter().find(|row| row["kind"] == "apply").unwrap();
+    assert_eq!(apply["reason"], "Apply the reviewed mapping");
+}
+
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_reviewed_rollback_retries_partial_work_and_rejects_duplicates() {
+    use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+    use munarium_matrix_store::ProposalRow;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct Claims {
+        attempts: Vec<String>,
+        accepted: HashMap<String, Value>,
+    }
+    #[derive(Default)]
+    struct Stub {
+        claims: tokio::sync::Mutex<Claims>,
+        first_request: tokio::sync::Notify,
+        release_first: tokio::sync::Notify,
+    }
+    async fn propose(
+        State(stub): State<Arc<Stub>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let key = headers["idempotency-key"].to_str().unwrap().to_owned();
+        let attempt = {
+            let mut claims = stub.claims.lock().await;
+            claims.attempts.push(key.clone());
+            claims.attempts.len()
+        };
+        if attempt == 1 {
+            stub.first_request.notify_one();
+            stub.release_first.notified().await;
+        }
+        if attempt == 2 {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+        }
+        let mut claims = stub.claims.lock().await;
+        if let Some(original) = claims.accepted.get(&key) {
+            assert_eq!(original, &body, "the replay must send the original body");
+        } else {
+            claims.accepted.insert(key.clone(), body);
+        }
+        (
+            StatusCode::OK,
+            Json(json!({"claim":{"id":format!("restored-{key}"),"status":"accepted"}})),
+        )
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stub = Arc::new(Stub::default());
+    let router = Router::new()
+        .route("/v1/versions/{id}/claims", post(propose))
+        .with_state(stub.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (tenant, mut state, run) = decision_fixture("rollback-retry").await;
+    Arc::get_mut(&mut state).unwrap().config.server_url = Some(format!("http://{address}"));
+    let (_, promoted) = decision(
+        &state,
+        DECISION_PROMOTE,
+        json!({
+            "decision_id":"PROMOTE", "expected_run":{"mapping_version":2,"run_id":run}
+        }),
+        Some(&tenant),
+    )
+    .await;
+    let reviewed = expected_promotion(&promoted);
+    let make_proposal = |key: &str| ProposalRow {
+        idempotency_key: key.into(),
+        mapping_ref: format!("{DECISION_MAPPING}@2"),
+        version_id: "fixture-version".into(),
+        subject: key.into(),
+        property: "amount".into(),
+        value: "42".into(),
+        claim_type: "proposal".into(),
+        supersedes_id: None,
+        prior_value: Some("41".into()),
+        claim_id: format!("claim-{key}"),
+        status: "accepted".into(),
+        row_key: key.into(),
+        evidence_id: None,
+        rolled_back_by: None,
+    };
+    for key in ["first", "second"] {
+        state
+            .store
+            .record_proposal(&tenant, &make_proposal(key))
+            .await
+            .unwrap();
+    }
+    let rollback = |id| {
+        json!({
+            "decision_id":id, "expected_promotion":reviewed, "reason":"Restore prior claims"
+        })
+    };
+    let first_attempt = decision(&state, DECISION_ROLLBACK, rollback("UNDO"), Some(&tenant));
+    let while_pending = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stub.first_request.notified(),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "SELECT 1 FROM matrix.mapping_promotions WHERE tenant_id = $1 FOR UPDATE NOWAIT",
+        )
+        .bind(&tenant)
+        .fetch_one(state.store.pool())
+        .await
+        .expect("rollback must release the promotion row before making HTTP calls");
+        let (status, duplicate) =
+            decision(&state, DECISION_ROLLBACK, rollback("UNDO"), Some(&tenant)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+        assert_eq!(duplicate["refusal"]["code"], "stale_review");
+        stub.release_first.notify_one();
+    };
+    let ((status, _), ()) = tokio::join!(first_attempt, while_pending);
+    assert!(status.is_server_error());
+    assert_eq!(stub.claims.lock().await.accepted.len(), 1);
+
+    let (status, different) =
+        decision(&state, DECISION_ROLLBACK, rollback("OTHER"), Some(&tenant)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{different}");
+    assert_eq!(different["refusal"]["code"], "stale_review");
+    state
+        .store
+        .record_proposal(&tenant, &make_proposal("late"))
+        .await
+        .unwrap();
+    let (status, body) = decision(
+        &state,
+        DECISION_DEMOTE,
+        json!({
+            "decision_id":"DEMOTE", "expected_promotion":reviewed
+        }),
+        Some(&tenant),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, first) =
+        decision(&state, DECISION_ROLLBACK, rollback("UNDO"), Some(&tenant)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["superseded"], 2);
+    let (status, second) =
+        decision(&state, DECISION_ROLLBACK, rollback("UNDO"), Some(&tenant)).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(first, second);
+    let (status, different) =
+        decision(&state, DECISION_ROLLBACK, rollback("OTHER"), Some(&tenant)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{different}");
+    assert_eq!(different["refusal"]["code"], "stale_review");
+    let claims = stub.claims.lock().await;
+    assert_eq!(claims.attempts.len(), 4);
+    assert_eq!(claims.attempts[0], claims.attempts[2]);
+    assert_eq!(claims.attempts[1], claims.attempts[3]);
+    assert_eq!(claims.accepted.len(), 2);
+    assert_eq!(
+        claims
+            .accepted
+            .values()
+            .filter(|body| body["value"] == "41")
+            .count(),
+        2
+    );
+    let (_, journal) = call(&state, "GET", "/v1/journal", Some(MGMT), None, "").await;
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|row| row["kind"] == "rollback" && row["outcome"] == "ok")
+            .count(),
+        1
+    );
+    task.abort();
 }

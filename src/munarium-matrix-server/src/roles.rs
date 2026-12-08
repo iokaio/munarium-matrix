@@ -754,10 +754,7 @@ async fn reconcile_pass(
             "authoritative mapping has no active promotion; running shadow"
         );
     }
-    let ledger = crate::proposals::StoreLedger {
-        state,
-        transaction: None,
-    };
+    let ledger = crate::proposals::StoreLedger { state };
     munarium_matrix_workers::reconcile_with_class(
         wiring.server.as_ref(),
         mapping,

@@ -110,7 +110,7 @@ This repository holds Matrix, its contract, and its Python, .NET and Java
 clients ([clients/](clients/README.md)). They moved from
 [iokaio/munarium](https://github.com/iokaio/munarium) beside Munarium Server,
 which stays there. The service, container image, Helm app version and clients
-share one version, now 1.5.3.
+share one version. This checkout builds 1.6.0.
 
 `iokaio/munarium` includes this repository as a Git submodule at `matrix/`, so
 Server and Matrix can be read side by side from one checkout
@@ -120,10 +120,9 @@ still developed, reviewed, versioned and released here, under this repository's
 contribution rules and CI. Matrix and Server still share no crate or path
 dependency; they meet only at the versioned wire contract in [contract/](contract/).
 
-Matrix is versioned and released here. This release targets Munarium Server
-1.5.2 by default (see
-[Server versions and verification](https://github.com/iokaio/munarium/blob/v1.5.2/server/CONTAINER.md#versions-and-verification))
-and reports `exact` for any Server 1.5.x, including Server 1.5.3.
+Matrix 1.6.0 targets Server 1.6.0 by default and reports `exact` for
+Server 1.6.x. For transport and upgrade sequencing, see the
+[Matrix 1.6 upgrade guide](docs/ops/upgrade-1.6.md).
 
 Build Matrix from this checkout using its Dockerfile or Rust workspace. The
 Server's `iokaio/munarium` image contains Server and `mmctl`; it does not contain
@@ -198,7 +197,8 @@ Compose is needed for the database and service checks.
 ./test.ps1 -Gates
 ```
 
-Run the service:
+Run the development stack. Its Compose configuration explicitly opts out of
+TLS on the fixture network and local ports.
 
 ```powershell
 docker compose up -d --build  # REST :8180, gRPC :50151, ops :9190
@@ -215,11 +215,11 @@ source; building the container does not install that command on your host.
 Contracts and mappings must be applied before verification or reconciliation.
 See [the user guide](docs/getting-started/user-guide.md) for the full asset workflow.
 
-To exercise evidence sealing, build or supply a Munarium Server 1.5.2 image
+To exercise evidence sealing, build or supply a Munarium Server 1.6.0 image
 and configure Matrix's peer. Run from the repository root with your image tag.
 
 ```powershell
-$env:MUNARIUM_SERVER_IMAGE = '<your-server-image>:1.5.2'
+$env:MUNARIUM_SERVER_IMAGE = '<your-server-image>:1.6.0'
 $env:MUNARIUM_MATRIX_COMPOSE_SERVER_URL = 'http://munarium-server:8080'
 docker compose --profile server up -d --build
 ```
@@ -229,7 +229,7 @@ evidence fail without that peer. The optional Server publishes port 18080. To bu
 instead, clone [iokaio/munarium](https://github.com/iokaio/munarium) beside this
 repository and use the `server-source` profile (`MUNARIUM_SERVER_SOURCE` names
 another `server/` directory).
-Matrix 1.5.3 reports `exact` for a Server 1.5.x peer.
+Matrix 1.6.0 reports `exact` for a Server 1.6.x peer.
 
 ## The five ideas worth knowing
 
@@ -346,7 +346,7 @@ Live analytics tiers belong to Munarium Matrix Enterprise.
 | `MUNARIUM_MATRIX_STATIC_TOKENS` | `token:tenant:role,...` where role is `rw` \| `ro` \| `mgmt` |
 | `MUNARIUM_MATRIX_SERVER_URL` | munarium-server base URL |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | reference to the server token; resolved at call time |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Lockstep target (default `1.5.2`). A major mismatch refuses to start. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Lockstep target (default `1.6.0`). A major mismatch refuses to start. |
 | `MUNARIUM_MATRIX_SECRET_<NAME>` | Bare credential reference, uppercased with hyphens replaced by underscores. Used for source credentials, Server ingest targets and the Confluence OAuth encryption key. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | Root mount for filesystem `landing` manifests and export files. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | per-role ceiling |

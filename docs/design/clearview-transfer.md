@@ -1,6 +1,6 @@
 # ClearView Matrix transfer inventory
 
-The [ClearView transfer plan](https://github.com/iokaio/munarium/blob/0791d06f3020a8a0d06d646ca407c210b84721b8/server/docs/design/repository-handoffs.md#m1)
+The [ClearView transfer plan](https://github.com/iokaio/munarium/blob/0909621850cf1c995b4afcac0027668dc1534866/server/docs/design/repository-handoffs.md#m1)
 puts Matrix publication and interoperability ahead of the Server switch.
 Comparison sources are Server v1.4.0 at `25012c22087fbaa8ce29ddd68d2880d6e9499b1c`,
 Munarium main at `bb18085f3d407e9b77d551fbf7ac68a6572fce27`, and Matrix main at

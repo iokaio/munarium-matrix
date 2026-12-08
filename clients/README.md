@@ -30,9 +30,8 @@ and query-document control; see the [gRPC reference](../docs/api/grpc.md).
 | Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | 1.5.3 | [Java](java/README.md#install) |
 
 Registry versions were verified on **2026-12-07**. The source manifests here
-are **1.5.3**, and its client API is the same as 1.5.2. PyPI, NuGet and Maven
-Central hold 1.5.3. Versions before 1.5.2 are superseded. Installing from a registry is the normal path; each
-language README also shows how to build from a checkout.
+build **1.6.0**. The table records the published **1.5.3** packages. Each language
+README also shows how to build from this checkout.
 
 For a local folder, use the typed helpers shown in the [Python](python/README.md#folder-documents),
 [.NET](dotnet/README.md#use) or [Java](java/README.md#use) guide. Rust callers

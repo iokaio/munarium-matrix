@@ -87,14 +87,14 @@ record the request correlation ID and decision ID separately in the journal.
 ## Use
 
 ```bash
-curl -sS http://localhost:8180/mcp \
+curl -sS https://localhost:8180/mcp \
   -H 'authorization: Bearer mxdev' \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
 ```bash
-curl -sS http://localhost:8180/mcp \
+curl -sS https://localhost:8180/mcp \
   -H 'authorization: Bearer mxdev' \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{

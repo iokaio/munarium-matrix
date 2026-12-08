@@ -4,8 +4,8 @@ Matrix turns the systems and files an organization already has into
 **structured, citable evidence** that Munarium Server can govern, index,
 version and answer from. This guide explains what that buys you, which
 situations it fits, how to run it step by step, and where the limits are. It
-was written for Matrix 1.5.2 with Munarium Server 1.5.2. The current release,
-Matrix 1.5.3, changes one behavior, which the [limits](#limitations-and-open-questions)
+was first written for Matrix 1.5.2 and Munarium Server 1.5.2. The class-selection
+refusal added in Matrix 1.5.3 still applies, which the [limits](#limitations-and-open-questions)
 name.
 
 All data in the examples is fictional. Every capability claim links to the code
@@ -188,7 +188,7 @@ sequenceDiagram
 
 ## What "point in time" means end to end
 
-Matrix 1.5.2 gives two answers, and they should not be confused.
+Matrix handles current and historical data through two different paths.
 
 **Dated query documents.** A [`QueryDocument`](query-documents.md) lists
 explicit dates (`spec.slices.dates`, 1 to 366 of them) and 1 to 16 sections.
@@ -608,7 +608,7 @@ services:
     environment:
       MUNARIUM_MATRIX_FILE_ROOT: /exports
 '@ | Set-Content -Encoding utf8 compose.landing.local.yaml
-$env:MUNARIUM_SERVER_IMAGE = 'iokaio/munarium:1.5.2'
+$env:MUNARIUM_SERVER_IMAGE = 'iokaio/munarium:1.6.0'
 $env:MUNARIUM_MATRIX_COMPOSE_SERVER_URL = 'http://munarium-server:8080'
 docker compose -f docker-compose.yml -f compose.landing.local.yaml --profile server up -d --build
 $env:MUNARIUM_MATRIX_TOKEN = 'mxdev' # Matrix rw, tenant-default; development only
@@ -783,8 +783,8 @@ documents Matrix delivered.
 
 Server 1.5.1 accepts embeddings at exactly 1,024 dimensions only, so a
 768-dimension Lens needs Server 1.5.2, which supports 64 to 4,096. A
-rerank-only configuration is allowed on 1.5.1. Matrix 1.5.3 targets Server
-1.5.2 by default.
+rerank-only configuration is allowed on 1.5.1. Matrix 1.6.0 targets Server
+1.6.0 by default.
 
 Steps (Server side, detail in the Server guide):
 

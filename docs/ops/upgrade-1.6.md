@@ -1,8 +1,33 @@
 # Upgrade Matrix from 1.5 to 1.6
 
+Matrix 1.6 serves HTTPS on its REST and gRPC listeners by default and requires
+HTTPS for outbound calls to Server and the operator issuer. Configure a
+certificate and key before starting Matrix. For a staged deployment,
+`MUNARIUM_MATRIX_TLS=disabled` explicitly enables plaintext listeners, and
+`MUNARIUM_MATRIX_OUTBOUND_TLS=optional` accepts an HTTP peer. The ops listener
+serves plain HTTP. [Transport setup and staged upgrade](../security/transport.md)
+
+Back up the Matrix database before the first 1.6 startup. Matrix applies these
+additive migrations when upgrading from 1.5.3.
+
+| Migration | Change |
+|---|---|
+| `0017` | Stores operator display names in the journal. |
+| `0018` | Stores job error codes and messages separately from run IDs. |
+| `0019` | Indexes journal entries by asset reference. |
+| `0020` | Records the asset kind on journal entries. |
+| `0021` | Adds separate decision IDs and reasons to the journal. |
+| `0022` | Records reviewed rollback claims and their completed results. |
+
+To roll back the Matrix binary after it has migrated the database, stop all
+Matrix roles, restore the pre-upgrade database backup, then start the matching
+older binaries and configuration. Use the 1.6 binary to resume a pending
+reviewed rollback before restoring if it has already sent corrections to
+Server. A database restore does not undo claims accepted by Server.
+
 1. Upgrade Munarium Server to 1.6 first. Verify access to Server's operator
    console at `/admin`, and configure its Matrix control URL and management
-   credential. [Server console guide](https://github.com/iokaio/munarium/blob/1de0cc86ee42ce4646a6618c8794e644210f047f/server/docs/guides/console.md)
+   credential. [Server console guide](https://github.com/iokaio/munarium/blob/v1.6.0/server/docs/guides/console.md)
 2. Configure Matrix transport before starting the new version. Supply a TLS
    certificate and key and trust the issuing CA on callers. Follow the
    [transport upgrade steps](../security/transport.md) for private CAs or
@@ -18,8 +43,8 @@
 4. Upgrade Matrix. Its built-in console is permanently removed and Matrix
    returns HTTP 404 for `/admin` on every role. Remove
    `MUNARIUM_MATRIX_ADMIN` from the deployment and `admin` from Helm
-   overrides. Matrix ignores a leftover environment variable and logs one
-   warning at startup. Confirm the Server console can read Matrix status.
+   overrides. Matrix ignores the setting and logs one warning at startup if
+   the value is nonblank. Confirm the Server console can read Matrix status.
 
 ## Operate Matrix while Server is unavailable
 
@@ -34,6 +59,7 @@ the query listener, credential setup, and read commands, see the
 | Introspect source | `mxctl introspect <source>` | `rw` |
 | Seed a contract draft | `mxctl introspect <source> --draft` prints editable YAML. | `rw` |
 | Sync source | `mxctl sync <source>` | `rw` |
+| Run a query-document slice (`matrix.querydoc.run`) | `mxctl query-documents run <name> --slice <YYYY-MM-DD>` | `rw` |
 | Sync document source | `mxctl sync-documents <source>` | `rw` |
 | Reset document enumeration | `mxctl reset-document-pass <source>` | `mgmt` |
 | Acknowledge a document denial | `mxctl document-denials acknowledge <id>` | `mgmt` |

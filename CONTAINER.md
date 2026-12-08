@@ -11,8 +11,8 @@ current release is **1.5.3**, published on 2026-12-07 UTC. The source, contract
 and documentation are in
 [iokaio/munarium-matrix](https://github.com/iokaio/munarium-matrix). Every link
 on this page is absolute because Docker Hub cannot resolve relative links.
-Matrix links are pinned to a commit; links to other repositories use release
-tags.
+Matrix source links are pinned to released revisions. Links to other
+repositories use release tags, including the Server 1.6 console guide.
 
 - [Changes in 1.6.0](#changes-in-160-pending-publication)
 - [What Matrix is](#what-matrix-is)
@@ -36,7 +36,7 @@ tags.
 Matrix 1.6.0 serves HTTPS by default. Provide a certificate and key, or
 explicitly opt out for a plaintext development deployment. Matrix 1.6.0
 removes its built-in console. Use Server's `/admin` or `mxctl` for direct
-Matrix operation. [Server operator guide](https://github.com/iokaio/munarium/blob/1de0cc86ee42ce4646a6618c8794e644210f047f/server/docs/guides/console.md#matrix)
+Matrix operation. [Server operator guide](https://github.com/iokaio/munarium/blob/v1.6.0/server/docs/guides/console.md#matrix)
 
 ## What Matrix is
 
@@ -176,7 +176,9 @@ role `matrix_owner`, which cannot create objects in `public`. The repository's
 [roles and schema SQL](https://github.com/iokaio/munarium-matrix/blob/8e6d43dd9e409c3ff4b3762d51c3b94499278fdb/fixtures/t0/sql/01-roles-and-schema.sql)
 shows the posture. Matrix applies its own additive migrations at startup.
 
-Run Matrix with development credentials. Replace the host and passwords:
+This quick start uses the published 1.5.3 image and its loopback plaintext
+listener. For 1.6.0, follow the TLS setup above before changing the tag.
+Replace the host and passwords:
 
 ```sh
 docker run -d --name munarium-matrix \
@@ -266,7 +268,7 @@ print environment dumps or tokens in logs.
 
 For Kubernetes, the
 [Helm chart](https://github.com/iokaio/munarium-matrix/blob/a4ed51261e9fda6245c63afc926c819c59aefb8f/deploy/helm/munarium-matrix/README.md)
-(`0.3.3`, app version `1.5.3`) deploys one Deployment and Service per role and
+(`0.4.0`, app version `1.6.0` in this checkout) deploys one Deployment and Service per role and
 reads the database URL from an existing Secret.
 
 ## Ports, roles and the image

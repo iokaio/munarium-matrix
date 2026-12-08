@@ -31,7 +31,7 @@ observations the Server reconciles. See the
 | Adapters | `src/munarium-matrix-adapter-landing`, `-postgres`, `-mysql`, `-sqlserver`, `-cosmos`, `-dynamodb` | The adapter crates in this repository. Version 1.5.0 added Cosmos DB and DynamoDB as mode A sources; 1.5.2 added mode B queries for both. The [support matrix](adapters/build-matrix.md) lists what each can do. |
 | Document connectors | `src/munarium-matrix-docsource` and `-docsource-box`, `-confluence`, `-dropbox`, `-folder`, `-gdrive`, `-msgraph`, `-objstore` | The connector interface and the ten [document connectors](adapters/document-sources.md). Six are registered: Dropbox, Confluence Cloud, Azure Blob Storage, Amazon S3, Google Cloud Storage and, from 1.5.2, the [local folder](adapters/local-folder.md). |
 | Server client | `src/munarium-matrix-server-client` | A thin REST client for Munarium Server, with a mock. |
-| Store | `src/munarium-matrix-store` | PostgreSQL persistence in schema `matrix`; sixteen additive migrations. |
+| Store | `src/munarium-matrix-store` | PostgreSQL persistence in schema `matrix`; additive migrations 0001–0022. |
 | Workers | `src/munarium-matrix-workers` | The sync (mode A), query (mode B) and reconcile (mode C) roles, document sync and query-document capture. |
 | Service | `src/munarium-matrix-server` | The `munarium-matrix` binary: REST, gRPC, MCP, and the ops listener. |
 | Rust client and CLI | `src/munarium-matrix-client`, `src/munarium-matrix-cli` | The Rust client and `mxctl`. |
@@ -39,7 +39,7 @@ observations the Server reconciles. See the
 | Conformance | `conformance/` | The scenario registry; [SCENARIOS.md](../conformance/SCENARIOS.md) is generated from it. |
 | Clients | `clients/python`, `clients/dotnet`, `clients/java` | REST clients for Python, .NET and Java. |
 | Fixtures | `fixtures/` | The adversarial T0 fixture, annotated assets, and runnable examples for the local folder source, query documents, DynamoDB query documents and Cosmos queries. All data is fictional. |
-| Deployment | `Dockerfile`, `docker-compose.yml`, `deploy/helm/munarium-matrix` | The container image, the development stack and the Helm chart (chart `0.3.3`). |
+| Deployment | `Dockerfile`, `docker-compose.yml`, `deploy/helm/munarium-matrix` | The container image, the development stack and the Helm chart (chart `0.4.0`). |
 
 ### Documentation layout
 
@@ -88,9 +88,8 @@ Three things are worth knowing when reading the other documents:
   removed from Docker Hub on 2026-12-07. Use `1.5.3` or its digest.
 - This repository has no GitHub Releases and no service version tags. The only
   tags are the four client tags named below.
-- Matrix 1.5.3 targets Munarium Server 1.5.2 by default and reports `exact` for
-  any Server 1.5.x, including Server 1.5.3. The Server consumer contract did
-  not change, so the wire-contract pin stays at `0.1.0`.
+- Matrix 1.6.0 targets Server 1.6.0 by default and reports `exact` for
+  Server 1.6.x. The Server consumer contract remains at `0.1.0`.
 
 ## Chronology
 

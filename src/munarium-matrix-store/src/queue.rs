@@ -586,10 +586,20 @@ impl MatrixStore {
         proposals: u64,
         nonconforming: u64,
     ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        if let Some((tenant, mapping)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT tenant_id, mapping_name FROM matrix.mapping_runs WHERE id = $1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            Self::lock_asset(&mut tx, &tenant, "ClaimMapping", &mapping).await?;
+        }
         sqlx::query(
             "UPDATE matrix.mapping_runs
                 SET state = $2, observations = $3, discrepancies = $4, ambiguous = $5,
-                    findings_filed = $6, batch_evidence_id = $7, ended_at = now(),
+                    findings_filed = $6, batch_evidence_id = $7, ended_at = clock_timestamp(),
                     proposals = $8, nonconforming = $9
               WHERE id = $1",
         )
@@ -602,8 +612,9 @@ impl MatrixStore {
         .bind(batch_evidence_id)
         .bind(proposals as i64)
         .bind(nonconforming as i64)
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

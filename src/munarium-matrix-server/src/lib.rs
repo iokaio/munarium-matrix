@@ -59,6 +59,24 @@ fn regenerate_hint(path: &str) -> String {
     format!("regenerate it with: cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi > {path}")
 }
 
+fn retired_admin_warning(value: Option<&str>) -> Option<&'static str> {
+    value
+        .filter(|value| !value.trim().is_empty())
+        .map(|_| "MUNARIUM_MATRIX_ADMIN is ignored: the Matrix console was removed in 1.6.0; use the Server console or mxctl")
+}
+
+#[test]
+fn retired_admin_warning_requires_a_nonblank_setting() {
+    for value in [None, Some(""), Some("  ")] {
+        assert_eq!(retired_admin_warning(value), None);
+    }
+    for value in ["enabled", "disabled", "obsolete-value"] {
+        let warning = retired_admin_warning(Some(value)).unwrap();
+        assert!(warning.contains("MUNARIUM_MATRIX_ADMIN is ignored"));
+        assert!(!warning.contains(value));
+    }
+}
+
 pub async fn run() {
     // Step 1: the `openapi` argv short-circuit, BEFORE config. CI regenerates
     // the spec from a checkout with no database and no environment; if this
@@ -122,8 +140,10 @@ pub async fn run() {
         sub.init();
     }
 
-    if std::env::var_os("MUNARIUM_MATRIX_ADMIN").is_some() {
-        tracing::warn!("MUNARIUM_MATRIX_ADMIN is ignored: the Matrix console was removed in 1.6.0; use the Server console or mxctl");
+    if let Some(warning) =
+        retired_admin_warning(std::env::var("MUNARIUM_MATRIX_ADMIN").ok().as_deref())
+    {
+        tracing::warn!("{warning}");
     }
 
     // Step 3: configuration. Exit 2 means nothing was touched.

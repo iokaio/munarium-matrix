@@ -23,7 +23,7 @@ the complete T0 PostgreSQL tier with Docker Desktop running:
 Use Windows with Docker Desktop in Linux-container mode, PowerShell 7, Git and
 the Rust toolchain required by this checkout. Start Docker Desktop. Obtain a
 clean Server 1.5.2 source checkout, then build its `server/` directory as a
-local image. The [Server container instructions](https://github.com/iokaio/munarium/blob/336d822066f82c87e65f5ba58ef3e5943c82282c/server/CONTAINER.md)
+local image. The [Server container instructions](https://github.com/iokaio/munarium/blob/v1.5.3/server/CONTAINER.md)
 explain the source build; no image is pushed. For example, substitute the path
 to that clean checkout:
 

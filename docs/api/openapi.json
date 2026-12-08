@@ -10,6 +10,15 @@
           "type": "string"
         }
       },
+      "DecisionReason": {
+        "description": "Reason recorded on the asset apply journal row.",
+        "in": "header",
+        "name": "X-Munarium-Decision-Reason",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
       "ExpectedAssetVersion": {
         "description": "Latest reviewed version of the kind and name being applied. Send absent for a new asset. Zero is also accepted for absence.",
         "in": "header",
@@ -1379,6 +1388,42 @@
         ],
         "type": "object"
       },
+      "Problem": {
+        "description": "RFC 9457 problem+json, with the `matrix:` slug registry. Mirrors the\nserver's error shape so an operator reads one format across both services.",
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refusal": {
+            "description": "The typed refusal, when the problem came from one. Clients key on\n`refusal.class` and never on the English title."
+          },
+          "status": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "description": "`https://munarium.ioka.io/problems/matrix/<slug>`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "type": "object"
+      },
       "PromoteRequest": {
         "description": "`POST /v1/mappings/{name}/promote`. The decision id is the\noperator's record — a ticket, a change number — and it is required, because\na promotion nobody can trace to a decision is a promotion nobody made.",
         "properties": {
@@ -2253,11 +2298,33 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthDataResponse"
+                }
+              }
+            },
             "description": "sources"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Per-source health (control role)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/healthz": {
       "get": {
@@ -2335,6 +2402,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionReason"
           },
           {
             "$ref": "#/components/parameters/DecisionId"
@@ -2448,6 +2518,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionReason"
           },
           {
             "$ref": "#/components/parameters/DecisionId"
@@ -2589,6 +2662,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionReason"
           },
           {
             "$ref": "#/components/parameters/DecisionId"
@@ -2803,6 +2879,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionReason"
           },
           {
             "$ref": "#/components/parameters/DecisionId"
@@ -3028,6 +3107,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionReason"
           },
           {
             "$ref": "#/components/parameters/DecisionId"
@@ -3609,6 +3691,9 @@
             "$ref": "#/components/parameters/ExpectedAssetVersion"
           },
           {
+            "$ref": "#/components/parameters/DecisionReason"
+          },
+          {
             "$ref": "#/components/parameters/DecisionId"
           }
         ],
@@ -3903,6 +3988,9 @@
             "$ref": "#/components/parameters/ExpectedAssetVersion"
           },
           {
+            "$ref": "#/components/parameters/DecisionReason"
+          },
+          {
             "$ref": "#/components/parameters/DecisionId"
           }
         ],
@@ -4042,6 +4130,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionReason"
           },
           {
             "$ref": "#/components/parameters/DecisionId"

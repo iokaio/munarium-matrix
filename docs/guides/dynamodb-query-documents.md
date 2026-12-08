@@ -26,7 +26,7 @@ run with the integrated query-document feature and a local Server 1.5.2 image.
    containers.
 2. Obtain a clean Server 1.5.2 checkout and build its `server/` directory as
    a local image. Follow the pinned
-   [Server container instructions](https://github.com/iokaio/munarium/blob/336d822066f82c87e65f5ba58ef3e5943c82282c/server/CONTAINER.md).
+   [Server container instructions](https://github.com/iokaio/munarium/blob/v1.5.3/server/CONTAINER.md).
    For example, set `$serverCheckout` to that checkout's absolute path and run:
 
    ```powershell
