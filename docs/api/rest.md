@@ -175,7 +175,10 @@ From 1.6.0. Reads for Server's unified console and for `mxctl`. Each needs
 the `mgmt` role (`401` without a valid token, `403 forbidden` for `ro` or
 `rw`) and answers for the caller's tenant only; the tenant is never a
 parameter. They are served where the registry is, by `control` and `all`.
-None is journaled. A malformed parameter is
+A read that is answered is not journaled. A `403` is, under the caller's
+tenant with the code `forbidden` and the read's own kind (`read_report_<name>`,
+`read_jobs`, `read_job` or `read_effective_config`); see
+[Audit](#audit--mgmt). A malformed parameter is
 `400 management_parameter_invalid` ([registry](../errors.md#management-reads));
 an empty parameter is treated as absent.
 
