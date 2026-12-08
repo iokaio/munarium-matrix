@@ -113,7 +113,7 @@ With no Server configured, `/version` reports `"version":"1.5.3"`,
 | Port | Plane | Notes |
 |---|---|---|
 | 8180 | REST, `/mcp`, `/admin`, `/openapi.json`, `/docs` | `MUNARIUM_MATRIX_HTTP_ADDR` |
-| 50151 | gRPC `matrix.v1.MatrixQuery`, health and reflection | Plain h2c; terminate TLS at an ingress. `MUNARIUM_MATRIX_GRPC_ADDR`. |
+| 50151 | gRPC `matrix.v1.MatrixQuery`, health and reflection | Plain h2c up to 1.5.3; terminate TLS at an ingress. From 1.6.0 TLS by default (`MUNARIUM_MATRIX_TLS`). `MUNARIUM_MATRIX_GRPC_ADDR`. |
 | 9190 | Ops: `/healthz`, `/readyz`, `/metrics` (Prometheus text) | `MUNARIUM_MATRIX_OPS_ADDR` |
 
 The ports differ from Munarium Server's 8080, 50051 and 9090 so both run on one

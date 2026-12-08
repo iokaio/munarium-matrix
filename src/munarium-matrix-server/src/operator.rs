@@ -609,15 +609,29 @@ impl KeySource for HttpKeySource {
                     .and_then(|v| v.as_str())
                     .ok_or("issuer discovery: no jwks_uri")?
                     .to_string();
-                self.outbound
-                    .check_url("jwks_uri", &jwks_uri)
-                    .map_err(|_| "issuer discovery: jwks_uri is not https".to_string())?;
+                jwks_uri_allowed(&self.outbound, &jwks_uri)?;
                 jwks_uri
             }
         };
         let doc = self.get_json(&jwks_url, "issuer keys").await?;
         serde_json::from_value(doc).map_err(|_| "issuer keys: not a JWK set".to_string())
     }
+}
+
+/// Check a discovered `jwks_uri` against the outbound rule, with a distinct
+/// reason for each way it can fail. The URL itself is never echoed.
+fn jwks_uri_allowed(
+    outbound: &munarium_matrix_server_client::OutboundTls,
+    jwks_uri: &str,
+) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(jwks_uri.trim())
+        .map_err(|_| "issuer discovery: jwks_uri is not a URL".to_string())?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err("issuer discovery: jwks_uri has an unsupported scheme".into());
+    }
+    outbound
+        .check_url("jwks_uri", jwks_uri)
+        .map_err(|_| "issuer discovery: jwks_uri is not https".to_string())
 }
 
 /// A fixed key set. For tests and for hosts that distribute keys themselves.

@@ -91,7 +91,9 @@ Source: [README.md](../../README.md#matrix-in-the-munarium-governance-platform).
 - It does not include the Databricks, BigQuery, Snowflake, Cube or dbt adapters.
   An asset naming one is refused at execution with `adapter_not_available`.
 - It does not create its database, role or schema.
-- It does not terminate TLS. gRPC is h2c; put an ingress in front.
+- Up to 1.5.3 it does not terminate TLS: gRPC is h2c; put an ingress in front.
+  From 1.6.0 REST and gRPC serve TLS by default
+  ([transport security](../security/transport.md)).
 - Its image has no shell, so in-container health commands do not work.
 - Its clients have no gRPC transport.
 - It does not schedule query documents. A caller submits each slice date.

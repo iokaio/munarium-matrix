@@ -61,6 +61,13 @@ See [transport security](docs/security/transport.md).
 - Over `https://`, the Server client negotiates HTTP/2 by ALPN instead of
   assuming it by prior knowledge. `HttpServerClient::new` and `new_http1`
   take the outbound rule (`OutboundTls`) as a fourth argument.
+- **Security:** the Server client, and so the startup version check and
+  every role that seals, no longer follows redirects. Under `optional` a
+  same-host redirect from `https://` to `http://` would have resent the
+  Server bearer in plaintext; a `3xx` answer is now an error and the token
+  goes only to `MUNARIUM_MATRIX_SERVER_URL`.
+- A discovered `jwks_uri` that is not a URL, or has a scheme other than
+  `https`/`http`, is refused with its own reason instead of "is not https".
 - The compose stacks, the fixture scripts, release certification and CI's
   client job set `MUNARIUM_MATRIX_TLS=disabled` (and
   `MUNARIUM_MATRIX_OUTBOUND_TLS=optional` where they call a plain HTTP

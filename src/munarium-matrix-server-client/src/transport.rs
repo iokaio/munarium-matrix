@@ -140,15 +140,21 @@ impl OutboundTls {
     }
 
     /// The one builder every outbound client to Server or the issuer starts
-    /// from: TLS 1.2 or later, the built-in roots plus the bundle, and
-    /// HTTPS-only unless the policy is `optional`. Callers add timeouts,
-    /// redirects and protocol choices; none of them can add a way around
-    /// verification, because this crate never calls one.
+    /// from: TLS 1.2 or later, the built-in roots plus the bundle,
+    /// HTTPS-only unless the policy is `optional`, and no redirects.
+    ///
+    /// Every client built here carries a credential (the Server bearer) or
+    /// fetches keys that decide who is trusted, so a redirect is an answer,
+    /// not a pointer: following one would resend the bearer to wherever the
+    /// `Location` names, including an `http://` address under `optional`.
+    /// Callers add timeouts and protocol choices; none of them can add a way
+    /// around verification, because this crate never calls one.
     pub fn client_builder(&self) -> reqwest::ClientBuilder {
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            .https_only(self.policy == OutboundPolicy::Required);
+            .https_only(self.policy == OutboundPolicy::Required)
+            .redirect(reqwest::redirect::Policy::none());
         for der in &self.anchors {
             if let Ok(cert) = reqwest::Certificate::from_der(der) {
                 builder = builder.add_root_certificate(cert);

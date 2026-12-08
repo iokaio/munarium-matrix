@@ -90,8 +90,14 @@ clients is built from the same rule:
 
 - **Checked when configuration is read and again when a call is made.** With
   `required`, an `http://` address is a startup error, and the client is
-  HTTPS-only, so a redirect to `http://` fails. An `http://` `jwks_uri` named
-  by the issuer's discovery document is refused before it is fetched.
+  HTTPS-only, so it never connects to an `http://` address. An `http://`
+  `jwks_uri` named by the issuer's discovery document is refused before it is
+  fetched, as is one that is not a URL or has another scheme, each with its
+  own reason.
+- **No redirects.** These clients carry the Server bearer or fetch the keys
+  that decide who is trusted, so none follows a redirect, under either
+  policy. A `3xx` answer is an error; the token goes only to the address
+  configured, never to a `Location`.
 - **`optional` relaxes the scheme and nothing else.** An `https://` address
   is still verified in full. There is no loopback exception.
 - **What is verified:** the certificate chain to a trust anchor, the validity

@@ -505,27 +505,19 @@ async fn grpc_answers_over_tls_and_not_in_plaintext() {
     let ca = Ca::new("m09 gRPC CA");
     let leaf = local_leaf(&ca);
     let cert = listener_cert(&leaf);
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    // Bound here, on port 0, and handed over: no window in which another
+    // process can take a port this test released.
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let served = tokio::spawn(crate::grpc::serve(
+    let served = tokio::spawn(crate::grpc::serve_tls_on(
         test_state(),
-        addr,
-        Some(cert.grpc_config()),
+        tcp,
+        cert.grpc_config(),
         async move {
             let _ = stop_rx.await;
         },
     ));
-    // Wait for the port.
-    for _ in 0..100 {
-        if TcpStream::connect(addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 
     let tls = tonic::transport::ClientTlsConfig::new()
         .ca_certificate(tonic::transport::Certificate::from_pem(&ca.pem))
@@ -683,27 +675,7 @@ async fn untrusted_wrong_name_and_expired_certificates_are_refused() {
 /// accepts begins with a TLS record, and the token never appears.
 #[tokio::test]
 async fn a_plaintext_peer_behind_https_is_not_retried_in_plaintext() {
-    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = tcp.local_addr().unwrap();
-    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
-    let log = received.clone();
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = tcp.accept().await {
-            let log = log.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(0);
-                log.lock().unwrap().push(buf[..n].to_vec());
-                let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 21\r\n\r\n{\"version\": \"1.6.0\"}\n")
-                    .await;
-            });
-        }
-    });
+    let (addr, received) = recording_plain_listener().await;
     let url = format!("https://127.0.0.1:{}", addr.port());
     for client in [
         HttpServerClient::new(
@@ -735,6 +707,135 @@ async fn a_plaintext_peer_behind_https_is_not_retried_in_plaintext() {
         let text = String::from_utf8_lossy(bytes);
         assert!(!text.contains(TOKEN) && !text.to_lowercase().contains("authorization"));
     }
+}
+
+/// A loopback listener that answers any request with a fixed HTTP/1.1 reply
+/// and records the bytes each connection sent.
+async fn recording_plain_listener() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let log = received.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = tcp.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(0);
+                log.lock().unwrap().push(buf[..n].to_vec());
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK
+content-type: application/json
+content-length: 21
+
+{\"version\": \"1.6.0\"}
+",
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, received)
+}
+
+/// The Server client sends a bearer, so it follows no redirect: not to the
+/// same host in plaintext (which `optional` would otherwise allow), and not
+/// to another path over HTTPS. The redirect is an error, the target sees no
+/// request, and the token reaches nothing but the address configured.
+#[tokio::test]
+async fn the_server_client_follows_no_redirect() {
+    let ca = Ca::new("m09 redirect CA");
+    // Optional, so the https_only guard is not what stops the downgrade.
+    let optional = OutboundTls::optional()
+        .with_ca_bundle_pem("ca.crt", ca.pem.as_bytes())
+        .unwrap();
+    let (plain, plain_received) = recording_plain_listener().await;
+    let elsewhere = Seen::default();
+    let hops = Arc::new(Mutex::new(0usize));
+    let counted = hops.clone();
+    let plain_target = format!("http://127.0.0.1:{}/version", plain.port());
+    let app = axum::Router::new()
+        .route(
+            "/version",
+            axum::routing::get(move || {
+                let counted = counted.clone();
+                let plain_target = plain_target.clone();
+                async move {
+                    // Alternate the two redirect targets.
+                    let n = {
+                        let mut n = counted.lock().unwrap();
+                        *n += 1;
+                        *n
+                    };
+                    let location = if n % 2 == 1 {
+                        plain_target
+                    } else {
+                        "/elsewhere/version".to_string()
+                    };
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, location)],
+                    )
+                }
+            }),
+        )
+        .nest("/elsewhere", stub_server(elsewhere.clone()));
+    let addr = serve_tls(&local_leaf(&ca), app).await;
+    let url = format!("https://127.0.0.1:{}", addr.port());
+
+    for transport in [&optional, &ca.outbound()] {
+        for client in [
+            HttpServerClient::new(&url, TOKEN, Duration::from_secs(5), transport).unwrap(),
+            HttpServerClient::new_http1(&url, TOKEN, Duration::from_secs(5), transport).unwrap(),
+        ] {
+            // Twice each: once toward plaintext, once toward another path.
+            for _ in 0..2 {
+                let err = client.server_version().await.unwrap_err().to_string();
+                assert!(!err.contains(TOKEN), "{err}");
+            }
+        }
+    }
+    assert_eq!(
+        *hops.lock().unwrap(),
+        8,
+        "every call reached the configured address"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        plain_received.lock().unwrap().is_empty(),
+        "a redirect to plaintext was followed"
+    );
+    assert!(
+        elsewhere.0.lock().unwrap().is_empty(),
+        "a redirect to another HTTPS path was followed"
+    );
+}
+
+/// Under `required`, the built client itself refuses `http://`, not only the
+/// configuration check before it: a plaintext target is never connected to.
+/// Under `optional` the same target answers, so the refusal is the rule's.
+#[tokio::test]
+async fn a_required_client_never_connects_in_plaintext() {
+    let (plain, received) = recording_plain_listener().await;
+    let target = format!("http://127.0.0.1:{}/version", plain.port());
+
+    let required = OutboundTls::required().client_builder().build().unwrap();
+    assert!(required.get(&target).send().await.is_err());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        received.lock().unwrap().is_empty(),
+        "a required client connected to an http:// address"
+    );
+
+    let optional = OutboundTls::optional().client_builder().build().unwrap();
+    let resp = optional.get(&target).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(received.lock().unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------

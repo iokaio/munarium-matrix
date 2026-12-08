@@ -247,6 +247,39 @@ pub async fn serve(
     tls: Option<Arc<rustls::ServerConfig>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match tls {
+        Some(config) => {
+            let tcp = tokio::net::TcpListener::bind(addr).await?;
+            serve_tls_on(state, tcp, config, shutdown).await
+        }
+        None => {
+            router(state)
+                .await
+                .serve_with_shutdown(addr, shutdown)
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Serve TLS on a listener that is already bound, so a caller (a test) can
+/// bind port 0 and know the port without racing for a released one.
+pub(crate) async fn serve_tls_on(
+    state: Arc<AppState>,
+    tcp: tokio::net::TcpListener,
+    config: Arc<rustls::ServerConfig>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let incoming = crate::tls::TlsListener::new(tcp, config)?.into_incoming();
+    router(state)
+        .await
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await?;
+    Ok(())
+}
+
+/// The services the gRPC plane serves, transport aside.
+async fn router(state: Arc<AppState>) -> tonic::transport::server::Router {
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
         .set_serving::<MatrixQueryServer<MatrixQuerySvc>>()
@@ -263,21 +296,10 @@ pub async fn serve(
         .build_v1()
         .expect("the embedded descriptor set is valid");
 
-    let router = tonic::transport::Server::builder()
+    tonic::transport::Server::builder()
         .add_service(health_service)
         .add_service(reflection)
-        .add_service(MatrixQuerySvc::server(state));
-    match tls {
-        Some(config) => {
-            let tcp = tokio::net::TcpListener::bind(addr).await?;
-            let incoming = crate::tls::TlsListener::new(tcp, config)?.into_incoming();
-            router
-                .serve_with_incoming_shutdown(incoming, shutdown)
-                .await?
-        }
-        None => router.serve_with_shutdown(addr, shutdown).await?,
-    }
-    Ok(())
+        .add_service(MatrixQuerySvc::server(state))
 }
 
 #[cfg(test)]
