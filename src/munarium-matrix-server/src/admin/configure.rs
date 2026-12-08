@@ -64,7 +64,8 @@ pub async fn registry(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             .iter()
             .map(|d| {
                 format!(
-                    "<code>{}</code> (decision <code>{}</code>, {})",
+                    "{} <code>{}</code> (decision <code>{}</code>, {})",
+                    chrome::esc(d.kind.as_deref().unwrap_or("Unknown kind")),
                     chrome::esc(&d.asset_ref),
                     chrome::esc(d.decision_id.as_deref().unwrap_or("—")),
                     chrome::esc(&d.applied_at)
@@ -91,7 +92,11 @@ pub async fn registry(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
                 let rows: Vec<Vec<String>> = assets
                     .iter()
                     .map(|a| {
-                        let git = match drifted.iter().find(|d| d.asset_ref == a.asset_ref()) {
+                        let asset_ref = a.asset_ref();
+                        let git = match drifted
+                            .iter()
+                            .find(|d| d.kind.as_deref() == Some(kind) && d.asset_ref == asset_ref)
+                        {
                             Some(d) => format!(
                                 r#"{} decision <code>{}</code>"#,
                                 chrome::state_badge("drifted"),
@@ -102,7 +107,7 @@ pub async fn registry(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
                         vec![
                             chrome::link(
                                 &format!("/admin/registry/{route}/{}", a.name),
-                                &a.asset_ref(),
+                                &asset_ref,
                             ),
                             chrome::esc(&chrome::short(&a.yaml_hash, 20)),
                             chrome::esc(&a.created_at),
@@ -156,7 +161,7 @@ pub async fn asset(
         .await
         .unwrap_or_default()
         .into_iter()
-        .find(|d| d.asset_ref == current.asset_ref())
+        .find(|d| d.kind.as_deref() == Some(kind) && d.asset_ref == current.asset_ref())
     {
         body.push_str(&format!(
             r#"<div class="notice">{} This version was applied in place from the console under decision <code>{}</code> ({}) and is <strong>drifted from git</strong> until the exported bundle is applied from the repository.</div>"#,

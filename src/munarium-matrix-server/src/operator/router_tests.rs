@@ -751,6 +751,7 @@ async fn operator_writes_are_journaled_as_the_operator() {
     assert_eq!(rows[0].actor_display.as_deref(), Some("Ada Operator"));
     assert_eq!(rows[0].via.as_deref(), Some("server-console"));
     assert_eq!(rows[0].request_id.as_deref(), Some("decision-1"));
+    assert_eq!(rows[0].asset_kind.as_deref(), Some("DataSource"));
     let drifted = state.store.drifted_assets(&tenant).await.unwrap();
     assert_eq!(
         drifted.len(),
@@ -758,10 +759,29 @@ async fn operator_writes_are_journaled_as_the_operator() {
         "a server-console apply raises the drift flag"
     );
     assert_eq!(drifted[0].asset_ref, asset_ref);
+    assert_eq!(drifted[0].kind.as_deref(), Some("DataSource"));
+
+    // A git/CLI apply of another registry kind with the same reference leaves
+    // the console's DataSource apply drifted.
+    let query_document = include_str!("../../../../fixtures/assets/valid/query-document.yaml")
+        .replace("name: pipeline, version: 1", "name: crm, version: 1");
+    let (status, body) = call(
+        state.clone(),
+        "POST",
+        "/v1/assets",
+        &[("authorization", svc_rw.as_str())],
+        &query_document,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["asset_ref"], asset_ref);
+    assert_eq!(body["kind"], "QueryDocument");
+    assert_eq!(state.store.drifted_assets(&tenant).await.unwrap(), drifted);
 
     // 2. A plain API apply of the same bytes clears it, and names its credential.
-    let (status, _) = apply(vec![("authorization", svc_rw.clone())]).await;
-    assert_eq!(status, StatusCode::OK);
+    let (status, body) = apply(vec![("authorization", svc_rw.clone())]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["unchanged"], true);
     let rows = journal(state.clone(), tenant.clone()).await;
     assert_eq!(rows[0].via.as_deref(), Some("api"));
     assert_eq!(

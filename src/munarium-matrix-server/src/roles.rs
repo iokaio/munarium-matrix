@@ -157,8 +157,10 @@ async fn journal_job_refusal(state: &AppState, job: &ClaimedJob, reconcile: bool
         .via("scheduler")
         .refused(r);
     // A sync names its source; the others name the asset they ran.
-    let rec = if job.is_query_document || reconcile {
-        rec.asset(&job.target)
+    let rec = if reconcile {
+        rec.asset("ClaimMapping", &job.target)
+    } else if job.is_query_document {
+        rec.asset("QueryDocument", &job.target)
     } else {
         rec.source(&job.target)
     };
@@ -634,7 +636,7 @@ async fn run_one_reconcile(
     // left no journal row at all, so "what did the mapping last do" was a
     // question for the run table only.
     let base = JournalRecord::new("reconcile", if result.is_ok() { "ok" } else { "refused" })
-        .asset(&job.target)
+        .asset("ClaimMapping", &job.target)
         .via("scheduler");
     let rec = match &result {
         Ok(o) => base

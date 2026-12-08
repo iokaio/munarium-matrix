@@ -278,6 +278,9 @@ pub struct JournalEntry {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_ref: Option<String>,
+    /// Registry kind when known, such as `DataSource`. Older rows may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     /// Who caused the row. A verified operator is `<issuer>#<subject>`; a
@@ -764,6 +767,8 @@ pub struct DriftReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct DriftedAssetRow {
+    /// Registry kind, or null for a legacy apply with no recorded kind.
+    pub kind: Option<String>,
     pub asset_ref: String,
     /// The request id of the in-place apply: the decision id the console
     /// recorded.

@@ -849,7 +849,7 @@ async fn jobs_and_reports(store: MatrixStore, tenant: String, other: String) {
         .journal(
             &tenant,
             JournalRecord::new("apply", "ok")
-                .asset("crm@1")
+                .asset("DataSource", "crm@1")
                 .via("server-console")
                 .request(Some("decision-7".into())),
         )
@@ -876,9 +876,65 @@ async fn jobs_and_reports(store: MatrixStore, tenant: String, other: String) {
         (execute["total"].as_i64(), execute["refused"].as_i64()),
         (Some(1), Some(1))
     );
-    let (_, body) = call("/v1/reports/drift".into(), MGMT).await;
-    assert_eq!(body["assets"][0]["asset_ref"], "crm@1");
-    assert_eq!(body["assets"][0]["request_id"], "decision-7");
+    // An earlier installation recorded the reference without an asset kind.
+    store
+        .journal(
+            &tenant,
+            JournalRecord::new("apply", "ok")
+                .untyped_ref("legacy@1")
+                .via("admin-ui"),
+        )
+        .await
+        .unwrap();
+    let (status, body) = call("/v1/reports/drift".into(), MGMT).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let assets = body["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2, "{body}");
+    let legacy = assets
+        .iter()
+        .find(|a| a["asset_ref"] == "legacy@1")
+        .unwrap();
+    assert_eq!(legacy.get("kind"), Some(&serde_json::Value::Null));
+    let crm = assets.iter().find(|a| a["asset_ref"] == "crm@1").unwrap();
+    assert_eq!(crm["kind"], "DataSource");
+    assert_eq!(crm["request_id"], "decision-7");
+
+    let (status, body) = call("/v1/journal?asset=crm@1".into(), MGMT).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entries"][0]["asset_ref"], "crm@1");
+    assert_eq!(body["entries"][0]["asset_kind"], "DataSource");
+    assert_eq!(body["entries"][0]["kind"], "apply");
+    let (_, body) = call("/v1/journal?asset=legacy@1".into(), MGMT).await;
+    assert_eq!(body["entries"][0]["asset_ref"], "legacy@1");
+    assert!(body["entries"][0].get("asset_kind").is_none());
+
+    for (reference, outcome) in [
+        ("legacy@2", "ok"),
+        ("legacy@1", "refused"),
+        ("legacy@1", "ok"),
+    ] {
+        store
+            .journal(
+                &tenant,
+                JournalRecord::new("apply", outcome)
+                    .asset("QueryDocument", reference)
+                    .via("api"),
+            )
+            .await
+            .unwrap();
+        let (_, body) = call("/v1/reports/drift".into(), MGMT).await;
+        let assets = body["assets"].as_array().unwrap();
+        assert_eq!(
+            assets.len(),
+            if reference == "legacy@1" && outcome == "ok" {
+                1
+            } else {
+                2
+            },
+            "{body}"
+        );
+        assert!(assets.iter().any(|row| row["asset_ref"] == "crm@1"));
+    }
     let (_, body) = call("/v1/reports/drift".into(), "tok-mgmt-other").await;
     assert_eq!(body["assets"], serde_json::json!([]));
 

@@ -115,8 +115,8 @@ statement and an identifiable result schema, then validate again before
 applying.
 
 A successful console apply appears in `GET /v1/reports/drift`. A later
-successful API apply of the same asset version clears that entry, including
-when the same bytes are reapplied. `mxctl apply -f <file> --request-id <id>`
+successful apply of the same kind, name and version clears that entry,
+including when the same bytes are reapplied. `mxctl apply -f <file> --request-id <id>`
 sends the ID in `X-Munarium-Request-Id` for journal correlation.
 See the [operator command table](../ops/runbooks.md#operate-matrix-when-server-is-unavailable).
 
@@ -219,10 +219,15 @@ an empty parameter is treated as absent.
 | `GET /v1/reports/sync-runs?source=&limit=` | Recent sync runs, newest first; `limit` 1 to 200, default 50. A stopped run carries its refusal's message. |
 | `GET /v1/reports/checkpoints?source=` | Stored sync checkpoints. |
 | `GET /v1/reports/verifications` | The latest verification on record per query contract, metric view and data view: passed, failed, fingerprint and time. |
-| `GET /v1/reports/drift` | Assets whose latest successful apply came from an operator console (`via` `admin-ui`, `server-console` or `server-console-shared`) and that have not been applied again since, with the apply's `request_id`. |
+| `GET /v1/reports/drift` | Assets whose latest successful apply came from an operator console (`via` `admin-ui`, `server-console` or `server-console-shared`). Each entry includes `kind`, `asset_ref` (`name@version`), `applied_at` and the apply's `request_id` when present. |
 | `GET /v1/jobs?queue=&kind=&state=&source=&cursor=&limit=` | Jobs from both queue tables, newest first. `queue` is `sync` or `reconcile`, as in the queue report; `kind` is `sync`, `document`, `query-document` or `mapping`; `state` is `queued`, `running`, `done`, `failed` or `refused`; `source` matches a source, document source, query document or mapping name, with or without `@version`. `limit` 1 to 200, default 50. Pass `next_cursor` back as `cursor` for the next page; it is absent on the last. A failed or refused job carries `error_code` and `error_message` from its own columns (migration 0018), on both queues; a query-document job recorded before 1.6.0 falls back to its stored refusal. |
 | `GET /v1/jobs/{id}` | One job. Another tenant's job is the same `404` as one that does not exist. |
 | `GET /v1/config/effective` | Every `MUNARIUM_MATRIX_` setting the process runs with: `name` without the prefix, `value`, `default`, `source` (`environment` or `default`) and `class`. A `secret` setting's value is only `present` or `absent`: the database URL, the static tokens (with this tenant's token count by role) and `SERVER_TOKEN_REF` (with its reference when it has a reference form, and whether it resolves). A `file` setting is its path, with `detail` saying whether the file is present. A URL setting loses any user name, password, query string and fragment. `secret_references` lists each secret reference this tenant's applied data sources and document sources name, the assets that name it, and whether it resolves now; a value that does not have a reference form is counted, not shown. `ambient_credentials` names the AWS and Azure variables the adapters read, present or absent. The transport settings (`TLS`, `TLS_CERT_FILE`, `TLS_KEY_FILE`, `OUTBOUND_TLS`, `CA_BUNDLE_FILE`) are reported the same way: a mode, or a file path, never a certificate or key. `warnings` names test hooks that are set and each transport opt-out in force. No secret value is read into the response. |
+
+A drift entry with `kind: null` comes from an older journal row that recorded
+only the reference. A later successful apply of that reference clears the
+legacy entry regardless of kind. Use entries with a recorded kind when
+marking individual registry assets.
 
 ## Audit — `mgmt`
 
@@ -255,6 +260,10 @@ defaults. Matrix trims surrounding spaces from `kind`, `source`, `asset` and
 URL-encode the plus sign in an offset as `%2B`. Invalid parameters, including
 an out-of-range `limit` or a `from` later than `to`, return
 `400 management_parameter_invalid`.
+
+Journal entries with a known registry kind include `asset_kind` alongside
+`asset_ref`. The entry's `kind` and the `kind` filter identify the operation,
+such as `apply`. Older entries omit `asset_kind`.
 
 The response contains `entries`, newest first, with descending journal ID
 breaking timestamp ties. It includes `next_before` only when another row
