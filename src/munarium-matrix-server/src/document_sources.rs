@@ -212,6 +212,7 @@ pub(crate) struct ResetPassResponse {
     pub(crate) asset_ref: String,
     pub(crate) reset: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = munarium_matrix_types::dto::WhoAmIResponse, required = false)]
     pub(crate) principal: Option<munarium_matrix_types::dto::WhoAmIResponse>,
 }
 
@@ -487,6 +488,7 @@ pub(crate) struct AcknowledgeResponse {
     pub(crate) acknowledged: bool,
     pub(crate) id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = munarium_matrix_types::dto::WhoAmIResponse, required = false)]
     pub(crate) principal: Option<munarium_matrix_types::dto::WhoAmIResponse>,
 }
 

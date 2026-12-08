@@ -77,8 +77,9 @@ an escaping rule, because an asset name is already lowercase with no dots and
 `metadata.name` enforces it.
 
 Set `X-Munarium-Expected-Tenant` to require an exact match with the credential's
-tenant. Matrix returns HTTP `403 tenant_mismatch` before dispatching the MCP
-method if the value differs or appears more than once.
+tenant. Matrix returns HTTP `403 tenant_mismatch` if the value differs or
+appears more than once, or `403 tenant_unverified` if authentication is
+disabled. The refusal occurs before the MCP method runs.
 
 Use `X-Munarium-Request-Id` and `X-Munarium-Decision-Id` on a tool call to
 record the request correlation ID and decision ID separately in the journal.

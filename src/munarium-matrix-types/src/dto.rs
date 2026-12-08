@@ -47,6 +47,7 @@ impl Problem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ApplyResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
     pub principal: Option<WhoAmIResponse>,
     /// `name@version`
     pub asset_ref: String,
@@ -357,7 +358,8 @@ pub struct WhoAmIResponse {
     /// The journal `via` Matrix records for a write by this caller over
     /// `/v1`: `api`, `server-console` or `server-console-shared`.
     pub via: String,
-    /// True when `MUNARIUM_MATRIX_AUTH_MODE=disabled`: every gate passes.
+    /// True when `MUNARIUM_MATRIX_AUTH_MODE=disabled`. An expected-tenant
+    /// assertion requires authentication.
     #[serde(default)]
     pub auth_disabled: bool,
 }
@@ -602,6 +604,7 @@ pub struct GateHistory {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PromotionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
     pub principal: Option<WhoAmIResponse>,
     pub mapping: String,
     pub mode: String,
@@ -646,6 +649,7 @@ pub struct MappingRun {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RollbackResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
     pub principal: Option<WhoAmIResponse>,
     pub mapping: String,
     pub decision_id: String,

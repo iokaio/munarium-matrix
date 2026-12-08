@@ -219,6 +219,7 @@ name no subject, group, tenant or rule. See
 | `operator_groups_overage` | denied | 403 | The token verified, but the identity provider replaced its `groups` claim with a reference (`_claim_names`, or Entra's `hasgroups`), so no group rule can match. Matrix never follows the reference. Map application roles (`role:`) or groups assigned to the application. |
 | `operator_mapping_ambiguous` | denied | 403 | Rules grant the identity roles in more than one tenant. Matrix refuses rather than choose by file order. |
 | `tenant_mismatch` | denied | 403 | `X-Munarium-Expected-Tenant` differs from the credential's tenant or was sent more than once. gRPC returns `PERMISSION_DENIED` with the same code. |
+| `tenant_unverified` | denied | 403 | The request included `X-Munarium-Expected-Tenant` while authentication was disabled. gRPC returns `PERMISSION_DENIED` with the same code. |
 | `operator_tenant_mismatch` | denied | 403 | The operator's mapped tenant is not the service token's tenant. Fix the service token Server uses, or the rule's `tenant`. |
 | `operator_auth_not_configured` | invalid | 400 | The request carries an operator token, but `MUNARIUM_MATRIX_OPERATOR_AUTH` is not `oidc`. The token is refused rather than ignored. |
 | `console_session_invalid` | invalid | 400 | `X-Munarium-Console-Session` is not one value of 1 to 128 letters, digits, `.`, `_`, `:` or `-`. The header is a label only: a valid value grants and removes nothing, and this refusal is the only way it changes an answer. |

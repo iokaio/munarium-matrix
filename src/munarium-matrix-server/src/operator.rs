@@ -1024,9 +1024,20 @@ pub(crate) const EXPECTED_TENANT_HEADER: &str = "x-munarium-expected-tenant";
 
 pub(crate) fn check_expected_tenant(caller: &Caller, headers: &HeaderMap) -> Result<(), Problem> {
     let mut values = headers.get_all(EXPECTED_TENANT_HEADER).iter();
-    if values.next().is_some_and(|expected| {
-        expected.as_bytes() != caller.tenant.as_bytes() || values.next().is_some()
-    }) {
+    let Some(expected) = values.next() else {
+        return Ok(());
+    };
+    if caller.disabled_mode {
+        return Err(problem(
+            Refusal::new(
+                RefusalClass::Denied,
+                "tenant_unverified",
+                "the expected tenant requires an authenticated credential",
+            ),
+            403,
+        ));
+    }
+    if expected.as_bytes() != caller.tenant.as_bytes() || values.next().is_some() {
         return Err(problem(
             Refusal::new(
                 RefusalClass::Denied,

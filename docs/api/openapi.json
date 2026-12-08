@@ -32,7 +32,7 @@
         }
       },
       "ExpectedTenant": {
-        "description": "Refuse with 403 tenant_mismatch if the credential belongs to a different tenant.",
+        "description": "Requires authenticated credentials. Returns 403 tenant_mismatch for a different tenant or duplicate header, or tenant_unverified when authentication is disabled.",
         "in": "header",
         "name": "X-Munarium-Expected-Tenant",
         "required": false,
@@ -51,14 +51,7 @@
             "type": "string"
           },
           "principal": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/WhoAmIResponse"
-              }
-            ]
+            "$ref": "#/components/schemas/WhoAmIResponse"
           }
         },
         "required": [
@@ -154,14 +147,7 @@
             "type": "string"
           },
           "principal": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/WhoAmIResponse"
-              }
-            ]
+            "$ref": "#/components/schemas/WhoAmIResponse"
           },
           "unchanged": {
             "description": "True when this apply changed nothing (byte-identical re-apply).",
@@ -1477,14 +1463,7 @@
             "type": "string"
           },
           "principal": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/WhoAmIResponse"
-              }
-            ]
+            "$ref": "#/components/schemas/WhoAmIResponse"
           },
           "promoted": {
             "type": "boolean"
@@ -1694,14 +1673,7 @@
             "type": "string"
           },
           "principal": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/WhoAmIResponse"
-              }
-            ]
+            "$ref": "#/components/schemas/WhoAmIResponse"
           },
           "reset": {
             "type": "boolean"
@@ -1754,14 +1726,7 @@
             "type": "string"
           },
           "principal": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/WhoAmIResponse"
-              }
-            ]
+            "$ref": "#/components/schemas/WhoAmIResponse"
           },
           "skipped_no_prior": {
             "format": "int64",
@@ -2193,7 +2158,7 @@
             "type": "string"
           },
           "auth_disabled": {
-            "description": "True when `MUNARIUM_MATRIX_AUTH_MODE=disabled`: every gate passes.",
+            "description": "True when `MUNARIUM_MATRIX_AUTH_MODE=disabled`. An expected-tenant\nassertion requires authentication.",
             "type": "boolean"
           },
           "display_name": {
@@ -2306,7 +2271,7 @@
             "description": "a JSON-RPC response; a refusal rides it as a tool error"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "MCP (JSON-RPC 2.0): initialize, ping, tools/list, tools/call — pre-declared tools only, no free SQL"
@@ -2371,7 +2336,7 @@
             "description": "applied"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "immutable version conflict or stale_review"
@@ -2402,7 +2367,7 @@
             "description": "findings"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Validate without applying — the same validators mxctl uses"
@@ -2428,7 +2393,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Every setting with its value, default and source; secrets as present or absent only; secret references from this tenant's assets (control role, mgmt)"
@@ -2453,7 +2418,7 @@
             "description": "assets"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List query contracts"
@@ -2474,10 +2439,17 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResponse"
+                }
+              }
+            },
             "description": "applied"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "immutable version conflict or stale_review"
@@ -2500,7 +2472,7 @@
             "description": "The applied YAML, verbatim"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "The applied YAML, verbatim"
@@ -2528,7 +2500,7 @@
             "description": "evidence block"
           },
           "403": {
-            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch"
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch or tenant_unverified"
           },
           "422": {
             "description": "not covered: undeclared parameter, dialect or operation"
@@ -2567,7 +2539,7 @@
             "description": "per-question outcomes; `failed` is non-zero when any moved"
           },
           "403": {
-            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch"
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Run the contract’s verified questions — its regression suite (query role)"
@@ -2587,7 +2559,7 @@
             "description": "assets"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List data sources"
@@ -2608,10 +2580,17 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResponse"
+                }
+              }
+            },
             "description": "applied"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "immutable version conflict or stale_review"
@@ -2634,7 +2613,7 @@
             "description": "The applied YAML, verbatim"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "404": {
             "description": "unknown"
@@ -2682,7 +2661,7 @@
             "description": "posture and schema, with an optional contract draft"
           },
           "403": {
-            "description": "the role posture is not permitted; or tenant_mismatch"
+            "description": "the role posture is not permitted; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Prove the role posture and read the schema (rw). Refuses a superuser, owner, or DML-holding role."
@@ -2705,7 +2684,7 @@
             "description": "the proposal, its pin, and whether the plan is pinned"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "422": {
             "description": "no planner surface, or nothing to admit"
@@ -2738,7 +2717,7 @@
             "description": "probe result"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "404": {
             "description": "no such source"
@@ -2771,7 +2750,7 @@
             "description": "queued job ids"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "422": {
             "description": "the source declares no sync block"
@@ -2794,7 +2773,7 @@
             "description": "assets"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List native data views"
@@ -2815,10 +2794,17 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResponse"
+                }
+              }
+            },
             "description": "applied"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "immutable version conflict or stale_review"
@@ -2841,7 +2827,7 @@
             "description": "The applied YAML, verbatim"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "The applied YAML, verbatim"
@@ -2869,7 +2855,7 @@
             "description": "evidence block"
           },
           "403": {
-            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch"
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch or tenant_unverified"
           },
           "422": {
             "description": "metric_not_covered, or metric_view_changed / no passing verification on record"
@@ -2908,7 +2894,7 @@
             "description": "per-question outcomes plus `fingerprint`"
           },
           "403": {
-            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch"
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Run the data view’s verified questions and record the table definition’s fingerprint (rw)"
@@ -2946,7 +2932,7 @@
             "description": "pending denials"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List pending document denials (mgmt)"
@@ -2989,7 +2975,7 @@
             "description": "acknowledged"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "404": {
             "description": "not found"
@@ -3012,7 +2998,7 @@
             "description": "assets"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List document sources (control role)"
@@ -3033,10 +3019,17 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResponse"
+                }
+              }
+            },
             "description": "applied"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "immutable version conflict or stale_review"
@@ -3062,7 +3055,7 @@
             "description": "The applied YAML, verbatim"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "404": {
             "description": "not found"
@@ -3098,7 +3091,7 @@
             "description": "active pass"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Read the active enumeration identity for a document source (mgmt)"
@@ -3163,7 +3156,7 @@
             "description": "asset reference and whether an active pass was reset"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           },
           "404": {
             "description": "document source not found"
@@ -3217,7 +3210,7 @@
             "description": "a page of skipped source items"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List current document-source skips (mgmt)"
@@ -3260,7 +3253,7 @@
             "description": "document upload status"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           },
           "404": {
             "description": "document upload not found"
@@ -3306,7 +3299,7 @@
             "description": "queued job id"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "422": {
             "description": "connector unavailable in this build"
@@ -3407,7 +3400,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Sync, document, query-document and mapping jobs, newest first, one keyset page (control role, mgmt)"
@@ -3445,7 +3438,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           },
           "404": {
             "description": "not found"
@@ -3559,7 +3552,7 @@
             "description": "Missing or invalid credentials."
           },
           "403": {
-            "description": "The caller lacks the mgmt role.; or tenant_mismatch"
+            "description": "The caller lacks the mgmt role.; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "The authenticated tenant's journal (mgmt role on control and all)"
@@ -3584,7 +3577,7 @@
             "description": "assets"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List claim mappings"
@@ -3605,10 +3598,17 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResponse"
+                }
+              }
+            },
             "description": "applied"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "immutable version conflict or stale_review"
@@ -3631,7 +3631,7 @@
             "description": "The applied YAML, verbatim"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "The applied YAML, verbatim"
@@ -3676,7 +3676,7 @@
             "description": "demoted"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "stale_review"
@@ -3702,7 +3702,7 @@
             "description": "gate history"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Gate values per run over time, against the CURRENT thresholds (control role)."
@@ -3747,7 +3747,7 @@
             "description": "promoted"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "already promoted, or stale_review when expected_run is supplied"
@@ -3773,7 +3773,7 @@
             "description": "status"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Where a mapping stands against the promotion gates (control role)"
@@ -3818,7 +3818,7 @@
             "description": "counts"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "stale_review"
@@ -3851,7 +3851,7 @@
             "description": "queued job id"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Enqueue a reconcile pass (control role)"
@@ -3871,7 +3871,7 @@
             "description": "assets"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List metric-view overlays"
@@ -3892,10 +3892,17 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResponse"
+                }
+              }
+            },
             "description": "applied"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "immutable version conflict or stale_review"
@@ -3918,7 +3925,7 @@
             "description": "The applied YAML, verbatim"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "The applied YAML, verbatim"
@@ -3946,7 +3953,7 @@
             "description": "evidence block"
           },
           "403": {
-            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch"
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch or tenant_unverified"
           },
           "422": {
             "description": "metric_not_covered, or metric_view_changed / no passing verification on record"
@@ -3985,7 +3992,7 @@
             "description": "per-question outcomes plus `fingerprint`; `failed` is non-zero when any moved"
           },
           "403": {
-            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch"
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Run the metric view’s verified questions under the definition the source reports now, and record that definition’s fingerprint (rw)"
@@ -4005,7 +4012,7 @@
             "description": "assets"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List query documents"
@@ -4026,10 +4033,17 @@
         ],
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResponse"
+                }
+              }
+            },
             "description": "applied"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           },
           "409": {
             "description": "immutable version conflict or stale_review"
@@ -4052,7 +4066,7 @@
             "description": "The applied YAML, verbatim"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "The applied query-document YAML"
@@ -4097,13 +4111,20 @@
         },
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
             "description": "queued job id"
           },
           "400": {
             "description": "invalid slice or history declaration"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Enqueue a query-document slice"
@@ -4123,7 +4144,7 @@
             "description": "slice statuses"
           },
           "403": {
-            "description": "tenant_mismatch"
+            "description": "tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "List declared slice and publication statuses"
@@ -4167,7 +4188,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Journal rows by kind in a window, total and refused (control role, mgmt)"
@@ -4198,7 +4219,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "The budget ledger for the current hour window (control role, mgmt)"
@@ -4240,7 +4261,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Stored sync checkpoints (control role, mgmt)"
@@ -4271,7 +4292,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Assets applied in place from an operator console and not applied again since (control role, mgmt)"
@@ -4302,7 +4323,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Job counts by queue and state, with the oldest job's age (control role, mgmt)"
@@ -4346,7 +4367,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Refusals by code in a window, most frequent first, at most 25 (control role, mgmt)"
@@ -4399,7 +4420,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "Recent sync runs, newest first (control role, mgmt)"
@@ -4430,7 +4451,7 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required; or tenant_mismatch"
+            "description": "management role required; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "The latest verification per query contract, metric view and data view (control role, mgmt)"
@@ -4482,7 +4503,7 @@
             "description": "the service token is missing or invalid, or operator_token_invalid"
           },
           "403": {
-            "description": "operator_not_mapped, operator_groups_overage, operator_mapping_ambiguous or operator_tenant_mismatch; or tenant_mismatch"
+            "description": "operator_not_mapped, operator_groups_overage, operator_mapping_ambiguous or operator_tenant_mismatch; or tenant_mismatch or tenant_unverified"
           }
         },
         "summary": "What Matrix resolved for this caller: tenant, roles, and the verified operator when X-Munarium-Operator-Token was sent (any authenticated caller, every role)"

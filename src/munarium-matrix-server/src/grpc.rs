@@ -74,7 +74,7 @@ fn authenticate<T>(state: &AppState, req: &Request<T>) -> Result<crate::state::C
         .map_err(|p| Status::unauthenticated(p.detail))?;
     let headers = req.metadata().clone().into_headers();
     crate::operator::check_expected_tenant(&caller, &headers)
-        .map_err(|_| Status::permission_denied("tenant_mismatch"))?;
+        .map_err(|problem| Status::permission_denied(problem.slug().replace('-', "_")))?;
     Ok(caller.with_decision_id(crate::rest::decision_id(&headers)))
 }
 

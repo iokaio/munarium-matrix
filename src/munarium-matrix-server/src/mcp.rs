@@ -475,7 +475,9 @@ pub async fn handle(
 
     let caller = match auth(&state, &headers).await {
         Ok(c) => c,
-        Err(err) if err.0.slug() == "tenant-mismatch" => return Err(err),
+        Err(err) if matches!(err.0.slug(), "tenant-mismatch" | "tenant-unverified") => {
+            return Err(err);
+        }
         // Authentication failure is a JSON-RPC error rather than a bare 401:
         // an MCP client reads the envelope, and a status code with no
         // envelope reaches it as a transport fault it cannot explain.

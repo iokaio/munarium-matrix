@@ -37,6 +37,10 @@ pub const CAP_CONFIG_EFFECTIVE: &str = "config-effective";
 /// them, and jobs carry `error_code` and `error_message`.
 pub const CAP_JOURNAL_REFUSALS: &str = "journal-refusals";
 pub const CAP_JOURNAL_FILTERS: &str = "journal-filters";
+pub const CAP_CONDITIONAL_DECISIONS: &str = "conditional-decisions";
+pub const CAP_EXPECTED_TENANT: &str = "expected-tenant";
+pub const CAP_DECISION_ID_CORRELATION: &str = "decision-id-correlation";
+pub const CAP_QUERY_DOCUMENT_RUNS: &str = "query-document-runs";
 
 /// The capabilities this process serves.
 ///
@@ -44,14 +48,19 @@ pub const CAP_JOURNAL_FILTERS: &str = "journal-filters";
 /// mounted only on a role that serves the control plane, so a `query`
 /// container does not advertise routes it would answer 404 on.
 pub fn capabilities(role: Role) -> Vec<String> {
-    let mut caps = vec![CAP_OPERATOR_IDENTITY];
+    let mut caps = vec![CAP_OPERATOR_IDENTITY, CAP_EXPECTED_TENANT];
+    if role.serves_control() || role.serves_query() {
+        caps.push(CAP_DECISION_ID_CORRELATION);
+    }
     if role.serves_control() {
         caps.extend([
             CAP_AUTHOR_SEED,
+            CAP_CONDITIONAL_DECISIONS,
             CAP_CONFIG_EFFECTIVE,
             CAP_JOBS,
             CAP_JOURNAL_FILTERS,
             CAP_JOURNAL_REFUSALS,
+            CAP_QUERY_DOCUMENT_RUNS,
             CAP_REPORTS,
         ]);
     }
