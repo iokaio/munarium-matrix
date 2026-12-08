@@ -11,9 +11,10 @@ current release is **1.5.3**, published on 2026-12-07 UTC. The source, contract
 and documentation are in
 [iokaio/munarium-matrix](https://github.com/iokaio/munarium-matrix). Every link
 on this page is absolute because Docker Hub cannot resolve relative links.
-Matrix links are pinned to a commit; links to other repositories use release
-tags.
+Matrix source links are pinned to released revisions. Links to other
+repositories use release tags, including the Server 1.6 console guide.
 
+- [Changes in 1.6.0](#changes-in-160-pending-publication)
 - [What Matrix is](#what-matrix-is)
 - [New in 1.5.3](#new-in-153)
 - [New in 1.5.2](#new-in-152)
@@ -29,6 +30,13 @@ tags.
 - [Pair it with Lens](#pair-it-with-lens)
 - [Documentation](#documentation)
 - [License](#license)
+
+## Changes in 1.6.0, pending publication
+
+Matrix 1.6.0 serves HTTPS by default. Provide a certificate and key, or
+explicitly opt out for a plaintext development deployment. Matrix 1.6.0
+removes its built-in console. Use Server's `/admin` or `mxctl` for direct
+Matrix operation. [Server operator guide](https://github.com/iokaio/munarium/blob/v1.6.0/server/docs/guides/console.md#matrix)
 
 ## What Matrix is
 
@@ -168,7 +176,9 @@ role `matrix_owner`, which cannot create objects in `public`. The repository's
 [roles and schema SQL](https://github.com/iokaio/munarium-matrix/blob/8e6d43dd9e409c3ff4b3762d51c3b94499278fdb/fixtures/t0/sql/01-roles-and-schema.sql)
 shows the posture. Matrix applies its own additive migrations at startup.
 
-Run Matrix with development credentials. Replace the host and passwords:
+This quick start uses the published 1.5.3 image and its loopback plaintext
+listener. For 1.6.0, follow the TLS setup above before changing the tag.
+Replace the host and passwords:
 
 ```sh
 docker run -d --name munarium-matrix \
@@ -235,12 +245,11 @@ has a complete PostgreSQL example.
 | `MUNARIUM_MATRIX_AUTH_MODE` | Optional | `static` (default) or `disabled`. `static` needs `MUNARIUM_MATRIX_STATIC_TOKENS` or `MUNARIUM_MATRIX_STATIC_TOKEN_FILE`, as `token:tenant:role,...` with roles `rw`, `ro` and `mgmt`. Replace every demo token. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Sealing, document sync, query documents and Mode A upload | The Munarium Server base URL. Left unset, an execute refuses `source_unavailable` and names this variable. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | With the Server URL | A reference to a Server token scoped to Matrix's tenant, for example `env:NAME`. Matrix's Server token needs the `findings` and `evidence` scopes. Document sync and Mode A uploads use each class's own ingest credential. |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Compatibility check | Defaults to `1.5.2`. A different major refuses startup. A newer Server minor is `minor_drift` and an older one is `minor_behind`. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | Compatibility check | Defaults to `1.5.2` in Matrix 1.5.3 and `1.6.0` in Matrix 1.6. A different major refuses startup. A newer Server minor is `minor_drift` and an older one is `minor_behind`. |
 | `MUNARIUM_MATRIX_SECRET_<NAME>` | Source credentials | A source's or a class's `credentialRef: <name>` reads this variable. Prefer your orchestrator's secret mounts. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | `landing` exports | The mounted directory holding each export's `manifest.json` and data. |
 | `MUNARIUM_MATRIX_FOLDER_ROOT` | `folder` document sources | The absolute path of the read-only mount. Each folder asset names a relative directory inside it. |
 | `MUNARIUM_MATRIX_LOG`, `MUNARIUM_MATRIX_LOG_FORMAT` | Optional | Log level and format. |
-| `MUNARIUM_MATRIX_ADMIN` | Optional | `enabled` or `disabled`, for the `/admin` operator console on the control role. |
 
 **From 1.6.0 (not yet released), HTTPS is the default.** REST and gRPC serve
 TLS from `MUNARIUM_MATRIX_TLS_CERT_FILE` and `MUNARIUM_MATRIX_TLS_KEY_FILE`,
@@ -259,7 +268,7 @@ print environment dumps or tokens in logs.
 
 For Kubernetes, the
 [Helm chart](https://github.com/iokaio/munarium-matrix/blob/a4ed51261e9fda6245c63afc926c819c59aefb8f/deploy/helm/munarium-matrix/README.md)
-(`0.3.3`, app version `1.5.3`) deploys one Deployment and Service per role and
+(`0.4.0`, app version `1.6.0` in this checkout) deploys one Deployment and Service per role and
 reads the database URL from an existing Secret.
 
 ## Ports, roles and the image

@@ -461,31 +461,39 @@ pub async fn handle(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<Value>,
-) -> Json<Value> {
+) -> Result<Json<Value>, crate::rest::ApiError> {
     let id = req.get("id");
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     // A notification (no id) gets no response body worth building; MCP's
     // `notifications/initialized` is the one that matters and it is a no-op.
-    if method.starts_with("notifications/") {
-        return Json(json!({ "jsonrpc": "2.0", "result": {} }));
+    if method.starts_with("notifications/")
+        && !headers.contains_key(crate::operator::EXPECTED_TENANT_HEADER)
+    {
+        return Ok(Json(json!({ "jsonrpc": "2.0", "result": {} })));
     }
 
     let caller = match auth(&state, &headers).await {
         Ok(c) => c,
+        Err(err) if matches!(err.0.slug(), "tenant-mismatch" | "tenant-unverified") => {
+            return Err(err);
+        }
         // Authentication failure is a JSON-RPC error rather than a bare 401:
         // an MCP client reads the envelope, and a status code with no
         // envelope reaches it as a transport fault it cannot explain.
         Err(_) => {
-            return rpc_error(
+            return Ok(rpc_error(
                 id,
                 INVALID_REQUEST,
                 "this MCP endpoint needs the same bearer token the REST plane takes",
-            )
+            ))
         }
     };
 
-    match method {
+    if method.starts_with("notifications/") {
+        return Ok(Json(json!({ "jsonrpc": "2.0", "result": {} })));
+    }
+    Ok(match method {
         "initialize" => rpc_result(
             id,
             json!({
@@ -511,7 +519,11 @@ pub async fn handle(
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let Some(name) = params.get("name").and_then(|n| n.as_str()) else {
-                return rpc_error(id, INVALID_PARAMS, "tools/call needs a tool name");
+                return Ok(rpc_error(
+                    id,
+                    INVALID_PARAMS,
+                    "tools/call needs a tool name",
+                ));
             };
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             let request_id = crate::rest::request_id(&headers);
@@ -536,7 +548,7 @@ pub async fn handle(
                     munarium_matrix_core::Refusal::contract_not_found(name),
                 )
                 .await;
-                return rpc_error(id, INVALID_PARAMS, message);
+                return Ok(rpc_error(id, INVALID_PARAMS, message));
             };
 
             let asset_kind = Some(match tool.kind {
@@ -560,7 +572,7 @@ pub async fn handle(
                         Err(r) => {
                             let message = r.message.clone();
                             refuse(tool.asset.clone(), asset_kind, r).await;
-                            return rpc_error(id, INVALID_PARAMS, message);
+                            return Ok(rpc_error(id, INVALID_PARAMS, message));
                         }
                     }
                 }
@@ -579,7 +591,7 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(e) => {
                     refuse(tool.asset.clone(), asset_kind, unbound(e.clone())).await;
-                    return rpc_error(id, INVALID_PARAMS, e);
+                    return Ok(rpc_error(id, INVALID_PARAMS, e));
                 }
             };
             let intent: munarium_matrix_types::contract::QueryIntent =
@@ -587,7 +599,7 @@ pub async fn handle(
                     Ok(i) => i,
                     Err(e) => {
                         refuse(tool.asset.clone(), asset_kind, unbound(e.to_string())).await;
-                        return rpc_error(id, INVALID_PARAMS, e.to_string());
+                        return Ok(rpc_error(id, INVALID_PARAMS, e.to_string()));
                     }
                 };
 
@@ -619,7 +631,7 @@ pub async fn handle(
             }
         }
         other => rpc_error(id, METHOD_NOT_FOUND, format!("unknown method '{other}'")),
-    }
+    })
 }
 
 #[cfg(test)]

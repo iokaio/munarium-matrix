@@ -50,7 +50,7 @@ This walkthrough uses Windows,
 PowerShell 7, Python, the Rust toolchain, Docker Desktop in Linux-container
 mode, and a locally available Server 1.5.2 image. Start Docker Desktop, then
 build a Server image from a clean Server checkout as described in the pinned
-[Server container instructions](https://github.com/iokaio/munarium/blob/336d822066f82c87e65f5ba58ef3e5943c82282c/server/CONTAINER.md).
+[Server container instructions](https://github.com/iokaio/munarium/blob/v1.5.3/server/CONTAINER.md).
 From this repository's root, substitute that image name and run:
 
 ```powershell

@@ -59,6 +59,23 @@ pub async fn rollback(
     server: &dyn ServerClient,
     req: &RollbackRequest<'_>,
 ) -> Result<RollbackOutcome, Refusal> {
+    rollback_inner(server, req, None).await
+}
+
+/// Replay the frozen review with the same Server idempotency keys after a partial failure.
+pub async fn rollback_reviewed(
+    server: &dyn ServerClient,
+    req: &RollbackRequest<'_>,
+    promotion_key: &str,
+) -> Result<RollbackOutcome, Refusal> {
+    rollback_inner(server, req, Some(promotion_key)).await
+}
+
+async fn rollback_inner(
+    server: &dyn ServerClient,
+    req: &RollbackRequest<'_>,
+    promotion_key: Option<&str>,
+) -> Result<RollbackOutcome, Refusal> {
     let mut out = RollbackOutcome::default();
 
     // One correction per CHAIN, not per proposal.
@@ -101,12 +118,15 @@ pub async fn rollback(
             out.skipped_no_prior += chain.len() as u64;
             continue;
         };
-        // Keyed on the proposal the correction supersedes — the head — plus
-        // the decision, so two operators rolling back the same chain under one
-        // decision send one correction, and a single-proposal chain keys
-        // exactly as it always did.
-        let key = rollback_key(&last.idempotency_key, req.decision_id);
-        if req.ledger.seen(req.tenant, &key).await?.is_some() {
+        // Reviewed requests replay at Server even if Matrix already recorded a
+        // correction. The original outcome contributes to the resumed result.
+        let key = match promotion_key {
+            Some(promotion) => munarium_matrix_core::artifact_hash(
+                format!("rollback-review|{}|{promotion}", last.idempotency_key).as_bytes(),
+            ),
+            None => rollback_key(&last.idempotency_key, req.decision_id),
+        };
+        if promotion_key.is_none() && req.ledger.seen(req.tenant, &key).await?.is_some() {
             out.already_rolled_back += chain.len() as u64;
             continue;
         }

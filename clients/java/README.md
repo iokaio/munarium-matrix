@@ -233,8 +233,8 @@ example of the YAML accepted by `apply`; the client forwards it unchanged.
 Its [emulator fixture](../../fixtures/cosmos-query/README.md) exercises the
 class-bound adapter through the query worker.
 
-This library targets Matrix `1.5.3` and supports the existing client operations
-on Matrix 1.5 and 1.0. Validating or applying `DocumentSource` and `DataSource`
+This library targets Matrix `1.6.0` and supports the existing client operations
+on Matrix 1.6 and 1.5. Validating or applying `DocumentSource` and `DataSource`
 assets with `cosmos` or `dynamodb` requires Matrix 1.5. Dedicated document-source
 and denial operations require Matrix 1.5 and direct REST calls. See the
 [client compatibility notes](../README.md#compatibility).

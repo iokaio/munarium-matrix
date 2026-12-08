@@ -38,7 +38,7 @@ pub use reconcile::{
     compare, reconcile, reconcile_with, reconcile_with_class, ProposalLedger, ProposalRecord,
     ReconcileOptions, ReconcileOutcome, Verdict,
 };
-pub use rollback::{rollback, rollback_key, RollbackOutcome, RollbackRequest};
+pub use rollback::{rollback, rollback_key, rollback_reviewed, RollbackOutcome, RollbackRequest};
 pub use semantic::{
     execute_metric, execute_metric_traced, execute_metric_with_result, verify_metric,
     MetricVerifyOutcome, SemanticView,

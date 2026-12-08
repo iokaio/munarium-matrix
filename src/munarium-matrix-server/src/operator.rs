@@ -1020,10 +1020,41 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a st
     first.to_str().map(|s| Some(s.trim())).map_err(|_| ())
 }
 
+pub(crate) const EXPECTED_TENANT_HEADER: &str = "x-munarium-expected-tenant";
+
+pub(crate) fn check_expected_tenant(caller: &Caller, headers: &HeaderMap) -> Result<(), Problem> {
+    let mut values = headers.get_all(EXPECTED_TENANT_HEADER).iter();
+    let Some(expected) = values.next() else {
+        return Ok(());
+    };
+    if caller.disabled_mode {
+        return Err(problem(
+            Refusal::new(
+                RefusalClass::Denied,
+                "tenant_unverified",
+                "the expected tenant requires an authenticated credential",
+            ),
+            403,
+        ));
+    }
+    if expected.as_bytes() != caller.tenant.as_bytes() || values.next().is_some() {
+        return Err(problem(
+            Refusal::new(
+                RefusalClass::Denied,
+                "tenant_mismatch",
+                "the credential's tenant does not match the expected tenant",
+            ),
+            403,
+        ));
+    }
+    Ok(())
+}
+
 /// Authenticate a `/v1` request: the service token first, then, when present,
 /// the operator token. Never reads a plain identity header.
 pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, Problem> {
     let service = state.authenticate(crate::rest::bearer(headers))?;
+    check_expected_tenant(&service, headers)?;
 
     let operator_token = match single_header(headers, OPERATOR_TOKEN_HEADER) {
         Ok(v) => v,
@@ -1069,6 +1100,7 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Calle
             disabled_mode: false,
             operator: Some(operator.identity),
             console_session: None,
+            decision_id: None,
         });
     }
 

@@ -34,7 +34,11 @@ pub struct MatrixQuerySvc {
 
 impl MatrixQuerySvc {
     pub fn server(state: Arc<AppState>) -> MatrixQueryServer<Self> {
-        MatrixQueryServer::new(Self { state })
+        MatrixQueryServer::new(Self::new(state))
+    }
+
+    pub(crate) fn new(state: Arc<AppState>) -> Self {
+        Self { state }
     }
 }
 
@@ -63,6 +67,17 @@ fn metadata_str<'a, T>(req: &'a Request<T>, key: &str) -> Option<&'a str> {
     req.metadata().get(key).and_then(|v| v.to_str().ok())
 }
 
+fn authenticate<T>(state: &AppState, req: &Request<T>) -> Result<crate::state::Caller, Status> {
+    let bearer = metadata_str(req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
+    let caller = state
+        .authenticate(bearer)
+        .map_err(|p| Status::unauthenticated(p.detail))?;
+    let headers = req.metadata().clone().into_headers();
+    crate::operator::check_expected_tenant(&caller, &headers)
+        .map_err(|problem| Status::permission_denied(problem.slug().replace('-', "_")))?;
+    Ok(caller.with_decision_id(crate::rest::decision_id(&headers)))
+}
+
 #[tonic::async_trait]
 impl MatrixQuery for MatrixQuerySvc {
     type ExecuteStream = Pin<Box<dyn Stream<Item = Result<ExecuteEvent, Status>> + Send>>;
@@ -76,11 +91,7 @@ impl MatrixQuery for MatrixQuerySvc {
                 "role does not serve query-document control",
             ));
         }
-        let bearer = metadata_str(&req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
-        let caller = self
-            .state
-            .authenticate(bearer)
-            .map_err(|p| Status::unauthenticated(p.detail))?;
+        let caller = authenticate(&self.state, &req)?;
         let request_id = metadata_str(&req, "x-munarium-request-id").map(String::from);
         let inner = req.into_inner();
         // The role check is journaled like REST's (1.6.0).
@@ -144,11 +155,7 @@ impl MatrixQuery for MatrixQuerySvc {
                 "role does not serve query-document control",
             ));
         }
-        let bearer = metadata_str(&req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
-        let caller = self
-            .state
-            .authenticate(bearer)
-            .map_err(|p| Status::unauthenticated(p.detail))?;
+        let caller = authenticate(&self.state, &req)?;
         let inner = req.into_inner();
         use pb::list_query_document_slices_response::Outcome;
         let outcome =
@@ -191,11 +198,7 @@ impl MatrixQuery for MatrixQuerySvc {
             )));
         }
 
-        let bearer = metadata_str(&req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
-        let caller = self
-            .state
-            .authenticate(bearer)
-            .map_err(|p| Status::unauthenticated(p.detail))?;
+        let caller = authenticate(&self.state, &req)?;
         let request_id = metadata_str(&req, "x-munarium-request-id").map(String::from);
 
         let inner = req.into_inner();
@@ -354,8 +357,6 @@ mod query_document_tests {
             static_token_file: None,
             promotion_min_identity_precision: 0.95,
             promotion_min_value_conformance: 0.99,
-            admin_enabled: true,
-            boot_secret: "test-boot-secret".into(),
             operator: None,
             transport: crate::tls::Transport::plaintext(),
         };
@@ -444,6 +445,7 @@ mod query_document_tests {
             .oneshot(
                 HttpRequest::post("/v1/query-documents/fictional-pipeline/runs")
                     .header("authorization", "Bearer parity-fixture-token")
+                    .header("x-munarium-console-session", "legacy")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({"slice": today.to_string()}).to_string(),
@@ -452,12 +454,20 @@ mod query_document_tests {
             )
             .await
             .unwrap();
-        assert!(response.status().is_success());
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let accepted: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let rest_job = accepted["jobs"][0].as_str().unwrap();
+        let accepted: munarium_matrix_types::dto::JobAccepted =
+            serde_json::from_slice(&body).unwrap();
+        let actor = accepted
+            .principal
+            .expect("REST run returns an acting principal");
+        assert_eq!(actor.tenant, tenant);
+        assert_eq!(actor.roles, ["rw"]);
+        assert_eq!(actor.actor, format!("shared:{tenant}:rw"));
+        assert_eq!(actor.via, "server-console-shared");
+        let rest_job = accepted.jobs[0].as_str();
         let mut list = Request::new(pb::ListQueryDocumentSlicesRequest {
             name: "fictional-pipeline".into(),
         });
@@ -554,6 +564,10 @@ mod query_document_tests {
             let md = req.metadata_mut();
             md.insert("authorization", format!("Bearer {token}").parse().unwrap());
             md.insert("x-munarium-request-id", "rj-grpc-request".parse().unwrap());
+            md.insert(
+                "x-munarium-decision-id",
+                "rj-grpc-decision".parse().unwrap(),
+            );
             req
         }
         let run = |slice: &str| pb::RunQueryDocumentRequest {
@@ -606,6 +620,7 @@ mod query_document_tests {
             .map(|r| {
                 assert_eq!(r.via.as_deref(), Some("grpc"), "{r:#?}");
                 assert_eq!(r.request_id.as_deref(), Some("rj-grpc-request"), "{r:#?}");
+                assert_eq!(r.decision_id.as_deref(), Some("rj-grpc-decision"), "{r:#?}");
                 assert_eq!(r.asset_ref.as_deref(), Some("missing"), "{r:#?}");
                 (
                     r.kind.as_str(),

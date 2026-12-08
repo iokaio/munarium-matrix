@@ -37,12 +37,13 @@ the HTTPS listener for each command. Probe and introspection require Matrix
 to have `MUNARIUM_MATRIX_SERVER_URL` set. Work that seals evidence or updates
 canon still needs a reachable Server.
 
-| Matrix console action | Direct fallback | Matrix role |
+| Server console action | Direct fallback | Matrix role |
 |---|---|---|
 | Probe source | `mxctl probe <source>` | `rw` |
 | Introspect source | `mxctl introspect <source>` | `rw` |
 | Seed a contract draft | `mxctl introspect <source> --draft` prints editable YAML. | `rw` |
 | Sync source | `mxctl sync <source>` | `rw` |
+| Run a query-document slice (`matrix.querydoc.run`) | `mxctl query-documents run <name> --slice <YYYY-MM-DD>` | `rw` |
 | Sync document source | `mxctl sync-documents <source>` | `rw` |
 | Reset document enumeration | `mxctl reset-document-pass <source>` | `mgmt` |
 | Acknowledge a document denial | `mxctl document-denials acknowledge <id>` | `mgmt` |
@@ -55,7 +56,7 @@ canon still needs a reachable Server.
 | Roll back a mapping | `mxctl mappings rollback <mapping> --decision <id>` | `rw` |
 | Validate a draft | `mxctl validate -f <file> --remote`. Omit `--remote` to validate locally. | Any authenticated role for remote validation |
 | Export a draft | `mxctl export -f <file>` prints the manifest line. Commit the local YAML and the manifest together. | Local |
-| Apply a draft | `mxctl apply -f <file> [--request-id <id>]` makes an API apply. It does not raise drift and clears an existing flag for the asset. Only the console's apply-in-place action raises drift. | `rw` |
+| Apply a draft | `mxctl apply -f <file> [--request-id <id>]` makes an API apply. It does not raise drift and clears an existing flag for the asset. Server console applies raise the drift flag. | `rw` |
 
 Use `mxctl info <kind> <name>` to retrieve the currently applied YAML for
 comparison with a local draft. Pass a decision or change ID as
@@ -83,7 +84,7 @@ require a `mgmt` credential. Pass a job list's `next_cursor` as
 ## 1. Resnapshot a collection
 
 **Symptom.** A sync run refuses `checkpoint_gap`, `cdc_checkpoint_gap` or
-`cdf_checkpoint_gap`, or `/admin/runs` shows a checkpoint whose position the
+`cdf_checkpoint_gap`, or `mxctl reports checkpoints` shows a checkpoint whose position the
 source can no longer replay.
 
 **What it means.** The incremental position Matrix holds is behind what the
@@ -101,7 +102,7 @@ that changed in the gap, and nothing downstream can tell.
 
 1. Confirm the gap is real, not a transient outage:
    ```
-   mmctl matrix journal --limit 50          # or /admin/journal, refusals only
+   mmctl matrix journal --limit 50
    ```
    A `checkpoint_gap` beside a run of `source_unavailable` is usually the
    source having been down; wait for it to come back before resnapshotting.
@@ -119,7 +120,7 @@ that changed in the gap, and nothing downstream can tell.
    mmctl matrix sync <source>
    ```
 
-4. Watch it on `/admin/runs`. A resnapshot re-renders every row, so
+4. Watch it with `mxctl jobs`. A resnapshot re-renders every row, so
    `records_rendered` will match the source's full count and
    `documents_skipped` will be high — the server's idempotency store recognises
    bytes it already holds.
@@ -192,8 +193,6 @@ first is a deployment that does not use Matrix; the second is an outage.
 Server uses `MUNARIUM_MATRIX_BASE_URL` and `MUNARIUM_MATRIX_TOKEN` for the
 service-to-service connection. Verify `GET /version` on that peer from the
 Server network and check the authenticated report for the expected data views.
-`MUNARIUM_MATRIX_ADMIN_URL` optionally supplies the browser-facing console
-link. Without it, Server links to `<MUNARIUM_MATRIX_BASE_URL>/admin`.
 
 Transport failures and Matrix 5xx responses count toward the breaker.
 Matrix 4xx responses report a governed refusal or
@@ -209,7 +208,7 @@ one timeout per cool-off back into one per turn.
 **The fix is upstream.** Find why calls failed:
 
 1. `POST /v1/datasources/{name}/probe` on Matrix — reachable, right now?
-2. `/admin/journal?refusals=1` — what refusal, and how often?
+2. `mxctl journal --refusals` — what refusal, and how often?
 3. If the refusals are `budget_exceeded`, the source's `budgetPerHour` is spent.
    Check the budget ledger for that source. Use the consecutive failure count
    to diagnose a simultaneously open circuit.

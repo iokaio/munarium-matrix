@@ -78,8 +78,6 @@ stays where it is for the reason given.
 | `docs/errors.md` | A unit test reads it by path to keep the refusal registry honest (`src/munarium-matrix-core/src/refusal.rs`). |
 | `docs/api/openapi.json` | CI and the local validation tiers run `openapi --check docs/api/openapi.json` (`.github/workflows/matrix-ci.yml`, `tools/validation-tiers.ps1`). |
 | `docs/api/rest.md`, `grpc.md`, `mcp.md`, `planner.md` | They sit beside `openapi.json`, which cannot move; `rest.md` documents the check command with that path. Code comments name `docs/api/grpc.md` and `docs/api/planner.md`. |
-| `docs/guides/images/admin-ui/` | The browser smoke writes the screenshots there by default (`ui-smoke/smoke.mjs`), and `scripts/private_material_scan.allow` lists each image by path. |
-| `docs/guides/admin-ui.md` | It embeds those screenshots and stays beside them. |
 | `docs/guides/technical/images/` | `scripts/diagrams.py` writes the figures to this directory. |
 | `docs/guides/technical/matrix-technical-guide.md` | It embeds those figures and stays beside them. |
 | `docs/guides/mode-a-materialize.md`, `mode-b-query.md`, `mode-c-reconcile.md` | Already in the right section with clear names. |
@@ -90,7 +88,6 @@ stays where it is for the reason given.
 | `docs/adapters/*.md` (the per-source pages) | Already one consistent section, named for the adapter or connector kind an asset declares. |
 | `docs/guides/query-documents.md`, `dynamodb-query-documents.md`, `maximizing-munarium.md` | Task guides in the right section. `CONTAINER.md`, the changelog and the root README link to them by path. |
 | `CONTAINER.md` | The Docker Hub README. The image release guide names this path as the text to paste into Docker Hub, and its links are absolute because Docker Hub cannot resolve relative ones. |
-| `docs/security/admin-ui.md` | Already in the right section; a module comment names this path (`src/munarium-matrix-server/src/admin/mod.rs`). |
 | `contract/` (including `contract/README.md`) | Normative, versioned and published byte for byte into the Server repository. |
 | `conformance/SCENARIOS.md` | Generated; a test fails if it drifts. |
 | `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `SUPPORT.md`, `CODE_OF_CONDUCT.md`, `TRADEMARK.md`, `THIRD_PARTY_NOTICES.md`, `LICENSE`, `NOTICE`, `AGENTS.md`, `CLAUDE.md`, `.github/*` | Location is a GitHub or ecosystem convention, or the licence gate checks the path. |
@@ -118,7 +115,6 @@ each is a maintainer decision.
 | Move `docs/ops/image-release.md` and `docs/contract-publication.md` into `docs/release/`. | New CODEOWNERS entries; link updates in `AGENTS.md`, `CLAUDE.md` and the root README. |
 | Gather `docs/api/`, `docs/adapters/` and `docs/errors.md` under `docs/reference/`. | Path changes in the refusal-registry test, the CI OpenAPI check and `tools/validation-tiers.ps1`. |
 | Rename `docs/adapters/build-matrix.md` to `support-matrix.md`; its title is already "Adapter support matrix". | Updates to the conformance message and comments, and to `AGENTS.md` and `CLAUDE.md`. |
-| Rename `docs/security/admin-ui.md` to `admin-ui-threat-model.md`, so it no longer shares a file name with the guide. | An update to the module comment that names it. |
 | Move the technical guide to `docs/concepts/`. | A change to the output directory in `scripts/diagrams.py`, or an images path that crosses sections. |
 
 No document is recommended for removal. The stale 1.5.1 status statements that

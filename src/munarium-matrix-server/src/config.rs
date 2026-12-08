@@ -14,7 +14,7 @@ use std::fmt;
 /// Which role this process runs. One binary, one selected role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Registry, validation, journal, reports, scheduler. Serves `/admin`.
+    /// Registry, validation, journal, reports, scheduler.
     Control,
     /// Short-lived, deadline-bounded `execute` work.
     Query,
@@ -151,17 +151,6 @@ pub struct Config {
     /// canon rewritten under a machine's name.
     pub promotion_min_identity_precision: f64,
     pub promotion_min_value_conformance: f64,
-    /// Whether `/admin` is served at all. Default enabled on the
-    /// roles that could serve it; a hardened deployment sets
-    /// `MUNARIUM_MATRIX_ADMIN=disabled` and the routes are not mounted —
-    /// not hidden behind a check, absent, so there is nothing to
-    /// misconfigure back on.
-    pub admin_enabled: bool,
-    /// A random per-process secret. Two things derive from it and neither is
-    /// a stored credential: the admin CSRF token, and nothing else. Rotating
-    /// on restart is the point — a synchronizer token from a previous process
-    /// is stale, and a stale form is refused rather than replayed.
-    pub boot_secret: String,
     /// Operator identity (1.6.0). `Some` when
     /// `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`: Server's console may then send
     /// an operator's ID token beside its service token, and Matrix verifies
@@ -172,7 +161,7 @@ pub struct Config {
     pub transport: crate::tls::Transport,
 }
 
-const DEFAULT_TARGET_SERVER_VERSION: &str = "1.5.2";
+const DEFAULT_TARGET_SERVER_VERSION: &str = "1.6.0";
 
 fn process_env(key: &str) -> Option<String> {
     std::env::var(format!("MUNARIUM_MATRIX_{key}"))
@@ -323,16 +312,6 @@ impl Config {
                 "PROMOTION_MIN_VALUE_CONFORMANCE",
                 0.99,
             )?,
-            admin_enabled: match env_or("ADMIN", "enabled").as_str() {
-                "enabled" => true,
-                "disabled" => false,
-                other => {
-                    return Err(format!(
-                        "MUNARIUM_MATRIX_ADMIN must be 'enabled' or 'disabled', not '{other}'"
-                    ))
-                }
-            },
-            boot_secret: uuid::Uuid::new_v4().to_string(),
             max_concurrency: env_parse(env, "MAX_CONCURRENCY", 64usize)?,
             egress_default_deny: env_or("EGRESS_DEFAULT_DENY", "true") != "false",
             log_format_json: env_or("LOG_FORMAT", "plain") == "json",
@@ -438,9 +417,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_server_target_matches_server_1_5_across_patches() {
-        assert_eq!(DEFAULT_TARGET_SERVER_VERSION, "1.5.2");
-        for actual in ["1.5.0", "1.5.1", "1.5.2", "1.5.7"] {
+    fn config_never_reads_the_removed_admin_setting() {
+        let config = Config::from_lookup(&|key| match key {
+            "ADMIN" => panic!("the retired setting must not affect configuration"),
+            "AUTH_MODE" | "TLS" => Some("disabled".into()),
+            "DATABASE_URL" => Some("postgres://localhost/matrix".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.role, Role::All);
+    }
+
+    #[test]
+    fn default_server_target_matches_server_1_6_across_patches() {
+        assert_eq!(DEFAULT_TARGET_SERVER_VERSION, "1.6.0");
+        for actual in ["1.6.0", "1.6.1", "1.6.7"] {
             assert_eq!(
                 crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some(actual)).as_str(),
                 "exact"
@@ -449,8 +440,8 @@ mod tests {
     }
 
     #[test]
-    fn default_server_target_reports_server_1_4_as_minor_behind() {
-        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("1.4.7"));
+    fn default_server_target_reports_server_1_5_as_minor_behind() {
+        let verdict = crate::compat::compare(DEFAULT_TARGET_SERVER_VERSION, Some("1.5.3"));
         assert_eq!(verdict, crate::compat::Compatibility::MinorBehind);
         assert_eq!(verdict.as_str(), "minor_behind");
         assert!(!verdict.is_fatal());

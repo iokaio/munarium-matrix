@@ -27,7 +27,6 @@
 #![allow(clippy::result_large_err)]
 
 pub mod adapters;
-pub mod admin;
 mod author;
 #[cfg(test)]
 mod bulk_upload_tests;
@@ -58,6 +57,24 @@ use std::sync::Arc;
 /// cannot print different advice.
 fn regenerate_hint(path: &str) -> String {
     format!("regenerate it with: cargo run -q -p munarium-matrix-server --bin munarium-matrix -- openapi > {path}")
+}
+
+fn retired_admin_warning(value: Option<&str>) -> Option<&'static str> {
+    value
+        .filter(|value| !value.trim().is_empty())
+        .map(|_| "MUNARIUM_MATRIX_ADMIN is ignored: the Matrix console was removed in 1.6.0; use the Server console or mxctl")
+}
+
+#[test]
+fn retired_admin_warning_requires_a_nonblank_setting() {
+    for value in [None, Some(""), Some("  ")] {
+        assert_eq!(retired_admin_warning(value), None);
+    }
+    for value in ["enabled", "disabled", "obsolete-value"] {
+        let warning = retired_admin_warning(Some(value)).unwrap();
+        assert!(warning.contains("MUNARIUM_MATRIX_ADMIN is ignored"));
+        assert!(!warning.contains(value));
+    }
 }
 
 pub async fn run() {
@@ -121,6 +138,12 @@ pub async fn run() {
         sub.json().init();
     } else {
         sub.init();
+    }
+
+    if let Some(warning) =
+        retired_admin_warning(std::env::var("MUNARIUM_MATRIX_ADMIN").ok().as_deref())
+    {
+        tracing::warn!("{warning}");
     }
 
     // Step 3: configuration. Exit 2 means nothing was touched.

@@ -1,6 +1,6 @@
 {{- /*
 One Service per role, on the REST port. The control role's Service is where
-`/admin`, the registry and query-document control RPCs live; the query role's
+the registry and query-document control RPCs live; the query role's
 also carries the gRPC query plane. Both serve TLS unless
 `transport.tls` is `disabled` (1.6.0); an ingress in front re-encrypts and
 verifies the certificate against the CA.

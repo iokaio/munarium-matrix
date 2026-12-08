@@ -31,15 +31,15 @@ observations the Server reconciles. See the
 | Adapters | `src/munarium-matrix-adapter-landing`, `-postgres`, `-mysql`, `-sqlserver`, `-cosmos`, `-dynamodb` | The adapter crates in this repository. Version 1.5.0 added Cosmos DB and DynamoDB as mode A sources; 1.5.2 added mode B queries for both. The [support matrix](adapters/build-matrix.md) lists what each can do. |
 | Document connectors | `src/munarium-matrix-docsource` and `-docsource-box`, `-confluence`, `-dropbox`, `-folder`, `-gdrive`, `-msgraph`, `-objstore` | The connector interface and the ten [document connectors](adapters/document-sources.md). Six are registered: Dropbox, Confluence Cloud, Azure Blob Storage, Amazon S3, Google Cloud Storage and, from 1.5.2, the [local folder](adapters/local-folder.md). |
 | Server client | `src/munarium-matrix-server-client` | A thin REST client for Munarium Server, with a mock. |
-| Store | `src/munarium-matrix-store` | PostgreSQL persistence in schema `matrix`; sixteen additive migrations. |
+| Store | `src/munarium-matrix-store` | PostgreSQL persistence in schema `matrix`; additive migrations 0001–0022. |
 | Workers | `src/munarium-matrix-workers` | The sync (mode A), query (mode B) and reconcile (mode C) roles, document sync and query-document capture. |
-| Service | `src/munarium-matrix-server` | The `munarium-matrix` binary: REST, gRPC, MCP, the operator console and the ops listener. |
+| Service | `src/munarium-matrix-server` | The `munarium-matrix` binary: REST, gRPC, MCP, and the ops listener. |
 | Rust client and CLI | `src/munarium-matrix-client`, `src/munarium-matrix-cli` | The Rust client and `mxctl`. |
 | Wire contract | `contract/` | JSON Schemas and examples shared with the Server; contract version `0.1.0`. |
 | Conformance | `conformance/` | The scenario registry; [SCENARIOS.md](../conformance/SCENARIOS.md) is generated from it. |
 | Clients | `clients/python`, `clients/dotnet`, `clients/java` | REST clients for Python, .NET and Java. |
 | Fixtures | `fixtures/` | The adversarial T0 fixture, annotated assets, and runnable examples for the local folder source, query documents, DynamoDB query documents and Cosmos queries. All data is fictional. |
-| Deployment | `Dockerfile`, `docker-compose.yml`, `deploy/helm/munarium-matrix` | The container image, the development stack and the Helm chart (chart `0.3.3`). |
+| Deployment | `Dockerfile`, `docker-compose.yml`, `deploy/helm/munarium-matrix` | The container image, the development stack and the Helm chart (chart `0.4.0`). |
 
 ### Documentation layout
 
@@ -50,11 +50,11 @@ describes every document; the [move map](reorg-map.md) records what moved.
 |---|---|
 | `docs/README.md` | The index, with reading paths by role. |
 | `docs/getting-started/` | The user guide. |
-| `docs/guides/` | The use-case guide, the three mode guides, the query-document guides, the operator console guide and the technical guide. |
+| `docs/guides/` | The use-case guide, the three mode guides, the query-document guides, the console removal guide and the technical guide. |
 | `docs/concepts/` | The architecture. |
 | `docs/api/`, `docs/adapters/`, `docs/errors.md` | Reference: the API surfaces, the adapters and connectors, and the refusal registry. |
 | `docs/ops/` | Operations and release: runbooks, the upgrade guide and the image release guide. |
-| `docs/security/` | The operator console threat model. |
+| `docs/security/` | Operator identity and transport security. |
 | `docs/design/` | Design records: the ClearView transfer inventory and the query-document coordination note. |
 | `docs/ai/` | Pages written for AI agents, also indexed by the root `llms.txt`. |
 | `docs/HISTORY.md`, `docs/reorg-map.md` | This page and the move map. |
@@ -63,8 +63,8 @@ describes every document; the [move map](reorg-map.md) records what moved.
 ### Release channels and current versions
 
 One version number names the service, its image, the Helm chart's `appVersion`
-and the three clients. The checked-in version and the latest published release
-are both **1.5.3**. Matrix 1.5.1 and 1.5.0 are superseded; the table lists what
+and the three clients. The checkout builds **1.6.0**. The latest published release in this record
+is **1.5.3**. Matrix 1.5.1 and 1.5.0 are superseded; the table lists what
 is published.
 
 | Channel | Name | Latest | Source |
@@ -73,8 +73,8 @@ is published.
 | Python client | `munarium-matrix` on PyPI | 1.5.3 | [clients/README.md](../clients/README.md#installation-and-publication), checked 2026-12-07 |
 | .NET client | `Ioka.Munarium.Matrix.Client` on NuGet | 1.5.3 | The same record |
 | Java client | `io.ioka.munarium:munarium-matrix-client` on Maven Central | 1.5.3 | The same record |
-| Helm chart | `deploy/helm/munarium-matrix` in this repository | chart `0.3.3`, app `1.5.3` | `Chart.yaml`. **Uncertain:** whether the chart is published outside this repository. |
-| Wire contract | `contract/`, vendored by the Server | `0.1.0`, unchanged by 1.5.3 | `contract/VERSION` |
+| Helm chart | `deploy/helm/munarium-matrix` in this repository | chart `0.4.0`, app `1.6.0` | `Chart.yaml`. **Uncertain:** whether the chart is published outside this repository. |
+| Wire contract | `contract/`, vendored by the Server | `0.1.0`, unchanged by 1.6.0 | `contract/VERSION` |
 
 Images are published by the manual
 [`matrix-release` workflow](../.github/workflows/matrix-release.yml), described
@@ -88,11 +88,17 @@ Three things are worth knowing when reading the other documents:
   removed from Docker Hub on 2026-12-07. Use `1.5.3` or its digest.
 - This repository has no GitHub Releases and no service version tags. The only
   tags are the four client tags named below.
-- Matrix 1.5.3 targets Munarium Server 1.5.2 by default and reports `exact` for
-  any Server 1.5.x, including Server 1.5.3. The Server consumer contract did
-  not change, so the wire-contract pin stays at `0.1.0`.
+- Matrix 1.6.0 targets Server 1.6.0 by default and reports `exact` for
+  Server 1.6.x. The Server consumer contract remains at `0.1.0`.
 
 ## Chronology
+
+### Matrix 1.6.0, pending publication
+
+Matrix defaults to verified HTTPS for its listeners and outbound calls to
+Server and the operator issuer. Server 1.6.0 is the default lockstep target.
+Matrix removes its own console, and Server's console takes over operator
+tasks. Use `mxctl` when Server is unavailable. [Upgrade guide](ops/upgrade-1.6.md)
 
 ### Before this repository (to September 2026)
 

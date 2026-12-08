@@ -46,6 +46,9 @@ impl Problem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ApplyResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     /// `name@version`
     pub asset_ref: String,
     pub kind: String,
@@ -84,6 +87,10 @@ pub struct AssetListResponse {
 /// What `introspect` proved about the role, plus what it found in the schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct IntrospectResponse {
+    /// Who Matrix authenticated for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub source: String,
     pub posture: RolePostureReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +145,10 @@ pub struct ColumnInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ProbeResponse {
+    /// Who Matrix authenticated for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub source: String,
     pub reachable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +206,10 @@ pub struct HealthDataResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct VerifyResponse {
+    /// Who Matrix authenticated for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub contract: String,
     pub passed: usize,
     pub failed: usize,
@@ -271,6 +286,10 @@ pub struct MappingRunResponse {
 /// explicit reveal is itself journaled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct JournalEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub id: String,
     pub kind: String,
     pub tenant: String,
@@ -351,7 +370,8 @@ pub struct WhoAmIResponse {
     /// The journal `via` Matrix records for a write by this caller over
     /// `/v1`: `api`, `server-console` or `server-console-shared`.
     pub via: String,
-    /// True when `MUNARIUM_MATRIX_AUTH_MODE=disabled`: every gate passes.
+    /// True when `MUNARIUM_MATRIX_AUTH_MODE=disabled`. An expected-tenant
+    /// assertion requires authentication.
     #[serde(default)]
     pub auth_disabled: bool,
 }
@@ -431,6 +451,10 @@ mod tests {
 /// watch — a 202 with no id would leave an operator guessing.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JobAccepted {
+    /// Who Matrix authenticated for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub accepted: usize,
     pub jobs: Vec<String>,
     pub detail: String,
@@ -504,15 +528,37 @@ pub struct DocumentSourceItemStatus {
 pub struct PromoteRequest {
     pub decision_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_run: Option<ExpectedPromotionRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Review the latest mapping version and completed run before promotion.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ExpectedPromotionRun {
+    pub mapping_version: i32,
+    pub run_id: String,
 }
 
 /// `POST /v1/mappings/{name}/demote` and `.../rollback`.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DecisionRequest {
     pub decision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_promotion: Option<ExpectedPromotion>,
+}
+
+/// Identity of the reviewed active row, scoped to the tenant and mapping.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ExpectedPromotion {
+    /// The promotion status response's promoted_version.
+    pub mapping_version: i32,
+    /// The promotion status response's promoted_at, copied verbatim.
+    pub promoted_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -573,6 +619,9 @@ pub struct GateHistory {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PromotionStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub mapping: String,
     pub mode: String,
     pub promoted: bool,
@@ -615,6 +664,9 @@ pub struct MappingRun {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RollbackResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = WhoAmIResponse, required = false)]
+    pub principal: Option<WhoAmIResponse>,
     pub mapping: String,
     pub decision_id: String,
     pub superseded: u64,
@@ -770,10 +822,12 @@ pub struct DriftedAssetRow {
     /// Registry kind, or null for a legacy apply with no recorded kind.
     pub kind: Option<String>,
     pub asset_ref: String,
-    /// The request id of the in-place apply: the decision id the console
-    /// recorded.
+    /// Caller correlation ID of the in-place apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Operator decision ID recorded separately from the caller correlation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
     pub applied_at: String,
 }
 

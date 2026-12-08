@@ -29,27 +29,25 @@ impl ProposalLedger for StoreLedger<'_> {
     }
 
     async fn record(&self, tenant: &str, rec: &ProposalRecord) -> Result<(), Refusal> {
+        let row = ProposalRow {
+            idempotency_key: rec.idempotency_key.clone(),
+            mapping_ref: rec.mapping.clone(),
+            version_id: rec.version_id.clone(),
+            subject: rec.subject.clone(),
+            property: rec.property.clone(),
+            value: rec.value.clone(),
+            claim_type: rec.claim_type.clone(),
+            supersedes_id: rec.supersedes_id.clone(),
+            prior_value: rec.prior_value.clone(),
+            claim_id: rec.claim_id.clone(),
+            status: rec.status.clone(),
+            row_key: rec.row_key.clone(),
+            evidence_id: rec.evidence_id.clone(),
+            rolled_back_by: None,
+        };
         self.state
             .store
-            .record_proposal(
-                tenant,
-                &ProposalRow {
-                    idempotency_key: rec.idempotency_key.clone(),
-                    mapping_ref: rec.mapping.clone(),
-                    version_id: rec.version_id.clone(),
-                    subject: rec.subject.clone(),
-                    property: rec.property.clone(),
-                    value: rec.value.clone(),
-                    claim_type: rec.claim_type.clone(),
-                    supersedes_id: rec.supersedes_id.clone(),
-                    prior_value: rec.prior_value.clone(),
-                    claim_id: rec.claim_id.clone(),
-                    status: rec.status.clone(),
-                    row_key: rec.row_key.clone(),
-                    evidence_id: rec.evidence_id.clone(),
-                    rolled_back_by: None,
-                },
-            )
+            .record_proposal(tenant, &row)
             .await
             .map_err(unavailable)
     }

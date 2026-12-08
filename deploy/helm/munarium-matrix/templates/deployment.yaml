@@ -17,7 +17,6 @@ lifts it into a single local.
     secretKeyRef: { name: {{ .Values.server.tokenSecretName | quote }}, key: {{ .Values.server.tokenKey | quote }} }
 - { name: MUNARIUM_MATRIX_TARGET_SERVER_VERSION, value: {{ .Values.server.lockstepVersion | quote }} }
 - { name: MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY, value: {{ .Values.egressDefaultDeny | quote }} }
-- { name: MUNARIUM_MATRIX_ADMIN, value: {{ .Values.admin | quote }} }
 - { name: MUNARIUM_MATRIX_LOG, value: info }
 {{- if eq .Values.transport.tls "enabled" }}
 - { name: MUNARIUM_MATRIX_TLS_CERT_FILE, value: {{ printf "/etc/munarium-matrix/tls/%s" .Values.transport.certKey | quote }} }

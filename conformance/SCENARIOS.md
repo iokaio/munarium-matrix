@@ -4,6 +4,10 @@ Generated from `SCENARIOS` in `conformance/src/lib.rs` — edit the code, not th
 Every guarantee in the plan maps to at least one row here; a guarantee with no scenario
 is a claim with no test.
 
+The 1.6 release removes the seven browser-console scenarios. Two HTTP scenarios
+cover their journal and drift guarantees through the management API. Counts below
+include each registered scenario once.
+
 | Scenario | Guarantee | Phase | Tier |
 |---|---|---|---|
 | `canon.identity_is_stable_under_permutation` | G1 | 0 | offline |
@@ -50,6 +54,8 @@ is a claim with no test.
 | `queue.a_failed_job_keeps_its_error_out_of_run_id` | - | 7 | postgres |
 | `author.seed_validate_and_apply_over_http` | - | 7 | http |
 | `journal.a_refused_write_is_visible_with_its_code` | G3 | 7 | http |
+| `journal.api_apply_records_console_via_and_reason` | G3 | 7 | http |
+| `registry.console_apply_sets_drift_and_bundle_apply_clears_it` | G3 | 7 | http |
 | `identity.plain_forwarded_headers_grant_nothing` | G6 | 7 | http |
 | `identity.an_operator_token_is_never_a_credential_alone` | G6 | 7 | http |
 | `contract.committed_contract_compiles` | G7 | 3 | offline |
@@ -114,22 +120,15 @@ is a claim with no test.
 | `authority.rollback_supersedes_with_origin` | G1 | 5 | offline |
 | `authority.rollback_of_a_chain_restores_the_original` | G1 | 5 | offline |
 | `authority.a_rollback_claim_holds_under_document_precedence` | G7 | 5 | offline |
-| `admin.every_read_page_renders_without_script` | - | 7 | http |
-| `admin.is_mgmt_only_over_the_wire` | G6 | 7 | http |
-| `admin.a_write_without_a_csrf_token_is_refused` | G6 | 7 | http |
-| `admin.an_action_needs_the_rw_credential_not_the_admins_own` | G6 | 7 | http |
-| `admin.an_exported_draft_applies_identically_to_applying_in_place` | - | 7 | http |
-| `admin.a_console_write_is_journaled_as_admin_ui` | G3 | 7 | http |
-| `admin.the_drift_flag_sets_on_apply_in_place_and_clears_when_the_bundle_lands` | - | 7 | http |
 
 ## Guarantee coverage
 
 - **G1**: 15 scenario(s)
 - **G2**: 4 scenario(s)
-- **G3**: 9 scenario(s)
+- **G3**: 10 scenario(s)
 - **G4**: 19 scenario(s)
 - **G5**: 4 scenario(s)
-- **G6**: 22 scenario(s)
+- **G6**: 19 scenario(s)
 - **G7**: 27 scenario(s)
 
 ## Tiers, and whether they have ever run
@@ -138,7 +137,7 @@ is a claim with no test.
 |---|---|---|
 | `dynamodb-fake` | 4 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
-| `http` | 11 | yes — compose, $0 |
+| `http` | 6 | yes — compose, $0 |
 | `mysql` | 8 | yes — compose, $0, behind a profile and a variable |
 | `offline` | 55 | yes — every push, $0 |
 | `postgres` | 22 | yes — compose, $0 |

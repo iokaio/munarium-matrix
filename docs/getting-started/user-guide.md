@@ -123,7 +123,7 @@ question is a result, not a transport error.
 
 | Mode | Command | What happens |
 |---|---|---|
-| A — materialize | `mxctl sync crm` | Enqueues one job per authorization class on the `sync` role; watch `/admin/runs` or `GET /v1/journal`. |
+| A — materialize | `mxctl sync crm` | Enqueues one job per authorization class on the `sync` role; watch jobs in Server or use `mxctl jobs`. |
 | B — query | `POST /v1/contracts/{name}/execute` with a `QueryIntent` | Binds, compiles, executes, canonicalizes and seals; returns an `EvidenceBlock` with an `evidence_id`. |
 | C — reconcile | `mxctl reconcile captable` | Enqueues a pass; in shadow it files findings and touches canon not at all. |
 
@@ -153,6 +153,6 @@ definition moved since it was verified: verify it again.
 
 ## Operating it
 
-[guides/admin-ui.md](../guides/admin-ui.md) is the operator console;
+Use the [Server console](../guides/admin-ui.md) for operator actions.
 [ops/runbooks.md](../ops/runbooks.md) is what to do — and what not to do — when
 a checkpoint gaps, evidence retention comes due, or the circuit breaker opens.

@@ -15,9 +15,9 @@ Pick the path that matches why you are reading.
 | You are | Read, in order |
 |---|---|
 | **Evaluating** whether Matrix fits | [Repository README](../README.md) → [use cases](guides/maximizing-munarium.md) → [architecture](concepts/architecture.md) → [adapter support matrix](adapters/build-matrix.md) → known limits ([1.5.3](../CHANGELOG.md#known-limits), [1.5.2](../CHANGELOG.md#known-limits-1), [1.5.0](../CHANGELOG.md#known-limitations)) → [technical guide](guides/technical/matrix-technical-guide.md) |
-| **Operating** a deployment | [Helm chart](../deploy/helm/munarium-matrix/README.md) → [user guide](getting-started/user-guide.md) → [operator console](guides/admin-ui.md) → [runbooks](ops/runbooks.md) → [upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) |
+| **Operating** a deployment | [Helm chart](../deploy/helm/munarium-matrix/README.md) → [user guide](getting-started/user-guide.md) → [operator console](guides/admin-ui.md) → [runbooks](ops/runbooks.md) → [upgrade to 1.6](ops/upgrade-1.6.md) |
 | **Developing or integrating** against Matrix | [User guide](getting-started/user-guide.md) → [mode B guide](guides/mode-b-query.md) → [query documents](guides/query-documents.md) → [REST reference](api/rest.md) → [refusal registry](errors.md) → [client libraries](../clients/README.md) → [wire contract](../contract/README.md) |
-| **Reviewing security** | [SECURITY.md](../SECURITY.md) → [architecture](concepts/architecture.md) → [console threat model](security/admin-ui.md) → [operator identity](security/operator-identity.md) → [transport security](security/transport.md) → [refusal registry](errors.md) → [MCP reference](api/mcp.md) → [conformance scenarios](../conformance/SCENARIOS.md) |
+| **Reviewing security** | [SECURITY.md](../SECURITY.md) → [architecture](concepts/architecture.md) → [console removal](security/admin-ui.md) → [operator identity](security/operator-identity.md) → [transport security](security/transport.md) → [refusal registry](errors.md) → [MCP reference](api/mcp.md) → [conformance scenarios](../conformance/SCENARIOS.md) |
 | **Reviewing a release** | [Release notes](../CHANGELOG.md) → [image release guide](ops/image-release.md) → [Docker Hub README](../CONTAINER.md) → [contract publication](contract-publication.md) → [client release notes](../clients/CHANGELOG.md) → [history](HISTORY.md) |
 | **Contributing** | [CONTRIBUTING.md](../CONTRIBUTING.md) → [AGENTS.md](../AGENTS.md) → [architecture](concepts/architecture.md) → [conformance scenarios](../conformance/SCENARIOS.md) |
 
@@ -42,7 +42,7 @@ Task-oriented explanations of each mode, of query documents and of the operator 
 | [Query documents](guides/query-documents.md) | Declare dated, multi-section documents, run slices, inspect evidence and understand publication limits. |
 | [DynamoDB query documents](guides/dynamodb-query-documents.md) | Capture a reviewed DynamoDB query, understand history and consistency, and run the local Server search fixture. |
 | [Mode C: reconcile](guides/mode-c-reconcile.md) | Shadow first, the two promotion gates, and why rollback is supersession. |
-| [Operator console](guides/admin-ui.md) | The `/admin` console: every page, the configure loop, and why exporting a bundle is the default path. |
+| [Operator console](guides/admin-ui.md) | Move to the Server console or operate Matrix directly with mxctl. |
 
 ## Concepts
 
@@ -113,7 +113,8 @@ Running, upgrading and recovering a deployment.
 | Document | What it covers |
 |---|---|
 | [Helm chart](../deploy/helm/munarium-matrix/README.md) | Deploy the roles beside Munarium Server; lockstep, credential references and egress. |
-| [Runbooks](ops/runbooks.md) | Matrix console fallback commands, resnapshotting, retention and legal holds, and the circuit breaker. |
+| [Upgrade to 1.6](ops/upgrade-1.6.md) | Server-first upgrade, console removal, and direct Matrix operation. |
+| [Runbooks](ops/runbooks.md) | Direct Matrix commands, resnapshotting, retention and legal holds, and the circuit breaker. |
 | [Upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) | Migrations, pool sizing, Server lockstep, Confluence key rotation and operational changes. |
 | [Environment variables](../README.md#environment) | The configuration table in the repository README. |
 
@@ -122,7 +123,7 @@ Running, upgrading and recovering a deployment.
 | Document | What it covers |
 |---|---|
 | [SECURITY.md](../SECURITY.md) | How to report a vulnerability, supported versions, and what Matrix defends and assumes. |
-| [Console threat model](security/admin-ui.md) | The operator console's threat model, its header set, and what it does not defend against. |
+| [Matrix console removal](security/admin-ui.md) | Where to find the operator console after upgrading to 1.6. |
 | [Transport security](security/transport.md) | HTTPS by default from 1.6.0: the REST and gRPC listeners, the outbound rule for calls to Server and the issuer, the five settings, certificates and the explicit plaintext opt-outs. |
 | [Operator identity](security/operator-identity.md) | How Matrix verifies, maps and journals an operator that Server's console acts for (1.6.0): the two credentials, the mapping file, the settings, and the refusals. |
 
@@ -171,7 +172,6 @@ Running, upgrading and recovering a deployment.
 | Tool | What it does |
 |---|---|
 | [scripts/doclint.py](../scripts/doclint.py) | Fails on a relative link that does not resolve in any Markdown file, and on a cited conformance cycle with no committed results file. Runs in `test.ps1` and CI. |
-| [ui-smoke/smoke.mjs](../ui-smoke/smoke.mjs) | Drives the console through a real browser (`test.ps1 -BlackBox -Browser`); the source of the console guide's screenshots. |
 
 ## The one rule that shapes everything
 

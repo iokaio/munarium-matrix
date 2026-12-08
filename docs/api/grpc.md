@@ -54,6 +54,16 @@ the plane in `via`. The block a stream carries cites the same sealed evidence
 id REST would, because sealing is idempotent by logical hash — the `grpc`
 conformance tier asserts exactly that.
 
+Send optional `x-munarium-expected-tenant` request metadata to require an exact
+match with the bearer credential's tenant. Matrix returns `PERMISSION_DENIED`
+with message `tenant_mismatch` if the value differs or appears more than
+once, or `tenant_unverified` if authentication is disabled. The refusal
+occurs before the operation runs.
+
+Use `x-munarium-request-id` and `x-munarium-decision-id` request metadata to
+record the request correlation ID and operator decision ID separately in
+the journal.
+
 ## One contract
 
 Execute's contract messages mirror `contract/*.schema.json` field for field. Open

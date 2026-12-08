@@ -65,8 +65,6 @@ fn config(role: Role, auth: AuthMode) -> Config {
         static_token_file: None,
         promotion_min_identity_precision: 0.95,
         promotion_min_value_conformance: 0.99,
-        admin_enabled: false,
-        boot_secret: "test-boot-secret".into(),
         operator: None,
         transport: crate::tls::Transport::plaintext(),
     }
@@ -140,11 +138,15 @@ async fn version_lists_capabilities_by_role_and_whether_a_server_is_configured()
         body["capabilities"],
         serde_json::json!([
             "author-seed",
+            "conditional-decisions",
             "config-effective",
+            "decision-id-correlation",
+            "expected-tenant",
             "jobs",
             "journal-filters",
             "journal-refusals",
             "operator-identity",
+            "query-document-runs",
             "reports"
         ])
     );
@@ -152,19 +154,35 @@ async fn version_lists_capabilities_by_role_and_whether_a_server_is_configured()
 
     for role in [Role::Control, Role::Query, Role::Sync, Role::Reconcile] {
         let (_, body) = get(state(role), "/version", None).await;
-        let advertised = body["capabilities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|cap| cap == "journal-filters");
-        assert_eq!(advertised, role.serves_control(), "{role:?}");
+        let caps = body["capabilities"].as_array().unwrap();
+        for feature in [
+            "journal-filters",
+            "conditional-decisions",
+            "query-document-runs",
+        ] {
+            assert_eq!(
+                caps.iter().any(|cap| cap == feature),
+                role.serves_control(),
+                "{role:?}: {feature}"
+            );
+        }
+        assert!(caps.iter().any(|cap| cap == "expected-tenant"), "{role:?}");
+        assert_eq!(
+            caps.iter().any(|cap| cap == "decision-id-correlation"),
+            role.serves_control() || role.serves_query(),
+            "{role:?}"
+        );
     }
 
     // A query container serves whoami and none of the management reads.
     let (_, body) = get(state(Role::Query), "/version", None).await;
     assert_eq!(
         body["capabilities"],
-        serde_json::json!(["operator-identity"])
+        serde_json::json!([
+            "decision-id-correlation",
+            "expected-tenant",
+            "operator-identity"
+        ])
     );
 
     let mut cfg = config(Role::Control, tokens("acme"));
@@ -1071,6 +1089,7 @@ async fn jobs_and_reports(store: MatrixStore, tenant: String, other: String) {
     assert_eq!(body["entries"][0]["kind"], "apply");
     let (_, body) = call("/v1/journal?asset=legacy@1".into(), MGMT).await;
     assert_eq!(body["entries"][0]["asset_ref"], "legacy@1");
+    assert_eq!(body["entries"][0]["via"], "admin-ui");
     assert!(body["entries"][0].get("asset_kind").is_none());
 
     for (reference, outcome) in [

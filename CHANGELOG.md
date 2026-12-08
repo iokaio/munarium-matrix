@@ -1,6 +1,6 @@
 # Munarium Matrix — release notes
 
-## Unreleased
+## 1.6.0 — pending publication
 
 ### Breaking deployment change: HTTPS by default
 
@@ -10,12 +10,29 @@ Server and the operator issuer over verified HTTPS only. A 1.5 configuration
 status 2, naming the missing setting and the opt-out; nothing is bound and no
 job is claimed. Supply a certificate and key, or set the explicit opt-outs
 `MUNARIUM_MATRIX_TLS=disabled` and `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`.
-See [transport security](docs/security/transport.md).
+See [transport security](docs/security/transport.md) and the
+[1.6 upgrade guide](docs/ops/upgrade-1.6.md).
 
 `mxctl` now defaults to `https://localhost:8180`. Set
 `MUNARIUM_MATRIX_URL` explicitly for a plaintext listener.
 
+### Removed
+
+- **Built-in Matrix console.** Matrix returns HTTP 404 for `/admin` on all
+  roles. A nonblank `MUNARIUM_MATRIX_ADMIN` setting logs one warning at
+  startup. Use Server's console at Server's `/admin` or connect directly
+  with `mxctl`. Upgrade Server first. [Upgrade guide](docs/ops/upgrade-1.6.md)
+### Changed
+
+- The default Server lockstep target is now 1.6.0. Matrix reports Server 1.5.x
+  as one minor behind.
+
 ### Fixed
+
+- Reviewed mapping promotions serialize with mapping applies and run completion.
+  The promotion and its journal entry commit together.
+- A reviewed rollback reserves the promotion before calling Server. Retries
+  use the same correction keys and return the saved result after completion.
 
 - **Kind-aware registry drift.** Console applies raise drift for the applied
   kind, name and version. The drift report exposes `kind` and the journal
@@ -25,6 +42,24 @@ See [transport security](docs/security/transport.md).
   See the [REST reference](docs/api/rest.md#management--control-mgmt).
 
 ### Added
+
+- Authenticated requests can send `X-Munarium-Expected-Tenant` to require a
+  tenant match on the same call. Matrix returns `403 tenant_unverified` if
+  authentication is disabled. Management decision responses identify the acting
+  principal so consoles can send a typed credential once.
+- `GET /version` advertises `conditional-decisions`, `expected-tenant`,
+  `decision-id-correlation` and `query-document-runs` on the roles that serve
+  each feature.
+- Source probes and introspection, contract and view verification, and
+  queued sync, mapping and query-document runs return the acting principal.
+- Mapping decisions can pin the reviewed promotion or gate run. Document pass
+  resets can pin the reviewed enumeration, and asset apply can pin the latest
+  reviewed version or require an absent asset. A stale review returns
+  `409 stale_review`.
+- Management writes can record `X-Munarium-Decision-Id` separately from
+  `X-Munarium-Request-Id`. The journal exposes both IDs and records the
+  optional reason for mapping decisions and for asset applies sent with
+  `X-Munarium-Decision-Reason`.
 
 - **Journal filters and paging.** `GET /v1/journal` accepts `from`, `to`,
   `asset`, `request_id` and `cursor`. Control roles advertise

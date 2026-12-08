@@ -1,13 +1,13 @@
 # Run the Docker image
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
+Part of the [agent documentation](README.md). Describes the Matrix 1.6.0 checkout.
 
 ## Image
 
 | Fact | Value | Source |
 |---|---|---|
 | Repository | `docker.io/iokaio/munarium-matrix` | [image release guide](../ops/image-release.md) |
-| Current version tag | `1.5.3`, published 2026-12-07 | [CONTAINER.md](../../CONTAINER.md#published-image-153) |
+| Latest published tag in this record | `1.5.3`, published 2026-12-07 | [CONTAINER.md](../../CONTAINER.md#published-image-153) |
 | Index digest | `sha256:87f90cd6e427bc3fa136209ec796925295df48925a57d2cae09c27d7bdb93c2a` | [CONTAINER.md](../../CONTAINER.md#published-image-153); the `1.5.3` tag resolved to it when pulled on 2026-12-07 |
 | Other tags | `1.5` and `latest` (both 1.5.3), `1.5.2` (the previous release), and `sha-<full commit>` per release. The `1.5.0` and `1.5.1` tags were removed on 2026-12-07. | [CONTAINER.md](../../CONTAINER.md#image-tags) |
 | Platforms | `linux/amd64`, `linux/arm64` | `Dockerfile` |
@@ -32,7 +32,12 @@ published on Docker Hub.
 4. **Optional: a Munarium Server** to seal evidence into. Without one Matrix
    starts, manages assets and validates; an execute that must seal is refused.
 
-## Minimal Compose example
+## Published 1.5.3 Compose example
+
+This historical example uses the published plaintext image. For a 1.6.0 image,
+mount a listener certificate and key and use HTTPS for REST and gRPC, or set
+`MUNARIUM_MATRIX_TLS=disabled` for an explicitly plaintext development stack.
+For a plaintext Server peer, also set `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`.
 
 This file was run against `iokaio/munarium-matrix:1.5.3` on 2026-12-07: the
 service started, migrated, and answered `/healthz`, `/readyz`, `/version`, an
@@ -71,7 +76,7 @@ services:
       MUNARIUM_MATRIX_AUTH_MODE: static
       MUNARIUM_MATRIX_STATIC_TOKENS: "change-me-rw:tenant-default:rw,change-me-mgmt:tenant-default:mgmt"
     ports:
-      - "127.0.0.1:8180:8180"   # REST, /mcp, /admin
+      - "127.0.0.1:8180:8180"   # REST and /mcp
       - "127.0.0.1:50151:50151" # gRPC (h2c)
       - "127.0.0.1:9190:9190"   # ops: /healthz, /readyz, /metrics
 
@@ -112,7 +117,7 @@ With no Server configured, `/version` reports `"version":"1.5.3"`,
 
 | Port | Plane | Notes |
 |---|---|---|
-| 8180 | REST, `/mcp`, `/admin`, `/openapi.json`, `/docs` | `MUNARIUM_MATRIX_HTTP_ADDR` |
+| 8180 | REST, `/mcp`, `/openapi.json`, `/docs` | `MUNARIUM_MATRIX_HTTP_ADDR` |
 | 50151 | gRPC `matrix.v1.MatrixQuery`, health and reflection | Plain h2c up to 1.5.3; terminate TLS at an ingress. From 1.6.0 TLS by default (`MUNARIUM_MATRIX_TLS`). `MUNARIUM_MATRIX_GRPC_ADDR`. |
 | 9190 | Ops: `/healthz`, `/readyz`, `/metrics` (Prometheus text) | `MUNARIUM_MATRIX_OPS_ADDR` |
 
@@ -146,7 +151,7 @@ only for:
 - Every route except the meta routes takes `authorization: Bearer <token>`.
 - `MUNARIUM_MATRIX_STATIC_TOKENS` is a comma-separated list of
   `token:tenant:role`. Roles: `ro` reads, `rw` applies assets and executes,
-  `mgmt` reads the journal, signs in to `/admin` and manages document denials.
+  `mgmt` reads the journal and manages document denials.
 - `MUNARIUM_MATRIX_AUTH_MODE=disabled` makes every caller `rw` and `mgmt` on
   `tenant-default`. Development only.
 - The tokens `mxdev` and `mxmgmt` in the repository's `docker-compose.yml` are
@@ -177,12 +182,11 @@ port is bound. Defaults are from `src/munarium-matrix-server/src/config.rs`.
 | `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` | none | A file holding the same list; read when `STATIC_TOKENS` is unset. |
 | `MUNARIUM_MATRIX_SERVER_URL` | none | Munarium Server base URL. Unset: the version check is skipped and sealing is unavailable. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | none | A reference to the Server token, resolved at call time. |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.2` | The Server version this build targets. A different major stops startup. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.6.0` | The Server version this build targets. A different major stops startup. |
 | `MUNARIUM_MATRIX_SECRET_<NAME>` | none | The value a bare credential reference resolves to: `credentialRef: matrix-crm` reads `MUNARIUM_MATRIX_SECRET_MATRIX_CRM`. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | none | Root mount for filesystem `landing` manifests and export files. |
 | `MUNARIUM_MATRIX_FOLDER_ROOT` | none | Absolute path of the allowlisted base directory for `folder` document sources. Each source names a directory relative to it. Added in 1.5.2. |
 | `MUNARIUM_MATRIX_DYNAMODB_LOCAL` | none | Set to `1` to allow a DataSource to use DynamoDB Local through `connection.emulatorEndpoint`. Development only. Added in 1.5.2. |
-| `MUNARIUM_MATRIX_ADMIN` | `enabled` | `disabled` removes every `/admin` route. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | `64` | Per-role concurrency ceiling. |
 | `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | `true` | DataSource egress is denied unless allowed; only the literal `false` turns it off. |
 | `MUNARIUM_MATRIX_PROMOTION_MIN_IDENTITY_PRECISION` | `0.95` | Mode C promotion gate. |
@@ -204,13 +208,13 @@ the same tenant Matrix's callers use:
 
 ```yaml
     environment:
-      MUNARIUM_MATRIX_SERVER_URL: http://munarium-server:8080
+      MUNARIUM_MATRIX_SERVER_URL: https://munarium-server:8080
       MUNARIUM_MATRIX_SERVER_TOKEN_REF: env:MATRIX_SEAL_TOKEN
       MATRIX_SEAL_TOKEN: change-me-server-rw-token
 ```
 
-Matrix 1.5.3 targets Server 1.5.2 by default and reports `exact` for a Server
-1.5.x peer, including Server 1.5.3.
+Matrix 1.6.0 targets Server 1.6.0 by default and reports `exact` for a
+Server 1.6.x peer.
 The repository's `docker-compose.yml` shows a complete pairing under its
 `server` and `server-source` profiles. See [integration](integration.md).
 

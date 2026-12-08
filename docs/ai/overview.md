@@ -1,6 +1,6 @@
 # Overview for AI agents
 
-Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
+Part of the [agent documentation](README.md). Describes the Matrix 1.6.0 checkout.
 
 ## What Matrix is
 
@@ -63,8 +63,7 @@ PostgreSQL schema `matrix`   customer sources          Munarium Server
 (registry, journal, jobs)    (read-only, via adapters) (seal evidence, ingest documents)
 ```
 
-- **Roles.** `control` serves the registry, validation, journal and the `/admin`
-  console. `query` serves execute, verify, gRPC and `/mcp`. `sync` runs mode A
+- **Roles.** `control` serves the registry, validation, journal and reports. `query` serves execute, verify, gRPC and `/mcp`. `sync` runs mode A
   jobs. `reconcile` runs mode C passes. `all` runs everything in one process. A
   role does not mount routes it does not serve, so they answer 404. The sync
   worker also runs document sync and query-document slices.
@@ -236,7 +235,6 @@ Sources: [README.md](../../README.md#the-five-ideas-worth-knowing),
 | Execution path | `src/munarium-matrix-server/src/execute.rs` |
 | gRPC | `src/munarium-matrix-server/src/grpc.rs`, `proto/matrix/v1/matrix.proto` |
 | MCP | `src/munarium-matrix-server/src/mcp.rs` |
-| Operator console | `src/munarium-matrix-server/src/admin/` |
 | Ops listener (`/healthz`, `/readyz`, `/metrics`) | `src/munarium-matrix-server/src/ops.rs` |
 | Refusals | `src/munarium-matrix-core/src/refusal.rs`, `docs/errors.md` |
 | Evidence identity | `src/munarium-matrix-core/src/canon.rs`, `contract/canonicalization.schema.json` |

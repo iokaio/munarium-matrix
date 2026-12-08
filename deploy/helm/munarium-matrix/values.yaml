@@ -3,7 +3,7 @@ image:
   # edition, and a placeholder here fails at image-pull time with a confusing
   # error. Left empty, `helm install` refuses immediately and says why.
   repository: ""
-  tag: "1.5.3"
+  tag: "1.6.0"
 
 # One Deployment per role, or one `all` for a small install. A role that
 # serves no plane answers 404 on it STRUCTURALLY — the routes are not mounted —
@@ -41,7 +41,7 @@ server:
   # https:// by default (1.6.0): an http:// address is a startup error unless
   # transport.outboundTls is `optional`.
   url: https://munarium-server:8080
-  lockstepVersion: "1.5.2"
+  lockstepVersion: "1.6.0"
   # A Secret holding the server token Matrix seals with (rw, Matrix's own tenant).
   tokenSecretName: munarium-matrix-server-token
   tokenKey: token
@@ -69,9 +69,6 @@ egressDefaultDeny: true
 # Empty disables the annotation; the chart installs on any cluster.
 workloadIdentity:
   clientId: ""
-
-# The operator console on the control role. `disabled` unmounts it.
-admin: enabled
 
 # Transport security (1.6.0). See docs/security/transport.md.
 transport:

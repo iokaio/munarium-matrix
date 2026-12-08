@@ -76,17 +76,25 @@ Tool names are `<kind>.<asset name>` — `contract.open-pipeline-by-region`,
 an escaping rule, because an asset name is already lowercase with no dots and
 `metadata.name` enforces it.
 
+Set `X-Munarium-Expected-Tenant` to require an exact match with the credential's
+tenant. Matrix returns HTTP `403 tenant_mismatch` if the value differs or
+appears more than once, or `403 tenant_unverified` if authentication is
+disabled. The refusal occurs before the MCP method runs.
+
+Use `X-Munarium-Request-Id` and `X-Munarium-Decision-Id` on a tool call to
+record the request correlation ID and decision ID separately in the journal.
+
 ## Use
 
 ```bash
-curl -sS http://localhost:8180/mcp \
+curl -sS https://localhost:8180/mcp \
   -H 'authorization: Bearer mxdev' \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
 ```bash
-curl -sS http://localhost:8180/mcp \
+curl -sS https://localhost:8180/mcp \
   -H 'authorization: Bearer mxdev' \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{

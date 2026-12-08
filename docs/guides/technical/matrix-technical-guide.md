@@ -188,7 +188,7 @@ type from silently becoming the integration protocol.
 
 | Plane | Responsibility | Typical role |
 |---|---|---|
-| Control | Validate/apply immutable assets, probe/introspect sources, enqueue jobs, govern promotions, expose journal/reports/admin UI. | `control` |
+| Control | Validate/apply immutable assets, probe/introspect sources, enqueue jobs, govern promotions, expose journal and reports. | `control` |
 | Query | Bind and compile a declared request, execute it under an effective source identity, canonicalize and seal evidence, return a block. | `query` |
 | Materialization | Read snapshots, watermarks, CDF/CDC, or manifests; render deterministic records; upload and seal; checkpoint last. | `sync` |
 | Reconciliation | Turn source rows into typed observations, compare to a pinned memory head, file findings, and conditionally make proposals. | `reconcile` |
@@ -767,7 +767,6 @@ depend on role.
 | Query | `execute` and `verify` for contracts, metric views, and data views | `query`; `ro` may execute |
 | Reconciliation | run, promotion status, gate history, promote, demote, rollback | `control`; writes require `rw`/governance path |
 | Audit | `/v1/journal`, `/healthdata` | `mgmt` for journal |
-| Human operations | `/admin/...` | `control`, admin enabled, management login |
 
 Every API failure uses RFC 9457 `problem+json` with a `matrix:` slug. A source
 refusal remains typed in the body. Writes are journaled with payload values
@@ -914,19 +913,11 @@ see. It preserves the specific safe code and replaces the message. Matrix's
 `Refusal::hidden` is unable to carry source/detail. Required layers fail closed
 without leaking which hidden structured object caused the refusal.
 
-### 12.5 Admin console boundaries
+### 12.5 Operator access
 
-The server-rendered `/admin` UI uses no JavaScript. It is mounted only on the
-control role when enabled, uses a management login cookie, validates Host and
-Origin on writes, and derives CSRF state from the supplied credential and a
-per-process boot secret. An `rw` credential is requested for each mutating
-operation. Hardened deployments should disable the route and operate by API if
-the console is unnecessary.
-
-Known non-defenses should be designed around: there is no login rate limiter;
-the cookie has no application expiry beyond browser/session behavior; TLS and
-forwarded-protocol correctness are ingress responsibilities; and a compromised
-management principal can inspect registry/journal metadata within its tenant.
+Use the Server console to operate Matrix. See the
+[upgrade guide](../../ops/upgrade-1.6.md) for deployment settings and direct
+access with mxctl.
 
 ### 12.6 Enterprise threat-model checklist
 
@@ -953,15 +944,11 @@ All application objects are fully qualified in schema `matrix`, owned by
 additive-only and the boundary script rejects table/column drops, renames, and
 column retypes. The store uses UUIDv7 identifiers for time-sortable records.
 
-The migration sequence separates concerns:
-
-1. immutable asset registry and checkpoints;
-2. redacted journal and atomic budgets;
-3. queues, leases, runs, and role operations;
-4. promotions, proposals, and rollback metadata;
-5. metric-view verification history;
-6. native data-view asset kind;
-7. source and seal timing columns.
+Migrations 0001–0007 establish the registry, journal, queues, promotions, view
+verification and timing. Migrations 0008–0016 cover document sources and query
+documents. Migrations 0017–0022 extend journal and job records and add reviewed
+rollback tracking. The [1.6 upgrade guide](../../ops/upgrade-1.6.md) lists the
+changes applied when upgrading from 1.5.3.
 
 ### 13.2 Durable invariants
 
@@ -1155,8 +1142,7 @@ refs and deployment image digest in the release decision.
 | Offline | `test.ps1` | Workspace units, pure kernel, strict assets, captured provider bytes, boundaries, contracts, doc cycle ids, OpenAPI generation. |
 | Gates | `test.ps1 -Gates` | Formatting and clippy in addition to offline behavior. |
 | PostgreSQL | `test.ps1 -Postgres` | Real Matrix store, PostgreSQL adapter, policy and CDC scenarios. |
-| Black box | `test.ps1 -BlackBox` | HTTP, gRPC, MCP, admin, compose engines and Server sealing. |
-| Browser | `test.ps1 -BlackBox -Browser` | Real operator UI login/write flow and screenshots. |
+| Black box | `test.ps1 -BlackBox` | HTTP, gRPC, MCP, compose engines and Server sealing. |
 | Live | the env-gated tiers (`MUNARIUM_MATRIX_LIVE_*`, `MUNARIUM_MATRIX_TEST_*`) against a deployed Matrix and real providers | Managed identity, ingress, real provider APIs, deployed roles and actual payloads. |
 
 Skipped provider tiers print **SKIPPED** rather than green. Live tests are kept
@@ -1307,7 +1293,7 @@ The workspace is intentionally split:
 - `workers` own orchestration for query/sync/observe/reconcile/semantic;
 - `store` owns PostgreSQL durability;
 - `server-client` owns Matrix-to-Server HTTP contracts;
-- `server` owns REST/gRPC/MCP/admin/runtime/roles;
+- `server` owns REST/gRPC/MCP/runtime/roles;
 - `client` and language clients own public consumption;
 - `cli` owns operator workflows.
 
@@ -1374,7 +1360,7 @@ from a secret provider; this table names references and nonsecret controls.
 | Variable | Default / requirement | Purpose |
 |---|---|---|
 | `MUNARIUM_MATRIX_ROLE` | `all` | `control`, `query`, `sync`, `reconcile`, or laptop `all`. |
-| `MUNARIUM_MATRIX_HTTP_ADDR` | `0.0.0.0:8180` | REST/MCP/admin listener. |
+| `MUNARIUM_MATRIX_HTTP_ADDR` | `0.0.0.0:8180` | REST and MCP listener. |
 | `MUNARIUM_MATRIX_OPS_ADDR` | `0.0.0.0:9190` | Metrics/liveness/readiness listener. |
 | `MUNARIUM_MATRIX_GRPC_ADDR` | `0.0.0.0:50151`; `disabled` supported | Execute gRPC listener. |
 | `MUNARIUM_MATRIX_TLS` | `enabled` | REST and gRPC serve TLS (1.6.0). `disabled` is the explicit plaintext opt-out. See [transport security](../../security/transport.md). |
@@ -1394,13 +1380,12 @@ from a secret provider; this table names references and nonsecret controls.
 | `MUNARIUM_MATRIX_OPERATOR_JWKS_URL` | Discovery | Key-set URL for an issuer without OpenID discovery. |
 | `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server; `https://` unless `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | Optional reference | Server bearer secret reference. |
-| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.2` | Lockstep target. |
+| `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.6.0` | Lockstep target. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | `64` | Process work ceiling. |
 | `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | true | Require asset host admission. |
 | `MUNARIUM_MATRIX_FILE_ROOT` | None | Root for landing `file` objects. |
 | `MUNARIUM_MATRIX_PROMOTION_MIN_IDENTITY_PRECISION` | `0.95` | Current Mode C promotion gate. |
 | `MUNARIUM_MATRIX_PROMOTION_MIN_VALUE_CONFORMANCE` | `0.99` | Current Mode C promotion gate. |
-| `MUNARIUM_MATRIX_ADMIN` | `enabled` | Set `disabled` to omit admin routes. |
 | `MUNARIUM_MATRIX_JOB_LEASE_SECS` | `300` | Worker job lease. |
 | `MUNARIUM_MATRIX_LOG` | `info` | Rust tracing filter. |
 | `MUNARIUM_MATRIX_LOG_FORMAT` | `plain`; `json` supported | Structured logging. |
@@ -1556,7 +1541,7 @@ codes can grow.
 | Materialization | [`workers/sync.rs`](../../../src/munarium-matrix-workers/src/sync.rs) |
 | Observation/reconciliation | [`workers/observe.rs`](../../../src/munarium-matrix-workers/src/observe.rs), [`workers/reconcile.rs`](../../../src/munarium-matrix-workers/src/reconcile.rs), [`workers/authority.rs`](../../../src/munarium-matrix-workers/src/authority.rs) |
 | Durable store/migrations | [`munarium-matrix-store`](../../../src/munarium-matrix-store/src/lib.rs), [`migrations`](../../../src/munarium-matrix-store/migrations/0001_registry.sql) |
-| REST/gRPC/MCP/admin/runtime | [`munarium-matrix-server`](../../../src/munarium-matrix-server/src/main.rs) |
+| REST/gRPC/MCP/runtime | [`munarium-matrix-server`](../../../src/munarium-matrix-server/src/main.rs) |
 | Matrix-to-Server contract | [`munarium-matrix-server-client`](../../../src/munarium-matrix-server-client/src/lib.rs) |
 | Public Rust client/CLI | [`munarium-matrix-client`](../../../src/munarium-matrix-client/src/lib.rs), [`mxctl`](../../../src/munarium-matrix-cli/src/main.rs) |
 | Server consumer | [`evidence_providers.rs`](https://github.com/iokaio/munarium/blob/main/server/src/munarium-server/src/evidence_providers.rs), [`research.rs`](https://github.com/iokaio/munarium/blob/main/server/src/munarium-runbooks/src/research.rs) |

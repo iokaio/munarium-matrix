@@ -13,15 +13,16 @@ project or change this repository. They are short, factual and cite the file
 each claim comes from. Where a page and the code disagree, the code is right;
 report the difference.
 
-**Versions.** These pages describe Matrix **1.5.3**, published on 2026-12-07
-from `main` at `a4ed512`. It differs from 1.5.2 in one behavior: a class
+**Versions.** These pages describe the Matrix **1.6.0** checkout.
+Matrix 1.5.3 is the latest published release recorded here. It was published
+on 2026-12-07 from `main` at `a4ed512`. It differs from 1.5.2 in one behavior: a class
 selection that 1.5.2 resolved by declaration order is refused with
 `class_selection_ambiguous`
 ([overview](overview.md#authorization-classes-and-credentials)). Matrix 1.5.1
 and 1.5.0 are superseded. The Python, .NET and Java clients are published at
 1.5.3. The wire contract shared with the Server is unchanged at `0.1.0`.
 
-**Unreleased 1.6.0: HTTPS by default.** `main` after 1.5.3 changes transport
+**Unreleased 1.6.0: HTTPS by default and the Matrix console removed.** `main` after 1.5.3 changes transport
 security, and a 1.6.0 image will not start where 1.5.3 did unless it is
 configured for it. REST and gRPC serve TLS and need
 `MUNARIUM_MATRIX_TLS_CERT_FILE` and `MUNARIUM_MATRIX_TLS_KEY_FILE`, or
@@ -30,8 +31,8 @@ Munarium Server and the operator issuer only over verified `https://`, trusting
 the public roots plus `MUNARIUM_MATRIX_CA_BUNDLE_FILE`, unless
 `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`. These outbound clients follow no
 redirect, and nothing turns certificate verification off. The ops port stays
-plain HTTP. The pages below still describe 1.5.3; read
-[transport security](../security/transport.md) for 1.6.0.
+plain HTTP. See the [upgrade guide](../ops/upgrade-1.6.md) and
+[transport security](../security/transport.md) for deployment steps.
 
 ## Pages
 
@@ -45,7 +46,7 @@ plain HTTP. The pages below still describe 1.5.3; read
   commands, and exact commands for common tasks.
 - [Integration, limits and known gaps](integration.md): how Matrix works with
   Munarium Server and Munarium Lens, what Matrix does not do, and the gaps in
-  1.5.3.
+  1.6.0.
 
 ## Authoritative references
 
