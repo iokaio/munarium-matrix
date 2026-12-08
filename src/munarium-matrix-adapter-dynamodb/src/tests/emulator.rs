@@ -25,6 +25,28 @@ fn docker(args: &[&str]) -> Option<String> {
 
 struct Container(String);
 
+impl Container {
+    async fn assert_removed(self) {
+        let filter = format!("id={}", self.0);
+        drop(self);
+
+        // Docker can return from stop before the daemon finishes --rm.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let matches = docker(&["ps", "--all", "--quiet", "--filter", &filter])
+                .expect("could not list containers to verify DynamoDB Local cleanup");
+            if matches.is_empty() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "emulator container should be removed ({filter})"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 impl Drop for Container {
     fn drop(&mut self) {
         // --rm removes the container on stop, including on test failure.
@@ -167,11 +189,7 @@ async fn dynamodb_local_describes_and_pages_a_filtered_consistent_scan() {
     );
     assert_eq!(excluded, 1);
     assert_eq!(cursor.watermark.as_deref(), Some("3"));
-    drop(container);
-    assert!(
-        docker(&["inspect", &name]).is_none(),
-        "emulator container should be removed"
-    );
+    container.assert_removed().await;
     eprintln!("DynamoDB Local passed with {image}");
 }
 
@@ -446,10 +464,6 @@ async fn dynamodb_local_executes_paginated_partiql_with_typed_results() {
         logical_result_hash(&first.result),
         logical_result_hash(&second.result)
     );
-    drop(container);
-    assert!(
-        docker(&["inspect", &name]).is_none(),
-        "emulator container should be removed"
-    );
+    container.assert_removed().await;
     eprintln!("DynamoDB Local PartiQL passed with {image}");
 }

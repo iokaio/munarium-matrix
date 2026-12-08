@@ -7,10 +7,14 @@
 //! nothing is how a tier reports green while testing nothing.
 //!
 //! ```powershell
-//! $env:MUNARIUM_MATRIX_LIVE_SERVER_URL = "http://127.0.0.1:18099"
+//! $env:MUNARIUM_MATRIX_LIVE_SERVER_URL = "https://127.0.0.1:18099"
 //! $env:MUNARIUM_MATRIX_LIVE_SERVER_TOKEN = "ev-rw"
+//! $env:MUNARIUM_MATRIX_CA_BUNDLE_FILE = "munarium-tls/ca.crt"
 //! cargo test -p munarium-matrix-workers --test live_server
 //! ```
+//!
+//! For a Server that predates listener TLS, use an `http://` URL and set
+//! `MUNARIUM_MATRIX_OUTBOUND_TLS=optional` explicitly.
 //!
 //! # Why this file exists
 //!
@@ -31,7 +35,7 @@ use munarium_matrix_adapter::Limits;
 use munarium_matrix_adapter_landing::LandingAdapter;
 use munarium_matrix_core::checkpoint::Checkpoint;
 use munarium_matrix_core::{AuthorizationClass, ColumnType};
-use munarium_matrix_server_client::{HttpServerClient, ServerClient};
+use munarium_matrix_server_client::{HttpServerClient, OutboundTls, ServerClient};
 use munarium_matrix_types::contract::*;
 use munarium_matrix_types::ClaimMappingDoc;
 use munarium_matrix_workers::evidence::{self, SealContext};
@@ -40,20 +44,35 @@ use munarium_matrix_workers::{
     ReconcileOptions, RollbackRequest,
 };
 
+fn outbound_tls(url: &str) -> OutboundTls {
+    use std::env::{var, VarError};
+
+    let transport = match var("MUNARIUM_MATRIX_OUTBOUND_TLS") {
+        Ok(value) if value.trim().eq_ignore_ascii_case("optional") => OutboundTls::optional(),
+        Ok(value) if value.trim().eq_ignore_ascii_case("required") => OutboundTls::required(),
+        Err(VarError::NotPresent) => OutboundTls::required(),
+        _ => panic!("MUNARIUM_MATRIX_OUTBOUND_TLS must be required or optional"),
+    };
+    let transport = match var("MUNARIUM_MATRIX_CA_BUNDLE_FILE") {
+        Ok(path) => transport
+            .with_ca_bundle_file(path.trim())
+            .unwrap_or_else(|err| panic!("{err}")),
+        Err(VarError::NotPresent) => transport,
+        Err(err) => panic!("MUNARIUM_MATRIX_CA_BUNDLE_FILE: {err}"),
+    };
+    transport
+        .check_url("MUNARIUM_MATRIX_LIVE_SERVER_URL", url)
+        .unwrap_or_else(|err| panic!("{err}"));
+    transport
+}
+
 fn live() -> Option<HttpServerClient> {
     let url = std::env::var("MUNARIUM_MATRIX_LIVE_SERVER_URL").ok()?;
     let token =
         std::env::var("MUNARIUM_MATRIX_LIVE_SERVER_TOKEN").unwrap_or_else(|_| "ev-rw".to_string());
     Some(
-        // The tester's URL as given: `optional` accepts a plain HTTP test
-        // Server and still verifies an https:// one in full.
-        HttpServerClient::new_http1(
-            &url,
-            &token,
-            Duration::from_secs(30),
-            &munarium_matrix_server_client::OutboundTls::optional(),
-        )
-        .expect("MUNARIUM_MATRIX_LIVE_SERVER_URL is set but the client could not be built"),
+        HttpServerClient::new_http1(&url, &token, Duration::from_secs(30), &outbound_tls(&url))
+            .expect("MUNARIUM_MATRIX_LIVE_SERVER_URL is set but the client could not be built"),
     )
 }
 
@@ -267,7 +286,10 @@ impl Seeder {
     fn new() -> Option<Self> {
         let base = std::env::var("MUNARIUM_MATRIX_LIVE_SERVER_URL").ok()?;
         Some(Self {
-            http: reqwest::Client::new(),
+            http: outbound_tls(&base)
+                .client_builder()
+                .build()
+                .expect("could not build the live Server fixture client"),
             base: base.trim_end_matches('/').to_string(),
             token: std::env::var("MUNARIUM_MATRIX_LIVE_SERVER_TOKEN")
                 .unwrap_or_else(|_| "ev-rw".to_string()),
