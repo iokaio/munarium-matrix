@@ -232,6 +232,8 @@ async fn classes_tied_at_the_highest_level_are_refused_before_the_source_is_reac
         log_format_json: false,
         instance_id: "fixture".into(),
         file_root: None,
+        folder_root: None,
+        static_token_file: None,
         promotion_min_identity_precision: 0.95,
         promotion_min_value_conformance: 0.99,
         admin_enabled: false,

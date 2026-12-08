@@ -61,6 +61,8 @@ fn config(role: Role, auth: AuthMode) -> Config {
         log_format_json: false,
         instance_id: "test".into(),
         file_root: None,
+        folder_root: None,
+        static_token_file: None,
         promotion_min_identity_precision: 0.95,
         promotion_min_value_conformance: 0.99,
         admin_enabled: false,
@@ -339,6 +341,163 @@ async fn the_effective_configuration_contains_no_secret_value() {
         .all(|a| a["present"].is_boolean() && a.get("value").is_none()));
 }
 
+fn config_from_settings(settings: &[(&str, &str)]) -> Config {
+    Config::from_lookup(&|name| {
+        settings
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).into())
+            .or_else(|| (name == "DATABASE_URL").then(|| "postgres://unused".into()))
+    })
+    .unwrap()
+}
+
+async fn effective_settings(cfg: Config, token: &str) -> Value {
+    let state = AppState::new(cfg, MatrixStore::disconnected_for_tests());
+    let (status, body) = get(state, "/v1/config/effective", Some(token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+fn effective_setting<'a>(body: &'a Value, name: &str) -> &'a Value {
+    body["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {body}"))
+}
+
+fn assert_file_setting(body: &Value, name: &str, path: Option<&str>, expected_detail: &str) {
+    let row = effective_setting(body, name);
+    assert_eq!(row["class"], "file");
+    assert_eq!(row.get("value").and_then(Value::as_str), path);
+    assert_eq!(row["detail"], expected_detail);
+    assert_eq!(
+        row.as_object().unwrap().len(),
+        4 + usize::from(path.is_some())
+    );
+}
+
+#[tokio::test]
+async fn effective_auth_files_keep_the_readability_observed_during_config_load() {
+    let tokens = TempFile::new("MARKER-STARTUP-TOKEN:acme:mgmt");
+    let map = TempFile::new(
+        "# MARKER-MAP-CONTENTS\nversion: 1\noperators:\n  - match: { subject: operator }\n    tenant: acme\n    matrix: [mgmt]\n",
+    );
+    let token_path = tokens.path();
+    let map_path = map.path();
+    let cfg = config_from_settings(&[
+        ("TLS", "disabled"),
+        ("STATIC_TOKEN_FILE", &token_path),
+        ("OPERATOR_AUTH", "oidc"),
+        ("OPERATOR_ISSUER", "https://issuer.test"),
+        ("OPERATOR_AUDIENCE", "matrix"),
+        ("OPERATOR_MAP_FILE", &map_path),
+    ]);
+    // Remove both files before AppState is constructed, as an init wrapper could.
+    std::fs::remove_file(&tokens.0).unwrap();
+    std::fs::remove_file(&map.0).unwrap();
+    let body = effective_settings(cfg, "MARKER-STARTUP-TOKEN").await;
+    assert_file_setting(&body, "STATIC_TOKEN_FILE", Some(&token_path), "present");
+    assert_file_setting(&body, "OPERATOR_MAP_FILE", Some(&map_path), "present");
+    assert!(!body.to_string().contains("MARKER"));
+
+    let missing = config_with_unused_token_file(&token_path);
+    std::fs::write(&tokens.0, "MARKER-STARTUP-TOKEN:acme:mgmt").unwrap();
+    let body = effective_settings(missing, MGMT).await;
+    assert_file_setting(&body, "STATIC_TOKEN_FILE", Some(&token_path), "absent");
+    assert!(!body.to_string().contains("MARKER"));
+
+    let readable = config_with_unused_token_file(&token_path);
+    std::fs::remove_file(&tokens.0).unwrap();
+    let body = effective_settings(readable, MGMT).await;
+    assert_file_setting(&body, "STATIC_TOKEN_FILE", Some(&token_path), "present");
+}
+
+fn config_with_unused_token_file(path: &str) -> Config {
+    config_from_settings(&[
+        ("TLS", "disabled"),
+        ("STATIC_TOKENS", "tok-mgmt-acme:acme:mgmt"),
+        ("STATIC_TOKEN_FILE", path),
+    ])
+}
+
+#[tokio::test]
+async fn effective_directory_mounts_are_deploy_settings() {
+    let directory = std::env::temp_dir().to_string_lossy().into_owned();
+    let cfg = config_from_settings(&[
+        ("TLS", "disabled"),
+        ("STATIC_TOKENS", "tok-mgmt-acme:acme:mgmt"),
+        ("STATIC_TOKEN_FILE", &directory),
+        ("FILE_ROOT", &directory),
+        ("FOLDER_ROOT", &directory),
+    ]);
+    let body = effective_settings(cfg, MGMT).await;
+    assert_file_setting(&body, "STATIC_TOKEN_FILE", Some(&directory), "absent");
+    for name in ["FILE_ROOT", "FOLDER_ROOT"] {
+        let row = effective_setting(&body, name);
+        assert_eq!(row["class"], "deploy");
+        assert_eq!(row["value"], directory);
+        assert!(row.get("detail").is_none());
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn effective_file_settings_report_an_unreadable_file_as_absent() {
+    let file = TempFile::new("MARKER-FILE-CONTENTS");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file.0, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file.0).is_ok() {
+            eprintln!("Skipping permission denial assertion: process can read a mode-000 file");
+            return;
+        }
+    }
+    #[cfg(windows)]
+    let _exclusive_handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file.0)
+            .unwrap()
+    };
+
+    assert!(file.0.is_file());
+    assert!(std::fs::File::open(&file.0).is_err());
+    let path = file.path();
+    let cfg = config_with_unused_token_file(&path);
+    let body = effective_settings(cfg, MGMT).await;
+    assert_file_setting(&body, "STATIC_TOKEN_FILE", Some(&path), "absent");
+}
+
+#[tokio::test]
+async fn effective_tls_files_keep_startup_presence() {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = TempFile::new(&generated.cert.pem());
+    let key = TempFile::new(&generated.key_pair.serialize_pem());
+    let bundle = TempFile::new(&generated.cert.pem());
+    let (cert_path, key_path, bundle_path) = (cert.path(), key.path(), bundle.path());
+    let paths = [
+        ("TLS_CERT_FILE", cert_path.as_str()),
+        ("TLS_KEY_FILE", key_path.as_str()),
+        ("CA_BUNDLE_FILE", bundle_path.as_str()),
+    ];
+    let mut settings = paths.to_vec();
+    settings.push(("STATIC_TOKENS", "tok-mgmt-acme:acme:mgmt"));
+    let cfg = config_from_settings(&settings);
+    drop((cert, key, bundle));
+
+    let body = effective_settings(cfg, MGMT).await;
+    for (name, path) in paths {
+        assert_file_setting(&body, name, Some(path), "present");
+    }
+    assert!(!body.to_string().contains("-----BEGIN "));
+}
+
 /// The transport settings appear with their opt-outs as warnings. The test
 /// config is the plaintext transport: both opt-outs in force.
 #[tokio::test]
@@ -355,10 +514,16 @@ async fn the_effective_configuration_reports_transport_and_its_opt_outs() {
             .clone()
     };
     assert_eq!(value("TLS"), "disabled");
-    assert_eq!(value("TLS_CERT_FILE"), Value::Null);
-    assert_eq!(value("TLS_KEY_FILE"), Value::Null);
     assert_eq!(value("OUTBOUND_TLS"), "optional");
-    assert_eq!(value("CA_BUNDLE_FILE"), Value::Null);
+    for name in [
+        "STATIC_TOKEN_FILE",
+        "OPERATOR_MAP_FILE",
+        "TLS_CERT_FILE",
+        "TLS_KEY_FILE",
+        "CA_BUNDLE_FILE",
+    ] {
+        assert_file_setting(&body, name, None, "absent");
+    }
     let warnings = body["warnings"].to_string();
     assert!(
         warnings.contains("MUNARIUM_MATRIX_TLS=disabled")

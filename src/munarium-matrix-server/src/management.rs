@@ -510,21 +510,27 @@ fn secret(name: &str, present: bool, detail: Option<String>) -> EffectiveSetting
     }
 }
 
-fn file(name: &str, path: Option<&str>) -> EffectiveSetting {
+fn file(name: &str, startup: Option<(&str, bool)>) -> EffectiveSetting {
+    let (path, readable) = startup.map_or((None, false), |(path, readable)| (Some(path), readable));
     EffectiveSetting {
         name: name.to_string(),
         value: path.map(String::from),
         default: None,
-        source: source_of(name),
+        source: if path.is_some() {
+            "environment"
+        } else {
+            "default"
+        }
+        .into(),
         class: "file".into(),
-        detail: path.map(|p| {
-            if std::path::Path::new(p).exists() {
-                "present".to_string()
-            } else {
-                "absent".to_string()
-            }
-        }),
+        detail: Some(if readable { "present" } else { "absent" }.into()),
     }
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(format!("{PREFIX}{name}"))
+        .ok()
+        .filter(|v| !v.trim().is_empty())
 }
 
 /// A URL with any user information removed, so `https://user:pass@host`
@@ -749,10 +755,9 @@ async fn effective_config(
     settings.push(secret("STATIC_TOKENS", is_set("STATIC_TOKENS"), detail));
     settings.push(file(
         "STATIC_TOKEN_FILE",
-        std::env::var(format!("{PREFIX}STATIC_TOKEN_FILE"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .as_deref(),
+        cfg.static_token_file
+            .as_ref()
+            .map(|f| (f.path.as_str(), f.readable)),
     ));
 
     let op = cfg.operator.as_ref();
@@ -774,7 +779,11 @@ async fn effective_config(
         "OPERATOR_JWKS_URL",
         op.and_then(|o| o.jwks_url.as_deref()),
     ));
-    settings.push(file("OPERATOR_MAP_FILE", op.map(|o| o.map_file.as_str())));
+    // Config retains these paths only after loading their files successfully.
+    settings.push(file(
+        "OPERATOR_MAP_FILE",
+        op.map(|o| (o.map_file.as_str(), true)),
+    ));
 
     settings.push(secret("DATABASE_URL", cfg.database_url.is_some(), None));
     settings.push(deploy(
@@ -803,14 +812,13 @@ async fn effective_config(
         Some("0.0.0.0:50151"),
     ));
 
-    // Transport (M-09): the listener mode with its certificate files, and the
-    // outbound policy with its CA bundle. Paths only; no file is read here.
+    // Config retains the transport paths after loading the files at startup.
     let (tls_mode, cert_file, key_file) = match &cfg.transport.listener {
         crate::tls::ListenerTls::Disabled => ("disabled", None, None),
         crate::tls::ListenerTls::Enabled(c) => (
             "enabled",
-            Some(c.cert_file.as_str()),
-            Some(c.key_file.as_str()),
+            Some((c.cert_file.as_str(), true)),
+            Some((c.key_file.as_str(), true)),
         ),
     };
     settings.push(deploy("TLS", Some(tls_mode.into()), Some("enabled")));
@@ -823,7 +831,7 @@ async fn effective_config(
     ));
     settings.push(file(
         "CA_BUNDLE_FILE",
-        cfg.transport.outbound.ca_bundle_file(),
+        cfg.transport.outbound.ca_bundle_file().map(|p| (p, true)),
     ));
 
     settings.push(url_setting("SERVER_URL", cfg.server_url.as_deref()));
@@ -870,11 +878,6 @@ async fn effective_config(
         Some(cfg.egress_default_deny.to_string()),
         Some("true"),
     ));
-    let env_value = |name: &str| {
-        std::env::var(format!("{PREFIX}{name}"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    };
     settings.push(deploy(
         "LOG",
         Some(env_value("LOG").unwrap_or_else(|| "info".into())),
@@ -886,8 +889,8 @@ async fn effective_config(
         Some("plain"),
     ));
     settings.push(deploy("INSTANCE_ID", Some(cfg.instance_id.clone()), None));
-    settings.push(file("FILE_ROOT", cfg.file_root.as_deref()));
-    settings.push(file("FOLDER_ROOT", env_value("FOLDER_ROOT").as_deref()));
+    settings.push(deploy("FILE_ROOT", cfg.file_root.clone(), None));
+    settings.push(deploy("FOLDER_ROOT", cfg.folder_root.clone(), None));
     settings.push(deploy(
         "JOB_LEASE_SECS",
         Some(

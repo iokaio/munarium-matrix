@@ -103,6 +103,12 @@ pub enum AuthMode {
 }
 
 #[derive(Debug, Clone)]
+pub struct StartupFile {
+    pub path: String,
+    pub readable: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub role: Role,
     pub http_addr: String,
@@ -113,6 +119,8 @@ pub struct Config {
     pub database_url: Option<String>,
     pub db_max_conns: u32,
     pub auth: AuthMode,
+    /// Configured static-token file and its readability when settings were loaded.
+    pub static_token_file: Option<StartupFile>,
     /// Base URL of munarium-server.
     pub server_url: Option<String>,
     /// Reference to the server token; resolved at call time, never stored.
@@ -134,6 +142,8 @@ pub struct Config {
     /// Where landing-export fixtures live when the `file` object store is used.
     #[allow(dead_code)]
     pub file_root: Option<String>,
+    /// Configured directory mount for folder document sources, for reporting.
+    pub folder_root: Option<String>,
     /// Promotion gates. A mapping may be promoted to
     /// authoritative only when its latest completed run clears BOTH. The
     /// defaults are proposals awaiting confirmation (owner question Q8, 2026-08-28);
@@ -197,15 +207,21 @@ impl Config {
 
         let role: Role = env_or("ROLE", "all").parse()?;
 
+        let static_token_path = env("STATIC_TOKEN_FILE");
+        let mut static_token_file_loaded = false;
         let auth = match env_or("AUTH_MODE", "static").to_lowercase().as_str() {
             "disabled" => AuthMode::Disabled,
             "static" => {
                 let raw = match env("STATIC_TOKENS") {
                     Some(v) => v,
-                    None => match env("STATIC_TOKEN_FILE") {
-                        Some(path) => std::fs::read_to_string(&path).map_err(|e| {
-                            format!("MUNARIUM_MATRIX_STATIC_TOKEN_FILE {path}: {e}")
-                        })?,
+                    None => match static_token_path.as_deref() {
+                        Some(path) => {
+                            let raw = std::fs::read_to_string(path).map_err(|e| {
+                                format!("MUNARIUM_MATRIX_STATIC_TOKEN_FILE {path}: {e}")
+                            })?;
+                            static_token_file_loaded = true;
+                            raw
+                        }
                         None => {
                             return Err(
                                 "MUNARIUM_MATRIX_AUTH_MODE=static requires \
@@ -247,6 +263,14 @@ impl Config {
                 ))
             }
         };
+        let static_token_file = static_token_path.map(|path| {
+            let file = std::path::Path::new(&path);
+            // When inline tokens take precedence or auth is disabled, probe
+            // the configured file without loading its credentials.
+            let readable =
+                static_token_file_loaded || (file.is_file() && std::fs::File::open(file).is_ok());
+            StartupFile { path, readable }
+        });
 
         // Transport first among the checks that read files: a listener that
         // cannot serve TLS, or a peer address the outbound rule refuses, stops
@@ -285,6 +309,7 @@ impl Config {
             database_url,
             db_max_conns,
             auth,
+            static_token_file,
             server_url,
             server_token_ref: env("SERVER_TOKEN_REF"),
             target_server_version: env_or("TARGET_SERVER_VERSION", DEFAULT_TARGET_SERVER_VERSION),
@@ -316,6 +341,7 @@ impl Config {
                 &format!("matrix-{}", uuid::Uuid::new_v4().simple()),
             ),
             file_root: env("FILE_ROOT"),
+            folder_root: env("FOLDER_ROOT"),
             operator,
             transport,
         })

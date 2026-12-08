@@ -315,6 +315,8 @@ mod tests {
             log_format_json: false,
             instance_id: "test".into(),
             file_root: None,
+            folder_root: None,
+            static_token_file: None,
             promotion_min_identity_precision: 0.95,
             promotion_min_value_conformance: 0.99,
             admin_enabled: true,
@@ -324,22 +326,8 @@ mod tests {
         }
     }
 
-    fn state(auth: AuthMode) -> AppState {
-        AppState {
-            config: config(auth),
-            // Never touched by these tests; auth is pure.
-            store: MatrixStore::disconnected_for_tests(),
-            started_at: chrono::Utc::now(),
-            server_version: None,
-            server_compatibility: crate::compat::Compatibility::Unknown,
-            draining: std::sync::atomic::AtomicBool::new(false),
-            metrics: Arc::new(crate::metrics::Metrics::default()),
-            adapters: Arc::new(crate::adapters::AdapterRegistry::new()),
-            document_connectors: Arc::new(
-                crate::document_sources::DocumentConnectorRegistry::builtins(),
-            ),
-            operator: None,
-        }
+    fn state(auth: AuthMode) -> Arc<AppState> {
+        AppState::new(config(auth), MatrixStore::disconnected_for_tests())
     }
 
     #[tokio::test]
