@@ -464,6 +464,15 @@
           "code": {
             "type": "string"
           },
+          "line": {
+            "description": "One-based YAML line, when the API can locate the finding in the input.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "message": {
             "type": "string"
           },
@@ -2045,6 +2054,18 @@
     },
     "/v1/datasources/{name}/introspect": {
       "post": {
+        "parameters": [
+          {
+            "description": "Set to contract to include editable QueryContract YAML in draft_contract_yaml.",
+            "in": "query",
+            "name": "draft",
+            "required": false,
+            "schema": {
+              "example": "contract",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2054,7 +2075,7 @@
                 }
               }
             },
-            "description": "posture and schema"
+            "description": "posture and schema, with an optional contract draft"
           },
           "403": {
             "description": "the role posture is not permitted"

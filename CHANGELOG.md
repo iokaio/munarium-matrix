@@ -14,6 +14,11 @@ See [transport security](docs/security/transport.md).
 
 ### Added
 
+- **Contract authoring API.** Request `?draft=contract` on a data source's
+  introspect route to seed a contract from its visible schema. Validation
+  points to the statement and result columns the author needs to fill in.
+  See [authoring a contract](docs/api/rest.md#authoring-a-contract-from-introspection).
+
 - **Transport security.** Five settings, read at startup:
   `MUNARIUM_MATRIX_TLS` (`enabled` by default, or `disabled`),
   `MUNARIUM_MATRIX_TLS_CERT_FILE`, `MUNARIUM_MATRIX_TLS_KEY_FILE`,

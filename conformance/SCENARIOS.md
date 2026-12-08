@@ -48,6 +48,7 @@ is a claim with no test.
 | `journal.console_applies_keep_the_operator_and_raise_drift` | - | 7 | postgres |
 | `journal.the_refusals_filter_returns_coded_rows_only` | G3 | 7 | postgres |
 | `queue.a_failed_job_keeps_its_error_out_of_run_id` | - | 7 | postgres |
+| `author.seed_validate_and_apply_over_http` | - | 7 | http |
 | `journal.a_refused_write_is_visible_with_its_code` | G3 | 7 | http |
 | `identity.plain_forwarded_headers_grant_nothing` | G6 | 7 | http |
 | `identity.an_operator_token_is_never_a_credential_alone` | G6 | 7 | http |
@@ -137,7 +138,7 @@ is a claim with no test.
 |---|---|---|
 | `dynamodb-fake` | 4 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
-| `http` | 10 | yes — compose, $0 |
+| `http` | 11 | yes — compose, $0 |
 | `mysql` | 8 | yes — compose, $0, behind a profile and a variable |
 | `offline` | 55 | yes — every push, $0 |
 | `postgres` | 22 | yes — compose, $0 |

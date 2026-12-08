@@ -27,10 +27,9 @@ use std::sync::Arc;
 type Result<T> = std::result::Result<T, ApiError>;
 
 /// `/version` capability names. Each names one management feature a client
-/// may rely on; a page whose capability is missing says so instead of
-/// calling. Later units add theirs here: `author-seed` (M-05),
-/// `journal-filters`.
+/// may rely on.
 pub const CAP_OPERATOR_IDENTITY: &str = "operator-identity";
+pub const CAP_AUTHOR_SEED: &str = "author-seed";
 pub const CAP_REPORTS: &str = "reports";
 pub const CAP_JOBS: &str = "jobs";
 pub const CAP_CONFIG_EFFECTIVE: &str = "config-effective";
@@ -47,6 +46,7 @@ pub fn capabilities(role: Role) -> Vec<String> {
     let mut caps = vec![CAP_OPERATOR_IDENTITY];
     if role.serves_control() {
         caps.extend([
+            CAP_AUTHOR_SEED,
             CAP_CONFIG_EFFECTIVE,
             CAP_JOBS,
             CAP_JOURNAL_REFUSALS,

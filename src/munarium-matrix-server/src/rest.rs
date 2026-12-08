@@ -377,7 +377,8 @@ async fn validate_asset(
     let _ = auth(&state, &headers).await?;
     match parse_asset(&yaml) {
         Ok(asset) => {
-            let findings = asset.validate();
+            let mut findings = asset.validate();
+            crate::author::locate_contract_findings(&yaml, &mut findings);
             Ok(Json(ValidateResponse {
                 valid: validate::is_valid(&findings),
                 findings,
@@ -389,6 +390,7 @@ async fn validate_asset(
                 code: "parse".into(),
                 path: "$".into(),
                 message: e.to_string(),
+                line: None,
             }],
         })),
     }
@@ -1219,10 +1221,8 @@ async fn probe_inner(
 /// `POST /v1/datasources/{name}/introspect` — prove the role posture and read
 /// the schema.
 ///
-/// The seed for an authored contract: it reports the tables and columns the
-/// source actually exposes to the effective principal, so an author can write
-/// `spec.reads` against what is there rather than guessing. the console's configure
-/// loop is built on this.
+/// Reports the tables and columns the source exposes to the effective
+/// principal. With `draft=contract`, it also seeds a contract from that schema.
 ///
 /// It REFUSES a role that is a superuser, an owner, or holds DML — the posture
 /// is proven from the catalog at connect time, never taken on trust from the
@@ -1230,15 +1230,23 @@ async fn probe_inner(
 async fn introspect_source(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    Query(query): Query<IntrospectQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<IntrospectResponse>> {
     let caller = auth(&state, &headers).await?;
     let rid = request_id(&headers);
     let rec = op_record("introspect", rid.clone(), VIA_API).source(&name);
     checked(&state, &caller, caller.require_rw(), rec).await?;
-    op_introspect(&state, &caller, &name, rid, VIA_API)
-        .await
-        .map(Json)
+    let mut report = op_introspect(&state, &caller, &name, rid, VIA_API).await?;
+    if query.draft.as_deref() == Some("contract") {
+        report.draft_contract_yaml = Some(crate::author::seed_contract(&report));
+    }
+    Ok(Json(report))
+}
+
+#[derive(serde::Deserialize)]
+struct IntrospectQuery {
+    draft: Option<String>,
 }
 
 /// The body `/v1` and the admin console share. See [`op_probe`].
@@ -1322,10 +1330,6 @@ async fn introspect_inner(
         posture,
         schema_fingerprint: Some(fingerprint.fingerprint.clone()),
         tables,
-        // Deliberately None. Seeding a draft is the admin console's job
-        // (`/admin/author`), and emitting one here would make this route look
-        // like it authors contracts when all it does is report what the source
-        // exposes.
         draft_contract_yaml: None,
     })
 }
@@ -2293,6 +2297,97 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn author_seed_validates_once_the_author_supplies_a_statement_and_result() {
+        use serde_json::json;
+
+        let report: IntrospectResponse = serde_json::from_value(json!({
+            "source": "true",
+            "posture": {"ok": true, "principal": "fixture"},
+            "tables": [{"name": "crm.opportunities", "columns": [
+                {"name": "id", "source_type": "integer", "logical_type": "int64", "nullable": false},
+                {"name": "extra:\nname", "source_type": "example\ntype", "nullable": true}
+            ]}]
+        }))
+        .unwrap();
+        let draft = crate::author::seed_contract(&report);
+        let munarium_matrix_types::Asset::QueryContract(contract) = parse_asset(&draft).unwrap()
+        else {
+            panic!("the seed must parse as a contract");
+        };
+        assert_eq!(contract.spec.source, "true");
+        assert_eq!(contract.spec.reads.tables, ["crm.opportunities"]);
+        assert_eq!(contract.spec.reads.columns, ["id"]);
+        assert!(draft.contains(r"extra:\nname"));
+
+        let app = router(state_with_role(Role::All));
+        let validate = |yaml: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        axum::http::Request::post("/v1/assets/validate")
+                            .body(axum::body::Body::from(yaml))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<ValidateResponse>(&body).unwrap()
+            }
+        };
+
+        let result = validate(draft.clone()).await;
+        assert!(!result.valid);
+        let findings: Vec<_> = result
+            .findings
+            .iter()
+            .map(|finding| {
+                let line = finding.line.expect("the finding must point to a YAML line");
+                (
+                    finding.code.as_str(),
+                    draft.lines().nth(line as usize - 1).unwrap().trim(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            findings,
+            [
+                ("contract.no-statement", "statementByDialect: {}"),
+                ("result.not-identifiable", "columns: {}"),
+            ]
+        );
+
+        let complete = draft
+            .replace("statementByDialect: {}", "statementByDialect:\n    postgres:\n      inline: SELECT id FROM crm.opportunities")
+            .replace("columns: {}", "columns:\n      id: {type: int64, key: true}");
+        let result = validate(complete).await;
+        assert!(result.valid, "{:?}", result.findings);
+        assert!(result.findings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn author_seed_is_advertised_only_on_control_roles() {
+        for role in [
+            Role::All,
+            Role::Control,
+            Role::Query,
+            Role::Sync,
+            Role::Reconcile,
+        ] {
+            let (status, body) = get(state_with_role(role), "/version").await;
+            assert_eq!(status, StatusCode::OK);
+            let version: VersionResponse = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                version.capabilities.iter().any(|cap| cap == "author-seed"),
+                role.serves_control()
+            );
+        }
     }
 
     /// `PromoteRequest.actor` names someone only while operator identity is
