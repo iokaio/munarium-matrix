@@ -57,8 +57,13 @@ jobs:
         include:
           - check: against a REAL munarium-server (compose tier)
             server_ref: ${{ inputs.server_ref || 'main' }}
+            server_url: https://127.0.0.1:18080
+            outbound_tls: required
           - check: against released munarium-server v1.4.0
             server_ref: 25012c22087fbaa8ce29ddd68d2880d6e9499b1c
+            server_url: http://127.0.0.1:18080
+            # v1.4.0 predates listener TLS. Opt out for this peer only.
+            outbound_tls: optional
     # A separate job so it runs in PARALLEL with `test` rather than adding its
     # server build to that job's wall clock.
     #
@@ -124,6 +129,7 @@ jobs:
       - name: start it, from source
         working-directory: munarium/server
         env:
+          SERVER_URL: ${{ matrix.server_url }}
           MUNARIUM_HTTP_ADDR: 127.0.0.1:18080
           MUNARIUM_GRPC_ADDR: disabled
           MUNARIUM_OPS_ADDR: 127.0.0.1:19080
@@ -135,12 +141,21 @@ jobs:
           MUNARIUM_TOKEN_SECRET: "compose-matrix-tier-secret-32-bytes!"
           MUNARIUM_EVIDENCE_PURGE_INTERVAL_SECS: "0"
         run: |
+          curl_tls=()
+          if [[ "$SERVER_URL" == https://* ]]; then
+            tls_dir=$(mktemp -d "$RUNNER_TEMP/server-tls.XXXXXXXX")
+            ./target/debug/munarium-server tls-init --out "$tls_dir" --name server --days 1
+            export MUNARIUM_TLS_CERT_FILE="$tls_dir/server.crt"
+            export MUNARIUM_TLS_KEY_FILE="$tls_dir/server.key"
+            curl_tls=(--cacert "$tls_dir/ca.crt")
+            echo "MUNARIUM_MATRIX_CA_BUNDLE_FILE=$tls_dir/ca.crt" >> "$GITHUB_ENV"
+          fi
           ./target/debug/munarium-server & echo $! > /tmp/server.pid
           for i in $(seq 1 40); do
-            curl -sf http://127.0.0.1:18080/healthz > /dev/null && break
+            curl -sf "${curl_tls[@]}" "$SERVER_URL/healthz" > /dev/null && break
             sleep 1
           done
-          curl -sf http://127.0.0.1:18080/healthz || {
+          curl -fsS "${curl_tls[@]}" "$SERVER_URL/healthz" || {
             echo "::error::the test server never became ready"; exit 1; }
 
       # The gate. These tests SKIP when the URL is unset and FAIL when it is set
@@ -148,7 +163,8 @@ jobs:
       # back to nothing is how a tier reports green while testing nothing.
       - name: matrix against the real server
         env:
-          MUNARIUM_MATRIX_LIVE_SERVER_URL: http://127.0.0.1:18080
+          MUNARIUM_MATRIX_LIVE_SERVER_URL: ${{ matrix.server_url }}
+          MUNARIUM_MATRIX_OUTBOUND_TLS: ${{ matrix.outbound_tls }}
           MUNARIUM_MATRIX_LIVE_SERVER_TOKEN: mxserver-rw
           MUNARIUM_MATRIX_LIVE_TENANT: matrix-live
         run: cargo test --locked -p munarium-matrix-workers --test live_server -- --nocapture
