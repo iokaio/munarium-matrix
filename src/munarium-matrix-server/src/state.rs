@@ -150,6 +150,7 @@ impl Caller {
 
 pub struct AppState {
     pub config: Config,
+    pub(crate) startup_file_settings: crate::management::StartupFileSettings,
     pub store: MatrixStore,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// The server version observed at startup, and what it means. Reported on
@@ -233,6 +234,7 @@ impl AppState {
             ))
         });
         Arc::new(Self {
+            startup_file_settings: crate::management::StartupFileSettings::capture(&config),
             config,
             store,
             started_at: chrono::Utc::now(),
@@ -324,22 +326,8 @@ mod tests {
         }
     }
 
-    fn state(auth: AuthMode) -> AppState {
-        AppState {
-            config: config(auth),
-            // Never touched by these tests; auth is pure.
-            store: MatrixStore::disconnected_for_tests(),
-            started_at: chrono::Utc::now(),
-            server_version: None,
-            server_compatibility: crate::compat::Compatibility::Unknown,
-            draining: std::sync::atomic::AtomicBool::new(false),
-            metrics: Arc::new(crate::metrics::Metrics::default()),
-            adapters: Arc::new(crate::adapters::AdapterRegistry::new()),
-            document_connectors: Arc::new(
-                crate::document_sources::DocumentConnectorRegistry::builtins(),
-            ),
-            operator: None,
-        }
+    fn state(auth: AuthMode) -> Arc<AppState> {
+        AppState::new(config(auth), MatrixStore::disconnected_for_tests())
     }
 
     #[tokio::test]

@@ -510,19 +510,59 @@ fn secret(name: &str, present: bool, detail: Option<String>) -> EffectiveSetting
 }
 
 fn file(name: &str, path: Option<&str>) -> EffectiveSetting {
+    let present = path
+        .map(std::path::Path::new)
+        .is_some_and(|path| path.is_file() && std::fs::File::open(path).is_ok());
     EffectiveSetting {
         name: name.to_string(),
         value: path.map(String::from),
         default: None,
         source: source_of(name),
         class: "file".into(),
-        detail: path.map(|p| {
-            if std::path::Path::new(p).exists() {
-                "present".to_string()
-            } else {
-                "absent".to_string()
+        detail: Some(if present { "present" } else { "absent" }.into()),
+    }
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(format!("{PREFIX}{name}"))
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// File rows captured once while building application state, before serving requests.
+pub(crate) struct StartupFileSettings {
+    static_token_file: EffectiveSetting,
+    operator_map_file: EffectiveSetting,
+    tls_cert_file: EffectiveSetting,
+    tls_key_file: EffectiveSetting,
+    ca_bundle_file: EffectiveSetting,
+    file_root: EffectiveSetting,
+    folder_root: EffectiveSetting,
+}
+
+impl StartupFileSettings {
+    pub(crate) fn capture(cfg: &crate::config::Config) -> Self {
+        let (cert_file, key_file) = match &cfg.transport.listener {
+            crate::tls::ListenerTls::Disabled => (None, None),
+            crate::tls::ListenerTls::Enabled(c) => {
+                (Some(c.cert_file.as_str()), Some(c.key_file.as_str()))
             }
-        }),
+        };
+        Self {
+            static_token_file: file(
+                "STATIC_TOKEN_FILE",
+                env_value("STATIC_TOKEN_FILE").as_deref(),
+            ),
+            operator_map_file: file(
+                "OPERATOR_MAP_FILE",
+                cfg.operator.as_ref().map(|o| o.map_file.as_str()),
+            ),
+            tls_cert_file: file("TLS_CERT_FILE", cert_file),
+            tls_key_file: file("TLS_KEY_FILE", key_file),
+            ca_bundle_file: file("CA_BUNDLE_FILE", cfg.transport.outbound.ca_bundle_file()),
+            file_root: file("FILE_ROOT", cfg.file_root.as_deref()),
+            folder_root: file("FOLDER_ROOT", env_value("FOLDER_ROOT").as_deref()),
+        }
     }
 }
 
@@ -722,6 +762,7 @@ async fn effective_config(
 ) -> Result<Json<EffectiveConfigResponse>> {
     let caller = manager(&state, &headers, "read_effective_config").await?;
     let cfg = &state.config;
+    let files = &state.startup_file_settings;
     let mut settings = Vec::new();
 
     settings.push(deploy("ROLE", Some(cfg.role.as_str().into()), Some("all")));
@@ -746,13 +787,7 @@ async fn effective_config(
         }
     });
     settings.push(secret("STATIC_TOKENS", is_set("STATIC_TOKENS"), detail));
-    settings.push(file(
-        "STATIC_TOKEN_FILE",
-        std::env::var(format!("{PREFIX}STATIC_TOKEN_FILE"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .as_deref(),
-    ));
+    settings.push(files.static_token_file.clone());
 
     let op = cfg.operator.as_ref();
     settings.push(deploy(
@@ -773,7 +808,7 @@ async fn effective_config(
         "OPERATOR_JWKS_URL",
         op.and_then(|o| o.jwks_url.as_deref()),
     ));
-    settings.push(file("OPERATOR_MAP_FILE", op.map(|o| o.map_file.as_str())));
+    settings.push(files.operator_map_file.clone());
 
     settings.push(secret("DATABASE_URL", cfg.database_url.is_some(), None));
     settings.push(deploy(
@@ -804,26 +839,19 @@ async fn effective_config(
 
     // Transport (M-09): the listener mode with its certificate files, and the
     // outbound policy with its CA bundle. Paths only; no file is read here.
-    let (tls_mode, cert_file, key_file) = match &cfg.transport.listener {
-        crate::tls::ListenerTls::Disabled => ("disabled", None, None),
-        crate::tls::ListenerTls::Enabled(c) => (
-            "enabled",
-            Some(c.cert_file.as_str()),
-            Some(c.key_file.as_str()),
-        ),
+    let tls_mode = match &cfg.transport.listener {
+        crate::tls::ListenerTls::Disabled => "disabled",
+        crate::tls::ListenerTls::Enabled(_) => "enabled",
     };
     settings.push(deploy("TLS", Some(tls_mode.into()), Some("enabled")));
-    settings.push(file("TLS_CERT_FILE", cert_file));
-    settings.push(file("TLS_KEY_FILE", key_file));
+    settings.push(files.tls_cert_file.clone());
+    settings.push(files.tls_key_file.clone());
     settings.push(deploy(
         "OUTBOUND_TLS",
         Some(cfg.transport.outbound.policy().as_str().into()),
         Some("required"),
     ));
-    settings.push(file(
-        "CA_BUNDLE_FILE",
-        cfg.transport.outbound.ca_bundle_file(),
-    ));
+    settings.push(files.ca_bundle_file.clone());
 
     settings.push(url_setting("SERVER_URL", cfg.server_url.as_deref()));
     settings.push(deploy(
@@ -869,11 +897,6 @@ async fn effective_config(
         Some(cfg.egress_default_deny.to_string()),
         Some("true"),
     ));
-    let env_value = |name: &str| {
-        std::env::var(format!("{PREFIX}{name}"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    };
     settings.push(deploy(
         "LOG",
         Some(env_value("LOG").unwrap_or_else(|| "info".into())),
@@ -885,8 +908,8 @@ async fn effective_config(
         Some("plain"),
     ));
     settings.push(deploy("INSTANCE_ID", Some(cfg.instance_id.clone()), None));
-    settings.push(file("FILE_ROOT", cfg.file_root.as_deref()));
-    settings.push(file("FOLDER_ROOT", env_value("FOLDER_ROOT").as_deref()));
+    settings.push(files.file_root.clone());
+    settings.push(files.folder_root.clone());
     settings.push(deploy(
         "JOB_LEASE_SECS",
         Some(

@@ -155,6 +155,9 @@ See [transport security](docs/security/transport.md).
 
 ### Fixed
 
+- `GET /v1/config/effective` shows a file setting as `present` only if the
+  process could open it for reading at startup. Missing files, unreadable
+  files, directories and unset paths show as `absent`.
 - The REST OpenAPI document now describes successful readiness, asset,
   verification, promotion, rollback, enqueue, slice status and document
   administration responses, including verbatim YAML on asset detail GETs.

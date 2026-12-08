@@ -339,6 +339,111 @@ async fn the_effective_configuration_contains_no_secret_value() {
         .all(|a| a["present"].is_boolean() && a.get("value").is_none()));
 }
 
+fn state_with_file_root(path: &str) -> Arc<AppState> {
+    let mut cfg = config(Role::Control, tokens("acme"));
+    cfg.file_root = Some(path.into());
+    AppState::new(cfg, MatrixStore::disconnected_for_tests())
+}
+
+async fn assert_file_root(state: Arc<AppState>, path: &str, expected_detail: &str) {
+    let (status, body) = get(state, "/v1/config/effective", Some(MGMT)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_file_setting(&body, "FILE_ROOT", path, expected_detail);
+    assert!(!body.to_string().contains("MARKER-FILE-CONTENTS"));
+}
+
+fn assert_file_setting(body: &Value, name: &str, path: &str, expected_detail: &str) {
+    let row = body["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {body}"));
+    assert_eq!(row["class"], "file");
+    assert_eq!(row["value"], path);
+    assert_eq!(row["detail"], expected_detail);
+    assert_eq!(row.as_object().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn effective_file_settings_keep_startup_presence() {
+    let file = TempFile::new("MARKER-FILE-CONTENTS");
+    let path = file.path();
+    let present = state_with_file_root(&path);
+    assert_file_root(present.clone(), &path, "present").await;
+    std::fs::remove_file(&file.0).unwrap();
+    assert_file_root(present, &path, "present").await;
+
+    let missing = state_with_file_root(&path);
+    assert_file_root(missing.clone(), &path, "absent").await;
+    std::fs::write(&file.0, "MARKER-FILE-CONTENTS").unwrap();
+    assert_file_root(missing, &path, "absent").await;
+
+    let directory = std::env::temp_dir().to_string_lossy().into_owned();
+    let state = state_with_file_root(&directory);
+    assert_file_root(state, &directory, "absent").await;
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn effective_file_settings_report_an_unreadable_file_as_absent() {
+    let file = TempFile::new("MARKER-FILE-CONTENTS");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file.0, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file.0).is_ok() {
+            eprintln!("Skipping permission denial assertion: process can read a mode-000 file");
+            return;
+        }
+    }
+    #[cfg(windows)]
+    let _exclusive_handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file.0)
+            .unwrap()
+    };
+
+    assert!(file.0.is_file());
+    assert!(std::fs::File::open(&file.0).is_err());
+    let path = file.path();
+    let state = state_with_file_root(&path);
+    assert_file_root(state, &path, "absent").await;
+}
+
+#[tokio::test]
+async fn effective_tls_files_keep_startup_presence() {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = TempFile::new(&generated.cert.pem());
+    let key = TempFile::new(&generated.key_pair.serialize_pem());
+    let bundle = TempFile::new(&generated.cert.pem());
+    let paths = [
+        ("TLS_CERT_FILE", cert.path()),
+        ("TLS_KEY_FILE", key.path()),
+        ("CA_BUNDLE_FILE", bundle.path()),
+    ];
+    let mut cfg = config(Role::Control, tokens("acme"));
+    cfg.transport = crate::tls::Transport::from_lookup(&|name| {
+        paths
+            .iter()
+            .find(|(setting, _)| *setting == name)
+            .map(|(_, path)| path.clone())
+    })
+    .unwrap();
+    let state = AppState::new(cfg, MatrixStore::disconnected_for_tests());
+    drop((cert, key, bundle));
+
+    let (status, body) = get(state, "/v1/config/effective", Some(MGMT)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (name, path) in paths {
+        assert_file_setting(&body, name, &path, "present");
+    }
+    assert!(!body.to_string().contains("-----BEGIN "));
+}
+
 /// The transport settings appear with their opt-outs as warnings. The test
 /// config is the plaintext transport: both opt-outs in force.
 #[tokio::test]
