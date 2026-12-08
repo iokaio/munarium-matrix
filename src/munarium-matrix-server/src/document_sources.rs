@@ -211,18 +211,57 @@ async fn enqueue_inner(
 pub(crate) struct ResetPassResponse {
     pub(crate) asset_ref: String,
     pub(crate) reset: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) principal: Option<munarium_matrix_types::dto::WhoAmIResponse>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DocumentPassStatus {
+    pub(crate) asset_ref: String,
+    #[schema(required = true)]
+    pub(crate) enumeration_id: Option<String>,
+}
+
+pub(crate) async fn pass_status(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<DocumentPassStatus>, ApiError> {
+    let caller = auth(&state, &headers).await?;
+    let rid = crate::rest::request_id(&headers);
+    let rec = crate::rest::op_record("read_document_pass", rid, "api").source(&name);
+    crate::rest::checked(&state, &caller, caller.require_mgmt(), rec).await?;
+    let asset = load_asset(&state, &caller.tenant, &name).await?;
+    let key = DocumentSourceKey {
+        tenant: caller.tenant,
+        asset_ref: asset.metadata.asset_ref(),
+    };
+    let enumeration_id = state.store.document_pass_id(&key).await?;
+    Ok(Json(DocumentPassStatus {
+        asset_ref: key.asset_ref,
+        enumeration_id,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResetPassQuery {
+    expected_asset_ref: Option<String>,
+    expected_enumeration_id: Option<String>,
 }
 
 pub(crate) async fn reset_pass(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    Query(review): Query<ResetPassQuery>,
     headers: HeaderMap,
 ) -> Result<Json<ResetPassResponse>, ApiError> {
     let caller = auth(&state, &headers).await?;
     let rid = crate::rest::request_id(&headers);
     let rec = crate::rest::op_record("reset_document_pass", rid.clone(), "api").source(&name);
     crate::rest::checked(&state, &caller, caller.require_mgmt(), rec.clone()).await?;
-    let result = reset_pass_inner(&state, &caller, &name, rid).await;
+    let result = reset_pass_inner(&state, &caller, &name, rid, review).await;
     crate::rest::journal_on_error(&state, &caller, rec, result).await
 }
 
@@ -231,14 +270,24 @@ async fn reset_pass_inner(
     caller: &crate::state::Caller,
     name: &str,
     request_id: Option<String>,
+    review: ResetPassQuery,
 ) -> Result<Json<ResetPassResponse>, ApiError> {
     let asset = load_asset(state, &caller.tenant, name).await?;
     let key = DocumentSourceKey {
         tenant: caller.tenant.clone(),
         asset_ref: asset.metadata.asset_ref(),
     };
-    let reset = state.store.reset_document_pass(&key).await?;
-    if reset {
+    let reset = match (review.expected_asset_ref, review.expected_enumeration_id) {
+        (None, None) => state.store.reset_document_pass(&key).await?,
+        (Some(reference), Some(id)) if reference == key.asset_ref => {
+            if !state.store.reset_reviewed_pass(&key, Some(&id)).await? {
+                return Err(crate::rest::stale_review().into());
+            }
+            true
+        }
+        _ => return Err(crate::rest::stale_review().into()),
+    };
+    if reset || caller.decision_id.is_some() {
         state
             .store
             .journal(
@@ -255,6 +304,7 @@ async fn reset_pass_inner(
     Ok(Json(ResetPassResponse {
         asset_ref: key.asset_ref,
         reset,
+        principal: Some(crate::rest::principal(caller, "api")),
     }))
 }
 
@@ -436,6 +486,8 @@ pub(crate) async fn list_denials(
 pub(crate) struct AcknowledgeResponse {
     pub(crate) acknowledged: bool,
     pub(crate) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) principal: Option<munarium_matrix_types::dto::WhoAmIResponse>,
 }
 
 pub(crate) async fn acknowledge_denial(
@@ -484,6 +536,7 @@ async fn acknowledge_inner(
     Ok(Json(AcknowledgeResponse {
         id,
         acknowledged: true,
+        principal: Some(crate::rest::principal(caller, "api")),
     }))
 }
 

@@ -1,5 +1,46 @@
 {
   "components": {
+    "parameters": {
+      "DecisionId": {
+        "description": "Operator decision ID stored on the journal row separately from X-Munarium-Request-Id. A decision_id in the request body takes precedence.",
+        "in": "header",
+        "name": "X-Munarium-Decision-Id",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ExpectedAssetVersion": {
+        "description": "Latest reviewed version of the kind and name being applied. Send absent for a new asset. Zero is also accepted for absence.",
+        "in": "header",
+        "name": "X-Munarium-Expected-Asset-Version",
+        "required": false,
+        "schema": {
+          "oneOf": [
+            {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "enum": [
+                "absent"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "ExpectedTenant": {
+        "description": "Refuse with 403 tenant_mismatch if the credential belongs to a different tenant.",
+        "in": "header",
+        "name": "X-Munarium-Expected-Tenant",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
     "schemas": {
       "AcknowledgeResponse": {
         "properties": {
@@ -8,6 +49,16 @@
           },
           "id": {
             "type": "string"
+          },
+          "principal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WhoAmIResponse"
+              }
+            ]
           }
         },
         "required": [
@@ -101,6 +152,16 @@
           },
           "kind": {
             "type": "string"
+          },
+          "principal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WhoAmIResponse"
+              }
+            ]
           },
           "unchanged": {
             "description": "True when this apply changed nothing (byte-identical re-apply).",
@@ -285,6 +346,52 @@
         ],
         "type": "object"
       },
+      "DecisionRequest": {
+        "description": "`POST /v1/mappings/{name}/demote` and `.../rollback`.",
+        "properties": {
+          "decision_id": {
+            "type": "string"
+          },
+          "expected_promotion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExpectedPromotion"
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decision_id"
+        ],
+        "type": "object"
+      },
+      "DocumentPassStatus": {
+        "properties": {
+          "assetRef": {
+            "type": "string"
+          },
+          "enumerationId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "assetRef",
+          "enumerationId"
+        ],
+        "type": "object"
+      },
       "DocumentSkipPage": {
         "properties": {
           "items": {
@@ -370,6 +477,13 @@
           "asset_ref": {
             "type": "string"
           },
+          "decision_id": {
+            "description": "Operator decision ID recorded separately from the caller correlation ID.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kind": {
             "description": "Registry kind, or null for a legacy apply with no recorded kind.",
             "type": [
@@ -378,7 +492,7 @@
             ]
           },
           "request_id": {
-            "description": "The request id of the in-place apply: the decision id the console\nrecorded.",
+            "description": "Caller correlation ID of the in-place apply.",
             "type": [
               "string",
               "null"
@@ -475,6 +589,42 @@
           "name",
           "source",
           "class"
+        ],
+        "type": "object"
+      },
+      "ExpectedPromotion": {
+        "description": "Identity of the reviewed active row, scoped to the tenant and mapping.",
+        "properties": {
+          "mapping_version": {
+            "description": "The promotion status response's promoted_version.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "promoted_at": {
+            "description": "The promotion status response's promoted_at, copied verbatim.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mapping_version",
+          "promoted_at"
+        ],
+        "type": "object"
+      },
+      "ExpectedPromotionRun": {
+        "description": "Review the latest mapping version and completed run before promotion.",
+        "properties": {
+          "mapping_version": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mapping_version",
+          "run_id"
         ],
         "type": "object"
       },
@@ -826,6 +976,12 @@
           "created_at": {
             "type": "string"
           },
+          "decision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "duration_ms": {
             "format": "int64",
             "minimum": 0,
@@ -848,6 +1004,12 @@
           },
           "outcome": {
             "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "redacted": {
             "description": "True when parameters/results exist but are withheld.",
@@ -1219,6 +1381,40 @@
         ],
         "type": "object"
       },
+      "PromoteRequest": {
+        "description": "`POST /v1/mappings/{name}/promote`. The decision id is the\noperator's record — a ticket, a change number — and it is required, because\na promotion nobody can trace to a decision is a promotion nobody made.",
+        "properties": {
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision_id": {
+            "type": "string"
+          },
+          "expected_run": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExpectedPromotionRun"
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decision_id"
+        ],
+        "type": "object"
+      },
       "PromotionGates": {
         "properties": {
           "identity_precision": {
@@ -1279,6 +1475,16 @@
           },
           "mode": {
             "type": "string"
+          },
+          "principal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WhoAmIResponse"
+              }
+            ]
           },
           "promoted": {
             "type": "boolean"
@@ -1487,6 +1693,16 @@
           "assetRef": {
             "type": "string"
           },
+          "principal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WhoAmIResponse"
+              }
+            ]
+          },
           "reset": {
             "type": "boolean"
           }
@@ -1536,6 +1752,16 @@
           },
           "mapping": {
             "type": "string"
+          },
+          "principal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WhoAmIResponse"
+              }
+            ]
           },
           "skipped_no_prior": {
             "format": "int64",
@@ -2064,10 +2290,23 @@
       }
     },
     "/mcp": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "a JSON-RPC response; a refusal rides it as a tool error"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "MCP (JSON-RPC 2.0): initialize, ping, tools/list, tools/call — pre-declared tools only, no free SQL"
@@ -2106,7 +2345,20 @@
       }
     },
     "/v1/assets": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2118,6 +2370,12 @@
             },
             "description": "applied"
           },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "immutable version conflict or stale_review"
+          },
           "422": {
             "description": "validation findings"
           }
@@ -2126,6 +2384,11 @@
       }
     },
     "/v1/assets/validate": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
         "responses": {
           "200": {
@@ -2137,6 +2400,9 @@
               }
             },
             "description": "findings"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "Validate without applying — the same validators mxctl uses"
@@ -2162,11 +2428,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "Every setting with its value, default and source; secrets as present or absent only; secret references from this tenant's assets (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/contracts": {
       "get": {
@@ -2180,14 +2451,36 @@
               }
             },
             "description": "assets"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List query contracts"
       },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "applied"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "immutable version conflict or stale_review"
           }
         },
         "summary": "Apply a QueryContract"
@@ -2205,19 +2498,37 @@
               }
             },
             "description": "The applied YAML, verbatim"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "The applied YAML, verbatim"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/contracts/{name}/execute": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "evidence block"
           },
           "403": {
-            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)"
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch"
           },
           "422": {
             "description": "not covered: undeclared parameter, dialect or operation"
@@ -2233,7 +2544,17 @@
       }
     },
     "/v1/contracts/{name}/verify": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2246,7 +2567,7 @@
             "description": "per-question outcomes; `failed` is non-zero when any moved"
           },
           "403": {
-            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used"
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch"
           }
         },
         "summary": "Run the contract’s verified questions — its regression suite (query role)"
@@ -2264,14 +2585,36 @@
               }
             },
             "description": "assets"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List data sources"
       },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "applied"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "immutable version conflict or stale_review"
           }
         },
         "summary": "Apply a DataSource"
@@ -2290,14 +2633,27 @@
             },
             "description": "The applied YAML, verbatim"
           },
+          "403": {
+            "description": "tenant_mismatch"
+          },
           "404": {
             "description": "unknown"
           }
         },
         "summary": "The applied YAML, verbatim"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/datasources/{name}/introspect": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
         "parameters": [
           {
@@ -2309,6 +2665,9 @@
               "example": "contract",
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
           }
         ],
         "responses": {
@@ -2323,17 +2682,30 @@
             "description": "posture and schema, with an optional contract draft"
           },
           "403": {
-            "description": "the role posture is not permitted"
+            "description": "the role posture is not permitted; or tenant_mismatch"
           }
         },
         "summary": "Prove the role posture and read the schema (rw). Refuses a superuser, owner, or DML-holding role."
       }
     },
     "/v1/datasources/{name}/planner/ask": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "the proposal, its pin, and whether the plan is pinned"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           },
           "422": {
             "description": "no planner surface, or nothing to admit"
@@ -2343,7 +2715,17 @@
       }
     },
     "/v1/datasources/{name}/probe": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2355,6 +2737,9 @@
             },
             "description": "probe result"
           },
+          "403": {
+            "description": "tenant_mismatch"
+          },
           "404": {
             "description": "no such source"
           }
@@ -2363,7 +2748,17 @@
       }
     },
     "/v1/datasources/{name}/sync": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2374,6 +2769,9 @@
               }
             },
             "description": "queued job ids"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           },
           "422": {
             "description": "the source declares no sync block"
@@ -2394,14 +2792,36 @@
               }
             },
             "description": "assets"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List native data views"
       },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "applied"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "immutable version conflict or stale_review"
           }
         },
         "summary": "Apply a DataView"
@@ -2419,19 +2839,37 @@
               }
             },
             "description": "The applied YAML, verbatim"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "The applied YAML, verbatim"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/dataviews/{name}/execute": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "evidence block"
           },
           "403": {
-            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)"
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch"
           },
           "422": {
             "description": "metric_not_covered, or metric_view_changed / no passing verification on record"
@@ -2447,7 +2885,17 @@
       }
     },
     "/v1/dataviews/{name}/verify": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2460,7 +2908,7 @@
             "description": "per-question outcomes plus `fingerprint`"
           },
           "403": {
-            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used"
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch"
           }
         },
         "summary": "Run the data view’s verified questions and record the table definition’s fingerprint (rw)"
@@ -2496,10 +2944,18 @@
               }
             },
             "description": "pending denials"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List pending document denials (mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/document-denials/{id}/acknowledge": {
       "parameters": [
@@ -2510,9 +2966,17 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2523,6 +2987,9 @@
               }
             },
             "description": "acknowledged"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           },
           "404": {
             "description": "not found"
@@ -2543,14 +3010,36 @@
               }
             },
             "description": "assets"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List document sources (control role)"
       },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "applied"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "immutable version conflict or stale_review"
           },
           "422": {
             "description": "validation findings"
@@ -2572,6 +3061,9 @@
             },
             "description": "The applied YAML, verbatim"
           },
+          "403": {
+            "description": "tenant_mismatch"
+          },
           "404": {
             "description": "not found"
           }
@@ -2586,6 +3078,42 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
+    },
+    "/v1/document-sources/{name}/pass": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentPassStatus"
+                }
+              }
+            },
+            "description": "active pass"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          }
+        },
+        "summary": "Read the active enumeration identity for a document source (mgmt)"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
         }
       ]
     },
@@ -2598,9 +3126,31 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "expectedAssetRef",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expectedEnumerationId",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2613,10 +3163,13 @@
             "description": "asset reference and whether an active pass was reset"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           },
           "404": {
             "description": "document source not found"
+          },
+          "409": {
+            "description": "stale_review"
           }
         },
         "summary": "Reset an active document enumeration pass (mgmt)"
@@ -2664,11 +3217,16 @@
             "description": "a page of skipped source items"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "List current document-source skips (mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/document-sources/{name}/status": {
       "get": {
@@ -2702,14 +3260,19 @@
             "description": "document upload status"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           },
           "404": {
             "description": "document upload not found"
           }
         },
         "summary": "Read a committed document upload and its Matrix provenance (mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/document-sources/{name}/sync": {
       "parameters": [
@@ -2720,9 +3283,17 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
         }
       ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "202": {
             "content": {
@@ -2733,6 +3304,9 @@
               }
             },
             "description": "queued job id"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           },
           "422": {
             "description": "connector unavailable in this build"
@@ -2833,11 +3407,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "Sync, document, query-document and mapping jobs, newest first, one keyset page (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/jobs/{id}": {
       "get": {
@@ -2866,14 +3445,19 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           },
           "404": {
             "description": "not found"
           }
         },
         "summary": "One job (control role, mgmt). Another tenant's job is the same 404 as a missing one."
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/journal": {
       "get": {
@@ -2975,11 +3559,16 @@
             "description": "Missing or invalid credentials."
           },
           "403": {
-            "description": "The caller lacks the mgmt role."
+            "description": "The caller lacks the mgmt role.; or tenant_mismatch"
           }
         },
         "summary": "The authenticated tenant's journal (mgmt role on control and all)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/mappings": {
       "get": {
@@ -2993,14 +3582,36 @@
               }
             },
             "description": "assets"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List claim mappings"
       },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "applied"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "immutable version conflict or stale_review"
           }
         },
         "summary": "Apply a ClaimMapping"
@@ -3018,13 +3629,41 @@
               }
             },
             "description": "The applied YAML, verbatim"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "The applied YAML, verbatim"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/mappings/{name}/demote": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -3035,6 +3674,12 @@
               }
             },
             "description": "demoted"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "stale_review"
           },
           "422": {
             "description": "no active promotion"
@@ -3055,13 +3700,41 @@
               }
             },
             "description": "gate history"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "Gate values per run over time, against the CURRENT thresholds (control role)."
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/mappings/{name}/promote": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -3073,8 +3746,11 @@
             },
             "description": "promoted"
           },
+          "403": {
+            "description": "tenant_mismatch"
+          },
           "409": {
-            "description": "already promoted"
+            "description": "already promoted, or stale_review when expected_run is supplied"
           },
           "422": {
             "description": "a gate did not clear; the refusal names it and the numbers"
@@ -3095,13 +3771,41 @@
               }
             },
             "description": "status"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "Where a mapping stands against the promotion gates (control role)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/mappings/{name}/rollback": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -3112,13 +3816,29 @@
               }
             },
             "description": "counts"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "stale_review"
           }
         },
         "summary": "Supersede every claim the mapping proposed with its prior value, under a decision; append-only (control role, rw)"
       }
     },
     "/v1/mappings/{name}/run": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -3129,6 +3849,9 @@
               }
             },
             "description": "queued job id"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "Enqueue a reconcile pass (control role)"
@@ -3146,14 +3869,36 @@
               }
             },
             "description": "assets"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List metric-view overlays"
       },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "applied"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "immutable version conflict or stale_review"
           }
         },
         "summary": "Apply a MetricView"
@@ -3171,19 +3916,37 @@
               }
             },
             "description": "The applied YAML, verbatim"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "The applied YAML, verbatim"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/metricviews/{name}/execute": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "evidence block"
           },
           "403": {
-            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)"
+            "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous); or tenant_mismatch"
           },
           "422": {
             "description": "metric_not_covered, or metric_view_changed / no passing verification on record"
@@ -3199,7 +3962,17 @@
       }
     },
     "/v1/metricviews/{name}/verify": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -3212,7 +3985,7 @@
             "description": "per-question outcomes plus `fingerprint`; `failed` is non-zero when any moved"
           },
           "403": {
-            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used"
+            "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used; or tenant_mismatch"
           }
         },
         "summary": "Run the metric view’s verified questions under the definition the source reports now, and record that definition’s fingerprint (rw)"
@@ -3230,14 +4003,36 @@
               }
             },
             "description": "assets"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List query documents"
       },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ExpectedAssetVersion"
+          },
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "responses": {
           "200": {
             "description": "applied"
+          },
+          "403": {
+            "description": "tenant_mismatch"
+          },
+          "409": {
+            "description": "immutable version conflict or stale_review"
           }
         },
         "summary": "Apply a QueryDocument"
@@ -3255,13 +4050,31 @@
               }
             },
             "description": "The applied YAML, verbatim"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "The applied query-document YAML"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/query-documents/{name}/runs": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ],
       "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DecisionId"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -3288,6 +4101,9 @@
           },
           "400": {
             "description": "invalid slice or history declaration"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "Enqueue a query-document slice"
@@ -3305,10 +4121,18 @@
               }
             },
             "description": "slice statuses"
+          },
+          "403": {
+            "description": "tenant_mismatch"
           }
         },
         "summary": "List declared slice and publication statuses"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/reports/activity": {
       "get": {
@@ -3343,11 +4167,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "Journal rows by kind in a window, total and refused (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/reports/budgets": {
       "get": {
@@ -3369,11 +4198,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "The budget ledger for the current hour window (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/reports/checkpoints": {
       "get": {
@@ -3406,11 +4240,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "Stored sync checkpoints (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/reports/drift": {
       "get": {
@@ -3432,11 +4271,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "Assets applied in place from an operator console and not applied again since (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/reports/queues": {
       "get": {
@@ -3458,11 +4302,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "Job counts by queue and state, with the oldest job's age (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/reports/refusals": {
       "get": {
@@ -3497,11 +4346,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "Refusals by code in a window, most frequent first, at most 25 (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/reports/sync-runs": {
       "get": {
@@ -3545,11 +4399,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "Recent sync runs, newest first (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/reports/verifications": {
       "get": {
@@ -3571,11 +4430,16 @@
             "description": "no valid token"
           },
           "403": {
-            "description": "management role required"
+            "description": "management role required; or tenant_mismatch"
           }
         },
         "summary": "The latest verification per query contract, metric view and data view (control role, mgmt)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/v1/whoami": {
       "get": {
@@ -3618,11 +4482,16 @@
             "description": "the service token is missing or invalid, or operator_token_invalid"
           },
           "403": {
-            "description": "operator_not_mapped, operator_groups_overage, operator_mapping_ambiguous or operator_tenant_mismatch"
+            "description": "operator_not_mapped, operator_groups_overage, operator_mapping_ambiguous or operator_tenant_mismatch; or tenant_mismatch"
           }
         },
         "summary": "What Matrix resolved for this caller: tenant, roles, and the verified operator when X-Munarium-Operator-Token was sent (any authenticated caller, every role)"
-      }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ExpectedTenant"
+        }
+      ]
     },
     "/version": {
       "get": {

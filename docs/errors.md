@@ -85,6 +85,7 @@ listed here.
 | `invalid_asset` | invalid | A document-source request or response failed validation. Check the connector configuration, pagination state and documented response shape. |
 | `invalid_config` | invalid | The adapter's connection block is unusable — a missing host, a scheme where a bare name belongs. |
 | `decision_required` | invalid | A promotion, demotion or rollback needs the operator's decision id. |
+| `stale_review` | invalid | HTTP 409. The reviewed promotion, promotion run, document pass or asset version changed or is absent. Read the current state before confirming again. |
 
 ### Execution
 
@@ -217,6 +218,7 @@ name no subject, group, tenant or rule. See
 | `operator_not_mapped` | denied | 403 | The token verified, but no rule in `MUNARIUM_MATRIX_OPERATOR_MAP_FILE` grants this identity a Matrix role. Add a rule with a `matrix:` list. |
 | `operator_groups_overage` | denied | 403 | The token verified, but the identity provider replaced its `groups` claim with a reference (`_claim_names`, or Entra's `hasgroups`), so no group rule can match. Matrix never follows the reference. Map application roles (`role:`) or groups assigned to the application. |
 | `operator_mapping_ambiguous` | denied | 403 | Rules grant the identity roles in more than one tenant. Matrix refuses rather than choose by file order. |
+| `tenant_mismatch` | denied | 403 | `X-Munarium-Expected-Tenant` differs from the credential's tenant or was sent more than once. gRPC returns `PERMISSION_DENIED` with the same code. |
 | `operator_tenant_mismatch` | denied | 403 | The operator's mapped tenant is not the service token's tenant. Fix the service token Server uses, or the rule's `tenant`. |
 | `operator_auth_not_configured` | invalid | 400 | The request carries an operator token, but `MUNARIUM_MATRIX_OPERATOR_AUTH` is not `oidc`. The token is refused rather than ignored. |
 | `console_session_invalid` | invalid | 400 | `X-Munarium-Console-Session` is not one value of 1 to 128 letters, digits, `.`, `_`, `:` or `-`. The header is a label only: a valid value grants and removes nothing, and this refusal is the only way it changes an answer. |
@@ -302,16 +304,15 @@ their status:
 | Journal code | Class | When |
 |---|---|---|
 | `forbidden` | denied | A role check refused the caller (`403`, or gRPC `PERMISSION_DENIED`): `rw` for a write, `mgmt` for a management read or document-source administration. The row is filed under the caller's tenant and names the caller in `actor`. |
-| `asset_invalid` | invalid | `POST /v1/assets` with YAML that does not parse (`400`) or fails validation (`422`). The row names the asset when the YAML parsed. |
+| `asset_invalid` | invalid | `POST /v1/assets` with invalid YAML or an invalid `X-Munarium-Expected-Asset-Version` (`400`), or an asset that fails validation (`422`). |
 | `not_found` | not_covered | A document source or denial that does not exist (`404`). |
 | `conflict` | invalid | An apply that conflicts with an immutable version (`409`). |
 
-A request that fails authentication (`401`) has no tenant to file a row
-under, so it is not journaled. It is counted in the
-`munarium_matrix_auth_refused_total` metric, labelled by status, beside the
-operator-identity `403`s that are refused before a caller exists. A `5xx` that
-is not a typed refusal broke rather than refused: its row has
-`outcome = failed` and no code, so the refusals filter leaves it out.
+Authentication and expected-tenant refusals occur before Matrix has an
+authorized caller and produce no journal row. REST and MCP count them in
+`munarium_matrix_auth_refused_total`, labelled by status. A `5xx` without a
+typed refusal is journaled with `outcome = failed` and no code, so the
+refusals filter leaves it out.
 
 A refused or failed sync, document-sync, query-document or mapping job keeps
 the refusal's code and message in the job's `error_code` and `error_message`

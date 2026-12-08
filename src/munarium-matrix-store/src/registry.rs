@@ -182,6 +182,18 @@ impl MatrixStore {
         asset: &Asset,
         yaml: &str,
     ) -> Result<ApplyOutcome> {
+        self.apply_reviewed_asset(tenant, asset, yaml, None).await
+    }
+
+    /// Compare the latest version under the same per-asset lock used for every apply.
+    /// Expected version zero means the asset is new.
+    pub async fn apply_reviewed_asset(
+        &self,
+        tenant: &str,
+        asset: &Asset,
+        yaml: &str,
+        expected_version: Option<i32>,
+    ) -> Result<ApplyOutcome> {
         let meta = asset.metadata();
         let kind = asset.kind();
         if let Asset::DocumentSource(source) = asset {
@@ -198,6 +210,25 @@ impl MatrixStore {
         let mut tx = self.pool().begin().await?;
         if matches!(asset, Asset::DocumentSource(_)) {
             crate::document_sources::lock_document_asset(&mut tx, tenant, &meta.name).await?;
+        } else {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("matrix.assets:{tenant}:{kind}:{}", meta.name))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(expected) = expected_version {
+            let latest = sqlx::query_scalar::<_, Option<i32>>(
+                "SELECT max(version) FROM matrix.assets
+                  WHERE tenant_id = $1 AND kind = $2 AND name = $3",
+            )
+            .bind(tenant)
+            .bind(kind)
+            .bind(&meta.name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if latest != (expected != 0).then_some(expected) {
+                return Err(StoreError::StaleReview);
+            }
         }
 
         let existing: Option<(String,)> = sqlx::query_as(
@@ -226,13 +257,8 @@ impl MatrixStore {
             )));
         }
 
-        // Two appliers of the same NEW version at once — two conformance
-        // scenarios calling `ensure_contract`, or two GitOps agents — both
-        // pass the read above and both reach this insert. Until 2026-08-29 the
-        // second died on `assets_pkey` as a 500, which the dev smoke measured
-        // the first time a contract version was new to a long-lived registry.
-        // The loser now inserts nothing and is judged by what the winner
-        // stored: identical bytes are "unchanged", different bytes a conflict.
+        // Preserve idempotence if the row was inserted by an older process
+        // that does not use the lock above.
         let inserted = sqlx::query(
             "INSERT INTO matrix.assets (tenant_id, kind, name, version, yaml, yaml_hash, source_name)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -249,6 +275,9 @@ impl MatrixStore {
         .await?
         .rows_affected();
         if inserted == 0 {
+            if expected_version.is_some() {
+                return Err(StoreError::StaleReview);
+            }
             let stored: Option<(String,)> = sqlx::query_as(
                 "SELECT yaml_hash FROM matrix.assets
                   WHERE tenant_id = $1 AND kind = $2 AND name = $3 AND version = $4",

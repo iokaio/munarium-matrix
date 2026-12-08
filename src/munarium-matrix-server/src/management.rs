@@ -338,7 +338,8 @@ async fn report_drift(
             .map(|r| DriftedAssetRow {
                 kind: r.kind,
                 asset_ref: r.asset_ref,
-                request_id: r.decision_id,
+                request_id: r.request_id,
+                decision_id: r.decision_id,
                 applied_at: r.applied_at,
             })
             .collect(),
