@@ -28,6 +28,7 @@
 
 pub mod adapters;
 pub mod admin;
+mod author;
 #[cfg(test)]
 mod bulk_upload_tests;
 pub mod compat;

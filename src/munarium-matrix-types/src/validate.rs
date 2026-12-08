@@ -239,6 +239,9 @@ pub struct Finding {
     pub code: String,
     pub path: String,
     pub message: String,
+    /// One-based YAML line, when the API can locate the finding in the input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
 }
 
 impl Finding {
@@ -247,6 +250,7 @@ impl Finding {
             code: code.into(),
             path: path.into(),
             message: message.into(),
+            line: None,
         }
     }
 }

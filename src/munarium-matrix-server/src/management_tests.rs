@@ -137,6 +137,7 @@ async fn version_lists_capabilities_by_role_and_whether_a_server_is_configured()
     assert_eq!(
         body["capabilities"],
         serde_json::json!([
+            "author-seed",
             "config-effective",
             "jobs",
             "journal-refusals",
