@@ -65,6 +65,24 @@ See [transport security](docs/security/transport.md).
 - Every reconcile pass is journaled (`reconcile`), and every refused sync,
   document-sync or query-document job is journaled by the worker.
 - Job tables gain `error_code` and `error_message` (migration 0018).
+- **Management reads** for Server's unified console and `mxctl`, on the
+  `control` role, each needing `mgmt` and answering for the caller's tenant
+  only: `GET /v1/reports/queues`, `/activity`, `/refusals`, `/budgets`,
+  `/sync-runs`, `/checkpoints`, `/verifications` and `/drift`;
+  `GET /v1/jobs` (sync, document, query-document and mapping jobs, with
+  `queue`, `kind`, `state` and `source` filters and a keyset cursor) and
+  `GET /v1/jobs/{id}`; and `GET /v1/config/effective`, every setting with
+  its value, default and source, secrets reported only as present or
+  absent. A malformed parameter is the new
+  `management_parameter_invalid` refusal, and a `403` is journaled under
+  the read's kind (`read_report_queues`, `read_jobs`, ...). A job's
+  `error_code` and `error_message` come from migration 0018's columns. The Rust client gains a method
+  for each. See [the REST reference](docs/api/rest.md#management--control-mgmt).
+- `GET /version` adds `capabilities`, the management features the process
+  serves (`operator-identity`, and on `control` and `all` `reports`, `jobs`,
+  `config-effective` and `journal-refusals`), and `server_configured`, whether `MUNARIUM_MATRIX_SERVER_URL` is
+  set, so `server_compatibility: unknown` can be told apart from "no Server
+  configured".
 
 ### Changed
 

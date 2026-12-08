@@ -224,6 +224,16 @@ that the identity is mapped somewhere, and only to a service-token holder.
 A missing or wrong service token is still `401 unauthenticated`, checked
 before the operator token, and a role check is still `403 forbidden`.
 
+### Management reads
+
+These answer the 1.6.0 management reads in the
+[REST reference](api/rest.md#management--control-mgmt): the reports,
+`/v1/jobs` and `/v1/config/effective`.
+
+| Code | Class | HTTP | Meaning, and what to do |
+|---|---|---|---|
+| `management_parameter_invalid` | invalid | 400 | A query parameter is outside what the route accepts: `hours` or `limit` out of range or not an integer, a `queue`, `kind` or `state` that is not one of the listed values, a `source` with characters a name cannot have, or a `cursor` this server did not issue. The message names the parameter and the accepted values. Start paging again from the first page after a cursor refusal. |
+
 ### Document sync and asset errors
 
 Document connector failures use the shared refusal classes and codes.

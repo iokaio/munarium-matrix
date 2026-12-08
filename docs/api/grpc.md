@@ -2,7 +2,9 @@
 
 The `MatrixQuery` service exposes streaming query execution and two
 query-document control operations on its own port. Other registry, journal,
-reports and ops routes use REST ([rest.md](rest.md)).
+reports and ops routes use REST ([rest.md](rest.md)). The 1.6.0 management
+reads (`/v1/reports/*`, `/v1/jobs` and `/v1/config/effective`) have no gRPC
+twin: they serve an operator console, not the turn path.
 
 | | |
 |---|---|

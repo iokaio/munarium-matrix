@@ -67,6 +67,22 @@ fn no_such_view(e: &ClientError) -> bool {
             == Some("not_covered")
 }
 
+/// Filters for [`MatrixClient::jobs`]. Every field is optional.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JobFilter<'a> {
+    /// `sync` or `reconcile`.
+    pub queue: Option<&'a str>,
+    /// `sync`, `document`, `query-document` or `mapping`.
+    pub kind: Option<&'a str>,
+    /// `queued`, `running`, `done`, `failed` or `refused`.
+    pub state: Option<&'a str>,
+    /// A source, document source, query document or mapping name.
+    pub source: Option<&'a str>,
+    pub cursor: Option<&'a str>,
+    /// 1 to 200; default 50.
+    pub limit: Option<u16>,
+}
+
 pub struct MatrixClient {
     base_url: String,
     token: Option<String>,
@@ -413,6 +429,112 @@ impl MatrixClient {
         Self::send(self.req(reqwest::Method::GET, "/v1/whoami")).await
     }
 
+    // -- management reads (1.6.0, mgmt role) ---------------------------------
+
+    /// Job counts by queue and state.
+    pub async fn report_queues(&self) -> Result<QueueReport> {
+        Self::send(self.req(reqwest::Method::GET, "/v1/reports/queues")).await
+    }
+
+    /// Journal rows by kind over the last `hours` (1 to 720; default 24).
+    pub async fn report_activity(&self, hours: Option<u16>) -> Result<ActivityReport> {
+        Self::send(Self::hours(
+            self.req(reqwest::Method::GET, "/v1/reports/activity"),
+            hours,
+        ))
+        .await
+    }
+
+    /// Refusals by code over the last `hours` (1 to 720; default 24).
+    pub async fn report_refusals(&self, hours: Option<u16>) -> Result<RefusalReport> {
+        Self::send(Self::hours(
+            self.req(reqwest::Method::GET, "/v1/reports/refusals"),
+            hours,
+        ))
+        .await
+    }
+
+    /// The budget ledger for the current hour window.
+    pub async fn report_budgets(&self) -> Result<BudgetReport> {
+        Self::send(self.req(reqwest::Method::GET, "/v1/reports/budgets")).await
+    }
+
+    /// Recent sync runs, optionally for one source.
+    pub async fn report_sync_runs(
+        &self,
+        source: Option<&str>,
+        limit: Option<u16>,
+    ) -> Result<SyncRunsReport> {
+        let mut request = self.req(reqwest::Method::GET, "/v1/reports/sync-runs");
+        if let Some(source) = source {
+            request = request.query(&[("source", source)]);
+        }
+        if let Some(limit) = limit {
+            request = request.query(&[("limit", limit)]);
+        }
+        Self::send(request).await
+    }
+
+    /// Stored sync checkpoints, optionally for one source.
+    pub async fn report_checkpoints(&self, source: Option<&str>) -> Result<CheckpointsReport> {
+        let mut request = self.req(reqwest::Method::GET, "/v1/reports/checkpoints");
+        if let Some(source) = source {
+            request = request.query(&[("source", source)]);
+        }
+        Self::send(request).await
+    }
+
+    /// The latest verification per contract, metric view and data view.
+    pub async fn report_verifications(&self) -> Result<VerificationsReport> {
+        Self::send(self.req(reqwest::Method::GET, "/v1/reports/verifications")).await
+    }
+
+    /// Assets applied in place from an operator console and not since.
+    pub async fn report_drift(&self) -> Result<DriftReport> {
+        Self::send(self.req(reqwest::Method::GET, "/v1/reports/drift")).await
+    }
+
+    /// One page of jobs. Pass the previous page's `next_cursor` as
+    /// `filter.cursor` for the next.
+    pub async fn jobs(&self, filter: &JobFilter<'_>) -> Result<JobListResponse> {
+        let mut request = self.req(reqwest::Method::GET, "/v1/jobs");
+        for (key, value) in [
+            ("queue", filter.queue),
+            ("kind", filter.kind),
+            ("state", filter.state),
+            ("source", filter.source),
+            ("cursor", filter.cursor),
+        ] {
+            if let Some(value) = value {
+                request = request.query(&[(key, value)]);
+            }
+        }
+        if let Some(limit) = filter.limit {
+            request = request.query(&[("limit", limit)]);
+        }
+        Self::send(request).await
+    }
+
+    /// One job by id.
+    pub async fn job(&self, id: &str) -> Result<JobRow> {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(ClientError::Malformed(format!("invalid job id '{id}'")));
+        }
+        Self::send(self.req(reqwest::Method::GET, &format!("/v1/jobs/{id}"))).await
+    }
+
+    /// Every setting this Matrix runs with; secrets as present or absent.
+    pub async fn config_effective(&self) -> Result<EffectiveConfigResponse> {
+        Self::send(self.req(reqwest::Method::GET, "/v1/config/effective")).await
+    }
+
+    fn hours(request: reqwest::RequestBuilder, hours: Option<u16>) -> reqwest::RequestBuilder {
+        match hours {
+            Some(h) => request.query(&[("hours", h)]),
+            None => request,
+        }
+    }
+
     pub async fn healthdata(&self) -> Result<HealthDataResponse> {
         Self::send(self.req(reqwest::Method::GET, "/healthdata")).await
     }
@@ -618,6 +740,120 @@ mod tests {
         assert!(requests[2].starts_with("GET /v1/query-documents/pipeline/slices "));
     }
 
+    /// Serve `responses` in order on a loopback port, one connection each,
+    /// and return the request lines received.
+    fn stub(responses: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !data.windows(4).any(|v| v == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    data.extend_from_slice(&buffer[..read]);
+                }
+                let text = String::from_utf8(data).unwrap();
+                lines.push(text.lines().next().unwrap_or_default().to_string());
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
+            }
+            lines
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn management_reads_call_their_routes_and_decode() {
+        let (url, server) = stub(vec![
+            r#"{"queues":[{"queue":"sync","state":"queued","count":2,"oldest_age_seconds":40}]}"#,
+            r#"{"hours":6,"kinds":[{"kind":"execute","total":3,"refused":1}]}"#,
+            r#"{"hours":24,"refusals":[]}"#,
+            r#"{"sources":[]}"#,
+            r#"{"runs":[]}"#,
+            r#"{"checkpoints":[]}"#,
+            r#"{"verifications":[]}"#,
+            r#"{"assets":[{"asset_ref":"crm@1","request_id":"d-1","applied_at":"2026-12-07"}]}"#,
+            r#"{"jobs":[{"id":"sjb-1","queue":"sync","kind":"document","target":"share@2","entity":"","state":"failed","attempts":1,"error_code":"policy_denied","created_at":"t","updated_at":"t","scheduled_at":"t","age_seconds":5}],"next_cursor":"5.sjb-1"}"#,
+            r#"{"id":"sjb-1","queue":"sync","kind":"sync","target":"crm","entity":"accounts","state":"queued","attempts":0,"created_at":"t","updated_at":"t","scheduled_at":"t","age_seconds":1}"#,
+            r#"{"settings":[{"name":"DATABASE_URL","value":"present","source":"environment","class":"secret"}],"secret_references":[],"ambient_credentials":[],"warnings":[]}"#,
+        ]);
+        let c = MatrixClient::new(&url, Some("t"));
+        assert_eq!(c.report_queues().await.unwrap().queues[0].count, 2);
+        assert_eq!(
+            c.report_activity(Some(6)).await.unwrap().kinds[0].refused,
+            1
+        );
+        assert!(c.report_refusals(None).await.unwrap().refusals.is_empty());
+        assert!(c.report_budgets().await.unwrap().sources.is_empty());
+        assert!(c
+            .report_sync_runs(Some("crm"), Some(10))
+            .await
+            .unwrap()
+            .runs
+            .is_empty());
+        assert!(c
+            .report_checkpoints(Some("crm"))
+            .await
+            .unwrap()
+            .checkpoints
+            .is_empty());
+        assert!(c
+            .report_verifications()
+            .await
+            .unwrap()
+            .verifications
+            .is_empty());
+        assert_eq!(
+            c.report_drift().await.unwrap().assets[0]
+                .request_id
+                .as_deref(),
+            Some("d-1")
+        );
+        let page = c
+            .jobs(&JobFilter {
+                kind: Some("document"),
+                state: Some("failed"),
+                cursor: Some("9.sjb-0"),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.jobs[0].error_code.as_deref(), Some("policy_denied"));
+        assert_eq!(page.next_cursor.as_deref(), Some("5.sjb-1"));
+        assert_eq!(c.job("sjb-1").await.unwrap().entity, "accounts");
+        assert!(c.job("../x").await.is_err());
+        assert_eq!(
+            c.config_effective().await.unwrap().settings[0]
+                .value
+                .as_deref(),
+            Some("present")
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "GET /v1/reports/queues HTTP/1.1",
+                "GET /v1/reports/activity?hours=6 HTTP/1.1",
+                "GET /v1/reports/refusals HTTP/1.1",
+                "GET /v1/reports/budgets HTTP/1.1",
+                "GET /v1/reports/sync-runs?source=crm&limit=10 HTTP/1.1",
+                "GET /v1/reports/checkpoints?source=crm HTTP/1.1",
+                "GET /v1/reports/verifications HTTP/1.1",
+                "GET /v1/reports/drift HTTP/1.1",
+                "GET /v1/jobs?kind=document&state=failed&cursor=9.sjb-0&limit=1 HTTP/1.1",
+                "GET /v1/jobs/sjb-1 HTTP/1.1",
+                "GET /v1/config/effective HTTP/1.1",
+            ]
+        );
+    }
+
     /// Every `/v1` route the server mounts is reachable from this client.
     ///
     /// The guard that would have caught the real gap: until 2026-08-30 this
@@ -632,7 +868,11 @@ mod tests {
     /// the file. A path that moves breaks this test, which is the point.
     #[test]
     fn every_served_v1_route_is_reachable_from_this_client() {
-        let router = include_str!("../../munarium-matrix-server/src/rest.rs");
+        let router = [
+            include_str!("../../munarium-matrix-server/src/rest.rs"),
+            include_str!("../../munarium-matrix-server/src/management.rs"),
+        ]
+        .concat();
         let me = include_str!("lib.rs");
 
         let mut missing: Vec<String> = Vec::new();

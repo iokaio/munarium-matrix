@@ -74,6 +74,179 @@ pub struct RefusalCount {
     pub count: i64,
 }
 
+/// One job from either queue table, for the jobs list (1.6.0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRow {
+    pub id: String,
+    /// `sync` or `reconcile`: the same names [`MatrixStore::queue_depth`]
+    /// reports, so a depth and the jobs behind it join.
+    pub queue: String,
+    /// `sync`, `document`, `query-document` or `mapping`.
+    pub kind: String,
+    /// The source name, the document source's `name@version`, the query
+    /// document's `name@version`, or the mapping name.
+    pub target: String,
+    /// The sync entity, the query document's slice, or the mapping's
+    /// authorization class. Empty when the job has none.
+    pub entity: String,
+    pub state: String,
+    pub attempts: i32,
+    pub claimed_by: Option<String>,
+    pub run_id: Option<String>,
+    /// The refusal a finished job recorded, when the job table holds one.
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub scheduled_at: String,
+    pub age_seconds: i64,
+    /// `created_at` in microseconds since the epoch, the cursor's first half.
+    pub created_us: i64,
+}
+
+/// The largest page of jobs a caller may ask for.
+pub const JOB_PAGE_MAX: i64 = 200;
+
+/// Filters for [`MatrixStore::list_jobs`]. Every filter is optional.
+///
+/// `limit` is the number of rows fetched, at most [`JOB_PAGE_MAX`] + 1: a
+/// caller serving pages of `n` asks for `n + 1` to learn whether another page
+/// follows, so the extra row must survive the clamp at the largest page.
+#[derive(Debug, Clone, Default)]
+pub struct JobQuery {
+    pub queue: Option<String>,
+    pub kind: Option<String>,
+    pub state: Option<String>,
+    /// Matches the target's name, with or without its `@version`.
+    pub source: Option<String>,
+    /// Keyset cursor: rows strictly older than `(created_us, id)`.
+    pub before: Option<(i64, String)>,
+    pub limit: i64,
+}
+
+/// Both queue tables as one relation, tenant-scoped inside each branch so a
+/// filter added later cannot reach another tenant's rows by mistake.
+///
+/// A job's error is the `error_code` and `error_message` columns (migration
+/// 0018) on both tables. A query-document job written before them carries
+/// its refusal only in `refusal_json`, which remains the fallback there.
+const JOBS_SQL: &str = "
+    SELECT id, 'sync' AS queue,
+           CASE WHEN is_query_document THEN 'query-document'
+                WHEN is_document THEN 'document' ELSE 'sync' END AS kind,
+           source_name AS target, entity, state, attempts, claimed_by, run_id,
+           COALESCE(error_code, refusal_json->>'code') AS error_code,
+           COALESCE(error_message, refusal_json->>'message') AS error_message,
+           created_at, updated_at, scheduled_at
+      FROM matrix.sync_jobs WHERE tenant_id = $1
+    UNION ALL
+    SELECT id, 'reconcile', 'mapping', mapping_name, COALESCE(class_name, ''), state,
+           attempts, claimed_by, run_id, error_code, error_message,
+           created_at, updated_at, scheduled_at
+      FROM matrix.mapping_jobs WHERE tenant_id = $1";
+
+#[derive(sqlx::FromRow)]
+struct JobSqlRow {
+    id: String,
+    queue: String,
+    kind: String,
+    target: String,
+    entity: String,
+    state: String,
+    attempts: i32,
+    claimed_by: Option<String>,
+    run_id: Option<String>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    created_at: String,
+    updated_at: String,
+    scheduled_at: String,
+    age_seconds: f64,
+    created_us: i64,
+}
+
+impl From<JobSqlRow> for JobRow {
+    fn from(r: JobSqlRow) -> Self {
+        JobRow {
+            id: r.id,
+            queue: r.queue,
+            kind: r.kind,
+            target: r.target,
+            entity: r.entity,
+            state: r.state,
+            attempts: r.attempts,
+            claimed_by: r.claimed_by,
+            run_id: r.run_id,
+            error_code: r.error_code,
+            error_message: r.error_message,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            scheduled_at: r.scheduled_at,
+            age_seconds: r.age_seconds.max(0.0) as i64,
+            created_us: r.created_us,
+        }
+    }
+}
+
+/// The projection over [`JOBS_SQL`]. `EXTRACT` is `numeric` from PostgreSQL
+/// 14, so both epoch values are cast to the decoded types (see M-01).
+const JOBS_PROJECTION: &str = "
+    SELECT id, queue, kind, target, entity, state, attempts, claimed_by, run_id,
+           error_code, error_message,
+           created_at::text AS created_at, updated_at::text AS updated_at,
+           scheduled_at::text AS scheduled_at,
+           EXTRACT(EPOCH FROM (now() - created_at))::float8 AS age_seconds,
+           (EXTRACT(EPOCH FROM created_at) * 1000000)::bigint AS created_us";
+
+impl MatrixStore {
+    /// Jobs from both queue tables, newest first, one keyset page.
+    ///
+    /// The cursor is `(created_us, id)`: two jobs created in the same
+    /// microsecond still page deterministically, and a job created while an
+    /// operator pages is never shown twice.
+    pub async fn list_jobs(&self, tenant: &str, q: &JobQuery) -> Result<Vec<JobRow>> {
+        let (before_us, before_id) = match &q.before {
+            Some((us, id)) => (Some(*us), Some(id.as_str())),
+            None => (None, None),
+        };
+        let sql = format!(
+            "{JOBS_PROJECTION} FROM ({JOBS_SQL}) j
+              WHERE ($2::text IS NULL OR queue = $2)
+                AND ($3::text IS NULL OR kind = $3)
+                AND ($4::text IS NULL OR state = $4)
+                AND ($5::text IS NULL OR target = $5 OR split_part(target, '@', 1) = $5)
+                AND ($6::bigint IS NULL
+                     OR ((EXTRACT(EPOCH FROM created_at) * 1000000)::bigint, id) < ($6, $7::text))
+              ORDER BY created_us DESC, id DESC
+              LIMIT $8"
+        );
+        let rows: Vec<JobSqlRow> = sqlx::query_as(&sql)
+            .bind(tenant)
+            .bind(&q.queue)
+            .bind(&q.kind)
+            .bind(&q.state)
+            .bind(&q.source)
+            .bind(before_us)
+            .bind(before_id)
+            .bind(q.limit.clamp(1, JOB_PAGE_MAX + 1))
+            .fetch_all(self.pool())
+            .await?;
+        Ok(rows.into_iter().map(JobRow::from).collect())
+    }
+
+    /// One job by id, in this tenant only. Another tenant's job is `None`,
+    /// the same answer as a job that does not exist.
+    pub async fn get_job(&self, tenant: &str, id: &str) -> Result<Option<JobRow>> {
+        let sql = format!("{JOBS_PROJECTION} FROM ({JOBS_SQL}) j WHERE id = $2");
+        let row: Option<JobSqlRow> = sqlx::query_as(&sql)
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?;
+        Ok(row.map(JobRow::from))
+    }
+}
+
 impl MatrixStore {
     /// `EXTRACT` returns `numeric` from PostgreSQL 14, so the age is cast to
     /// `float8` to match the decoded type; without the cast the query fails

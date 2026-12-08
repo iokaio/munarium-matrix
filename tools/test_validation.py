@@ -185,6 +185,12 @@ function Invoke-MatrixTests {
             $script:Validation.Current['fixture_filter'] = 'operator_writes_are_journaled_as_the_operator'
             return
         }
+        if ($Arguments -contains 'management::tests::') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost management database' }
+            $script:Validation.Current['fixture_filter'] = 'management::tests::'
+            $script:Validation.Current['fixture_arguments'] = @($Arguments)
+            return
+        }
         if ($Arguments -contains 'class_state_backfills_once_and_keeps_checkpoints_separate') {
             if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
             $script:Validation.Current['fixture_filter'] = 'class_state_backfills_once_and_keeps_checkpoints_separate'
@@ -241,6 +247,7 @@ Add-MatrixValidationTiers $true $false $false $false $false
             "query_document",
             "operator_writes_are_journaled_as_the_operator",
             "refusal_journal",
+            "management::tests::",
             "class_connections_use_their_own_postgres_principals",
             "class_state_backfills_once_and_keeps_checkpoints_separate",
             "two_classes_use_their_own_rows_and_evidence",
@@ -248,6 +255,10 @@ Add-MatrixValidationTiers $true $false $false $false $false
             "document_sync",
             "document_sources::confluence_oauth::",
             "changed_fingerprint_reverifies_and_failed_result_blocks_execution",
+        ])
+        self.assertEqual(steps["matrix.management-reads"]["fixture_arguments"], [
+            "test", "-p", "munarium-matrix-server", "--lib",
+            "management::tests::", "--", "--ignored",
         ])
         self.assertEqual(steps["matrix.confluence-oauth"]["fixture_arguments"], [
             "test", "-p", "munarium-matrix-server", "--lib",
