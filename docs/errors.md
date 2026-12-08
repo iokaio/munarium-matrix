@@ -292,7 +292,8 @@ From 1.6.0 every refused write leaves a journal row with
 raised: before the operation started (a source or contract that is not
 registered, an asset that fails validation, an execute refused before the
 budget step on REST, gRPC or MCP) as well as after. `GET /v1/journal?refusals=true` returns those
-rows. See [the journal](api/rest.md#audit--mgmt).
+rows. A refusal that names an asset includes its registry kind as
+`asset_kind` when Matrix can identify it. See [the journal](api/rest.md#audit--mgmt).
 
 A typed refusal keeps the class and code above. Four HTTP problems that are
 not typed refusals are journaled under their slug, with a class taken from

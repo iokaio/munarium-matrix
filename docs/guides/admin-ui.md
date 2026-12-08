@@ -162,17 +162,16 @@ is a commit and a review.
 Applying in place is legitimate and sometimes necessary. Pretending it did not
 happen is not.
 
-**The drift flag, and what clears it** (2026-08-30). Until that day the flag
-was a sentence on the apply page — rendered once, persisted nowhere, cleared
-by nothing. It is now derived from the journal:
-an asset whose **latest** successful apply came in `via: admin-ui` is drifted,
-and the registry page, the asset's page and a source's page all say so with
-the decision id. It clears when a later apply of the same asset arrives by
-any other plane — `mxctl apply` from the landed bundle, CI, the API — which is
-the only observable form of "the bundle landed". A re-apply of identical bytes
-is `unchanged` and still clears it, because the two paths converging on one
-version is exactly the event. Asserted end to end by
-`admin.the_drift_flag_sets_on_apply_in_place_and_clears_when_the_bundle_lands`.
+**The drift flag and what clears it.** The journal identifies drift by asset
+kind, name and version. If the latest successful apply for that asset came
+from a console, the registry listing and asset page show the drift flag with
+the decision ID. The source page shows it for data sources. A successful
+reapply of the same asset through `mxctl apply`, CI or the API clears the
+flag, even when Matrix returns `unchanged` for identical bytes.
+
+The registry summary lists older console applies with an unknown kind until
+a later successful apply of the same `name@version` clears them. See the
+[drift report](../api/rest.md#management--control-mgmt).
 
 ## Actions
 

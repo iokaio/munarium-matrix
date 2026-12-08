@@ -518,10 +518,13 @@ pub async fn handle(
             // A call refused before execution is journaled as an `execute`
             // row (1.6.0), like an early refusal on the other planes. The
             // protocol answer is unchanged.
-            let refuse = |asset: String, r: munarium_matrix_core::Refusal| {
+            let refuse = |asset: String, asset_kind, r: munarium_matrix_core::Refusal| {
                 let (state, caller, request_id) = (&state, &caller, request_id.clone());
                 async move {
-                    crate::execute::refuse_early(state, caller, &asset, request_id, "mcp", r).await
+                    crate::execute::refuse_early(
+                        state, caller, &asset, asset_kind, request_id, "mcp", r,
+                    )
+                    .await
                 }
             };
             let tools = tools_for(&state, &caller.tenant).await;
@@ -529,11 +532,18 @@ pub async fn handle(
                 let message = format!("no tool named '{name}' is declared for this tenant");
                 refuse(
                     name.to_string(),
+                    None,
                     munarium_matrix_core::Refusal::contract_not_found(name),
                 )
                 .await;
                 return rpc_error(id, INVALID_PARAMS, message);
             };
+
+            let asset_kind = Some(match tool.kind {
+                ToolKind::Contract => "QueryContract",
+                ToolKind::MetricView => "MetricView",
+                ToolKind::DataView => "DataView",
+            });
 
             // Parameter types come from the asset, so a value crosses as the
             // type the contract declared rather than as whatever JSON made of
@@ -549,7 +559,7 @@ pub async fn handle(
                             .collect(),
                         Err(r) => {
                             let message = r.message.clone();
-                            refuse(tool.asset.clone(), r).await;
+                            refuse(tool.asset.clone(), asset_kind, r).await;
                             return rpc_error(id, INVALID_PARAMS, message);
                         }
                     }
@@ -568,7 +578,7 @@ pub async fn handle(
             let intent_json = match intent_for(tool, &arguments, &caller, &contract_types) {
                 Ok(v) => v,
                 Err(e) => {
-                    refuse(tool.asset.clone(), unbound(e.clone())).await;
+                    refuse(tool.asset.clone(), asset_kind, unbound(e.clone())).await;
                     return rpc_error(id, INVALID_PARAMS, e);
                 }
             };
@@ -576,7 +586,7 @@ pub async fn handle(
                 match serde_json::from_value(intent_json) {
                     Ok(i) => i,
                     Err(e) => {
-                        refuse(tool.asset.clone(), unbound(e.to_string())).await;
+                        refuse(tool.asset.clone(), asset_kind, unbound(e.to_string())).await;
                         return rpc_error(id, INVALID_PARAMS, e.to_string());
                     }
                 };

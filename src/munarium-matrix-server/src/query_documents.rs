@@ -65,7 +65,7 @@ pub(crate) async fn journal_refusal(
                     "enqueue_query_document",
                     "refused",
                 )
-                .asset(name)
+                .asset("QueryDocument", name)
                 .request(request_id)
                 .via(via)
                 .refused(r),
@@ -131,7 +131,7 @@ async fn enqueue_slice_inner(
             &caller.tenant,
             caller.stamp(
                 munarium_matrix_store::journal::JournalRecord::new("enqueue_query_document", "ok")
-                    .asset(document.metadata.asset_ref())
+                    .asset("QueryDocument", document.metadata.asset_ref())
                     .request(request_id)
                     .via(via),
             ),
@@ -155,7 +155,8 @@ pub(crate) async fn enqueue_http(
 ) -> Result<axum::Json<munarium_matrix_types::dto::JobAccepted>, crate::rest::ApiError> {
     let caller = crate::rest::auth(&state, &headers).await?;
     let rid = crate::rest::request_id(&headers);
-    let rec = crate::rest::op_record("enqueue_query_document", rid.clone(), "api").asset(&name);
+    let rec = crate::rest::op_record("enqueue_query_document", rid.clone(), "api")
+        .asset("QueryDocument", &name);
     crate::rest::checked(&state, &caller, caller.require_rw(), rec).await?;
     let slice = match chrono::NaiveDate::parse_from_str(&request.slice, "%Y-%m-%d") {
         Ok(slice) if slice.to_string() == request.slice => slice,
