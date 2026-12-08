@@ -313,6 +313,9 @@ jobs:
           MUNARIUM_MATRIX_AUTH_MODE: static
           MUNARIUM_MATRIX_STATIC_TOKENS: "mxdev:tenant-default:rw,mxmgmt:tenant-default:mgmt"
           MUNARIUM_MATRIX_GRPC_ADDR: disabled
+          # Plain HTTP on loopback, by explicit setting: 1.6.0 serves TLS by
+          # default. The clients' TLS run arrives with M-10.
+          MUNARIUM_MATRIX_TLS: disabled
           MUNARIUM_MATRIX_LOG: warn
         run: |
           cargo build -q -p munarium-matrix-server --bin munarium-matrix

@@ -113,7 +113,7 @@ With no Server configured, `/version` reports `"version":"1.5.3"`,
 | Port | Plane | Notes |
 |---|---|---|
 | 8180 | REST, `/mcp`, `/admin`, `/openapi.json`, `/docs` | `MUNARIUM_MATRIX_HTTP_ADDR` |
-| 50151 | gRPC `matrix.v1.MatrixQuery`, health and reflection | Plain h2c; terminate TLS at an ingress. `MUNARIUM_MATRIX_GRPC_ADDR`. |
+| 50151 | gRPC `matrix.v1.MatrixQuery`, health and reflection | Plain h2c up to 1.5.3; terminate TLS at an ingress. From 1.6.0 TLS by default (`MUNARIUM_MATRIX_TLS`). `MUNARIUM_MATRIX_GRPC_ADDR`. |
 | 9190 | Ops: `/healthz`, `/readyz`, `/metrics` (Prometheus text) | `MUNARIUM_MATRIX_OPS_ADDR` |
 
 The ports differ from Munarium Server's 8080, 50051 and 9090 so both run on one
@@ -168,6 +168,10 @@ port is bound. Defaults are from `src/munarium-matrix-server/src/config.rs`.
 | `MUNARIUM_MATRIX_HTTP_ADDR` | `0.0.0.0:8180` | REST listener. |
 | `MUNARIUM_MATRIX_OPS_ADDR` | `0.0.0.0:9190` | Ops listener. |
 | `MUNARIUM_MATRIX_GRPC_ADDR` | `0.0.0.0:50151` | gRPC listener; `disabled` turns it off. |
+| `MUNARIUM_MATRIX_TLS` | `enabled` (from 1.6.0) | REST and gRPC serve TLS. `disabled` is the explicit plaintext opt-out. 1.5.x images ignore it and serve plain HTTP. See [transport security](../security/transport.md). |
+| `MUNARIUM_MATRIX_TLS_CERT_FILE`, `MUNARIUM_MATRIX_TLS_KEY_FILE` | none | PEM certificate chain and key; required from 1.6.0 while TLS is enabled. |
+| `MUNARIUM_MATRIX_OUTBOUND_TLS` | `required` (from 1.6.0) | `MUNARIUM_MATRIX_SERVER_URL` and the issuer must be `https://`; `optional` accepts `http://`. |
+| `MUNARIUM_MATRIX_CA_BUNDLE_FILE` | none | Extra PEM trust anchors for those calls. |
 | `MUNARIUM_MATRIX_AUTH_MODE` | `static` | `static` or `disabled`. |
 | `MUNARIUM_MATRIX_STATIC_TOKENS` | none; required for `static` | `token:tenant:role,...` with role `rw`, `ro` or `mgmt`. |
 | `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` | none | A file holding the same list; read when `STATIC_TOKENS` is unset. |

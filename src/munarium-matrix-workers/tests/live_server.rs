@@ -45,8 +45,15 @@ fn live() -> Option<HttpServerClient> {
     let token =
         std::env::var("MUNARIUM_MATRIX_LIVE_SERVER_TOKEN").unwrap_or_else(|_| "ev-rw".to_string());
     Some(
-        HttpServerClient::new_http1(&url, &token, Duration::from_secs(30))
-            .expect("MUNARIUM_MATRIX_LIVE_SERVER_URL is set but the client could not be built"),
+        // The tester's URL as given: `optional` accepts a plain HTTP test
+        // Server and still verifies an https:// one in full.
+        HttpServerClient::new_http1(
+            &url,
+            &token,
+            Duration::from_secs(30),
+            &munarium_matrix_server_client::OutboundTls::optional(),
+        )
+        .expect("MUNARIUM_MATRIX_LIVE_SERVER_URL is set but the client could not be built"),
     )
 }
 

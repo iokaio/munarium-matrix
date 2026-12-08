@@ -5,9 +5,16 @@
 //! resolved once at construction from a secret reference and never logged; the
 //! `Debug` impl below exists to make that structural rather than a habit.
 
+use crate::transport::OutboundTls;
 use crate::*;
 use munarium_matrix_types::contract::EvidenceManifest;
 use std::time::Duration;
+
+fn is_https(url: &str) -> bool {
+    url.trim()
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
 
 pub struct HttpServerClient {
     base_url: String,
@@ -29,12 +36,46 @@ impl std::fmt::Debug for HttpServerClient {
 }
 
 impl HttpServerClient {
-    pub fn new(base_url: &str, token: &str, timeout: Duration) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            // Intra-environment calls to a known peer: prior knowledge avoids
-            // the upgrade round-trip entirely.
-            .http2_prior_knowledge()
+    /// The default client: HTTP/2. Over `https://` the protocol is chosen by
+    /// ALPN in the handshake (the listener offers `h2` and `http/1.1`); over
+    /// an `http://` address that `transport` accepts, it assumes HTTP/2 by
+    /// prior knowledge, as it always has, to skip the upgrade round trip.
+    ///
+    /// `transport` decides whether the address's scheme is allowed and which
+    /// authorities are trusted; see [`OutboundTls`].
+    pub fn new(
+        base_url: &str,
+        token: &str,
+        timeout: Duration,
+        transport: &OutboundTls,
+    ) -> Result<Self> {
+        transport
+            .check_url("MUNARIUM_MATRIX_SERVER_URL", base_url)
+            .map_err(ServerError::Transport)?;
+        let mut builder = transport.client_builder().timeout(timeout);
+        if !is_https(base_url) {
+            builder = builder.http2_prior_knowledge();
+        }
+        Self::with_client(base_url, token, builder)
+    }
+
+    /// A client that negotiates rather than assuming h2 — needed when the peer
+    /// is behind an ingress that only speaks HTTP/1.1. Same transport rules
+    /// as [`Self::new`].
+    pub fn new_http1(
+        base_url: &str,
+        token: &str,
+        timeout: Duration,
+        transport: &OutboundTls,
+    ) -> Result<Self> {
+        transport
+            .check_url("MUNARIUM_MATRIX_SERVER_URL", base_url)
+            .map_err(ServerError::Transport)?;
+        Self::with_client(base_url, token, transport.client_builder().timeout(timeout))
+    }
+
+    fn with_client(base_url: &str, token: &str, builder: reqwest::ClientBuilder) -> Result<Self> {
+        let client = builder
             .build()
             .map_err(|e| ServerError::Transport(e.to_string()))?;
         Ok(Self {
@@ -42,21 +83,6 @@ impl HttpServerClient {
             token: token.to_string(),
             // The server's uid contract requires a uid on EVERY /v1 call; leaving
             // this None was a defect the mock never surfaced (2026-08-28).
-            tenant_header: Some("matrix".to_string()),
-            client,
-        })
-    }
-
-    /// A client that negotiates rather than assuming h2 — needed when the peer
-    /// is behind an ingress that only speaks HTTP/1.1.
-    pub fn new_http1(base_url: &str, token: &str, timeout: Duration) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| ServerError::Transport(e.to_string()))?;
-        Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            token: token.to_string(),
             tenant_header: Some("matrix".to_string()),
             client,
         })
@@ -464,11 +490,30 @@ mod tests {
             "http://localhost:8080",
             "super-secret-token",
             Duration::from_secs(5),
+            &OutboundTls::optional(),
         )
         .unwrap();
         let printed = format!("{c:?}");
         assert!(!printed.contains("super-secret-token"), "{printed}");
         assert!(printed.contains("redacted"));
+    }
+
+    /// With the default outbound rule, a plaintext Server address is refused
+    /// when the client is built, before any connection could carry the token.
+    #[test]
+    fn required_transport_refuses_a_plaintext_server_address() {
+        for build in [HttpServerClient::new, HttpServerClient::new_http1] {
+            let err = build(
+                "http://server.example:8080",
+                "super-secret-token",
+                Duration::from_secs(5),
+                &OutboundTls::required(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("MUNARIUM_MATRIX_OUTBOUND_TLS"), "{err}");
+            assert!(!err.contains("super-secret-token"), "{err}");
+        }
     }
 
     #[test]
@@ -524,9 +569,14 @@ mod bulk_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let client =
-            HttpServerClient::new_http1(&url, "fixture-ingest-token", Duration::from_secs(5))
-                .unwrap();
+        let client = HttpServerClient::new_http1(
+            &url,
+            "fixture-ingest-token",
+            Duration::from_secs(5),
+            // The stub is plain HTTP, so the test opts out explicitly.
+            &OutboundTls::optional(),
+        )
+        .unwrap();
         let result = client
             .bulk_upload(
                 "manuals",

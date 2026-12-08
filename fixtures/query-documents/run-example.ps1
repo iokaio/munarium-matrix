@@ -99,6 +99,9 @@ try {
     $env:MUNARIUM_MATRIX_HTTP_ADDR = "127.0.0.1:$httpPort"
     $env:MUNARIUM_MATRIX_OPS_ADDR = "127.0.0.1:$opsPort"
     $env:MUNARIUM_MATRIX_GRPC_ADDR = 'disabled'
+    # Plain HTTP on loopback against a plain-HTTP Server, by explicit setting.
+    $env:MUNARIUM_MATRIX_TLS = 'disabled'
+    $env:MUNARIUM_MATRIX_OUTBOUND_TLS = 'optional'
     $env:MUNARIUM_MATRIX_DATABASE_URL = "postgres://matrix_owner:matrix-owner-dev@127.0.0.1:$dbPort/matrix"
     $env:MUNARIUM_MATRIX_AUTH_MODE = 'static'
     $env:MUNARIUM_MATRIX_STATIC_TOKENS = 'fixture-matrix:tenant-default:rw'

@@ -379,8 +379,18 @@ impl Stub {
     }
 
     fn source(&self, jwks_url: Option<&str>) -> HttpKeySource {
-        let settings =
-            OperatorSettings::new(&self.issuer(), AUDIENCE, jwks_url, "m", MAP).expect("settings");
+        // The stub is plain HTTP, so these tests opt out explicitly. The
+        // HTTPS key fetch, trust and the `required` rule are tested in
+        // `crate::tls::tests`.
+        let settings = OperatorSettings::new_with_outbound(
+            &self.issuer(),
+            AUDIENCE,
+            jwks_url,
+            "m",
+            MAP,
+            munarium_matrix_server_client::OutboundTls::optional(),
+        )
+        .expect("settings");
         HttpKeySource::with_timeouts(
             &settings,
             Duration::from_secs(2),
@@ -438,11 +448,21 @@ async fn a_discovery_document_for_another_issuer_is_refused() {
     assert_eq!(stub.seen(), ["/iss/.well-known/openid-configuration"]);
 }
 
-/// A `jwks_uri` that is not https (plain http only to loopback) is refused
-/// before it is fetched.
+/// A `jwks_uri` that is not a URL, or has a scheme other than https or
+/// http, is refused before anything is fetched, each with its own reason.
+/// (An `http://` one is refused under the default outbound rule; that case
+/// is in `crate::tls::tests`, against an HTTPS issuer.)
 #[tokio::test]
 async fn a_jwks_uri_that_is_not_https_is_refused() {
-    for jwks_uri in ["http://keys.invalid/keys", "ftp://keys.invalid/keys"] {
+    for (jwks_uri, reason) in [
+        (
+            "ftp://keys.invalid/keys",
+            "jwks_uri has an unsupported scheme",
+        ),
+        ("file:///etc/keys", "jwks_uri has an unsupported scheme"),
+        ("not a url", "jwks_uri is not a URL"),
+        ("/relative/keys", "jwks_uri is not a URL"),
+    ] {
         let stub = Stub::start(move |base, path| match path {
             "/iss/.well-known/openid-configuration" => json_reply(&json!({
                 "issuer": format!("{base}/iss"), "jwks_uri": jwks_uri
@@ -451,7 +471,8 @@ async fn a_jwks_uri_that_is_not_https_is_refused() {
         })
         .await;
         let err = fetch(&stub.source(None)).await.unwrap_err();
-        assert_eq!(err, "issuer discovery: jwks_uri is not https", "{jwks_uri}");
+        assert_eq!(err, format!("issuer discovery: {reason}"), "{jwks_uri}");
+        assert_eq!(stub.seen(), ["/iss/.well-known/openid-configuration"]);
     }
 }
 

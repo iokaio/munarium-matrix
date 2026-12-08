@@ -54,6 +54,11 @@ services:
       MUNARIUM_MATRIX_AUTH_MODE: static
       MUNARIUM_MATRIX_STATIC_TOKENS: "mxdev:tenant-default:rw,mxmgmt:tenant-default:mgmt"
       MUNARIUM_MATRIX_LOG: info
+      # Plain HTTP, by explicit setting (1.6.0 serves TLS by default). This
+      # dev stack has no certificate set and its Server peer is plain HTTP;
+      # each opt-out logs a startup warning. See docs/security/transport.md.
+      MUNARIUM_MATRIX_TLS: disabled
+      MUNARIUM_MATRIX_OUTBOUND_TLS: optional
       # The seal peer. Sealing needs a server, and a role that seals cannot
       # run without one -- so the tiers that execute a contract (the `grpc`
       # tier among them) need the `server` profile up AND this pointed at it:
@@ -83,7 +88,7 @@ services:
     ports:
       - "${MUNARIUM_MATRIX_HOST_HTTP:-8180}:8180"
       - "${MUNARIUM_MATRIX_HOST_OPS:-9190}:9190"
-      # The gRPC data plane. h2c here; TLS is the ingress's job.
+      # The gRPC data plane. h2c here, by the opt-out above.
       - "${MUNARIUM_MATRIX_HOST_GRPC:-50151}:50151"
 
   # --- server profiles: the COMPOSE tier's test server -----------------------
@@ -173,6 +178,8 @@ services:
       MUNARIUM_MATRIX_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@postgres:5432/matrix
       MUNARIUM_MATRIX_AUTH_MODE: static
       MUNARIUM_MATRIX_STATIC_TOKENS: "mxdev:tenant-default:rw,mxmgmt:tenant-default:mgmt"
+      # Plain HTTP, by explicit setting, as in every role below.
+      MUNARIUM_MATRIX_TLS: disabled
     ports: ["8181:8180"]
 
   matrix-query:
@@ -186,6 +193,7 @@ services:
       MUNARIUM_MATRIX_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@postgres:5432/matrix
       MUNARIUM_MATRIX_AUTH_MODE: static
       MUNARIUM_MATRIX_STATIC_TOKENS: "mxdev:tenant-default:rw"
+      MUNARIUM_MATRIX_TLS: disabled
     ports: ["8182:8180"]
 
   matrix-sync:
@@ -199,6 +207,7 @@ services:
       MUNARIUM_MATRIX_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@postgres:5432/matrix
       MUNARIUM_MATRIX_AUTH_MODE: static
       MUNARIUM_MATRIX_STATIC_TOKENS: "mxdev:tenant-default:rw"
+      MUNARIUM_MATRIX_TLS: disabled
     ports: ["8183:8180"]
 
   matrix-reconcile:
@@ -212,6 +221,7 @@ services:
       MUNARIUM_MATRIX_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@postgres:5432/matrix
       MUNARIUM_MATRIX_AUTH_MODE: static
       MUNARIUM_MATRIX_STATIC_TOKENS: "mxdev:tenant-default:rw"
+      MUNARIUM_MATRIX_TLS: disabled
     ports: ["8184:8180"]
 
   # A real MySQL 8, for the second SQL engine behind the adapter

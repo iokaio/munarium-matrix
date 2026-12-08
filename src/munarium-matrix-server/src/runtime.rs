@@ -432,10 +432,13 @@ pub fn open_server_client(state: &AppState) -> Result<Box<dyn ServerClient>, Ref
         })?,
         None => String::new(),
     };
-    let client =
-        HttpServerClient::new_http1(url, &token, Duration::from_secs(30)).map_err(|e| {
-            Refusal::source_unavailable(format!("could not build a server client: {e}"))
-        })?;
+    let client = HttpServerClient::new_http1(
+        url,
+        &token,
+        Duration::from_secs(30),
+        &state.config.transport.outbound,
+    )
+    .map_err(|e| Refusal::source_unavailable(format!("could not build a server client: {e}")))?;
     Ok(Box::new(client))
 }
 
@@ -790,6 +793,7 @@ mod tests {
             admin_enabled: false,
             boot_secret: "fixture".into(),
             operator: None,
+            transport: crate::tls::Transport::plaintext(),
         };
         let state = AppState::new(
             config,
@@ -908,6 +912,7 @@ mod tests {
             admin_enabled: false,
             boot_secret: "fixture".into(),
             operator: None,
+            transport: crate::tls::Transport::plaintext(),
         };
         let state = AppState::new(
             config,

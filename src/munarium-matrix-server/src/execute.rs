@@ -770,6 +770,7 @@ mod verification_tests {
             admin_enabled: false,
             boot_secret: "fixture".into(),
             operator: None,
+            transport: crate::tls::Transport::plaintext(),
         };
         let state = AppState::new(config, store);
         let caller = Caller::new(format!("verify-fixture-{}", std::process::id()), "rw");
