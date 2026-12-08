@@ -136,7 +136,13 @@ async fn version_lists_capabilities_by_role_and_whether_a_server_is_configured()
     let (_, body) = get(state(Role::All), "/version", None).await;
     assert_eq!(
         body["capabilities"],
-        serde_json::json!(["config-effective", "jobs", "operator-identity", "reports"])
+        serde_json::json!([
+            "config-effective",
+            "jobs",
+            "journal-refusals",
+            "operator-identity",
+            "reports"
+        ])
     );
     assert_eq!(body["server_configured"], false);
 
@@ -432,6 +438,86 @@ async fn a_full_page_at_the_largest_limit_still_has_a_next_cursor() {
     }
 }
 
+/// A `403` on any management read leaves one journal row under the caller's
+/// tenant, with the read's own kind and the code `forbidden`; a `401` leaves
+/// none, and a read that succeeds leaves none.
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn a_refused_management_read_is_journaled_under_its_kind() {
+    let store = store().await;
+    let tenant = format!("m04-{}", uuid::Uuid::new_v4().simple());
+    let outcome = tokio::spawn(refused_reads(store.clone(), tenant.clone())).await;
+    remove(&store, &[&tenant]).await;
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+async fn refused_reads(store: MatrixStore, tenant: String) {
+    use munarium_matrix_store::journal::JournalQuery;
+    let state = AppState::new(config(Role::All, tokens(&tenant)), store.clone());
+    let rows = |refusals_only: bool| {
+        let store = store.clone();
+        let tenant = tenant.clone();
+        async move {
+            store
+                .list_journal(
+                    &tenant,
+                    &JournalQuery {
+                        refusals_only,
+                        limit: 100,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    for path in ROUTES {
+        let (status, _) = get(state.clone(), path, Some(MGMT)).await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{path}");
+        let (status, _) = get(state.clone(), path, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert!(
+        rows(false).await.is_empty(),
+        "an allowed read or a 401 was journaled"
+    );
+
+    for path in ROUTES {
+        let (status, _) = get(state.clone(), path, Some(RO)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let refused = rows(true).await;
+    let mut kinds: Vec<&str> = refused.iter().map(|r| r.kind.as_str()).collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            "read_effective_config",
+            "read_job",
+            "read_jobs",
+            "read_report_activity",
+            "read_report_budgets",
+            "read_report_checkpoints",
+            "read_report_drift",
+            "read_report_queues",
+            "read_report_refusals",
+            "read_report_sync_runs",
+            "read_report_verifications",
+        ],
+        "one row per refused route"
+    );
+    assert!(
+        refused
+            .iter()
+            .all(|r| r.refusal_code.as_deref() == Some("forbidden")
+                && r.via.as_deref() == Some("api")),
+        "{refused:?}"
+    );
+}
+
 async fn largest_page(store: MatrixStore, tenant: String) {
     let max = munarium_matrix_store::reports::JOB_PAGE_MAX;
     for i in 0..=max {
@@ -505,6 +591,43 @@ async fn jobs_and_reports(store: MatrixStore, tenant: String, other: String) {
     }
     sqlx::query("UPDATE matrix.sync_jobs SET state = 'failed' WHERE id = $1")
         .bind(&sync)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    // Job errors as M-02's workers record them (migration 0018), on both
+    // tables; and a query-document job written before those columns, whose
+    // refusal is only in `refusal_json`.
+    let set_error = |table: &'static str, id: String, code: &'static str, message: &'static str| {
+        let store = store.clone();
+        async move {
+            sqlx::query(&format!(
+                "UPDATE matrix.{table} SET error_code = $2, error_message = $3 WHERE id = $1"
+            ))
+            .bind(id)
+            .bind(code)
+            .bind(message)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+    };
+    set_error(
+        "sync_jobs",
+        sync.clone(),
+        "source_unreachable",
+        "connection refused",
+    )
+    .await;
+    set_error(
+        "mapping_jobs",
+        mapping.clone(),
+        "mapping_invalid",
+        "no such class",
+    )
+    .await;
+    sqlx::query("UPDATE matrix.sync_jobs SET refusal_json = $2 WHERE id = $1")
+        .bind(&qd)
+        .bind(serde_json::json!({ "code": "slice_not_ready", "message": "not yet" }))
         .execute(store.pool())
         .await
         .unwrap();
@@ -623,6 +746,24 @@ async fn jobs_and_reports(store: MatrixStore, tenant: String, other: String) {
     assert_eq!(job["state"], "failed");
     assert_eq!(job["target"], "crm");
     assert_eq!(job["entity"], "accounts");
+    for (id, code, message) in [
+        (&sync, "source_unreachable", "connection refused"),
+        (&mapping, "mapping_invalid", "no such class"),
+        (&qd, "slice_not_ready", "not yet"),
+    ] {
+        let (status, job) = call(format!("/v1/jobs/{id}"), MGMT).await;
+        assert_eq!(status, StatusCode::OK, "{job}");
+        assert_eq!(
+            (&job["error_code"], &job["error_message"]),
+            (&Value::from(code), &Value::from(message)),
+            "{job}"
+        );
+    }
+    let (_, job) = call(format!("/v1/jobs/{doc}"), MGMT).await;
+    assert!(
+        job["error_code"].is_null() && job["error_message"].is_null(),
+        "{job}"
+    );
     let (status, _) = call(format!("/v1/jobs/{foreign}"), MGMT).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(format!("/v1/jobs/{sync}"), "tok-mgmt-other").await;

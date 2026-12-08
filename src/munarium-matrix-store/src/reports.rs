@@ -126,17 +126,23 @@ pub struct JobQuery {
 
 /// Both queue tables as one relation, tenant-scoped inside each branch so a
 /// filter added later cannot reach another tenant's rows by mistake.
+///
+/// A job's error is the `error_code` and `error_message` columns (migration
+/// 0018) on both tables. A query-document job written before them carries
+/// its refusal only in `refusal_json`, which remains the fallback there.
 const JOBS_SQL: &str = "
     SELECT id, 'sync' AS queue,
            CASE WHEN is_query_document THEN 'query-document'
                 WHEN is_document THEN 'document' ELSE 'sync' END AS kind,
            source_name AS target, entity, state, attempts, claimed_by, run_id,
-           refusal_json->>'code' AS error_code, refusal_json->>'message' AS error_message,
+           COALESCE(error_code, refusal_json->>'code') AS error_code,
+           COALESCE(error_message, refusal_json->>'message') AS error_message,
            created_at, updated_at, scheduled_at
       FROM matrix.sync_jobs WHERE tenant_id = $1
     UNION ALL
     SELECT id, 'reconcile', 'mapping', mapping_name, COALESCE(class_name, ''), state,
-           attempts, claimed_by, run_id, NULL, NULL, created_at, updated_at, scheduled_at
+           attempts, claimed_by, run_id, error_code, error_message,
+           created_at, updated_at, scheduled_at
       FROM matrix.mapping_jobs WHERE tenant_id = $1";
 
 #[derive(sqlx::FromRow)]

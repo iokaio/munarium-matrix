@@ -7,11 +7,12 @@
 //! is never a parameter. The routes live on the `control` role beside the
 //! registry and are mounted by one merge line in [`crate::rest::router`].
 //!
-//! Reads are not journaled, as elsewhere in the REST plane: they change
-//! nothing.
+//! A read that succeeds is not journaled: it changes nothing. A read refused
+//! by the role check is, as every route's `403` is from 1.6.0: the check goes
+//! through [`crate::rest::checked`] under the read's own kind.
 
 use crate::config::{AuthMode, Role};
-use crate::rest::{auth, ApiError};
+use crate::rest::{auth, checked, op_record, request_id, ApiError};
 use crate::state::{AppState, Caller};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -27,22 +28,30 @@ type Result<T> = std::result::Result<T, ApiError>;
 
 /// `/version` capability names. Each names one management feature a client
 /// may rely on; a page whose capability is missing says so instead of
-/// calling. Later units add theirs here: `journal-refusals` (M-02),
-/// `author-seed` (M-05), `journal-filters`.
+/// calling. Later units add theirs here: `author-seed` (M-05),
+/// `journal-filters`.
 pub const CAP_OPERATOR_IDENTITY: &str = "operator-identity";
 pub const CAP_REPORTS: &str = "reports";
 pub const CAP_JOBS: &str = "jobs";
 pub const CAP_CONFIG_EFFECTIVE: &str = "config-effective";
+/// Refusals are journaled (M-02): `GET /v1/journal?refusals=true` returns
+/// them, and jobs carry `error_code` and `error_message`.
+pub const CAP_JOURNAL_REFUSALS: &str = "journal-refusals";
 
 /// The capabilities this process serves.
 ///
-/// `/v1/whoami` is on every role. The management reads are mounted only on
-/// a role that serves the control plane, so a `query` container does not
-/// advertise routes it would answer 404 on.
+/// `/v1/whoami` is on every role. The management reads and the journal are
+/// mounted only on a role that serves the control plane, so a `query`
+/// container does not advertise routes it would answer 404 on.
 pub fn capabilities(role: Role) -> Vec<String> {
     let mut caps = vec![CAP_OPERATOR_IDENTITY];
     if role.serves_control() {
-        caps.extend([CAP_CONFIG_EFFECTIVE, CAP_JOBS, CAP_REPORTS]);
+        caps.extend([
+            CAP_CONFIG_EFFECTIVE,
+            CAP_JOBS,
+            CAP_JOURNAL_REFUSALS,
+            CAP_REPORTS,
+        ]);
     }
     caps.sort_unstable();
     caps.into_iter().map(String::from).collect()
@@ -65,10 +74,12 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 /// Authenticate and require `mgmt`. A 401 or 403 is decided here, before
-/// any store read.
-async fn manager(state: &AppState, headers: &HeaderMap) -> Result<Caller> {
+/// any store read. A 403 is journaled under the caller's tenant as `kind`,
+/// with the code `forbidden`; a 401 is counted, not journaled.
+async fn manager(state: &AppState, headers: &HeaderMap, kind: &str) -> Result<Caller> {
     let caller = auth(state, headers).await?;
-    caller.require_mgmt()?;
+    let rec = op_record(kind, request_id(headers), "api");
+    checked(state, &caller, caller.require_mgmt(), rec).await?;
     Ok(caller)
 }
 
@@ -146,7 +157,7 @@ async fn report_queues(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<QueueReport>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_report_queues").await?;
     let rows = state.store.queue_depth(&caller.tenant).await?;
     Ok(Json(QueueReport {
         queues: rows
@@ -166,7 +177,7 @@ async fn report_activity(
     Query(p): Query<WindowParams>,
     headers: HeaderMap,
 ) -> Result<Json<ActivityReport>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_report_activity").await?;
     let hours = integer("hours", &p.hours, 24, 1, 720)?;
     let rows = state.store.activity(&caller.tenant, hours).await?;
     Ok(Json(ActivityReport {
@@ -187,7 +198,7 @@ async fn report_refusals(
     Query(p): Query<WindowParams>,
     headers: HeaderMap,
 ) -> Result<Json<RefusalReport>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_report_refusals").await?;
     let hours = integer("hours", &p.hours, 24, 1, 720)?;
     let rows = state.store.refusal_counts(&caller.tenant, hours).await?;
     Ok(Json(RefusalReport {
@@ -207,7 +218,7 @@ async fn report_budgets(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<BudgetReport>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_report_budgets").await?;
     let rows = state.store.budget_ledger(&caller.tenant).await?;
     Ok(Json(BudgetReport {
         sources: rows
@@ -227,7 +238,7 @@ async fn report_sync_runs(
     Query(p): Query<SourceParams>,
     headers: HeaderMap,
 ) -> Result<Json<SyncRunsReport>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_report_sync_runs").await?;
     let source = name_filter("source", &p.source)?;
     let limit = integer("limit", &p.limit, 50, 1, 200)?;
     let rows = state
@@ -262,7 +273,7 @@ async fn report_checkpoints(
     Query(p): Query<SourceParams>,
     headers: HeaderMap,
 ) -> Result<Json<CheckpointsReport>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_report_checkpoints").await?;
     let source = name_filter("source", &p.source)?;
     let rows = state
         .store
@@ -288,7 +299,7 @@ async fn report_verifications(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<VerificationsReport>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_report_verifications").await?;
     let rows = state.store.latest_verifications(&caller.tenant).await?;
     Ok(Json(VerificationsReport {
         verifications: rows
@@ -311,7 +322,7 @@ async fn report_drift(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<DriftReport>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_report_drift").await?;
     let rows = state.store.drifted_assets(&caller.tenant).await?;
     Ok(Json(DriftReport {
         assets: rows
@@ -393,7 +404,7 @@ async fn list_jobs(
     Query(p): Query<JobParams>,
     headers: HeaderMap,
 ) -> Result<Json<JobListResponse>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_jobs").await?;
     let limit = integer(
         "limit",
         &p.limit,
@@ -428,7 +439,7 @@ async fn get_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<JobRow>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_job").await?;
     // Another tenant's job and a job that does not exist get the same 404.
     let not_found = || {
         ApiError::from(Problem::new(
@@ -701,7 +712,7 @@ async fn effective_config(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<EffectiveConfigResponse>> {
-    let caller = manager(&state, &headers).await?;
+    let caller = manager(&state, &headers, "read_effective_config").await?;
     let cfg = &state.config;
     let mut settings = Vec::new();
 

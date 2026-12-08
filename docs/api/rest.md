@@ -33,7 +33,7 @@ Ops (`/metrics`, liveness) is on **9190**, its own listener.
 |---|---|
 | `GET /healthz` | Liveness. Unauthenticated. |
 | `GET /readyz` | Readiness; 503 while draining, so a load balancer stops routing before in-flight work finishes. |
-| `GET /version` | Build, role, contract version — and the **lockstep** answer: `server_version`, `target_server_version`, `server_compatibility`. Anything but `exact` means an evidence id minted here may not resolve there. From 1.6.0 it adds `server_configured`, false when `MUNARIUM_MATRIX_SERVER_URL` is unset (then `unknown` means "no Server configured", not "Server did not answer"), and `capabilities`, the management features this process serves: `operator-identity` on every role, and `reports`, `jobs` and `config-effective` on `control` and `all`. A Matrix without the field is 1.5.x. |
+| `GET /version` | Build, role, contract version — and the **lockstep** answer: `server_version`, `target_server_version`, `server_compatibility`. Anything but `exact` means an evidence id minted here may not resolve there. From 1.6.0 it adds `server_configured`, false when `MUNARIUM_MATRIX_SERVER_URL` is unset (then `unknown` means "no Server configured", not "Server did not answer"), and `capabilities`, the management features this process serves: `operator-identity` on every role, and `reports`, `jobs`, `config-effective` and `journal-refusals` (refusals are journaled and jobs carry their errors) on `control` and `all`. A Matrix without the field is 1.5.x. |
 | `GET /openapi.json`, `GET /docs` | This surface, machine- and human-readable. |
 
 ## Identity
@@ -189,7 +189,7 @@ an empty parameter is treated as absent.
 | `GET /v1/reports/checkpoints?source=` | Stored sync checkpoints. |
 | `GET /v1/reports/verifications` | The latest verification on record per query contract, metric view and data view: passed, failed, fingerprint and time. |
 | `GET /v1/reports/drift` | Assets whose latest successful apply came from an operator console (`via` `admin-ui`, `server-console` or `server-console-shared`) and that have not been applied again since, with the apply's `request_id`. |
-| `GET /v1/jobs?queue=&kind=&state=&source=&cursor=&limit=` | Jobs from both queue tables, newest first. `queue` is `sync` or `reconcile`, as in the queue report; `kind` is `sync`, `document`, `query-document` or `mapping`; `state` is `queued`, `running`, `done`, `failed` or `refused`; `source` matches a source, document source, query document or mapping name, with or without `@version`. `limit` 1 to 200, default 50. Pass `next_cursor` back as `cursor` for the next page; it is absent on the last. A job carries `error_code` and `error_message` where its table records the refusal; in this release that is the query-document job. |
+| `GET /v1/jobs?queue=&kind=&state=&source=&cursor=&limit=` | Jobs from both queue tables, newest first. `queue` is `sync` or `reconcile`, as in the queue report; `kind` is `sync`, `document`, `query-document` or `mapping`; `state` is `queued`, `running`, `done`, `failed` or `refused`; `source` matches a source, document source, query document or mapping name, with or without `@version`. `limit` 1 to 200, default 50. Pass `next_cursor` back as `cursor` for the next page; it is absent on the last. A failed or refused job carries `error_code` and `error_message` from its own columns (migration 0018), on both queues; a query-document job recorded before 1.6.0 falls back to its stored refusal. |
 | `GET /v1/jobs/{id}` | One job. Another tenant's job is the same `404` as one that does not exist. |
 | `GET /v1/config/effective` | Every `MUNARIUM_MATRIX_` setting the process runs with: `name` without the prefix, `value`, `default`, `source` (`environment` or `default`) and `class`. A `secret` setting's value is only `present` or `absent`: the database URL, the static tokens (with this tenant's token count by role) and `SERVER_TOKEN_REF` (with its reference when it has a reference form, and whether it resolves). A `file` setting is its path, with `detail` saying whether the file is present. A URL setting loses any user name, password, query string and fragment. `secret_references` lists each secret reference this tenant's applied data sources and document sources name, the assets that name it, and whether it resolves now; a value that does not have a reference form is counted, not shown. `ambient_credentials` names the AWS and Azure variables the adapters read, present or absent. The transport settings (`TLS`, `TLS_CERT_FILE`, `TLS_KEY_FILE`, `OUTBOUND_TLS`, `CA_BUNDLE_FILE`) are reported the same way: a mode, or a file path, never a certificate or key. `warnings` names test hooks that are set and each transport opt-out in force. No secret value is read into the response. |
 
@@ -223,8 +223,11 @@ refused before execution (a tool that is not declared, arguments that do not
 bind) is an `execute` row with `via = mcp`; its JSON-RPC answer is unchanged.
 A `403` from a role check is journaled under the caller's tenant with the
 code `forbidden`, on REST and gRPC writes and on management reads; that read
-row's kind is `read_journal`, `read_document_status`, `read_document_skips`
-or `read_document_denials`.
+row's kind is `read_journal`, `read_document_status`, `read_document_skips`,
+`read_document_denials`, or for the [management reads](#management--control-mgmt)
+`read_report_<name>` (`queues`, `activity`, `refusals`, `budgets`, `sync_runs`,
+`checkpoints`, `verifications`, `drift`), `read_jobs`, `read_job` or
+`read_effective_config`.
 
 Every row a REST, gRPC or MCP call journals, `ok` or refused, carries the
 caller's `x-munarium-request-id` as `request_id`, so a console can match its
