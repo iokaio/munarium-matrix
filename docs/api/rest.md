@@ -181,6 +181,35 @@ parameter value is customer data. An `execute` row carries `duration_ms` and,
 since 2026-08-30, `source_ms` and `seal_ms` — the two pieces of that time that
 are not Matrix's own (see *Where the time went* above).
 
+| Parameter | |
+|---|---|
+| `kind` | One journal kind, such as `apply`, `probe`, `execute` or `reconcile`. |
+| `source` | One source name, or a document source's `name@version`. |
+| `refusals` | `true` returns only rows with a refusal code. |
+| `limit` | 1 to 500; default 100. |
+
+**Refusals are journaled** from 1.6.0. A write refused anywhere, before or
+after it started, leaves a row with `outcome = refused`, its class and its
+`refusal_code`: probe, introspect, sync and mapping-run scheduling, verify,
+apply (`asset_invalid` when the YAML fails), promote, demote, rollback,
+planner questions, query-document runs, document-source administration, and
+execute, including refusals before the budget step on every plane that
+executes. A `403` from a role check is journaled under the caller's tenant
+with the code `forbidden`, on writes and on management reads; that read row's
+kind is `read_journal`, `read_document_status`, `read_document_skips` or
+`read_document_denials`. A `401` is not journaled, because there is no tenant
+to file it under; it is counted in `munarium_matrix_auth_refused_total`. A
+probe of an unreachable source and a planner answer that admitted nothing now
+carry the refusal's code. The workers journal every refused job and every
+reconcile pass with `via = scheduler` (`sync`, `document_sync`,
+`query_document_run`, `reconcile`), and a refused job keeps its code and
+message in its own `error_code` and `error_message` columns rather than in
+`run_id`. The journal codes that are not typed refusals are listed in
+[refusals in the journal](../errors.md#refusals-in-the-journal).
+
+The gRPC plane's own role check answers `PERMISSION_DENIED` without a journal
+row in 1.6.0; its execute refusals are journaled like REST's.
+
 ## Elsewhere
 
 `/admin` — the [operator console](../guides/admin-ui.md), `control` role only.

@@ -164,8 +164,18 @@ pub(crate) async fn enqueue(
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<JobAccepted>), ApiError> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    let asset = load_asset(&state, &caller.tenant, &name).await?;
+    let rec = crate::rest::op_record("enqueue_document_sync", None, "api").source(&name);
+    crate::rest::checked(&state, &caller, caller.require_rw(), rec.clone()).await?;
+    let result = enqueue_inner(&state, &caller, &name).await;
+    crate::rest::journal_on_error(&state, &caller, rec, result).await
+}
+
+async fn enqueue_inner(
+    state: &Arc<AppState>,
+    caller: &crate::state::Caller,
+    name: &str,
+) -> Result<(StatusCode, Json<JobAccepted>), ApiError> {
+    let asset = load_asset(state, &caller.tenant, name).await?;
     state.document_connectors.factory(asset.spec.connector)?;
     let asset_ref = asset.metadata.asset_ref();
     let job = state
@@ -199,8 +209,18 @@ pub(crate) async fn reset_pass(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let caller = auth(&state, &headers).await?;
-    caller.require_mgmt()?;
-    let asset = load_asset(&state, &caller.tenant, &name).await?;
+    let rec = crate::rest::op_record("reset_document_pass", None, "api").source(&name);
+    crate::rest::checked(&state, &caller, caller.require_mgmt(), rec.clone()).await?;
+    let result = reset_pass_inner(&state, &caller, &name).await;
+    crate::rest::journal_on_error(&state, &caller, rec, result).await
+}
+
+async fn reset_pass_inner(
+    state: &Arc<AppState>,
+    caller: &crate::state::Caller,
+    name: &str,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let asset = load_asset(state, &caller.tenant, name).await?;
     let key = DocumentSourceKey {
         tenant: caller.tenant.clone(),
         asset_ref: asset.metadata.asset_ref(),
@@ -237,7 +257,8 @@ pub(crate) async fn item_status(
     headers: HeaderMap,
 ) -> Result<Json<DocumentSourceItemStatus>, ApiError> {
     let caller = auth(&state, &headers).await?;
-    caller.require_mgmt()?;
+    let rec = crate::rest::op_record("read_document_status", None, "api").source(&name);
+    crate::rest::checked(&state, &caller, caller.require_mgmt(), rec).await?;
     let asset = load_asset(&state, &caller.tenant, &name).await?;
     let key = DocumentSourceKey {
         tenant: caller.tenant,
@@ -265,7 +286,8 @@ pub(crate) async fn list_skips(
     headers: HeaderMap,
 ) -> Result<Json<DocumentSkipPage>, ApiError> {
     let caller = auth(&state, &headers).await?;
-    caller.require_mgmt()?;
+    let rec = crate::rest::op_record("read_document_skips", None, "api").source(&name);
+    crate::rest::checked(&state, &caller, caller.require_mgmt(), rec).await?;
     let asset = load_asset(&state, &caller.tenant, &name).await?;
     let key = DocumentSourceKey {
         tenant: caller.tenant,
@@ -370,7 +392,8 @@ pub(crate) async fn list_denials(
     headers: HeaderMap,
 ) -> Result<Json<PendingDocumentDenials>, ApiError> {
     let caller = auth(&state, &headers).await?;
-    caller.require_mgmt()?;
+    let rec = crate::rest::op_record("read_document_denials", None, "api");
+    crate::rest::checked(&state, &caller, caller.require_mgmt(), rec).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 100) as usize;
     let mut events = state
         .store
@@ -395,7 +418,17 @@ pub(crate) async fn acknowledge_denial(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let caller = auth(&state, &headers).await?;
-    caller.require_mgmt()?;
+    let rec = crate::rest::op_record("ack_document_denial", Some(id.clone()), "api");
+    crate::rest::checked(&state, &caller, caller.require_mgmt(), rec.clone()).await?;
+    let result = acknowledge_inner(&state, &caller, id).await;
+    crate::rest::journal_on_error(&state, &caller, rec, result).await
+}
+
+async fn acknowledge_inner(
+    state: &Arc<AppState>,
+    caller: &crate::state::Caller,
+    id: String,
+) -> Result<Json<serde_json::Value>, ApiError> {
     if !id
         .strip_prefix("ddn-")
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())

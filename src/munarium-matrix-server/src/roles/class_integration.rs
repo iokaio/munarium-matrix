@@ -181,7 +181,7 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         is_query_document: false,
     };
     assert_eq!(
-        run_one_reconcile(&state, &mapping_job)
+        run_one_reconcile(&state, &mapping_job, &mut JobTrace::default())
             .await
             .unwrap_err()
             .code,
@@ -208,7 +208,10 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         ..mapping_job
     };
     assert_eq!(
-        run_one_reconcile(&state, &cdc_job).await.unwrap_err().code,
+        run_one_reconcile(&state, &cdc_job, &mut JobTrace::default())
+            .await
+            .unwrap_err()
+            .code,
         "cdc_class_credentials_not_supported"
     );
     let refusal = crate::rest::op_enqueue_sync(&state, &caller, "fixture", None, "test")
@@ -256,13 +259,17 @@ async fn two_classes_use_their_own_rows_and_evidence() {
             is_document: false,
             is_query_document: false,
         };
-        let refusal = run_one_sync(&state, &job).await.unwrap_err();
+        let refusal = run_one_sync(&state, &job, &mut JobTrace::default())
+            .await
+            .unwrap_err();
         assert_eq!(refusal.code, "sync_destination_not_isolated");
         let single_job = ClaimedJob {
             target: format!("fixture-{class}"),
             ..job
         };
-        run_one_sync(&state, &single_job).await.unwrap();
+        run_one_sync(&state, &single_job, &mut JobTrace::default())
+            .await
+            .unwrap();
         let queued = store
             .enqueue_mapping(&tenant, &format!("class-mapping-{class}"), class)
             .await
@@ -274,9 +281,33 @@ async fn two_classes_use_their_own_rows_and_evidence() {
             .unwrap();
         assert_eq!(mapping_job.id, queued);
         assert_eq!(mapping_job.entity, class);
-        run_one_reconcile(&state, &mapping_job).await.unwrap();
+        let mut trace = JobTrace::default();
+        run_one_reconcile(&state, &mapping_job, &mut trace)
+            .await
+            .unwrap();
+        // The pass is journaled (1.6.0), and the trace names the run it
+        // opened so the job row can carry it.
+        assert!(trace.journaled);
+        assert!(trace
+            .run_id
+            .as_deref()
+            .is_some_and(|r| r.starts_with("mrn-")));
+        let reconciles = store
+            .list_journal(
+                &tenant,
+                &munarium_matrix_store::journal::JournalQuery {
+                    kind: Some("reconcile".into()),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reconciles.iter().any(|r| r.outcome == "ok"
+            && r.asset_ref.as_deref() == Some(format!("class-mapping-{class}").as_str())
+            && r.via.as_deref() == Some("scheduler")));
         store
-            .finish_mapping_job(&queued, "done", None)
+            .finish_mapping_job(&queued, "done", trace.run_id.as_deref(), None)
             .await
             .unwrap();
     }

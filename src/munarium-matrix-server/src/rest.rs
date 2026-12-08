@@ -13,6 +13,13 @@
 //!   validate, journal, healthdata) are not: they change nothing, and
 //!   journaling them would bury the writes an auditor came for. This line used
 //!   to say "every request", which was never true of any route but apply.
+//! - **Every refusal of a write is journaled too** (1.6.0), with its class and
+//!   code, through [`journal_on_error`]: a role check's 403, an asset that
+//!   failed validation, a name that does not exist, and every typed refusal
+//!   raised before the operation's own journal call. So is a 403 from a role
+//!   check on a management read. A 401 is not, because an unauthenticated
+//!   caller has no tenant to file it under; it is counted in
+//!   `munarium_matrix_auth_refused_total` instead.
 
 use crate::state::{AppState, Caller};
 use axum::extract::{Path, Query, State};
@@ -97,7 +104,19 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// when one is sent ([`crate::operator`]). Plain identity headers are never
 /// read.
 pub(crate) async fn auth(state: &AppState, headers: &HeaderMap) -> ApiResult<Caller> {
-    Ok(crate::operator::authenticate(state, headers).await?)
+    crate::operator::authenticate(state, headers)
+        .await
+        .map_err(|p| {
+            // Refused before there is a caller, so there is no tenant to
+            // journal it under. Counted, by status, so a flood of bad tokens
+            // is visible without a journal row per attempt.
+            let status = p.status.to_string();
+            state.metrics.inc(
+                "munarium_matrix_auth_refused_total",
+                &[("status", status.as_str())],
+            );
+            ApiError::from(p)
+        })
 }
 
 /// The plane a journal row came in on.
@@ -261,8 +280,10 @@ async fn apply_asset(
     yaml: String,
 ) -> ApiResult<Json<ApplyResponse>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    op_apply_asset(&state, &caller, &yaml, request_id(&headers), VIA_API)
+    let rid = request_id(&headers);
+    let rec = op_record("apply", rid.clone(), VIA_API);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
+    op_apply_asset(&state, &caller, &yaml, rid, VIA_API)
         .await
         .map(Json)
 }
@@ -274,6 +295,23 @@ async fn apply_asset(
 /// changed, and it belongs in the same journal column an API caller's
 /// correlation id would occupy — one place to look, rather than two.
 pub(crate) async fn op_apply_asset(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    yaml: &str,
+    request_id: Option<String>,
+    via: &str,
+) -> ApiResult<ApplyResponse> {
+    let mut rec = op_record("apply", request_id.clone(), via);
+    // Name the asset on a refused row when the YAML parses far enough to say
+    // which one; an apply that does not parse names none.
+    if let Ok(asset) = parse_asset(yaml) {
+        rec = rec.asset(asset.asset_ref());
+    }
+    let result = apply_asset_inner(state, caller, yaml, request_id, via).await;
+    journal_on_error(state, caller, rec, result).await
+}
+
+async fn apply_asset_inner(
     state: &Arc<AppState>,
     caller: &Caller,
     yaml: &str,
@@ -532,7 +570,8 @@ async fn list_journal(
     headers: HeaderMap,
 ) -> ApiResult<Json<JournalListResponse>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_mgmt()?;
+    let rec = op_record("read_journal", request_id(&headers), VIA_API);
+    checked(&state, &caller, caller.require_mgmt(), rec).await?;
     let q = JournalQuery {
         kind: p.kind,
         source_name: p.source,
@@ -700,6 +739,84 @@ async fn journal_outcome(
     }
 }
 
+/// The refusal class a non-refusal problem is journaled under, from its
+/// status. The six classes are the registry's, so `?refusals=true` and a
+/// reader filtering by class treat these rows like typed refusals.
+fn class_for_status(status: u16) -> &'static str {
+    match status {
+        401 | 403 => "denied",
+        404 => "not_covered",
+        429 => "exhausted",
+        _ => "invalid",
+    }
+}
+
+/// Mark `rec` with how `err` ended the operation (1.6.0).
+///
+/// A typed refusal is journaled with its own class and code. A problem that
+/// is not one (a role check's `forbidden`, `asset_invalid`, `not_found`,
+/// `conflict`) is journaled as refused with its slug as the code and a class
+/// from its status. A 5xx that is not a typed refusal broke rather than
+/// refused: it is journaled as `failed`, with no code.
+pub(crate) fn journal_failure(rec: JournalRecord, err: &ApiError) -> JournalRecord {
+    let p = &err.0;
+    if let Some(r) = p
+        .refusal
+        .as_ref()
+        .and_then(|v| serde_json::from_value::<Refusal>(v.clone()).ok())
+    {
+        return rec.refused(&r);
+    }
+    if p.status >= 500 {
+        return rec.failed();
+    }
+    let slug = p
+        .problem_type
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .replace('-', "_");
+    rec.refused_as(class_for_status(p.status), &slug)
+}
+
+/// Journal `result` when it is an error, then hand it back unchanged.
+///
+/// `rec` describes the operation (kind, source or asset, request id, `via`);
+/// its outcome is replaced by [`journal_failure`]. Every `op_*` wraps its body
+/// in this, so a refusal raised anywhere before the operation's own journal
+/// call still leaves a row, and the console and `/v1` journal it alike.
+pub(crate) async fn journal_on_error<T>(
+    state: &AppState,
+    caller: &Caller,
+    rec: JournalRecord,
+    result: ApiResult<T>,
+) -> ApiResult<T> {
+    if let Err(e) = &result {
+        journal_outcome(state, caller, journal_failure(rec, e)).await;
+    }
+    result
+}
+
+/// A role check whose 403 is journaled with the caller's tenant (1.6.0).
+///
+/// `check` is `caller.require_rw()` or `caller.require_mgmt()`; `rec` names
+/// the operation that was refused.
+pub(crate) async fn checked(
+    state: &AppState,
+    caller: &Caller,
+    check: Result<(), Problem>,
+    rec: JournalRecord,
+) -> ApiResult<()> {
+    journal_on_error(state, caller, rec, check.map_err(ApiError::from)).await
+}
+
+/// The record a refused operation is journaled under.
+pub(crate) fn op_record(kind: &str, request_id: Option<String>, via: &str) -> JournalRecord {
+    JournalRecord::new(kind, "refused")
+        .request(request_id)
+        .via(via)
+}
+
 /// `POST /v1/contracts/{name}/execute` — run one verified query contract.
 ///
 /// The turn path. The caller holds the other end of the deadline, which is why
@@ -711,9 +828,11 @@ async fn execute_contract(
     Json(intent): Json<munarium_matrix_types::contract::QueryIntent>,
 ) -> ApiResult<Response> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
+    let rec = op_record("execute", request_id(&headers), VIA_API).asset(&name);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
     // The body lives in `execute.rs`, shared with the gRPC plane, so the two
-    // cannot diverge. REST has no progress to report.
+    // cannot diverge. It journals its own refusals. REST has no progress to
+    // report.
     let (block, report) = crate::execute::execute_intent_timed(
         &state,
         &caller,
@@ -767,14 +886,25 @@ async fn verify_semantic_view(
     kind: &str,
 ) -> ApiResult<Json<VerifyResponse>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
+    let rec = op_record("verify", request_id(&headers), VIA_API).asset(&name);
+    checked(&state, &caller, caller.require_rw(), rec.clone()).await?;
+    let result = verify_semantic_view_inner(&state, &caller, &name, &headers, kind).await;
+    journal_on_error(&state, &caller, rec, result).await
+}
 
-    let doc = crate::runtime::load_semantic_view(&state, &caller.tenant, &name, Some(kind)).await?;
+async fn verify_semantic_view_inner(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    headers: &HeaderMap,
+    kind: &str,
+) -> ApiResult<Json<VerifyResponse>> {
+    let doc = crate::runtime::load_semantic_view(state, &caller.tenant, name, Some(kind)).await?;
     let view = doc.as_view();
-    let source = crate::runtime::load_data_source(&state, &caller.tenant, view.source()).await?;
+    let source = crate::runtime::load_data_source(state, &caller.tenant, view.source()).await?;
     let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
     let class = class_for_verification(&classes, &source.metadata.name)?;
-    let wiring = crate::runtime::wire_for_class(&state, source, class).await?;
+    let wiring = crate::runtime::wire_for_class(state, source, class).await?;
     let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = std::collections::BTreeMap::new();
 
@@ -825,12 +955,12 @@ async fn verify_semantic_view(
         .await
         .map_err(|e| Refusal::source_unavailable(format!("verification store: {e}")))?;
     journal_outcome(
-        &state,
-        &caller,
+        state,
+        caller,
         JournalRecord::new("verify", if failed == 0 { "ok" } else { "failed" })
             .asset(view.asset_ref())
             .source(&wiring.source.metadata.name)
-            .request(request_id(&headers))
+            .request(request_id(headers))
             .via("api")
             .rows(outcome.questions.len()),
     )
@@ -867,8 +997,10 @@ async fn verify_contract(
     headers: HeaderMap,
 ) -> ApiResult<Json<VerifyResponse>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    op_verify_contract(&state, &caller, &name, request_id(&headers), VIA_API)
+    let rid = request_id(&headers);
+    let rec = op_record("verify", rid.clone(), VIA_API).asset(&name);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
+    op_verify_contract(&state, &caller, &name, rid, VIA_API)
         .await
         .map(Json)
 }
@@ -880,6 +1012,18 @@ async fn verify_contract(
 /// action as a note there rather than as a button that would 404. On `all`
 /// — the laptop and a single-container deployment — both are in one process.
 pub(crate) async fn op_verify_contract(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    request_id: Option<String>,
+    via: &str,
+) -> ApiResult<VerifyResponse> {
+    let rec = op_record("verify", request_id.clone(), via).asset(name);
+    let result = verify_contract_inner(state, caller, name, request_id, via).await;
+    journal_on_error(state, caller, rec, result).await
+}
+
+async fn verify_contract_inner(
     state: &Arc<AppState>,
     caller: &Caller,
     name: &str,
@@ -990,8 +1134,10 @@ async fn probe_source(
     headers: HeaderMap,
 ) -> ApiResult<Json<ProbeResponse>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    op_probe(&state, &caller, &name, request_id(&headers), VIA_API)
+    let rid = request_id(&headers);
+    let rec = op_record("probe", rid.clone(), VIA_API).source(&name);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
+    op_probe(&state, &caller, &name, rid, VIA_API)
         .await
         .map(Json)
 }
@@ -1009,6 +1155,18 @@ pub(crate) async fn op_probe(
     request_id: Option<String>,
     via: &str,
 ) -> ApiResult<ProbeResponse> {
+    let rec = op_record("probe", request_id.clone(), via).source(name);
+    let result = probe_inner(state, caller, name, request_id, via).await;
+    journal_on_error(state, caller, rec, result).await
+}
+
+async fn probe_inner(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    request_id: Option<String>,
+    via: &str,
+) -> ApiResult<ProbeResponse> {
     let name = name.to_string();
     // Load first, so a typo is a 404 rather than a connection attempt.
     let source = crate::runtime::load_data_source(state, &caller.tenant, &name).await?;
@@ -1018,6 +1176,7 @@ pub(crate) async fn op_probe(
     let result = wiring.adapter.probe().await;
     let elapsed = started.elapsed().as_millis() as u64;
 
+    let mut unreachable = None;
     let response = match result {
         Ok(p) => ProbeResponse {
             source: name.clone(),
@@ -1029,23 +1188,29 @@ pub(crate) async fn op_probe(
         // A refusal is an ANSWER here, not an error: "unreachable, and here is
         // the typed reason" is exactly what an operator asked for. Returning
         // 503 would make a working probe look like a broken endpoint.
-        Err(refusal) => ProbeResponse {
-            source: name.clone(),
-            reachable: false,
-            latency_ms: Some(elapsed),
-            breaker: "closed".into(),
-            detail: Some(refusal.message.clone()),
-        },
+        Err(refusal) => {
+            let response = ProbeResponse {
+                source: name.clone(),
+                reachable: false,
+                latency_ms: Some(elapsed),
+                breaker: "closed".into(),
+                detail: Some(refusal.message.clone()),
+            };
+            unreachable = Some(refusal);
+            response
+        }
     };
-    journal_outcome(
-        state,
-        caller,
-        JournalRecord::new("probe", if response.reachable { "ok" } else { "refused" })
-            .source(&name)
-            .request(request_id)
-            .via(via),
-    )
-    .await;
+    let rec = JournalRecord::new("probe", if response.reachable { "ok" } else { "refused" })
+        .source(&name)
+        .request(request_id)
+        .via(via);
+    // An unreachable source is journaled with the refusal that said so, so a
+    // refused probe row carries a code like every other refusal (1.6.0).
+    let rec = match &unreachable {
+        Some(r) => rec.refused(r),
+        None => rec,
+    };
+    journal_outcome(state, caller, rec).await;
     Ok(response)
 }
 
@@ -1066,14 +1231,28 @@ async fn introspect_source(
     headers: HeaderMap,
 ) -> ApiResult<Json<IntrospectResponse>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    op_introspect(&state, &caller, &name, request_id(&headers), VIA_API)
+    let rid = request_id(&headers);
+    let rec = op_record("introspect", rid.clone(), VIA_API).source(&name);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
+    op_introspect(&state, &caller, &name, rid, VIA_API)
         .await
         .map(Json)
 }
 
 /// The body `/v1` and the admin console share. See [`op_probe`].
 pub(crate) async fn op_introspect(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    request_id: Option<String>,
+    via: &str,
+) -> ApiResult<IntrospectResponse> {
+    let rec = op_record("introspect", request_id.clone(), via).source(name);
+    let result = introspect_inner(state, caller, name, request_id, via).await;
+    journal_on_error(state, caller, rec, result).await
+}
+
+async fn introspect_inner(
     state: &Arc<AppState>,
     caller: &Caller,
     name: &str,
@@ -1160,14 +1339,28 @@ async fn enqueue_sync(
     headers: HeaderMap,
 ) -> ApiResult<Json<JobAccepted>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    op_enqueue_sync(&state, &caller, &name, request_id(&headers), VIA_API)
+    let rid = request_id(&headers);
+    let rec = op_record("schedule_sync", rid.clone(), VIA_API).source(&name);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
+    op_enqueue_sync(&state, &caller, &name, rid, VIA_API)
         .await
         .map(Json)
 }
 
 /// The body `/v1` and the admin console share. See [`op_probe`].
 pub(crate) async fn op_enqueue_sync(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    request_id: Option<String>,
+    via: &str,
+) -> ApiResult<JobAccepted> {
+    let rec = op_record("schedule_sync", request_id.clone(), via).source(name);
+    let result = enqueue_sync_inner(state, caller, name, request_id, via).await;
+    journal_on_error(state, caller, rec, result).await
+}
+
+async fn enqueue_sync_inner(
     state: &Arc<AppState>,
     caller: &Caller,
     name: &str,
@@ -1234,7 +1427,19 @@ async fn planner_ask(
     Json(req): Json<PlannerAskRequest>,
 ) -> ApiResult<Json<PlannerAskResponse>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
+    let rec = op_record("planner_ask", request_id(&headers), VIA_API).source(&name);
+    checked(&state, &caller, caller.require_rw(), rec.clone()).await?;
+    let result = planner_ask_inner(&state, &caller, name, &headers, req).await;
+    journal_on_error(&state, &caller, rec, result).await
+}
+
+async fn planner_ask_inner(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: String,
+    headers: &HeaderMap,
+    req: PlannerAskRequest,
+) -> ApiResult<Json<PlannerAskResponse>> {
     if req.question.trim().is_empty() {
         return Err(Refusal::invalid(
             "question_required",
@@ -1254,9 +1459,9 @@ async fn planner_ask(
         }
     };
 
-    let source = crate::runtime::load_data_source(&state, &caller.tenant, &name).await?;
+    let source = crate::runtime::load_data_source(state, &caller.tenant, &name).await?;
     crate::runtime::require_unclassified_source(&source)?;
-    let wiring = crate::runtime::wire_source(&state, source).await?;
+    let wiring = crate::runtime::wire_source(state, source).await?;
     // The spec comes from the APPLIED asset, never from the request: a caller
     // naming its own space or its own allowlist would be choosing what it is
     // allowed to do.
@@ -1338,22 +1543,24 @@ async fn planner_ask(
     let outcome = asked?;
 
     let described = outcome.describe();
-    journal_outcome(
-        &state,
-        &caller,
-        JournalRecord::new(
-            "planner_ask",
-            if outcome.admitted_sql.is_some() {
-                "ok"
-            } else {
-                "refused"
-            },
-        )
-        .source(&name)
-        .request(request_id(&headers))
-        .via(VIA_API),
+    let rec = JournalRecord::new(
+        "planner_ask",
+        if outcome.admitted_sql.is_some() {
+            "ok"
+        } else {
+            "refused"
+        },
     )
-    .await;
+    .source(&name)
+    .request(request_id(headers))
+    .via(VIA_API);
+    // A planner answer that admitted nothing carries the refusal that said
+    // why; the row carries its code (1.6.0).
+    let rec = match (&outcome.admitted_sql, &outcome.refusal) {
+        (None, Some(r)) => rec.refused(r),
+        _ => rec,
+    };
+    journal_outcome(state, caller, rec).await;
 
     Ok(Json(PlannerAskResponse {
         source: name,
@@ -1380,14 +1587,28 @@ async fn enqueue_mapping(
     headers: HeaderMap,
 ) -> ApiResult<Json<JobAccepted>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    op_enqueue_mapping(&state, &caller, &name, request_id(&headers), VIA_API)
+    let rid = request_id(&headers);
+    let rec = op_record("schedule_reconcile", rid.clone(), VIA_API).asset(&name);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
+    op_enqueue_mapping(&state, &caller, &name, rid, VIA_API)
         .await
         .map(Json)
 }
 
 /// The body `/v1` and the admin console share. See [`op_probe`].
 pub(crate) async fn op_enqueue_mapping(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    request_id: Option<String>,
+    via: &str,
+) -> ApiResult<JobAccepted> {
+    let rec = op_record("schedule_reconcile", request_id.clone(), via).asset(name);
+    let result = enqueue_mapping_inner(state, caller, name, request_id, via).await;
+    journal_on_error(state, caller, rec, result).await
+}
+
+async fn enqueue_mapping_inner(
     state: &Arc<AppState>,
     caller: &Caller,
     name: &str,
@@ -1584,8 +1805,10 @@ async fn promote_mapping(
     Json(req): Json<PromoteRequest>,
 ) -> ApiResult<Json<PromotionStatus>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    op_promote(&state, &caller, &name, &req, request_id(&headers), VIA_API)
+    let rid = request_id(&headers);
+    let rec = op_record("promote", rid.clone(), VIA_API).asset(&name);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
+    op_promote(&state, &caller, &name, &req, rid, VIA_API)
         .await
         .map(Json)
 }
@@ -1593,6 +1816,19 @@ async fn promote_mapping(
 /// The body `/v1` and the admin console share. See [`op_probe`]. Every gate is
 /// checked in here, so the console cannot promote past one.
 pub(crate) async fn op_promote(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    req: &PromoteRequest,
+    request_id: Option<String>,
+    via: &str,
+) -> ApiResult<PromotionStatus> {
+    let rec = op_record("promote", request_id.clone(), via).asset(name);
+    let result = promote_inner(state, caller, name, req, request_id, via).await;
+    journal_on_error(state, caller, rec, result).await
+}
+
+async fn promote_inner(
     state: &Arc<AppState>,
     caller: &Caller,
     name: &str,
@@ -1732,14 +1968,29 @@ async fn demote_mapping(
     Json(req): Json<DecisionRequest>,
 ) -> ApiResult<Json<PromotionStatus>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
-    op_demote(&state, &caller, &name, &req, request_id(&headers), VIA_API)
+    let rid = request_id(&headers);
+    let rec = op_record("demote", rid.clone(), VIA_API).asset(&name);
+    checked(&state, &caller, caller.require_rw(), rec).await?;
+    op_demote(&state, &caller, &name, &req, rid, VIA_API)
         .await
         .map(Json)
 }
 
 /// The body `/v1` and the admin console share. See [`op_probe`].
 pub(crate) async fn op_demote(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    req: &DecisionRequest,
+    request_id: Option<String>,
+    via: &str,
+) -> ApiResult<PromotionStatus> {
+    let rec = op_record("demote", request_id.clone(), via).asset(name);
+    let result = demote_inner(state, caller, name, req, request_id, via).await;
+    journal_on_error(state, caller, rec, result).await
+}
+
+async fn demote_inner(
     state: &Arc<AppState>,
     caller: &Caller,
     name: &str,
@@ -1785,13 +2036,25 @@ async fn rollback_mapping(
     Json(req): Json<DecisionRequest>,
 ) -> ApiResult<Json<RollbackResponse>> {
     let caller = auth(&state, &headers).await?;
-    caller.require_rw()?;
+    let rec = op_record("rollback", request_id(&headers), VIA_API).asset(&name);
+    checked(&state, &caller, caller.require_rw(), rec.clone()).await?;
+    let result = rollback_inner(&state, &caller, name, &headers, req).await;
+    journal_on_error(&state, &caller, rec, result).await
+}
+
+async fn rollback_inner(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: String,
+    headers: &HeaderMap,
+    req: DecisionRequest,
+) -> ApiResult<Json<RollbackResponse>> {
     if req.decision_id.trim().is_empty() {
         return Err(Refusal::invalid("decision_required", "a rollback needs a decision id").into());
     }
-    let mapping = load_mapping(&state, &caller.tenant, &name).await?;
+    let mapping = load_mapping(state, &caller.tenant, &name).await?;
     let mapping_ref = mapping.metadata.asset_ref();
-    let server = crate::runtime::open_server_client(&state)?;
+    let server = crate::runtime::open_server_client(state)?;
     let rows = state
         .store
         .proposals_for_mapping(&caller.tenant, &mapping_ref)
@@ -1801,7 +2064,7 @@ async fn rollback_mapping(
         .filter(|r| r.rolled_back_by.is_none() && r.claim_type != "correction")
         .map(crate::proposals::to_record)
         .collect();
-    let ledger = crate::proposals::StoreLedger { state: &state };
+    let ledger = crate::proposals::StoreLedger { state };
     let out = munarium_matrix_workers::rollback(
         server.as_ref(),
         &munarium_matrix_workers::RollbackRequest {
@@ -1821,11 +2084,11 @@ async fn rollback_mapping(
             .await?;
     }
     journal_outcome(
-        &state,
-        &caller,
+        state,
+        caller,
         JournalRecord::new("rollback", "ok")
             .asset(&mapping_ref)
-            .request(request_id(&headers))
+            .request(request_id(headers))
             .via("api")
             .rows(out.superseded as usize),
     )
@@ -1966,6 +2229,9 @@ pub fn router(state: Arc<AppState>) -> Router {
 
     app.with_state(state)
 }
+
+#[cfg(test)]
+mod refusal_journal;
 
 #[cfg(test)]
 mod tests {
@@ -2521,5 +2787,70 @@ mod tests {
 
         let over: ApiError = Refusal::budget_exceeded("no budget").into();
         assert_eq!(over.0.status, 429);
+    }
+
+    /// How a failed operation is journaled: a typed refusal keeps its own
+    /// class and code, a non-refusal problem is refused under its slug, and
+    /// a 5xx that is not a refusal is `failed` with no code, so the
+    /// refusals filter leaves it out.
+    #[test]
+    fn a_failure_is_journaled_by_its_kind() {
+        let rec = || JournalRecord::new("probe", "ok");
+        let typed = journal_failure(rec(), &ApiError::from(Refusal::budget_exceeded("spent")));
+        assert_eq!(typed.outcome, "refused");
+        assert_eq!(typed.refusal_class.as_deref(), Some("exhausted"));
+        assert_eq!(typed.refusal_code.as_deref(), Some("budget_exceeded"));
+
+        let role = journal_failure(
+            rec(),
+            &ApiError::from(Caller::new("acme", "ro").require_rw().unwrap_err()),
+        );
+        assert_eq!(role.outcome, "refused");
+        assert_eq!(role.refusal_class.as_deref(), Some("denied"));
+        assert_eq!(role.refusal_code.as_deref(), Some("forbidden"));
+
+        let mut invalid = Problem::new("asset-invalid", 422, "asset failed validation", "1");
+        invalid.refusal = Some(serde_json::json!([{ "rule": "x" }]));
+        let invalid = journal_failure(rec(), &ApiError(invalid));
+        assert_eq!(invalid.refusal_class.as_deref(), Some("invalid"));
+        assert_eq!(invalid.refusal_code.as_deref(), Some("asset_invalid"));
+
+        let missing = journal_failure(
+            rec(),
+            &ApiError::from(munarium_matrix_store::StoreError::NotFound {
+                kind: "DocumentSource",
+                id: "x".into(),
+            }),
+        );
+        assert_eq!(missing.refusal_class.as_deref(), Some("not_covered"));
+        assert_eq!(missing.refusal_code.as_deref(), Some("not_found"));
+
+        let broken = journal_failure(
+            rec(),
+            &ApiError(Problem::new("storage", 500, "storage error", "down")),
+        );
+        assert_eq!(broken.outcome, "failed");
+        assert!(broken.refusal_code.is_none() && broken.refusal_class.is_none());
+    }
+
+    /// Every write route checks its role through [`checked`], so a 403 is
+    /// journaled. Read from the source, because a route that calls
+    /// `require_rw()?` directly is exactly the defect (1.5.3 journaled no
+    /// role refusal at all).
+    #[test]
+    fn every_role_check_on_a_route_is_journaled() {
+        for (file, src) in [
+            ("rest.rs", include_str!("rest.rs")),
+            ("document_sources.rs", include_str!("document_sources.rs")),
+            ("query_documents.rs", include_str!("query_documents.rs")),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for bare in ["caller.require_rw()?", "caller.require_mgmt()?"] {
+                assert!(
+                    !code.contains(bare),
+                    "{file}: a role check that is not journaled: {bare}"
+                );
+            }
+        }
     }
 }

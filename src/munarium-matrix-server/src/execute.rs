@@ -10,6 +10,11 @@
 //!
 //! `progress` is called at each stage. REST passes a no-op; gRPC turns each
 //! call into a `Progress` event on the stream.
+//!
+//! Every refusal is journaled (1.6.0), including the ones raised before the
+//! budget step: a tenant mismatch, a contract or source that does not load, a
+//! class that cannot be chosen, a source that cannot be wired. Before, only a
+//! refusal at or after the budget left a row.
 
 use crate::rest::{class_for_intent, dialect_of, pinned_domains, source_was_touched};
 use crate::state::{AppState, Caller};
@@ -84,10 +89,11 @@ pub async fn execute_intent_timed(
     // match the token's, or a caller could seal evidence into someone else's
     // tenant by editing a field.
     if intent.authorization.tenant != caller.tenant {
-        return Err(Refusal::policy_denied(format!(
+        let refusal = Refusal::policy_denied(format!(
             "the intent's authorization snapshot names tenant '{}' but this token is for '{}'",
             intent.authorization.tenant, caller.tenant
-        )));
+        ));
+        return Err(refuse_early(state, caller, name, request_id, via, refusal).await);
     }
 
     // A semantic intent names a metric view, not a contract; the same
@@ -114,9 +120,9 @@ pub async fn execute_document_section(
     historical: bool,
 ) -> Result<munarium_matrix_workers::query::Traced, Refusal> {
     if intent.authorization.tenant != caller.tenant || intent.kind != IntentKind::StructuredQuery {
-        return Err(Refusal::policy_denied(
-            "query-document section has an invalid tenant or intent kind",
-        ));
+        let refusal =
+            Refusal::policy_denied("query-document section has an invalid tenant or intent kind");
+        return Err(refuse_early(state, caller, name, None, "query-document", refusal).await);
     }
     execute_structured_intent(
         state,
@@ -148,30 +154,38 @@ async fn execute_structured_intent(
     )>,
     mut progress: impl FnMut(&'static str),
 ) -> Result<(munarium_matrix_workers::query::Traced, ExecuteReport), Refusal> {
-    progress("loading");
-    let contract = crate::runtime::load_contract(state, &caller.tenant, name).await?;
-    progress("wiring");
-    let source =
-        crate::runtime::load_data_source(state, &caller.tenant, &contract.spec.source).await?;
+    let prepared = async {
+        progress("loading");
+        let contract = crate::runtime::load_contract(state, &caller.tenant, name).await?;
+        progress("wiring");
+        let source =
+            crate::runtime::load_data_source(state, &caller.tenant, &contract.spec.source).await?;
 
-    let class = if let Some((name, document, _, _)) = document_class {
-        munarium_matrix_workers::query_document::select_source_class(
-            &source.spec.authorization,
-            name,
-            document,
-            &intent.authorization,
-        )?
-    } else {
-        let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
-        class_for_intent(&classes, &intent.authorization)?.clone()
-    };
-    let wiring = crate::runtime::wire_for_class(state, source, &class).await?;
-    let dialect = dialect_of(wiring.adapter.as_ref())?;
-    if let Some((_, _, section, true)) = document_class {
-        munarium_matrix_workers::query_document::check_compiled_history(
-            &contract, section, &dialect,
-        )?;
+        let class = if let Some((name, document, _, _)) = document_class {
+            munarium_matrix_workers::query_document::select_source_class(
+                &source.spec.authorization,
+                name,
+                document,
+                &intent.authorization,
+            )?
+        } else {
+            let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
+            class_for_intent(&classes, &intent.authorization)?.clone()
+        };
+        let wiring = crate::runtime::wire_for_class(state, source, &class).await?;
+        let dialect = dialect_of(wiring.adapter.as_ref())?;
+        if let Some((_, _, section, true)) = document_class {
+            munarium_matrix_workers::query_document::check_compiled_history(
+                &contract, section, &dialect,
+            )?;
+        }
+        Ok::<_, Refusal>((contract, class, wiring, dialect))
     }
+    .await;
+    let (contract, class, wiring, dialect) = match prepared {
+        Ok(p) => p,
+        Err(r) => return Err(refuse_early(state, caller, name, request_id, via, r).await),
+    };
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
 
     let ctx = munarium_matrix_workers::ExecuteContext {
@@ -198,7 +212,7 @@ async fn execute_structured_intent(
     // --- Budget. Reserved BEFORE the source is touched, because a ceiling
     // enforced after the work is a report, not a ceiling.
     progress("budget");
-    let reservation = match state
+    let budget = match state
         .store
         .reserve_budget(
             &caller.tenant,
@@ -207,8 +221,14 @@ async fn execute_structured_intent(
             wiring.source.spec.limits.budget_per_hour,
         )
         .await
-        .map_err(|e| Refusal::source_unavailable(format!("budget store: {e}")))?
     {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let r = Refusal::source_unavailable(format!("budget store: {e}"));
+            return Err(refuse_early(state, caller, name, request_id, via, r).await);
+        }
+    };
+    let reservation = match budget {
         munarium_matrix_store::BudgetOutcome::Granted(r) => Some(r),
         munarium_matrix_store::BudgetOutcome::Unlimited => None,
         munarium_matrix_store::BudgetOutcome::Exhausted {
@@ -470,15 +490,24 @@ async fn execute_metric_intent(
     via: &'static str,
     mut progress: impl FnMut(&'static str),
 ) -> Result<(EvidenceBlock, ExecuteReport), Refusal> {
-    progress("loading");
-    let doc = crate::runtime::load_semantic_view(state, &caller.tenant, name, None).await?;
+    let prepared = async {
+        progress("loading");
+        let doc = crate::runtime::load_semantic_view(state, &caller.tenant, name, None).await?;
+        progress("wiring");
+        let source =
+            crate::runtime::load_data_source(state, &caller.tenant, doc.as_view().source()).await?;
+        let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
+        let class = class_for_intent(&classes, &intent.authorization)?.clone();
+        let wiring = crate::runtime::wire_for_class(state, source, &class).await?;
+        let dialect = dialect_of(wiring.adapter.as_ref())?;
+        Ok::<_, Refusal>((doc, class, wiring, dialect))
+    }
+    .await;
+    let (doc, class, wiring, dialect) = match prepared {
+        Ok(p) => p,
+        Err(r) => return Err(refuse_early(state, caller, name, request_id, via, r).await),
+    };
     let view = doc.as_view();
-    progress("wiring");
-    let source = crate::runtime::load_data_source(state, &caller.tenant, view.source()).await?;
-    let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
-    let class = class_for_intent(&classes, &intent.authorization)?;
-    let wiring = crate::runtime::wire_for_class(state, source, class).await?;
-    let dialect = dialect_of(wiring.adapter.as_ref())?;
     let domains = std::collections::BTreeMap::new();
 
     let ctx = munarium_matrix_workers::ExecuteContext {
@@ -505,16 +534,20 @@ async fn execute_metric_intent(
     // The fingerprint a passing verification recorded. A failing latest
     // record counts as none: the last word on the definition is that it no
     // longer answers as it did.
-    let verified = state
+    let verified = match state
         .store
         .latest_metric_verification(&caller.tenant, view.kind(), view.name(), view.version())
         .await
-        .map_err(|e| Refusal::source_unavailable(format!("verification store: {e}")))?
-        .filter(|v| v.failed == 0)
-        .map(|v| v.fingerprint);
+    {
+        Ok(v) => v.filter(|v| v.failed == 0).map(|v| v.fingerprint),
+        Err(e) => {
+            let r = Refusal::source_unavailable(format!("verification store: {e}"));
+            return Err(refuse_early(state, caller, name, request_id, via, r).await);
+        }
+    };
 
     progress("budget");
-    let reservation = match state
+    let budget = match state
         .store
         .reserve_budget(
             &caller.tenant,
@@ -523,8 +556,14 @@ async fn execute_metric_intent(
             wiring.source.spec.limits.budget_per_hour,
         )
         .await
-        .map_err(|e| Refusal::source_unavailable(format!("budget store: {e}")))?
     {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let r = Refusal::source_unavailable(format!("budget store: {e}"));
+            return Err(refuse_early(state, caller, name, request_id, via, r).await);
+        }
+    };
+    let reservation = match budget {
         munarium_matrix_store::BudgetOutcome::Granted(r) => Some(r),
         munarium_matrix_store::BudgetOutcome::Unlimited => None,
         munarium_matrix_store::BudgetOutcome::Exhausted {
@@ -630,6 +669,30 @@ pub fn rows_of(block: &EvidenceBlock) -> usize {
         EvidenceBlock::Count { .. } => 1,
         _ => 0,
     }
+}
+
+/// Journal a refusal raised before the budget step and hand it back. The row
+/// names the contract or view as the caller asked for it, because the asset
+/// may not have loaded.
+async fn refuse_early(
+    state: &AppState,
+    caller: &Caller,
+    name: &str,
+    request_id: Option<String>,
+    via: &str,
+    refusal: Refusal,
+) -> Refusal {
+    journal(
+        state,
+        caller,
+        JournalRecord::new("execute", "refused")
+            .asset(name)
+            .request(request_id)
+            .via(via)
+            .refused(&refusal),
+    )
+    .await;
+    refusal
 }
 
 async fn journal(state: &AppState, caller: &Caller, rec: JournalRecord) {

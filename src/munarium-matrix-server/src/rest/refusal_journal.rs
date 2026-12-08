@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Refusals in the journal (1.6.0, M-02), on a real store.
+//!
+//! Before 1.6.0 an operation refused before its own journal call left no
+//! row: a probe of a missing source, a sync of a source with no `sync:`
+//! block, a 403 from a role check, an execute refused before the budget
+//! step. A refused or failed job wrote its message into `run_id`, and a
+//! reconcile pass was never journaled at all. Each test here fails on that
+//! code.
+//!
+//! Gated on `MUNARIUM_MATRIX_TEST_DATABASE_URL` like the other store-backed
+//! tests, and selected by `./test.ps1 -Postgres` with the `refusal_journal`
+//! filter.
+
+use crate::config::{AuthMode, Config, Role, StaticToken};
+use crate::state::AppState;
+use axum::http::{Request, StatusCode};
+use munarium_matrix_store::journal::JournalQuery;
+use munarium_matrix_store::queue::ClaimedJob;
+use munarium_matrix_store::MatrixStore;
+use munarium_matrix_types::dto::JournalEntry;
+use serde_json::Value;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const RW: &str = "rj-rw";
+const RO: &str = "rj-ro";
+const MGMT: &str = "rj-mgmt";
+const OTHER_MGMT: &str = "rj-other-mgmt";
+
+async fn store() -> MatrixStore {
+    let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL")
+        .expect("MUNARIUM_MATRIX_TEST_DATABASE_URL");
+    let store = MatrixStore::connect(&url, 3).await.unwrap();
+    store.migrate().await.unwrap();
+    store
+}
+
+fn tenant(name: &str) -> String {
+    format!("rj-{name}-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// A Matrix serving every role, with static tokens for `tenant` and one mgmt
+/// token for `other`.
+fn state(store: MatrixStore, tenant: &str, other: &str) -> Arc<AppState> {
+    let t = |token: &str, tenant: &str, role: &str| StaticToken {
+        token: token.into(),
+        tenant: tenant.into(),
+        role: role.into(),
+    };
+    let config = Config {
+        role: Role::All,
+        http_addr: "127.0.0.1:0".into(),
+        ops_addr: "127.0.0.1:0".into(),
+        grpc_addr: None,
+        database_url: Some("postgres://unused".into()),
+        db_max_conns: 3,
+        auth: AuthMode::Static(vec![
+            t(RW, tenant, "rw"),
+            t(RO, tenant, "ro"),
+            t(MGMT, tenant, "mgmt"),
+            t(OTHER_MGMT, other, "mgmt"),
+        ]),
+        server_url: None,
+        server_token_ref: None,
+        target_server_version: "1.5.2".into(),
+        max_concurrency: 8,
+        egress_default_deny: true,
+        log_format_json: false,
+        instance_id: "test".into(),
+        file_root: None,
+        promotion_min_identity_precision: 0.95,
+        promotion_min_value_conformance: 0.99,
+        admin_enabled: false,
+        boot_secret: "test-boot-secret".into(),
+        operator: None,
+    };
+    AppState::new(config, store)
+}
+
+async fn call(
+    state: &Arc<AppState>,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    if let Some(ct) = content_type {
+        req = req.header("content-type", ct);
+    }
+    req = req.header("x-munarium-request-id", "rj-request");
+    let resp = crate::rest::router(state.clone())
+        .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+    )
+}
+
+async fn refusals(state: &Arc<AppState>, tenant: &str) -> Vec<JournalEntry> {
+    state
+        .store
+        .list_journal(
+            tenant,
+            &JournalQuery {
+                refusals_only: true,
+                limit: 500,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+fn row<'a>(rows: &'a [JournalEntry], kind: &str) -> &'a JournalEntry {
+    rows.iter()
+        .find(|r| r.kind == kind)
+        .unwrap_or_else(|| panic!("no refused `{kind}` row in {rows:#?}"))
+}
+
+/// Each write refused before its own journal call leaves a refused row with
+/// a code, and `GET /v1/journal?refusals=true` returns those rows and not the
+/// operations that succeeded.
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_every_refused_write_leaves_a_row_with_a_code() {
+    let t = tenant("writes");
+    let state = state(store().await, &t, &tenant("other"));
+    let json = Some("application/json");
+
+    for (path, body) in [
+        ("/v1/datasources/missing/probe", ""),
+        ("/v1/datasources/missing/introspect", ""),
+        ("/v1/datasources/missing/sync", ""),
+        ("/v1/contracts/missing/verify", ""),
+        ("/v1/mappings/missing/run", ""),
+        ("/v1/mappings/missing/promote", r#"{"decision_id":"d-1"}"#),
+        ("/v1/mappings/missing/demote", r#"{"decision_id":"d-1"}"#),
+    ] {
+        let (status, body) = call(&state, "POST", path, Some(RW), json, body).await;
+        assert!(status.is_client_error(), "{path}: {status} {body}");
+    }
+
+    // An apply that fails validation, and one that succeeds.
+    let (status, _) = call(&state, "POST", "/v1/assets", Some(RW), None, "kind: [").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let yaml = include_str!("../../../../fixtures/assets/valid/datasource.crm.yaml");
+    let (status, body) = call(&state, "POST", "/v1/assets", Some(RW), None, yaml).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Two early execute refusals: a tenant the token does not hold, and a
+    // contract that does not exist. Both stop before the budget step.
+    let intent = include_str!("../../../../contract/examples/query-intent.structured.json");
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/v1/contracts/missing/execute",
+        Some(RW),
+        json,
+        intent,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut own: Value = serde_json::from_str(intent).unwrap();
+    own["authorization"]["tenant"] = Value::String(t.clone());
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/v1/contracts/missing/execute",
+        Some(RW),
+        json,
+        &own.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let rows = refusals(&state, &t).await;
+    for (kind, code) in [
+        ("probe", "not_covered"),
+        ("introspect", "not_covered"),
+        ("schedule_sync", "not_covered"),
+        ("verify", "not_covered"),
+        ("schedule_reconcile", "not_covered"),
+        ("promote", "not_covered"),
+        ("demote", "not_covered"),
+        ("apply", "asset_invalid"),
+    ] {
+        let r = row(&rows, kind);
+        assert_eq!(r.outcome, "refused", "{kind}");
+        assert_eq!(r.refusal_code.as_deref(), Some(code), "{kind}");
+        assert_eq!(r.request_id.as_deref(), Some("rj-request"), "{kind}");
+        assert_eq!(r.via.as_deref(), Some("api"), "{kind}");
+        assert_eq!(
+            r.actor.as_deref(),
+            Some(format!("{t}:rw").as_str()),
+            "{kind}"
+        );
+    }
+    assert_eq!(row(&rows, "probe").source.as_deref(), Some("missing"));
+    let executes: Vec<_> = rows.iter().filter(|r| r.kind == "execute").collect();
+    let mut codes: Vec<_> = executes
+        .iter()
+        .map(|r| r.refusal_code.clone().unwrap())
+        .collect();
+    codes.sort();
+    assert_eq!(codes, ["not_covered", "policy_denied"], "{executes:#?}");
+    assert!(executes
+        .iter()
+        .all(|r| r.asset_ref.as_deref() == Some("missing")));
+
+    // Over the API, the refusals filter returns them and leaves out the
+    // apply that succeeded.
+    let (status, body) = call(
+        &state,
+        "GET",
+        "/v1/journal?refusals=true&limit=500",
+        Some(MGMT),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), rows.len());
+    assert!(entries
+        .iter()
+        .all(|e| e["outcome"] == "refused" && e["refusal_code"].is_string()));
+    let (_, all) = call(
+        &state,
+        "GET",
+        "/v1/journal?kind=apply",
+        Some(MGMT),
+        None,
+        "",
+    )
+    .await;
+    assert!(all["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["outcome"] == "ok"));
+}
+
+/// A 403 from a role check is journaled under the caller's tenant, never
+/// another's. A 401 has no tenant: it writes no row and is counted.
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_a_role_refusal_is_journaled_and_a_401_is_counted() {
+    let t = tenant("roles");
+    let other = tenant("roles-other");
+    let state = state(store().await, &t, &other);
+
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/v1/datasources/crm/probe",
+        Some(RO),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/v1/datasources/crm/sync",
+        Some(MGMT),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "mgmt cannot write");
+    let (status, _) = call(&state, "GET", "/v1/journal", Some(RO), None, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let rows = refusals(&state, &t).await;
+    let probe = row(&rows, "probe");
+    assert_eq!(probe.refusal_code.as_deref(), Some("forbidden"));
+    assert_eq!(probe.actor.as_deref(), Some(format!("{t}:ro").as_str()));
+    assert_eq!(probe.source.as_deref(), Some("crm"));
+    assert_eq!(
+        row(&rows, "schedule_sync").actor.as_deref(),
+        Some(format!("{t}:mgmt").as_str())
+    );
+    assert_eq!(
+        row(&rows, "read_journal").refusal_code.as_deref(),
+        Some("forbidden")
+    );
+    assert_eq!(rows.len(), 3, "{rows:#?}");
+
+    // Tenant isolation: the other tenant's journal holds none of them.
+    let (status, body) = call(
+        &state,
+        "GET",
+        "/v1/journal?refusals=true",
+        Some(OTHER_MGMT),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["entries"].as_array().unwrap().is_empty(), "{body}");
+
+    // A 401 writes nothing and is counted by status.
+    let before = refusals(&state, &t).await.len();
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/v1/datasources/crm/probe",
+        Some("wrong"),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&state, "POST", "/v1/datasources/crm/probe", None, None, "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refusals(&state, &t).await.len(), before);
+    let metrics = state.metrics.render("all", "test");
+    assert!(
+        metrics
+            .lines()
+            .any(|l| l.starts_with("munarium_matrix_auth_refused_total")
+                && l.contains("status=\"401\"")
+                && l.trim_end().ends_with(" 2")),
+        "{metrics}"
+    );
+}
+
+fn claimed(id: &str, tenant: &str, target: &str, entity: &str) -> ClaimedJob {
+    ClaimedJob {
+        id: id.into(),
+        tenant_id: tenant.into(),
+        target: target.into(),
+        entity: entity.into(),
+        attempts: 1,
+        is_document: false,
+        is_query_document: false,
+    }
+}
+
+async fn job_row(
+    store: &MatrixStore,
+    table: &str,
+    id: &str,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as(&format!(
+        "SELECT state, run_id, error_code, error_message FROM matrix.{table} WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap()
+}
+
+/// A refused sync, document sync and reconcile job each keep the refusal's
+/// code and message in their own columns, leave `run_id` empty because no
+/// run opened, and are journaled.
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_a_refused_job_records_its_error_and_is_journaled() {
+    let t = tenant("jobs");
+    let state = state(store().await, &t, &tenant("jobs-other"));
+    let store = state.store.clone();
+
+    let sync = store
+        .enqueue_sync(&t, "missing", "source-native")
+        .await
+        .unwrap();
+    crate::roles::handle_sync_job(&state, claimed(&sync, &t, "missing", "source-native")).await;
+    let (st, run_id, code, message) = job_row(&store, "sync_jobs", &sync).await;
+    assert_eq!(st, "failed");
+    assert_eq!(run_id, None, "run_id holds only run ids");
+    assert_eq!(code.as_deref(), Some("not_covered"));
+    assert!(message.unwrap().contains("missing"));
+
+    let doc = store.enqueue_document_sync(&t, "missing@1").await.unwrap();
+    let mut doc_job = claimed(&doc, &t, "missing@1", "");
+    doc_job.is_document = true;
+    crate::roles::handle_sync_job(&state, doc_job).await;
+    let (st, run_id, code, _) = job_row(&store, "sync_jobs", &doc).await;
+    assert_eq!((st.as_str(), run_id), ("failed", None));
+    assert_eq!(code.as_deref(), Some("source_unavailable"));
+
+    let mapping = store
+        .enqueue_mapping(&t, "missing", "source-native")
+        .await
+        .unwrap();
+    crate::roles::handle_mapping_job(&state, claimed(&mapping, &t, "missing", "source-native"))
+        .await;
+    let (st, run_id, code, message) = job_row(&store, "mapping_jobs", &mapping).await;
+    assert_eq!((st.as_str(), run_id), ("failed", None));
+    assert_eq!(code.as_deref(), Some("not_covered"));
+    assert!(message.is_some());
+
+    let rows = refusals(&state, &t).await;
+    let sync_row = row(&rows, "sync");
+    assert_eq!(sync_row.source.as_deref(), Some("missing"));
+    assert_eq!(sync_row.via.as_deref(), Some("scheduler"));
+    assert_eq!(
+        row(&rows, "document_sync").refusal_code.as_deref(),
+        Some("source_unavailable")
+    );
+    let reconcile = row(&rows, "reconcile");
+    assert_eq!(reconcile.asset_ref.as_deref(), Some("missing"));
+    assert_eq!(reconcile.refusal_code.as_deref(), Some("not_covered"));
+    assert_eq!(rows.len(), 3, "each job is journaled once: {rows:#?}");
+}
+
+/// Migration 0018 moves the messages 1.5 stored as run ids into
+/// `error_message`, and leaves real run ids alone.
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_the_migration_moves_legacy_messages_out_of_run_id() {
+    let store = store().await;
+    let t = tenant("legacy");
+    let real_run = munarium_matrix_store::new_id("srn");
+    for (id, state, run_id) in [
+        (format!("{t}-msg"), "failed", "schema drift: column added"),
+        (format!("{t}-run"), "failed", real_run.as_str()),
+        (format!("{t}-done"), "done", "unexpected"),
+    ] {
+        sqlx::query(
+            "INSERT INTO matrix.sync_jobs (id, tenant_id, source_name, entity, state, run_id)
+             VALUES ($1, $2, 'crm', 'open', $3, $4)",
+        )
+        .bind(&id)
+        .bind(&t)
+        .bind(state)
+        .bind(run_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO matrix.mapping_jobs (id, tenant_id, mapping_name, state, run_id)
+         VALUES ($1, $2, 'm', 'failed', 'no ledger version')",
+    )
+    .bind(format!("{t}-map"))
+    .bind(&t)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    // Run the migration's data statements again, as an upgrade from 1.5
+    // would run them once.
+    let sql = include_str!("../../../munarium-matrix-store/migrations/0018_job_errors.sql");
+    let data = &sql[sql.find("UPDATE").expect("the migration moves data")..];
+    for statement in data.split(';').filter(|s| !s.trim().is_empty()) {
+        sqlx::query(statement).execute(store.pool()).await.unwrap();
+    }
+
+    let (_, run_id, code, message) = job_row(&store, "sync_jobs", &format!("{t}-msg")).await;
+    assert_eq!(run_id, None);
+    assert_eq!(code, None, "1.5 never recorded the code");
+    assert_eq!(message.as_deref(), Some("schema drift: column added"));
+    let (_, run_id, _, message) = job_row(&store, "sync_jobs", &format!("{t}-run")).await;
+    assert_eq!(run_id.as_deref(), Some(real_run.as_str()));
+    assert_eq!(message, None);
+    let (_, run_id, _, _) = job_row(&store, "sync_jobs", &format!("{t}-done")).await;
+    assert_eq!(
+        run_id.as_deref(),
+        Some("unexpected"),
+        "only failed jobs move"
+    );
+    let (_, run_id, _, message) = job_row(&store, "mapping_jobs", &format!("{t}-map")).await;
+    assert_eq!(run_id, None);
+    assert_eq!(message.as_deref(), Some("no ledger version"));
+
+    for table in ["sync_jobs", "mapping_jobs"] {
+        sqlx::query(&format!("DELETE FROM matrix.{table} WHERE tenant_id = $1"))
+            .bind(&t)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+}

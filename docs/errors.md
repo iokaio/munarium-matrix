@@ -267,6 +267,41 @@ immutable version or Confluence grant key change returns `409` with the
 | `datasource.cosmos-no-database`, `datasource.cosmos-no-origin` | Declare the database and the account or emulator origin for the selected auth mode. |
 | `datasource.dynamodb-scan` | Check the region and supported scan declaration, including the typed attributes, sync mode and watermark options. |
 
+## Refusals in the journal
+
+From 1.6.0 every refused write leaves a journal row with
+`outcome = refused`, its class and its code, wherever the refusal was
+raised: before the operation started (a source or contract that is not
+registered, an asset that fails validation, an execute refused before the
+budget step) as well as after. `GET /v1/journal?refusals=true` returns those
+rows. See [the journal](api/rest.md#audit--mgmt).
+
+A typed refusal keeps the class and code above. Four HTTP problems that are
+not typed refusals are journaled under their slug, with a class taken from
+their status:
+
+| Journal code | Class | When |
+|---|---|---|
+| `forbidden` | denied | A role check refused the caller (`403`): `rw` for a write, `mgmt` for a management read or document-source administration. The row is filed under the caller's tenant and names the caller in `actor`. |
+| `asset_invalid` | invalid | `POST /v1/assets` with YAML that does not parse (`400`) or fails validation (`422`). The row names the asset when the YAML parsed. |
+| `not_found` | not_covered | A document source or denial that does not exist (`404`). |
+| `conflict` | invalid | An apply that conflicts with an immutable version (`409`). |
+
+A request that fails authentication (`401`) has no tenant to file a row
+under, so it is not journaled. It is counted in the
+`munarium_matrix_auth_refused_total` metric, labelled by status, beside the
+operator-identity `403`s that are refused before a caller exists. A `5xx` that
+is not a typed refusal broke rather than refused: its row has
+`outcome = failed` and no code, so the refusals filter leaves it out.
+
+A refused or failed sync, document-sync, query-document or mapping job keeps
+the refusal's code and message in the job's `error_code` and `error_message`
+columns, and its `run_id` names only the run it opened, if any. Before 1.6.0
+the message was stored as the run id. Migration 0018 moves those messages to
+`error_message`, without a code, because none was recorded. Each refused job
+and every reconcile pass is also journaled, with `via = scheduler`, as
+`sync`, `document_sync`, `query_document_run` or `reconcile`.
+
 ## Which refusals spend budget
 
 A refusal that reached the source spends its unit; one that never left the
