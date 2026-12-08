@@ -1056,7 +1056,10 @@ mod postgres {
             .expect("the stale running job is re-claimed");
         assert_eq!(second.id, job);
         assert_eq!(second.attempts, 2);
-        store.finish_mapping_job(&job, "ok", None).await.unwrap();
+        store
+            .finish_mapping_job(&job, "ok", None, None)
+            .await
+            .unwrap();
         // A job lost to the deployed worker in the prefix may still be
         // `running` there, and at lease 0 it is legitimately re-offerable —
         // the property under test is only that the FINISHED job is never
@@ -1070,7 +1073,7 @@ mod postgres {
                         "a finished job must never be re-offered, whatever its lease"
                     );
                     store
-                        .finish_mapping_job(&stray.id, "ok", None)
+                        .finish_mapping_job(&stray.id, "ok", None, None)
                         .await
                         .unwrap();
                 }
@@ -1271,8 +1274,9 @@ spec:
             Some(claimed) => {
                 // A refusal is an OUTCOME: the job finishes 'failed' with its
                 // reason, not left running for someone to wonder about.
+                let drift = munarium_matrix_core::Refusal::schema_drift("schema drift");
                 store
-                    .finish_sync_job(&claimed.id, "failed", Some("schema drift"))
+                    .finish_sync_job(&claimed.id, "failed", None, Some(&drift))
                     .await
                     .unwrap();
             }
@@ -1419,6 +1423,134 @@ spec:
     /// round-trip, a shared console session stays out of the redaction flag,
     /// and both Server console planes raise the drift flag that `admin-ui`
     /// raised, which a later API apply clears.
+    /// Refusals are visible (1.6.0, M-02): a refused row carries its class
+    /// and code, and the refusals filter returns exactly the coded rows. A
+    /// `failed` row (something broke) has no code and stays out of it.
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL"]
+    async fn journal_the_refusals_filter_returns_coded_rows_only() {
+        use munarium_matrix_store::journal::JournalQuery;
+        let Some(store) = store().await else {
+            eprintln!("SKIP: no database url");
+            return;
+        };
+        let t = tenant("refusals");
+        let probe = || JournalRecord::new("probe", "ok").source("crm").via("api");
+        store.journal(&t, probe()).await.unwrap();
+        store
+            .journal(
+                &t,
+                probe().refused(&munarium_matrix_core::Refusal::source_unavailable("down")),
+            )
+            .await
+            .unwrap();
+        store
+            .journal(&t, probe().refused_as("denied", "forbidden"))
+            .await
+            .unwrap();
+        store.journal(&t, probe().failed()).await.unwrap();
+
+        let all = store
+            .list_journal(
+                &t,
+                &JournalQuery {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 4);
+        let refused = store
+            .list_journal(
+                &t,
+                &JournalQuery {
+                    refusals_only: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut codes: Vec<_> = refused
+            .iter()
+            .map(|r| (r.outcome.as_str(), r.refusal_code.as_deref().unwrap()))
+            .collect();
+        codes.sort();
+        assert_eq!(
+            codes,
+            [("refused", "forbidden"), ("refused", "source_unavailable")]
+        );
+    }
+
+    /// A refused job keeps the refusal in `error_code` and `error_message`
+    /// (1.6.0, M-02); `run_id` holds only a run id. Finished directly rather
+    /// than claimed, because the queue is shared with every other scenario.
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL"]
+    async fn queue_a_failed_job_keeps_its_error_out_of_run_id() {
+        let Some(store) = store().await else {
+            eprintln!("SKIP: no database url");
+            return;
+        };
+        let t = tenant("job-errors");
+        let row = |table: &'static str, id: String| {
+            let store = store.clone();
+            async move {
+                let r: (String, Option<String>, Option<String>, Option<String>) =
+                    sqlx::query_as(&format!(
+                        "SELECT state, run_id, error_code, error_message FROM matrix.{table} WHERE id = $1"
+                    ))
+                    .bind(id)
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+                r
+            }
+        };
+        let drift = munarium_matrix_core::Refusal::schema_drift("the source moved");
+
+        let failed = store.enqueue_sync(&t, "crm", "c").await.unwrap();
+        store
+            .finish_sync_job(&failed, "failed", None, Some(&drift))
+            .await
+            .unwrap();
+        assert_eq!(
+            row("sync_jobs", failed).await,
+            (
+                "failed".into(),
+                None,
+                Some("schema_drift".into()),
+                Some("the source moved".into())
+            )
+        );
+
+        let done = store.enqueue_sync(&t, "crm", "c").await.unwrap();
+        store
+            .finish_sync_job(&done, "done", Some("srn-1"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            row("sync_jobs", done).await,
+            ("done".into(), Some("srn-1".into()), None, None)
+        );
+
+        let mapping = store.enqueue_mapping(&t, "m", "c").await.unwrap();
+        store
+            .finish_mapping_job(&mapping, "failed", Some("mrn-1"), Some(&drift))
+            .await
+            .unwrap();
+        assert_eq!(
+            row("mapping_jobs", mapping).await,
+            (
+                "failed".into(),
+                Some("mrn-1".into()),
+                Some("schema_drift".into()),
+                Some("the source moved".into())
+            )
+        );
+    }
+
     #[tokio::test]
     #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL"]
     async fn journal_console_applies_keep_the_operator_and_raise_drift() {

@@ -165,6 +165,11 @@ function Add-MatrixValidationTiers {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','operator_writes_are_journaled_as_the_operator','--','--ignored')
                 }
             } -Requires cargo -DependsOn 'matrix.postgres.setup'
+            Add-ValidationStep 'matrix.refusal-journal' {
+                Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
+                    Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','refusal_journal','--','--ignored')
+                }
+            } -Requires cargo -DependsOn 'matrix.postgres.setup'
             Add-ValidationStep 'matrix.management-reads' {
                 Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_TEST_DATABASE_URL=$script:Validation.DatabaseUrl} {
                     Invoke-MatrixTests @('test','-p','munarium-matrix-server','--lib','management::tests::','--','--ignored')

@@ -750,7 +750,10 @@ async fn folder_polls_are_durable_and_do_not_duplicate_pending_jobs() {
     .await
     .unwrap();
     assert_eq!(count, 1);
-    store.finish_sync_job(&first, "done", None).await.unwrap();
+    store
+        .finish_sync_job(&first, "done", None, None)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE matrix.folder_poll_schedules SET next_poll_at = now() WHERE tenant_id = $1",
     )

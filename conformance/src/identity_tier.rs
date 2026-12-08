@@ -9,6 +9,9 @@
 //! from a plain header and never accepts an operator token on its own. Those
 //! two properties need no issuer, so they run against any stack.
 //!
+//! The last scenario here shows that refusals are journaled and returned by
+//! the refusals filter over the wire (M-02).
+//!
 //! Gated on `MUNARIUM_MATRIX_TEST_HTTP` like every other HTTP scenario, and
 //! it says so out loud when skipped.
 
@@ -156,4 +159,71 @@ async fn identity_an_operator_token_is_never_a_credential_alone() {
             || (status == reqwest::StatusCode::UNAUTHORIZED && code == "operator_token_invalid"),
         "a forged operator token must be refused, got {status} {body}"
     );
+}
+
+/// Refusals are visible over the wire (1.6.0, M-02): a write refused before
+/// it did anything, and a write refused by a role check, each leave a journal
+/// row with a code that `GET /v1/journal?refusals=true` returns. The source
+/// name is unique to the run, so a row from an earlier run cannot satisfy it.
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_HTTP"]
+async fn journal_a_refused_write_is_visible_with_its_code() {
+    let Some((url, rw)) = base() else { return };
+    let name = format!(
+        "absent-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let request_id = format!("conf-{name}");
+
+    let resp = client()
+        .post(format!("{url}/v1/datasources/{name}/probe"))
+        .bearer_auth(&rw)
+        .header("x-munarium-request-id", &request_id)
+        .send()
+        .await
+        .expect("Matrix answers");
+    assert!(
+        resp.status().is_client_error(),
+        "probing an unregistered source is refused, got {}",
+        resp.status()
+    );
+    let resp = client()
+        .post(format!("{url}/v1/datasources/{name}/sync"))
+        .bearer_auth(mgmt_token())
+        .header("x-munarium-request-id", &request_id)
+        .send()
+        .await
+        .expect("Matrix answers");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "mgmt cannot write"
+    );
+
+    let resp = client()
+        .get(format!("{url}/v1/journal?refusals=true&source={name}"))
+        .bearer_auth(mgmt_token())
+        .send()
+        .await
+        .expect("Matrix answers");
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let body: serde_json::Value = resp.json().await.expect("journal JSON");
+    let entries = body["entries"].as_array().expect("entries");
+    let code = |kind: &str| {
+        entries
+            .iter()
+            .find(|e| e["kind"] == kind && e["request_id"] == request_id.as_str())
+            .and_then(|e| e["refusal_code"].as_str())
+            .map(String::from)
+    };
+    assert_eq!(code("probe").as_deref(), Some("not_covered"), "{body}");
+    assert_eq!(
+        code("schedule_sync").as_deref(),
+        Some("forbidden"),
+        "{body}"
+    );
+    assert!(entries.iter().all(|e| e["outcome"] == "refused"), "{body}");
 }

@@ -51,6 +51,20 @@ See [transport security](docs/security/transport.md).
   `actor_display` column (migration 0017) holds an operator's display name.
   The `via` values `server-console` and `server-console-shared` raise the
   "drifted from git" flag as `admin-ui` does.
+- **Refusals are journaled.** Every refused write leaves a journal row with
+  its class and code, including refusals raised before the operation started
+  (an unregistered source or contract, an asset that fails validation, an
+  execute refused before the budget step) and a `403` from a role check,
+  which is filed under the caller's tenant with the code `forbidden`. This
+  covers REST, gRPC (its role checks and a malformed query-document slice)
+  and MCP `tools/call` refused before execution, which is journaled as
+  `execute` with `via = mcp`. `GET /v1/journal?refusals=true` returns them. A refused probe and a planner
+  answer that admitted nothing now carry their code. A `401` is counted in
+  `munarium_matrix_auth_refused_total` instead. See
+  [refusals in the journal](docs/errors.md#refusals-in-the-journal).
+- Every reconcile pass is journaled (`reconcile`), and every refused sync,
+  document-sync or query-document job is journaled by the worker.
+- Job tables gain `error_code` and `error_message` (migration 0018).
 - **Management reads** for Server's unified console and `mxctl`, on the
   `control` role, each needing `mgmt` and answering for the caller's tenant
   only: `GET /v1/reports/queues`, `/activity`, `/refusals`, `/budgets`,
@@ -60,10 +74,13 @@ See [transport security](docs/security/transport.md).
   `GET /v1/jobs/{id}`; and `GET /v1/config/effective`, every setting with
   its value, default and source, secrets reported only as present or
   absent. A malformed parameter is the new
-  `management_parameter_invalid` refusal. The Rust client gains a method
+  `management_parameter_invalid` refusal, and a `403` is journaled under
+  the read's kind (`read_report_queues`, `read_jobs`, ...). A job's
+  `error_code` and `error_message` come from migration 0018's columns. The Rust client gains a method
   for each. See [the REST reference](docs/api/rest.md#management--control-mgmt).
 - `GET /version` adds `capabilities`, the management features the process
-  serves, and `server_configured`, whether `MUNARIUM_MATRIX_SERVER_URL` is
+  serves (`operator-identity`, and on `control` and `all` `reports`, `jobs`,
+  `config-effective` and `journal-refusals`), and `server_configured`, whether `MUNARIUM_MATRIX_SERVER_URL` is
   set, so `server_compatibility: unknown` can be told apart from "no Server
   configured".
 
@@ -108,10 +125,19 @@ See [transport security](docs/security/transport.md).
 - `AGENTS.md` is now the only agent instruction file and points to the AI
   documentation in `docs/ai/`. `CLAUDE.md` is removed.
 - `./test.ps1 -Postgres` and Matrix CI run the queue and budget report queries
-  against PostgreSQL 16.
+  against PostgreSQL 16, and the refusal-journal tests (`refusal_journal`).
+- `MatrixStore::finish_sync_job` and `finish_mapping_job` take the run id and
+  the refusal separately.
 
 ### Fixed
 
+- A refused or failed job no longer stores its refusal message as its
+  `run_id`; `run_id` names only the run the job opened. Migration 0018 moves
+  messages that 1.5 wrote there into `error_message`.
+- Document-source, denial, query-document and MCP journal rows carry the
+  caller's `x-munarium-request-id`, as the other routes' rows do. A denial
+  acknowledgement records the denial id in `asset_ref` instead of
+  `request_id`.
 - The operator console's queue report no longer fails once a sync or
   reconcile job exists. PostgreSQL 14 and later return `numeric` for the
   oldest-job age, which the store decoded as a float; the age is now cast to

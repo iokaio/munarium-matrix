@@ -358,6 +358,24 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         tier: "postgres",
     },
     ScenarioInfo {
+        name: "journal.the_refusals_filter_returns_coded_rows_only",
+        guarantee: "G3",
+        phase: "7",
+        tier: "postgres",
+    },
+    ScenarioInfo {
+        name: "queue.a_failed_job_keeps_its_error_out_of_run_id",
+        guarantee: "-",
+        phase: "7",
+        tier: "postgres",
+    },
+    ScenarioInfo {
+        name: "journal.a_refused_write_is_visible_with_its_code",
+        guarantee: "G3",
+        phase: "7",
+        tier: "http",
+    },
+    ScenarioInfo {
         name: "identity.plain_forwarded_headers_grant_nothing",
         guarantee: "G6",
         phase: "7",
