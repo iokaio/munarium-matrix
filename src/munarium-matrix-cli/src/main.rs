@@ -903,10 +903,9 @@ this command to see which past runs                              the new number 
             ));
             let filter = JournalFilter {
                 limit: Some(
-                    options
-                        .get("--limit")
-                        .and_then(|n| n.parse().ok())
-                        .unwrap_or(20),
+                    argument!(options.number("--limit", 500))
+                        .unwrap_or(20)
+                        .into(),
                 ),
                 kind: options.get("--kind"),
                 source: options.get("--source"),
@@ -1018,6 +1017,16 @@ mod tests {
     #[tokio::test]
     async fn journal_cursor_requires_a_value() {
         assert_eq!(run(&["journal".into(), "--cursor".into()]).await, 2);
+    }
+
+    #[tokio::test]
+    async fn journal_rejects_invalid_limits() {
+        for value in ["0", "501", "bad"] {
+            assert_eq!(
+                run(&["journal".into(), "--limit".into(), value.into()]).await,
+                2
+            );
+        }
     }
 
     #[test]

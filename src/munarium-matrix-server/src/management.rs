@@ -128,7 +128,13 @@ fn one_of(param: &str, value: &Option<String>, allowed: &[&str]) -> Result<Optio
     }
 }
 
-fn integer(param: &str, value: &Option<String>, default: i64, min: i64, max: i64) -> Result<i64> {
+pub(crate) fn integer(
+    param: &str,
+    value: &Option<String>,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64> {
     let Some(v) = present(value) else {
         return Ok(default);
     };

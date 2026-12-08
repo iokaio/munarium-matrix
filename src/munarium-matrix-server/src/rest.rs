@@ -28,7 +28,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use munarium_matrix_core::Refusal;
-use munarium_matrix_store::journal::{JournalCursor, JournalQuery, JournalRecord};
+use munarium_matrix_store::journal::{
+    JournalCursor, JournalQuery, JournalRecord, JOURNAL_PAGE_MAX,
+};
 use munarium_matrix_types::dto::*;
 use munarium_matrix_types::{parse_asset, validate};
 use std::sync::Arc;
@@ -563,8 +565,7 @@ pub struct GateHistoryParams {
 pub struct JournalParams {
     kind: Option<String>,
     source: Option<String>,
-    #[serde(default)]
-    refusals: bool,
+    refusals: Option<String>,
     limit: Option<String>,
     from: Option<String>,
     to: Option<String>,
@@ -596,7 +597,6 @@ fn journal_time(
 }
 
 fn journal_text(param: &str, value: Option<String>) -> ApiResult<Option<String>> {
-    let value = value.filter(|value| !value.is_empty());
     if value
         .as_ref()
         .is_some_and(|value| value.chars().any(char::is_control))
@@ -605,7 +605,13 @@ fn journal_text(param: &str, value: Option<String>) -> ApiResult<Option<String>>
             "{param} must not contain control characters"
         )));
     }
-    Ok(value)
+    let value = crate::management::present(&value);
+    if value.is_some_and(|value| value.len() > 200) {
+        return Err(crate::management::bad_parameter(format!(
+            "{param} must be at most 200 bytes"
+        )));
+    }
+    Ok(value.map(String::from))
 }
 
 async fn list_journal(
@@ -613,12 +619,17 @@ async fn list_journal(
     headers: HeaderMap,
     params: Result<Query<JournalParams>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<Json<JournalListResponse>> {
-    use crate::management::{bad_parameter, decode_cursor, encode_cursor};
+    use crate::management::{bad_parameter, decode_cursor, encode_cursor, integer, present};
 
     let caller = auth(&state, &headers).await?;
     let rec = op_record("read_journal", request_id(&headers), VIA_API);
     checked(&state, &caller, caller.require_mgmt(), rec).await?;
     let Query(p) = params.map_err(|_| bad_parameter("invalid journal query parameters"))?;
+    let refusals_only = match present(&p.refusals) {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err(bad_parameter("refusals must be true or false")),
+    };
     let from = journal_time("from", &p.from)?;
     let to = journal_time("to", &p.to)?;
     if matches!((from, to), (Some(from), Some(to)) if from > to) {
@@ -637,16 +648,15 @@ async fn list_journal(
         })
         .transpose()?;
     let q = JournalQuery {
-        kind: p.kind,
-        source_name: p.source,
-        refusals_only: p.refusals,
+        kind: journal_text("kind", p.kind)?,
+        source_name: journal_text("source", p.source)?,
+        refusals_only,
         from,
         to,
         asset_ref: journal_text("asset", p.asset)?,
         request_id: journal_text("request_id", p.request_id)?,
         cursor,
-        // Retain the existing default and store clamp for limit.
-        limit: p.limit.and_then(|l| l.trim().parse().ok()).unwrap_or(100),
+        limit: integer("limit", &p.limit, 100, 1, JOURNAL_PAGE_MAX)?,
         ..Default::default()
     };
     let (entries, next) = state.store.list_journal_page(&caller.tenant, &q).await?;

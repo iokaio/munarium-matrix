@@ -10,6 +10,7 @@ use crate::{new_id, MatrixStore, Result};
 use chrono::{DateTime, Utc};
 use munarium_matrix_types::dto::JournalEntry;
 use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, QueryBuilder};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalRecord {
@@ -172,6 +173,53 @@ pub struct JournalCursor {
     pub id: String,
 }
 
+fn journal_select<'a>(
+    tenant: &'a str,
+    q: &'a JournalQuery,
+    limit: i64,
+) -> QueryBuilder<'a, Postgres> {
+    let mut sql = QueryBuilder::new(
+        "SELECT id, kind, source_name, asset_ref, request_id, actor, actor_display, via, outcome,
+                refusal_code, rows_out, bytes_out, duration_ms, evidence_id, redacted,
+                j.created_at::text AS created_at, j.created_at AS cursor_at, source_ms, seal_ms
+           FROM matrix.journal j WHERE j.tenant_id = ",
+    );
+    sql.push_bind(tenant);
+    // Emit only active predicates so generic prepared plans can use the indexes.
+    for (predicate, value) in [
+        (" AND kind = ", q.kind.as_deref()),
+        (" AND source_name = ", q.source_name.as_deref()),
+        (" AND asset_ref = ", q.asset_ref.as_deref()),
+        (" AND request_id = ", q.request_id.as_deref()),
+    ] {
+        if let Some(value) = value {
+            sql.push(predicate).push_bind(value);
+        }
+    }
+    if q.refusals_only {
+        sql.push(" AND refusal_code IS NOT NULL");
+    }
+    for (predicate, value) in [
+        (" AND j.created_at < ", q.before),
+        (" AND j.created_at >= ", q.from),
+        (" AND j.created_at <= ", q.to),
+    ] {
+        if let Some(value) = value {
+            sql.push(predicate).push_bind(value);
+        }
+    }
+    if let Some(cursor) = &q.cursor {
+        sql.push(" AND (j.created_at, j.id) < (")
+            .push_bind(cursor.created_at)
+            .push(", ")
+            .push_bind(&cursor.id)
+            .push(")");
+    }
+    sql.push(" ORDER BY j.created_at DESC, j.id DESC LIMIT ")
+        .push_bind(limit);
+    sql
+}
+
 impl MatrixStore {
     pub async fn journal(&self, tenant: &str, rec: JournalRecord) -> Result<String> {
         let id = new_id("jrn");
@@ -279,37 +327,10 @@ impl MatrixStore {
             source_ms: Option<i64>,
             seal_ms: Option<i64>,
         }
-        let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, kind, source_name, asset_ref, request_id, actor, actor_display, via, outcome,
-                    refusal_code, rows_out, bytes_out, duration_ms, evidence_id, redacted,
-                    created_at::text AS created_at, created_at AS cursor_at, source_ms, seal_ms
-               FROM matrix.journal
-              WHERE tenant_id = $1
-                AND ($2::text IS NULL OR kind = $2)
-                AND ($3::text IS NULL OR source_name = $3)
-                AND (NOT $4 OR refusal_code IS NOT NULL)
-                AND ($5::timestamptz IS NULL OR created_at < $5)
-                AND ($6::timestamptz IS NULL OR created_at >= $6)
-                AND ($7::timestamptz IS NULL OR created_at <= $7)
-                AND ($8::text IS NULL OR asset_ref = $8)
-                AND ($9::text IS NULL OR request_id = $9)
-                AND ($10::timestamptz IS NULL OR (created_at, id) < ($10, $11))
-              ORDER BY created_at DESC, id DESC LIMIT $12",
-        )
-        .bind(tenant)
-        .bind(&q.kind)
-        .bind(&q.source_name)
-        .bind(q.refusals_only)
-        .bind(q.before)
-        .bind(q.from)
-        .bind(q.to)
-        .bind(&q.asset_ref)
-        .bind(&q.request_id)
-        .bind(q.cursor.as_ref().map(|c| c.created_at))
-        .bind(q.cursor.as_ref().map(|c| c.id.as_str()))
-        .bind(limit)
-        .fetch_all(self.pool())
-        .await?;
+        let rows: Vec<Row> = journal_select(tenant, q, limit)
+            .build_query_as()
+            .fetch_all(self.pool())
+            .await?;
 
         Ok(rows
             .into_iter()
@@ -353,6 +374,133 @@ pub const CONSOLE_VIAS: [&str; 3] = ["admin-ui", "server-console", "server-conso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+    async fn journal_pages_by_instant_across_the_dst_fallback() {
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL").unwrap();
+        let store = MatrixStore::connect(&url, 1).await.unwrap();
+        store.migrate().await.unwrap();
+        sqlx::query("SET TIME ZONE 'America/New_York'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let tenant = new_id("journal-dst");
+        let mut ids = Vec::new();
+        for at in ["2026-11-01T01:55:00-04:00", "2026-11-01T01:05:00-05:00"] {
+            let id = store
+                .journal(&tenant, JournalRecord::new("verify", "ok"))
+                .await
+                .unwrap();
+            sqlx::query("UPDATE matrix.journal SET created_at = $1 WHERE id = $2")
+                .bind(at.parse::<DateTime<Utc>>().unwrap())
+                .bind(&id)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let mut query = JournalQuery {
+            limit: 1,
+            ..Default::default()
+        };
+        let (first, next) = store.list_journal_page(&tenant, &query).await.unwrap();
+        assert_eq!(first[0].id, ids[1]);
+        assert!(first[0].created_at.contains("01:05:00-05"));
+        query.cursor = next;
+        assert!(query.cursor.is_some());
+        let (second, next) = store.list_journal_page(&tenant, &query).await.unwrap();
+        assert_eq!(second[0].id, ids[0]);
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+    async fn journal_uses_indexes_in_custom_and_generic_prepared_plans() {
+        use sqlx::Executor;
+
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL").unwrap();
+        let store = MatrixStore::connect(&url, 1).await.unwrap();
+        store.migrate().await.unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        tx.execute(
+            "INSERT INTO matrix.journal
+                (id, tenant_id, kind, outcome, created_at, source_name, request_id, asset_ref)
+             SELECT 'explain-journal-' || n,
+                    CASE WHEN n <= 100000 THEN 'plan-tenant' ELSE 'plan-' || (n % 100) END,
+                    'verify', 'ok', '2026-12-01T00:00:00Z'::timestamptz + n * INTERVAL '1 second',
+                    CASE WHEN n = 1 THEN 'rare-source' ELSE 'common' END,
+                    'request-' || n,
+                    CASE WHEN n = 1 THEN 'rare-asset@1' ELSE 'common@1' END
+             FROM generate_series(1, 110000) AS n",
+        )
+        .await
+        .unwrap();
+        tx.execute("ANALYZE matrix.journal").await.unwrap();
+        for (query, args, index) in [
+            (
+                JournalQuery::default(),
+                "'plan-tenant', 11",
+                "idx_journal_tenant_created",
+            ),
+            (
+                JournalQuery {
+                    source_name: Some("rare-source".into()),
+                    ..Default::default()
+                },
+                "'plan-tenant', 'rare-source', 11",
+                "idx_journal_source",
+            ),
+            (
+                JournalQuery {
+                    request_id: Some("request-1".into()),
+                    ..Default::default()
+                },
+                "'plan-tenant', 'request-1', 11",
+                "idx_journal_request",
+            ),
+            (
+                JournalQuery {
+                    asset_ref: Some("rare-asset@1".into()),
+                    ..Default::default()
+                },
+                "'plan-tenant', 'rare-asset@1', 11",
+                "idx_journal_asset",
+            ),
+        ] {
+            let sql = journal_select("plan-tenant", &query, 11);
+            tx.execute("SET LOCAL plan_cache_mode = auto")
+                .await
+                .unwrap();
+            tx.execute(format!("PREPARE journal_plan AS {}", sql.sql()).as_str())
+                .await
+                .unwrap();
+            let execute = format!("EXECUTE journal_plan({args})");
+            let explain = format!("EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF) {execute}");
+            for stage in ["initial", "after six executions", "forced generic"] {
+                if stage == "after six executions" {
+                    for _ in 0..6 {
+                        tx.execute(execute.as_str()).await.unwrap();
+                    }
+                }
+                if stage == "forced generic" {
+                    tx.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+                        .await
+                        .unwrap();
+                }
+                let plan: Vec<String> = sqlx::query_scalar(&explain)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap();
+                let plan = plan.join("\n");
+                assert!(plan.contains(index), "{stage}: expected {index}\n{plan}");
+                assert!(!plan.contains("Seq Scan"), "{stage}: {plan}");
+                println!("{stage}: {index}\n{plan}");
+            }
+            tx.execute("DEALLOCATE journal_plan").await.unwrap();
+        }
+        tx.rollback().await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]

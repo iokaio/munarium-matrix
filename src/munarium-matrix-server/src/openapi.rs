@@ -231,7 +231,7 @@ pub fn document() -> serde_json::Value {
             { "name": "kind", "in": "query", "schema": { "type": "string" }, "description": "Exact journal kind." },
             { "name": "source", "in": "query", "schema": { "type": "string" }, "description": "Exact source name or document source reference." },
             { "name": "refusals", "in": "query", "schema": { "type": "boolean", "default": false }, "description": "Return only rows with a refusal code when true." },
-            { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }, "description": "Page size. Out-of-range integers are clamped." },
+            { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }, "description": "Page size. Values outside 1 to 500 are rejected." },
             { "name": "from", "in": "query", "schema": { "type": "string", "format": "date-time" }, "description": "Inclusive lower time bound at microsecond precision." },
             { "name": "to", "in": "query", "schema": { "type": "string", "format": "date-time" }, "description": "Inclusive upper time bound at microsecond precision." },
             { "name": "asset", "in": "query", "schema": { "type": "string" }, "description": "Exact recorded asset_ref, such as crm@1." },

@@ -177,7 +177,7 @@ async fn refusal_journal_filters_and_pages_correlated_rows_for_the_caller_only()
         )
         .await
         .unwrap();
-    let path = "/v1/journal?request_id=rj-request&asset=missing&kind=verify&refusals=true&from=2000-01-01T00:00:00Z&to=2099-01-01T00:00:00Z&limit=1";
+    let path = "/v1/journal?request_id=%20rj-request&asset=missing%20&kind=%20verify&source=&refusals=true&from=2000-01-01T00:00:00Z&to=2099-01-01T00:00:00Z&limit=1";
     let (status, first) = call(&state, "GET", path, Some(MGMT), None, "").await;
     assert_eq!(status, StatusCode::OK, "{first}");
     let cursor = first["next_before"]
@@ -206,6 +206,31 @@ async fn refusal_journal_filters_and_pages_correlated_rows_for_the_caller_only()
         call(&state, "GET", &page_path, Some(OTHER_MGMT), None, "").await;
     assert_eq!(status, StatusCode::OK, "{their_continuation}");
     assert!(their_continuation["entries"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_blank_filters_are_equivalent_to_omitted_filters() {
+    let t = tenant("blank-filters");
+    let state = state(store().await, &t, &tenant("other"));
+    let id = state
+        .store
+        .journal(
+            &t,
+            munarium_matrix_store::journal::JournalRecord::new("verify", "ok").source("crm"),
+        )
+        .await
+        .unwrap();
+    for path in [
+        "/v1/journal?kind=&source=%20&asset=&request_id=%20&refusals=&from=&to=&cursor=&limit=",
+        "/v1/journal?source=%20crm%20&refusals=%20false%20",
+    ] {
+        let (status, page) = call(&state, "GET", path, Some(MGMT), None, "").await;
+        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        let rows = page["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{path}: {page}");
+        assert_eq!(rows[0]["id"], id);
+    }
 }
 
 /// Each write refused before its own journal call leaves a refused row with

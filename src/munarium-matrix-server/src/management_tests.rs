@@ -182,12 +182,24 @@ async fn journal_rejects_invalid_filters_after_authentication() {
         "from=2026-12-08T00:00:00Z&to=2026-12-07T00:00:00Z",
         "asset=bad%00ref",
         "request_id=bad%0Aid",
+        "kind=bad%00kind",
+        "source=%00",
+        "refusals=yes",
+        "limit=0",
+        "limit=501",
+        "limit=bad",
         "cursor=garbage",
         "cursor=1.sjb-123",
         "cursor=9223372036854775807.jrn-00000000000000000000000000000001",
         "request_id=one&request_id=two",
     ] {
         let path = format!("/v1/journal?{query}");
+        let (status, body) = get(state(Role::Control), &path, Some(MGMT)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["refusal"]["code"], "management_parameter_invalid");
+    }
+    for name in ["kind", "source", "asset", "request_id"] {
+        let path = format!("/v1/journal?{name}={}", "x".repeat(201));
         let (status, body) = get(state(Role::Control), &path, Some(MGMT)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
         assert_eq!(body["refusal"]["code"], "management_parameter_invalid");

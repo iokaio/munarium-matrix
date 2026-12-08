@@ -2597,7 +2597,7 @@
             }
           },
           {
-            "description": "Page size. Out-of-range integers are clamped.",
+            "description": "Page size. Values outside 1 to 500 are rejected.",
             "in": "query",
             "name": "limit",
             "schema": {

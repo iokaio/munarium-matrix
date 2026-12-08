@@ -245,9 +245,12 @@ are not Matrix's own (see *Where the time went* above).
 | `limit` | 1 to 500; default 100. |
 
 The journal is served over REST on `control` and `all`. It combines the
-filters and returns only the caller's tenant. Time bounds support microseconds.
-URL-encode the plus sign in an offset as `%2B`. A malformed filter or cursor,
-or a `from` later than `to`, returns `400 management_parameter_invalid`.
+filters and returns only the caller's tenant. Empty parameters use their
+defaults. Matrix trims surrounding spaces from `kind`, `source`, `asset` and
+`request_id` and limits each to 200 bytes. Time bounds support microseconds.
+URL-encode the plus sign in an offset as `%2B`. Invalid parameters, including
+an out-of-range `limit` or a `from` later than `to`, return
+`400 management_parameter_invalid`.
 
 The response contains `entries`, newest first, with descending journal ID
 breaking timestamp ties. It includes `next_before` only when another row
