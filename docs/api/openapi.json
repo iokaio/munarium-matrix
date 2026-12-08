@@ -1,6 +1,21 @@
 {
   "components": {
     "schemas": {
+      "AcknowledgeResponse": {
+        "properties": {
+          "acknowledged": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "acknowledged",
+          "id"
+        ],
+        "type": "object"
+      },
       "ActivityReport": {
         "description": "`GET /v1/reports/activity`: journal rows per kind in the window.",
         "properties": {
@@ -95,7 +110,8 @@
         "required": [
           "asset_ref",
           "kind",
-          "unchanged"
+          "unchanged",
+          "findings"
         ],
         "type": "object"
       },
@@ -128,10 +144,7 @@
             "type": "string"
           },
           "source": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "version": {
             "format": "int32",
@@ -468,10 +481,7 @@
             "description": "One-based YAML line, when the API can locate the finding in the input.",
             "format": "int64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "message": {
             "type": "string"
@@ -912,6 +922,51 @@
         ],
         "type": "object"
       },
+      "MappingRun": {
+        "description": "One reconcile pass as the store recorded it.",
+        "properties": {
+          "ambiguous": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "discrepancies": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ended_at": {
+            "type": "string"
+          },
+          "findings_filed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "observations": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "proposals": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "state": {
+            "description": "`running` | `ok` | `refused`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "state",
+          "observations",
+          "discrepancies",
+          "ambiguous",
+          "findings_filed",
+          "proposals"
+        ],
+        "type": "object"
+      },
       "MappingRunResponse": {
         "properties": {
           "ambiguous": {
@@ -1183,7 +1238,8 @@
           "value_conformance",
           "min_identity_precision",
           "min_value_conformance",
-          "observations"
+          "observations",
+          "run_id"
         ],
         "type": "object"
       },
@@ -1194,31 +1250,14 @@
             "type": "integer"
           },
           "decision_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "gates": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/PromotionGates"
-              }
-            ]
+            "$ref": "#/components/schemas/PromotionGates"
           },
           "latest_run": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/MappingRun",
-                "description": "The most recent reconcile pass, whatever its state — so an operator who\njust queued a pass can see whether it refused without reading the\njournal separately."
-              }
-            ]
+            "$ref": "#/components/schemas/MappingRun",
+            "description": "The most recent reconcile pass, whatever its state — so an operator who\njust queued a pass can see whether it refused without reading the\njournal separately."
           },
           "mapping": {
             "type": "string"
@@ -1230,17 +1269,11 @@
             "type": "boolean"
           },
           "promoted_at": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "promoted_version": {
             "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           }
         },
         "required": [
@@ -1248,6 +1281,93 @@
           "mode",
           "promoted",
           "authority_scopes"
+        ],
+        "type": "object"
+      },
+      "QueryDocumentSliceStatus": {
+        "properties": {
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "published": {
+            "type": "boolean"
+          },
+          "refusal": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "not_covered",
+                  "unavailable",
+                  "denied",
+                  "incomplete",
+                  "invalid",
+                  "exhausted"
+                ],
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              },
+              "detail": {},
+              "message": {
+                "type": "string"
+              },
+              "retry_after_seconds": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "class",
+              "code",
+              "message"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "slice": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slice",
+          "job_id",
+          "state",
+          "refusal",
+          "path",
+          "published"
+        ],
+        "type": "object"
+      },
+      "QueryDocumentSlices": {
+        "properties": {
+          "slices": {
+            "items": {
+              "$ref": "#/components/schemas/QueryDocumentSliceStatus"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "slices"
         ],
         "type": "object"
       },
@@ -1295,6 +1415,17 @@
         ],
         "type": "object"
       },
+      "ReadyResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
       "RefusalCountRow": {
         "properties": {
           "code": {
@@ -1333,6 +1464,21 @@
         "required": [
           "hours",
           "refusals"
+        ],
+        "type": "object"
+      },
+      "ResetPassResponse": {
+        "properties": {
+          "assetRef": {
+            "type": "string"
+          },
+          "reset": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "assetRef",
+          "reset"
         ],
         "type": "object"
       },
@@ -1631,7 +1777,8 @@
           }
         },
         "required": [
-          "valid"
+          "valid",
+          "findings"
         ],
         "type": "object"
       },
@@ -1684,6 +1831,35 @@
         ],
         "type": "object"
       },
+      "VerifiedQuestionResult": {
+        "properties": {
+          "failures": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "logical_result_hash": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "question": {
+            "type": "string"
+          },
+          "rows": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "question",
+          "ok",
+          "failures"
+        ],
+        "type": "object"
+      },
       "VerifyResponse": {
         "properties": {
           "contract": {
@@ -1695,10 +1871,7 @@
           },
           "fingerprint": {
             "description": "Metric views only: the fingerprint of the definition the questions\nran under. Recorded by the server; what a later execute is held to.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "passed": {
             "minimum": 0,
@@ -1714,7 +1887,8 @@
         "required": [
           "contract",
           "passed",
-          "failed"
+          "failed",
+          "questions"
         ],
         "type": "object"
       },
@@ -1899,6 +2073,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                }
+              }
+            },
             "description": "ready"
           },
           "503": {
@@ -1913,6 +2094,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResponse"
+                }
+              }
+            },
             "description": "applied"
           },
           "422": {
@@ -1926,6 +2114,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateResponse"
+                }
+              }
+            },
             "description": "findings"
           }
         },
@@ -1962,6 +2157,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            },
             "description": "assets"
           }
         },
@@ -1980,7 +2182,14 @@
       "get": {
         "responses": {
           "200": {
-            "description": "yaml"
+            "content": {
+              "text/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The applied YAML, verbatim"
           }
         },
         "summary": "The applied YAML, verbatim"
@@ -2012,6 +2221,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyResponse"
+                }
+              }
+            },
             "description": "per-question outcomes; `failed` is non-zero when any moved"
           },
           "403": {
@@ -2025,6 +2241,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            },
             "description": "assets"
           }
         },
@@ -2043,7 +2266,14 @@
       "get": {
         "responses": {
           "200": {
-            "description": "yaml"
+            "content": {
+              "text/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The applied YAML, verbatim"
           },
           "404": {
             "description": "unknown"
@@ -2121,6 +2351,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
             "description": "queued job ids"
           },
           "422": {
@@ -2134,6 +2371,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            },
             "description": "assets"
           }
         },
@@ -2152,7 +2396,14 @@
       "get": {
         "responses": {
           "200": {
-            "description": "yaml"
+            "content": {
+              "text/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The applied YAML, verbatim"
           }
         },
         "summary": "The applied YAML, verbatim"
@@ -2184,6 +2435,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyResponse"
+                }
+              }
+            },
             "description": "per-question outcomes plus `fingerprint`"
           },
           "403": {
@@ -2242,6 +2500,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcknowledgeResponse"
+                }
+              }
+            },
             "description": "acknowledged"
           },
           "404": {
@@ -2255,6 +2520,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            },
             "description": "assets"
           }
         },
@@ -2276,7 +2548,14 @@
       "get": {
         "responses": {
           "200": {
-            "description": "asset YAML"
+            "content": {
+              "text/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The applied YAML, verbatim"
           },
           "404": {
             "description": "not found"
@@ -2309,6 +2588,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetPassResponse"
+                }
+              }
+            },
             "description": "asset reference and whether an active pass was reset"
           },
           "403": {
@@ -2424,6 +2710,13 @@
       "post": {
         "responses": {
           "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
             "description": "queued job id"
           },
           "422": {
@@ -2581,6 +2874,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            },
             "description": "assets"
           }
         },
@@ -2599,7 +2899,14 @@
       "get": {
         "responses": {
           "200": {
-            "description": "yaml"
+            "content": {
+              "text/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The applied YAML, verbatim"
           }
         },
         "summary": "The applied YAML, verbatim"
@@ -2609,6 +2916,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromotionStatus"
+                }
+              }
+            },
             "description": "demoted"
           },
           "422": {
@@ -2639,6 +2953,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromotionStatus"
+                }
+              }
+            },
             "description": "promoted"
           },
           "409": {
@@ -2655,6 +2976,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromotionStatus"
+                }
+              }
+            },
             "description": "status"
           }
         },
@@ -2665,6 +2993,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RollbackResponse"
+                }
+              }
+            },
             "description": "counts"
           }
         },
@@ -2675,6 +3010,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
             "description": "queued job id"
           }
         },
@@ -2685,6 +3027,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            },
             "description": "assets"
           }
         },
@@ -2703,7 +3052,14 @@
       "get": {
         "responses": {
           "200": {
-            "description": "yaml"
+            "content": {
+              "text/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The applied YAML, verbatim"
           }
         },
         "summary": "The applied YAML, verbatim"
@@ -2735,6 +3091,13 @@
       "post": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyResponse"
+                }
+              }
+            },
             "description": "per-question outcomes plus `fingerprint`; `failed` is non-zero when any moved"
           },
           "403": {
@@ -2748,6 +3111,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetListResponse"
+                }
+              }
+            },
             "description": "assets"
           }
         },
@@ -2766,7 +3136,14 @@
       "get": {
         "responses": {
           "200": {
-            "description": "yaml"
+            "content": {
+              "text/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The applied YAML, verbatim"
           }
         },
         "summary": "The applied query-document YAML"
@@ -2809,6 +3186,13 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryDocumentSlices"
+                }
+              }
+            },
             "description": "slice statuses"
           }
         },

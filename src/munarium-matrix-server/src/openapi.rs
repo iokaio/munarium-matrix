@@ -25,6 +25,8 @@ fn schemas() -> serde_json::Value {
             ); )*
         };
     }
+    use crate::document_sources::{AcknowledgeResponse, ResetPassResponse};
+    use crate::rest::ReadyResponse;
     use munarium_matrix_types::dto::*;
     use munarium_matrix_types::validate::Finding;
     put!(
@@ -39,6 +41,11 @@ fn schemas() -> serde_json::Value {
         AssetSummary,
         AssetListResponse,
         JobAccepted,
+        ReadyResponse,
+        ResetPassResponse,
+        AcknowledgeResponse,
+        QueryDocumentSlices,
+        QueryDocumentSliceStatus,
         DocumentSourceItemStatus,
         DocumentSkipStatus,
         DocumentSkipPage,
@@ -48,12 +55,14 @@ fn schemas() -> serde_json::Value {
         JournalListResponse,
         HealthDataResponse,
         VerifyResponse,
+        VerifiedQuestionResult,
         SyncRunResponse,
         MappingRunResponse,
         VersionResponse,
         WhoAmIResponse,
         PromotionGates,
         PromotionStatus,
+        MappingRun,
         GateHistory,
         GateHistoryEntry,
         RollbackResponse,
@@ -83,7 +92,36 @@ fn schemas() -> serde_json::Value {
         SecretReferenceStatus,
         AmbientCredential,
     );
+    // This field is read from a JSON column that stores the serialized core
+    // Refusal. Declare that stored shape, including null when no job refused.
+    map.get_mut("QueryDocumentSliceStatus")
+        .expect("registered slice status")["properties"]["refusal"] = json!({
+        "type": ["object", "null"],
+        "required": ["class", "code", "message"],
+        "properties": {
+            "class": { "type": "string", "enum": ["not_covered", "unavailable", "denied", "incomplete", "invalid", "exhausted"] },
+            "code": { "type": "string" },
+            "message": { "type": "string" },
+            "source_id": { "type": "string" },
+            "retry_after_seconds": { "type": "integer", "format": "int64", "minimum": 0 },
+            "detail": {}
+        }
+    });
     serde_json::Value::Object(map)
+}
+
+fn json_response(description: &str, schema: &str) -> serde_json::Value {
+    json!({
+        "description": description,
+        "content": { "application/json": { "schema": { "$ref": format!("#/components/schemas/{schema}") } } }
+    })
+}
+
+fn yaml_response() -> serde_json::Value {
+    json!({
+        "description": "The applied YAML, verbatim",
+        "content": { "text/yaml": { "schema": { "type": "string" } } }
+    })
 }
 
 pub fn document() -> serde_json::Value {
@@ -107,7 +145,7 @@ pub fn document() -> serde_json::Value {
       "security": [{ "bearer": [] }],
       "paths": {
         "/healthz": { "get": { "summary": "Liveness", "security": [], "responses": { "200": { "description": "alive" } } } },
-        "/readyz":  { "get": { "summary": "Readiness (store probe; 503 while draining)", "security": [], "responses": { "200": { "description": "ready" }, "503": { "description": "not ready or draining" } } } },
+        "/readyz":  { "get": { "summary": "Readiness (store probe; 503 while draining)", "security": [], "responses": { "200": json_response("ready", "ReadyResponse"), "503": { "description": "not ready or draining" } } } },
         "/version": { "get": { "summary": "Build, role and contract version; from 1.6.0 the management capabilities this process serves and whether a Server is configured", "security": [], "responses": { "200": { "description": "version", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VersionResponse" } } } } } } },
         "/openapi.json": { "get": { "summary": "This document", "security": [], "responses": { "200": { "description": "spec" } } } },
         "/docs": { "get": { "summary": "Human landing page", "security": [], "responses": { "200": { "description": "html" } } } },
@@ -143,19 +181,19 @@ pub fn document() -> serde_json::Value {
         // of what this server offers, and it is generated from the assets.
         "/mcp": { "post": { "summary": "MCP (JSON-RPC 2.0): initialize, ping, tools/list, tools/call — pre-declared tools only, no free SQL", "responses": { "200": { "description": "a JSON-RPC response; a refusal rides it as a tool error" } } } },
         "/v1/datasources/{name}/planner/ask": { "post": { "summary": "Ask a conversational planner (Genie) a question; assist returns admitted SQL to run through a contract, evaluation records and admits nothing", "responses": { "200": { "description": "the proposal, its pin, and whether the plan is pinned" }, "422": { "description": "no planner surface, or nothing to admit" } } } },
-        "/v1/assets": { "post": { "summary": "Apply any asset kind (YAML; kind sniffed by parsing)", "responses": { "200": { "description": "applied" }, "422": { "description": "validation findings" } } } },
-        "/v1/assets/validate": { "post": { "summary": "Validate without applying — the same validators mxctl uses", "responses": { "200": { "description": "findings" } } } },
+        "/v1/assets": { "post": { "summary": "Apply any asset kind (YAML; kind sniffed by parsing)", "responses": { "200": json_response("applied", "ApplyResponse"), "422": { "description": "validation findings" } } } },
+        "/v1/assets/validate": { "post": { "summary": "Validate without applying — the same validators mxctl uses", "responses": { "200": json_response("findings", "ValidateResponse") } } },
         "/v1/document-sources": {
-          "get": { "summary": "List document sources (control role)", "responses": { "200": { "description": "assets" } } },
+          "get": { "summary": "List document sources (control role)", "responses": { "200": json_response("assets", "AssetListResponse") } },
           "post": { "summary": "Apply a document source (rw)", "responses": { "200": { "description": "applied" }, "422": { "description": "validation findings" } } }
         },
         "/v1/document-sources/{name}": {
           "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
-          "get": { "summary": "Read an applied document source (control role)", "responses": { "200": { "description": "asset YAML" }, "404": { "description": "not found" } } }
+          "get": { "summary": "Read an applied document source (control role)", "responses": { "200": yaml_response(), "404": { "description": "not found" } } }
         },
         "/v1/document-sources/{name}/sync": {
           "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
-          "post": { "summary": "Enqueue document sync (rw)", "responses": { "202": { "description": "queued job id" }, "422": { "description": "connector unavailable in this build" } } }
+          "post": { "summary": "Enqueue document sync (rw)", "responses": { "202": json_response("queued job id", "JobAccepted"), "422": { "description": "connector unavailable in this build" } } }
         },
         "/v1/document-sources/{name}/status": {
           "get": { "summary": "Read a committed document upload and its Matrix provenance (mgmt)",
@@ -178,7 +216,7 @@ pub fn document() -> serde_json::Value {
         },
         "/v1/document-sources/{name}/reset-pass": {
           "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
-          "post": { "summary": "Reset an active document enumeration pass (mgmt)", "responses": { "200": { "description": "asset reference and whether an active pass was reset" }, "403": { "description": "management role required" }, "404": { "description": "document source not found" } } }
+          "post": { "summary": "Reset an active document enumeration pass (mgmt)", "responses": { "200": json_response("asset reference and whether an active pass was reset", "ResetPassResponse"), "403": { "description": "management role required" }, "404": { "description": "document source not found" } } }
         },
         "/v1/document-denials": {
           "get": { "summary": "List pending document denials (mgmt)",
@@ -191,62 +229,412 @@ pub fn document() -> serde_json::Value {
         },
         "/v1/document-denials/{id}/acknowledge": {
           "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
-          "post": { "summary": "Acknowledge a document denial applied by the operator (mgmt)", "responses": { "200": { "description": "acknowledged" }, "404": { "description": "not found" } } }
+          "post": { "summary": "Acknowledge a document denial applied by the operator (mgmt)", "responses": { "200": json_response("acknowledged", "AcknowledgeResponse"), "404": { "description": "not found" } } }
         },
         "/v1/datasources": {
-          "get": { "summary": "List data sources", "responses": { "200": { "description": "assets" } } },
+          "get": { "summary": "List data sources", "responses": { "200": json_response("assets", "AssetListResponse") } },
           "post": { "summary": "Apply a DataSource", "responses": { "200": { "description": "applied" } } }
         },
-        "/v1/datasources/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": { "description": "yaml" }, "404": { "description": "unknown" } } } },
+        "/v1/datasources/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": yaml_response(), "404": { "description": "unknown" } } } },
         "/v1/contracts": {
-          "get": { "summary": "List query contracts", "responses": { "200": { "description": "assets" } } },
+          "get": { "summary": "List query contracts", "responses": { "200": json_response("assets", "AssetListResponse") } },
           "post": { "summary": "Apply a QueryContract", "responses": { "200": { "description": "applied" } } }
         },
-        "/v1/contracts/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/contracts/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": yaml_response() } } },
         "/v1/query-documents": {
-          "get": { "summary": "List query documents", "responses": { "200": { "description": "assets" } } },
+          "get": { "summary": "List query documents", "responses": { "200": json_response("assets", "AssetListResponse") } },
           "post": { "summary": "Apply a QueryDocument", "responses": { "200": { "description": "applied" } } }
         },
-        "/v1/query-documents/{name}": { "get": { "summary": "The applied query-document YAML", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/query-documents/{name}": { "get": { "summary": "The applied query-document YAML", "responses": { "200": yaml_response() } } },
         "/v1/query-documents/{name}/runs": { "post": { "summary": "Enqueue a query-document slice", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["slice"], "properties": { "slice": { "type": "string", "format": "date" } }, "additionalProperties": false } } } }, "responses": { "200": { "description": "queued job id" }, "400": { "description": "invalid slice or history declaration" } } } },
-        "/v1/query-documents/{name}/slices": { "get": { "summary": "List declared slice and publication statuses", "responses": { "200": { "description": "slice statuses" } } } },
+        "/v1/query-documents/{name}/slices": { "get": { "summary": "List declared slice and publication statuses", "responses": { "200": json_response("slice statuses", "QueryDocumentSlices") } } },
         "/v1/metricviews": {
-          "get": { "summary": "List metric-view overlays", "responses": { "200": { "description": "assets" } } },
+          "get": { "summary": "List metric-view overlays", "responses": { "200": json_response("assets", "AssetListResponse") } },
           "post": { "summary": "Apply a MetricView", "responses": { "200": { "description": "applied" } } }
         },
-        "/v1/metricviews/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/metricviews/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": yaml_response() } } },
         "/v1/dataviews": {
-          "get": { "summary": "List native data views", "responses": { "200": { "description": "assets" } } },
+          "get": { "summary": "List native data views", "responses": { "200": json_response("assets", "AssetListResponse") } },
           "post": { "summary": "Apply a DataView", "responses": { "200": { "description": "applied" } } }
         },
-        "/v1/dataviews/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/dataviews/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": yaml_response() } } },
         "/v1/mappings": {
-          "get": { "summary": "List claim mappings", "responses": { "200": { "description": "assets" } } },
+          "get": { "summary": "List claim mappings", "responses": { "200": json_response("assets", "AssetListResponse") } },
           "post": { "summary": "Apply a ClaimMapping", "responses": { "200": { "description": "applied" } } }
         },
-        "/v1/mappings/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": { "description": "yaml" } } } },
+        "/v1/mappings/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": yaml_response() } } },
         "/v1/journal": { "get": { "summary": "The journal (mgmt role; redacted by default)", "responses": { "200": { "description": "entries" } } } },
         "/v1/datasources/{name}/probe": { "post": { "summary": "Probe a source's reachability now (rw). A refusal is an ANSWER — reachable:false with a typed reason, not a 5xx.", "responses": { "200": { "description": "probe result", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProbeResponse" } } } }, "404": { "description": "no such source" } } } },
         "/v1/datasources/{name}/introspect": { "post": { "summary": "Prove the role posture and read the schema (rw). Refuses a superuser, owner, or DML-holding role.", "parameters": [{ "name": "draft", "in": "query", "required": false, "description": "Set to contract to include editable QueryContract YAML in draft_contract_yaml.", "schema": { "type": "string", "example": "contract" } }], "responses": { "200": { "description": "posture and schema, with an optional contract draft", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IntrospectResponse" } } } }, "403": { "description": "the role posture is not permitted" } } } },
-        "/v1/datasources/{name}/sync": { "post": { "summary": "Enqueue a sync run, one job per authorization class (control role)", "responses": { "200": { "description": "queued job ids" }, "422": { "description": "the source declares no sync block" } } } },
-        "/v1/mappings/{name}/run": { "post": { "summary": "Enqueue a reconcile pass (control role)", "responses": { "200": { "description": "queued job id" } } } },
+        "/v1/datasources/{name}/sync": { "post": { "summary": "Enqueue a sync run, one job per authorization class (control role)", "responses": { "200": json_response("queued job ids", "JobAccepted"), "422": { "description": "the source declares no sync block" } } } },
+        "/v1/mappings/{name}/run": { "post": { "summary": "Enqueue a reconcile pass (control role)", "responses": { "200": json_response("queued job id", "JobAccepted") } } },
         "/v1/contracts/{name}/execute": { "post": { "summary": "Execute a verified query contract against a QueryIntent (query role). Returns an EvidenceBlock, or a typed Refusal as problem+json.", "responses": { "200": { "description": "evidence block" }, "403": { "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)" }, "422": { "description": "not covered: undeclared parameter, dialect or operation" }, "429": { "description": "budget exhausted" }, "503": { "description": "source unavailable" } } } },
-        "/v1/mappings/{name}/promotion": { "get": { "summary": "Where a mapping stands against the promotion gates (control role)", "responses": { "200": { "description": "status" } } } },
+        "/v1/mappings/{name}/promotion": { "get": { "summary": "Where a mapping stands against the promotion gates (control role)", "responses": { "200": json_response("status", "PromotionStatus") } } },
         "/v1/mappings/{name}/gate-history": { "get": { "summary": "Gate values per run over time, against the CURRENT thresholds (control role).", "responses": { "200": { "description": "gate history", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GateHistory" } } } } } } },
-        "/v1/mappings/{name}/promote": { "post": { "summary": "Promote a mapping to authoritative under a recorded decision; every gate is checked here (control role, rw)", "responses": { "200": { "description": "promoted" }, "409": { "description": "already promoted" }, "422": { "description": "a gate did not clear; the refusal names it and the numbers" } } } },
-        "/v1/mappings/{name}/demote": { "post": { "summary": "Stop a mapping writing canon, effective on the next poll (control role, rw)", "responses": { "200": { "description": "demoted" }, "422": { "description": "no active promotion" } } } },
-        "/v1/mappings/{name}/rollback": { "post": { "summary": "Supersede every claim the mapping proposed with its prior value, under a decision; append-only (control role, rw)", "responses": { "200": { "description": "counts" } } } },
-        "/v1/contracts/{name}/verify": { "post": { "summary": "Run the contract’s verified questions — its regression suite (query role)", "responses": { "200": { "description": "per-question outcomes; `failed` is non-zero when any moved" }, "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } },
+        "/v1/mappings/{name}/promote": { "post": { "summary": "Promote a mapping to authoritative under a recorded decision; every gate is checked here (control role, rw)", "responses": { "200": json_response("promoted", "PromotionStatus"), "409": { "description": "already promoted" }, "422": { "description": "a gate did not clear; the refusal names it and the numbers" } } } },
+        "/v1/mappings/{name}/demote": { "post": { "summary": "Stop a mapping writing canon, effective on the next poll (control role, rw)", "responses": { "200": json_response("demoted", "PromotionStatus"), "422": { "description": "no active promotion" } } } },
+        "/v1/mappings/{name}/rollback": { "post": { "summary": "Supersede every claim the mapping proposed with its prior value, under a decision; append-only (control role, rw)", "responses": { "200": json_response("counts", "RollbackResponse") } } },
+        "/v1/contracts/{name}/verify": { "post": { "summary": "Run the contract’s verified questions — its regression suite (query role)", "responses": { "200": json_response("per-question outcomes; `failed` is non-zero when any moved", "VerifyResponse"), "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } },
         "/v1/metricviews/{name}/execute": { "post": { "summary": "Execute a `kind: semantic` QueryIntent against a metric view (query role): MEASURE() SQL compiled from the asset’s closed lists, gated on the fingerprint the last passing verify recorded. Returns an EvidenceBlock, or a typed Refusal as problem+json.", "responses": { "200": { "description": "evidence block" }, "403": { "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)" }, "422": { "description": "metric_not_covered, or metric_view_changed / no passing verification on record" }, "429": { "description": "budget exhausted" }, "503": { "description": "source unavailable" } } } },
-        "/v1/metricviews/{name}/verify": { "post": { "summary": "Run the metric view’s verified questions under the definition the source reports now, and record that definition’s fingerprint (rw)", "responses": { "200": { "description": "per-question outcomes plus `fingerprint`; `failed` is non-zero when any moved" }, "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } },
+        "/v1/metricviews/{name}/verify": { "post": { "summary": "Run the metric view’s verified questions under the definition the source reports now, and record that definition’s fingerprint (rw)", "responses": { "200": json_response("per-question outcomes plus `fingerprint`; `failed` is non-zero when any moved", "VerifyResponse"), "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } },
         "/v1/dataviews/{name}/execute": { "post": { "summary": "Execute a `kind: semantic` QueryIntent against a native data view (query role): the declared aggregates over one fact table, gated on the table definition’s verified fingerprint.", "responses": { "200": { "description": "evidence block" }, "403": { "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)" }, "422": { "description": "metric_not_covered, or metric_view_changed / no passing verification on record" }, "429": { "description": "budget exhausted" }, "503": { "description": "source unavailable" } } } },
-        "/v1/dataviews/{name}/verify": { "post": { "summary": "Run the data view’s verified questions and record the table definition’s fingerprint (rw)", "responses": { "200": { "description": "per-question outcomes plus `fingerprint`" }, "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } }
+        "/v1/dataviews/{name}/verify": { "post": { "summary": "Run the data view’s verified questions and record the table definition’s fingerprint (rw)", "responses": { "200": json_response("per-question outcomes plus `fingerprint`", "VerifyResponse"), "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } }
       }
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::document_sources::{AcknowledgeResponse, ResetPassResponse};
+    use crate::rest::ReadyResponse;
+    use munarium_matrix_types::dto::*;
+    use serde_json::Value;
+
+    fn assert_shape(doc: &Value, schema: &Value, body: &Value, at: &str) {
+        if let Some(reference) = schema["$ref"].as_str() {
+            let pointer = reference.strip_prefix('#').expect("local schema reference");
+            return assert_shape(doc, doc.pointer(pointer).expect(pointer), body, at);
+        }
+        if schema == &json!({}) {
+            return;
+        }
+
+        let kind = match body {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_f64() => "number",
+            Value::Number(_) => "integer",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        assert!(
+            schema["type"] == kind
+                || schema["type"]
+                    .as_array()
+                    .is_some_and(|types| types.contains(&json!(kind))),
+            "{at}: expected {kind} in {schema}"
+        );
+        if let Some(variants) = schema["enum"].as_array() {
+            assert!(variants.contains(body), "{at}: invalid enum value {body}");
+        }
+        if let Some(fields) = body.as_object() {
+            if let Some(required) = schema["required"].as_array() {
+                for field in required {
+                    let field = field.as_str().unwrap();
+                    assert!(fields.contains_key(field), "{at}: missing required {field}");
+                }
+            }
+            for (field, value) in fields {
+                let property = &schema["properties"][field];
+                assert!(property.is_object(), "{at}: undocumented field {field}");
+                assert_shape(doc, property, value, &format!("{at}.{field}"));
+            }
+        }
+        if let Some(items) = body.as_array() {
+            for item in items {
+                assert_shape(doc, &schema["items"], item, &format!("{at}[]"));
+            }
+        }
+    }
+
+    fn wire<T: serde::de::DeserializeOwned + serde::Serialize>(body: Value) -> Value {
+        let dto: T = serde_json::from_value(body.clone()).unwrap();
+        let serialized = serde_json::to_value(dto).unwrap();
+        assert_eq!(serialized, body, "serialized DTO differs from wire fixture");
+        serialized
+    }
+
+    #[test]
+    fn management_schemas_distinguish_omitted_fields_from_required_wire_fields() {
+        let doc = document();
+        let schemas = &doc["components"]["schemas"];
+        for (name, fields) in [
+            (
+                "ApplyResponse",
+                &["asset_ref", "kind", "unchanged", "findings"][..],
+            ),
+            ("ValidateResponse", &["valid", "findings"]),
+            ("Finding", &["code", "path", "message"]),
+            (
+                "AssetSummary",
+                &["asset_ref", "name", "version", "kind", "created_at"],
+            ),
+            (
+                "VerifyResponse",
+                &["contract", "passed", "failed", "questions"],
+            ),
+            ("VerifiedQuestionResult", &["question", "ok", "failures"]),
+            (
+                "PromotionStatus",
+                &["mapping", "mode", "promoted", "authority_scopes"],
+            ),
+            (
+                "PromotionGates",
+                &[
+                    "identity_precision",
+                    "value_conformance",
+                    "min_identity_precision",
+                    "min_value_conformance",
+                    "observations",
+                    "run_id",
+                ],
+            ),
+            (
+                "MappingRun",
+                &[
+                    "run_id",
+                    "state",
+                    "observations",
+                    "discrepancies",
+                    "ambiguous",
+                    "findings_filed",
+                    "proposals",
+                ],
+            ),
+            (
+                "QueryDocumentSliceStatus",
+                &["slice", "job_id", "state", "refusal", "path", "published"],
+            ),
+            ("ResetPassResponse", &["assetRef", "reset"]),
+        ] {
+            let required = schemas[name]["required"].as_array().expect(name);
+            assert_eq!(required.len(), fields.len(), "{name}: {required:?}");
+            for field in fields {
+                assert!(
+                    required.contains(&json!(field)),
+                    "{name}: {field} must be required"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn management_schemas_reject_null_for_omitted_fields() {
+        let doc = document();
+        let schemas = &doc["components"]["schemas"];
+        let refusal = &schemas["QueryDocumentSliceStatus"]["properties"]["refusal"];
+        for (name, schema, fields) in [
+            ("AssetSummary", &schemas["AssetSummary"], &["source"][..]),
+            ("Finding", &schemas["Finding"], &["line"]),
+            (
+                "VerifyResponse",
+                &schemas["VerifyResponse"],
+                &["fingerprint"],
+            ),
+            (
+                "VerifiedQuestionResult",
+                &schemas["VerifiedQuestionResult"],
+                &["rows", "logical_result_hash"],
+            ),
+            (
+                "PromotionStatus",
+                &schemas["PromotionStatus"],
+                &[
+                    "promoted_version",
+                    "decision_id",
+                    "promoted_at",
+                    "gates",
+                    "latest_run",
+                ],
+            ),
+            ("MappingRun", &schemas["MappingRun"], &["ended_at"]),
+            (
+                "QueryDocumentSliceStatus.refusal",
+                refusal,
+                &["source_id", "retry_after_seconds"],
+            ),
+        ] {
+            let required = schema["required"].as_array().expect(name);
+            for field in fields {
+                assert!(
+                    !required.contains(&json!(field)),
+                    "{name}.{field} must be optional"
+                );
+                let property = &schema["properties"][field];
+                let definition = match property["$ref"].as_str() {
+                    Some(reference) => doc
+                        .pointer(reference.strip_prefix('#').expect("local schema reference"))
+                        .expect(reference),
+                    None => property,
+                };
+                // Utoipa emits a type array or a oneOf with a null branch for Option.
+                assert!(
+                    definition["type"]
+                        .as_str()
+                        .is_some_and(|kind| kind != "null"),
+                    "{name}.{field} must have a non-null type: {property}"
+                );
+            }
+        }
+        // Refusal.detail can be Some(Value::Null).
+        assert!(!refusal["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("detail")));
+    }
+
+    #[test]
+    fn management_success_schemas_match_serialized_responses() {
+        let doc = document();
+        let check = |method: &str, path: &str, status: &str, body: Value| {
+            let schema = &doc["paths"][path][method]["responses"][status]["content"]
+                ["application/json"]["schema"];
+            assert_shape(&doc, schema, &body, path);
+        };
+        check("get", "/readyz", "200", json!(ReadyResponse { ok: true }));
+        check(
+            "post",
+            "/v1/assets",
+            "200",
+            wire::<ApplyResponse>(json!({
+                "asset_ref": "demo@1", "kind": "QueryContract", "unchanged": false, "findings": []
+            })),
+        );
+        check(
+            "post",
+            "/v1/assets/validate",
+            "200",
+            wire::<ValidateResponse>(json!({
+                "valid": false,
+                "findings": [
+                    {"code": "missing_field", "message": "missing name", "path": "metadata.name", "line": 2},
+                    {"code": "missing_field", "message": "missing version", "path": "metadata.version"}
+                ]
+            })),
+        );
+
+        let assets = wire::<AssetListResponse>(json!({"assets": [
+            {"asset_ref": "demo@1", "name": "demo", "version": 1, "kind": "QueryContract",
+             "created_at": "2026-01-01T00:00:00Z", "source": "demo-db"},
+            {"asset_ref": "demo-db@1", "name": "demo-db", "version": 1, "kind": "DataSource",
+             "created_at": "2026-01-01T00:00:00Z"}
+        ]}));
+        for kind in [
+            "datasources",
+            "document-sources",
+            "contracts",
+            "query-documents",
+            "metricviews",
+            "dataviews",
+            "mappings",
+        ] {
+            let path = format!("/v1/{kind}");
+            check("get", &path, "200", assets.clone());
+            let detail = format!("{path}/{{name}}");
+            let content = &doc["paths"][&detail]["get"]["responses"]["200"]["content"];
+            assert_eq!(content["text/yaml"]["schema"]["type"], "string", "{detail}");
+        }
+
+        let verified = wire::<VerifyResponse>(json!({
+            "contract": "demo@1", "passed": 1, "failed": 1, "fingerprint": "sha256:abc",
+            "questions": [
+                {"question": "Count rows", "ok": true, "rows": 1, "logical_result_hash": "sha256:def", "failures": []},
+                {"question": "Count orders", "ok": false, "failures": ["unexpected result"]}
+            ]
+        }));
+        for kind in ["contracts", "metricviews", "dataviews"] {
+            check(
+                "post",
+                &format!("/v1/{kind}/{{name}}/verify"),
+                "200",
+                verified.clone(),
+            );
+        }
+        check(
+            "post",
+            "/v1/contracts/{name}/verify",
+            "200",
+            wire::<VerifyResponse>(json!({
+                "contract": "demo@1", "passed": 0, "failed": 0, "questions": []
+            })),
+        );
+
+        let promotion = wire::<PromotionStatus>(json!({
+            "mapping": "demo@1", "mode": "authoritative", "promoted": true,
+            "promoted_version": 1, "decision_id": "demo-decision", "promoted_at": "2026-01-01T00:00:00Z",
+            "authority_scopes": 1,
+            "gates": {"identity_precision": 0.98, "value_conformance": 0.99,
+                      "min_identity_precision": 0.95, "min_value_conformance": 0.95,
+                      "observations": 100, "run_id": null},
+            "latest_run": {"run_id": "demo-run", "state": "ok", "observations": 100,
+                           "discrepancies": 0, "ambiguous": 0, "findings_filed": 0,
+                           "proposals": 1, "ended_at": "2026-01-01T00:00:00Z"}
+        }));
+        check(
+            "get",
+            "/v1/mappings/{name}/promotion",
+            "200",
+            promotion.clone(),
+        );
+        check("post", "/v1/mappings/{name}/promote", "200", promotion);
+        check(
+            "post",
+            "/v1/mappings/{name}/demote",
+            "200",
+            wire::<PromotionStatus>(json!({
+                "mapping": "demo@1", "mode": "observe", "promoted": false, "authority_scopes": 0
+            })),
+        );
+        check(
+            "post",
+            "/v1/mappings/{name}/rollback",
+            "200",
+            wire::<RollbackResponse>(json!({
+                "mapping": "demo@1", "decision_id": "demo-decision", "superseded": 1,
+                "skipped_no_prior": 0, "already_rolled_back": 0, "disputed": 0
+            })),
+        );
+
+        check(
+            "get",
+            "/v1/query-documents/{name}/slices",
+            "200",
+            wire::<crate::query_documents::SliceList>(json!({
+                "slices": [
+                    {"slice": "2026-01-01", "job_id": null, "state": "not_run",
+                     "refusal": null, "path": null, "published": false},
+                    {"slice": "2026-01-02", "job_id": "demo-job", "state": "failed", "path": null,
+                     "refusal": munarium_matrix_core::Refusal::invalid("query_document_slice_changed", "fixture changed"),
+                     "published": false},
+                    {"slice": "2026-01-03", "job_id": "demo-job-2", "state": "done",
+                     "refusal": null, "path": "reports/demo.md", "published": true}
+                ]
+            })),
+        );
+        let job =
+            wire::<JobAccepted>(json!({"accepted": 1, "jobs": ["demo-job"], "detail": "queued"}));
+        check("post", "/v1/datasources/{name}/sync", "200", job.clone());
+        check(
+            "post",
+            "/v1/document-sources/{name}/sync",
+            "202",
+            job.clone(),
+        );
+        check("post", "/v1/mappings/{name}/run", "200", job);
+        let reset = json!(ResetPassResponse {
+            asset_ref: "demo@1".into(),
+            reset: false
+        });
+        assert_eq!(reset, json!({"assetRef": "demo@1", "reset": false}));
+        check(
+            "post",
+            "/v1/document-sources/{name}/reset-pass",
+            "200",
+            reset,
+        );
+        check(
+            "post",
+            "/v1/document-denials/{id}/acknowledge",
+            "200",
+            json!(AcknowledgeResponse {
+                id: "demo-denial".into(),
+                acknowledged: true
+            }),
+        );
+    }
+
     #[test]
     fn the_document_is_valid_json_and_names_every_meta_route() {
         let d = super::document();
