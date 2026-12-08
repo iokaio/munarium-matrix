@@ -19,6 +19,14 @@ type CheckpointRow = (
     Option<String>,
 );
 
+/// The `error_code` and `error_message` columns for a job's refusal.
+fn error_columns(error: Option<&munarium_matrix_core::Refusal>) -> (Option<&str>, Option<&str>) {
+    match error {
+        Some(r) => (Some(r.code.as_str()), Some(r.message.as_str())),
+        None => (None, None),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedJob {
     pub id: String,
@@ -203,30 +211,40 @@ impl MatrixStore {
     pub async fn finish_query_document_job(
         &self,
         job: &ClaimedJob,
-        refusal: Option<&munarium_matrix_core::Refusal>,
+        error: Option<&munarium_matrix_core::Refusal>,
     ) -> Result<bool> {
-        let refusal = refusal
+        let refusal = error
             .map(serde_json::to_value)
             .transpose()
             .map_err(|e| crate::StoreError::Conflict(format!("cannot encode refusal: {e}")))?;
         let state = if refusal.is_some() { "failed" } else { "done" };
-        let result = sqlx::query("UPDATE matrix.sync_jobs SET state = $3, refusal_json = $4, updated_at = now() WHERE id = $1 AND attempts = $2 AND state = 'running' AND is_query_document")
-            .bind(&job.id).bind(job.attempts).bind(state).bind(refusal).execute(self.pool()).await?;
+        let (code, message) = error_columns(error);
+        let result = sqlx::query("UPDATE matrix.sync_jobs SET state = $3, refusal_json = $4, error_code = $5, error_message = $6, updated_at = now() WHERE id = $1 AND attempts = $2 AND state = 'running' AND is_query_document")
+            .bind(&job.id).bind(job.attempts).bind(state).bind(refusal).bind(code).bind(message).execute(self.pool()).await?;
         Ok(result.rows_affected() == 1)
     }
 
+    /// Close a claimed job. `run_id` is the run it opened, when it got that
+    /// far, and never anything else; `error` is the refusal that stopped it
+    /// (1.6.0), stored as its code and message.
     pub async fn finish_sync_job(
         &self,
         job_id: &str,
         state: &str,
         run_id: Option<&str>,
+        error: Option<&munarium_matrix_core::Refusal>,
     ) -> Result<()> {
+        let (code, message) = error_columns(error);
         sqlx::query(
-            "UPDATE matrix.sync_jobs SET state = $2, run_id = $3, updated_at = now() WHERE id = $1",
+            "UPDATE matrix.sync_jobs
+                SET state = $2, run_id = $3, error_code = $4, error_message = $5, updated_at = now()
+              WHERE id = $1",
         )
         .bind(job_id)
         .bind(state)
         .bind(run_id)
+        .bind(code)
+        .bind(message)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -509,18 +527,27 @@ impl MatrixStore {
         )
     }
 
+    /// Close a claimed job. `run_id` is the run it opened, when it got that
+    /// far, and never anything else; `error` is the refusal that stopped it
+    /// (1.6.0), stored as its code and message.
     pub async fn finish_mapping_job(
         &self,
         job_id: &str,
         state: &str,
         run_id: Option<&str>,
+        error: Option<&munarium_matrix_core::Refusal>,
     ) -> Result<()> {
+        let (code, message) = error_columns(error);
         sqlx::query(
-            "UPDATE matrix.mapping_jobs SET state = $2, run_id = $3, updated_at = now() WHERE id = $1",
+            "UPDATE matrix.mapping_jobs
+                SET state = $2, run_id = $3, error_code = $4, error_message = $5, updated_at = now()
+              WHERE id = $1",
         )
         .bind(job_id)
         .bind(state)
         .bind(run_id)
+        .bind(code)
+        .bind(message)
         .execute(self.pool())
         .await?;
         Ok(())

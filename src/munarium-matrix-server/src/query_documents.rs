@@ -29,11 +29,60 @@ async fn load_document(
 }
 
 /// Enqueue one declared slice under the document version resolved at request time.
+///
+/// A refusal is journaled (1.6.0), on both planes that call this.
 pub(crate) async fn enqueue_slice(
     state: &Arc<AppState>,
     caller: &Caller,
     name: &str,
     slice: chrono::NaiveDate,
+    request_id: Option<String>,
+    via: &'static str,
+) -> Result<munarium_matrix_types::dto::JobAccepted, Refusal> {
+    let result = enqueue_slice_inner(state, caller, name, slice, request_id.clone(), via).await;
+    if let Err(r) = &result {
+        journal_refusal(state, caller, name, request_id, via, r).await;
+    }
+    result
+}
+
+/// Journal a refused query-document enqueue. Best-effort, like every
+/// journal write on a refusal path.
+pub(crate) async fn journal_refusal(
+    state: &AppState,
+    caller: &Caller,
+    name: &str,
+    request_id: Option<String>,
+    via: &str,
+    r: &Refusal,
+) {
+    if let Err(e) = state
+        .store
+        .journal(
+            &caller.tenant,
+            caller.stamp(
+                munarium_matrix_store::journal::JournalRecord::new(
+                    "enqueue_query_document",
+                    "refused",
+                )
+                .asset(name)
+                .request(request_id)
+                .via(via)
+                .refused(r),
+            ),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "could not journal a refused query-document enqueue");
+    }
+}
+
+async fn enqueue_slice_inner(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    name: &str,
+    slice: chrono::NaiveDate,
+    request_id: Option<String>,
     via: &'static str,
 ) -> Result<munarium_matrix_types::dto::JobAccepted, Refusal> {
     caller
@@ -83,6 +132,7 @@ pub(crate) async fn enqueue_slice(
             caller.stamp(
                 munarium_matrix_store::journal::JournalRecord::new("enqueue_query_document", "ok")
                     .asset(document.metadata.asset_ref())
+                    .request(request_id)
                     .via(via),
             ),
         )
@@ -104,14 +154,19 @@ pub(crate) async fn enqueue_http(
     axum::Json(request): axum::Json<RunSliceRequest>,
 ) -> Result<axum::Json<munarium_matrix_types::dto::JobAccepted>, crate::rest::ApiError> {
     let caller = crate::rest::auth(&state, &headers).await?;
-    caller.require_rw()?;
-    let slice = chrono::NaiveDate::parse_from_str(&request.slice, "%Y-%m-%d")
-        .map_err(|_| Refusal::invalid("asset_invalid", "slice must be an ISO date"))?;
-    if slice.to_string() != request.slice {
-        return Err(Refusal::invalid("asset_invalid", "slice must use YYYY-MM-DD").into());
-    }
+    let rid = crate::rest::request_id(&headers);
+    let rec = crate::rest::op_record("enqueue_query_document", rid.clone(), "api").asset(&name);
+    crate::rest::checked(&state, &caller, caller.require_rw(), rec).await?;
+    let slice = match chrono::NaiveDate::parse_from_str(&request.slice, "%Y-%m-%d") {
+        Ok(slice) if slice.to_string() == request.slice => slice,
+        Ok(_) | Err(_) => {
+            let r = Refusal::invalid("asset_invalid", "slice must be an ISO date, YYYY-MM-DD");
+            journal_refusal(&state, &caller, &name, rid, "api", &r).await;
+            return Err(r.into());
+        }
+    };
     Ok(axum::Json(
-        enqueue_slice(&state, &caller, &name, slice, "api").await?,
+        enqueue_slice(&state, &caller, &name, slice, rid, "api").await?,
     ))
 }
 

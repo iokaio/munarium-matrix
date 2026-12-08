@@ -124,6 +124,28 @@ impl JournalRecord {
         self.refusal_code = Some(r.code.clone());
         self
     }
+
+    /// Record a refusal that is not a typed [`Refusal`]: a role check's
+    /// `forbidden`, an asset that failed validation, a name that does not
+    /// exist (1.6.0). The class is one of the six refusal classes, so a
+    /// reader filters these rows exactly like typed ones.
+    ///
+    /// [`Refusal`]: munarium_matrix_core::Refusal
+    pub fn refused_as(mut self, class: &str, code: &str) -> Self {
+        self.outcome = "refused".into();
+        self.refusal_class = Some(class.to_string());
+        self.refusal_code = Some(code.to_string());
+        self
+    }
+
+    /// Record an operation that broke rather than refused: a store or
+    /// internal error. It carries no code, so `?refusals=true` leaves it out.
+    pub fn failed(mut self) -> Self {
+        self.outcome = "failed".into();
+        self.refusal_class = None;
+        self.refusal_code = None;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default)]

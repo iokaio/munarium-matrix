@@ -51,6 +51,20 @@ See [transport security](docs/security/transport.md).
   `actor_display` column (migration 0017) holds an operator's display name.
   The `via` values `server-console` and `server-console-shared` raise the
   "drifted from git" flag as `admin-ui` does.
+- **Refusals are journaled.** Every refused write leaves a journal row with
+  its class and code, including refusals raised before the operation started
+  (an unregistered source or contract, an asset that fails validation, an
+  execute refused before the budget step) and a `403` from a role check,
+  which is filed under the caller's tenant with the code `forbidden`. This
+  covers REST, gRPC (its role checks and a malformed query-document slice)
+  and MCP `tools/call` refused before execution, which is journaled as
+  `execute` with `via = mcp`. `GET /v1/journal?refusals=true` returns them. A refused probe and a planner
+  answer that admitted nothing now carry their code. A `401` is counted in
+  `munarium_matrix_auth_refused_total` instead. See
+  [refusals in the journal](docs/errors.md#refusals-in-the-journal).
+- Every reconcile pass is journaled (`reconcile`), and every refused sync,
+  document-sync or query-document job is journaled by the worker.
+- Job tables gain `error_code` and `error_message` (migration 0018).
 
 ### Changed
 
@@ -93,10 +107,19 @@ See [transport security](docs/security/transport.md).
 - `AGENTS.md` is now the only agent instruction file and points to the AI
   documentation in `docs/ai/`. `CLAUDE.md` is removed.
 - `./test.ps1 -Postgres` and Matrix CI run the queue and budget report queries
-  against PostgreSQL 16.
+  against PostgreSQL 16, and the refusal-journal tests (`refusal_journal`).
+- `MatrixStore::finish_sync_job` and `finish_mapping_job` take the run id and
+  the refusal separately.
 
 ### Fixed
 
+- A refused or failed job no longer stores its refusal message as its
+  `run_id`; `run_id` names only the run the job opened. Migration 0018 moves
+  messages that 1.5 wrote there into `error_message`.
+- Document-source, denial, query-document and MCP journal rows carry the
+  caller's `x-munarium-request-id`, as the other routes' rows do. A denial
+  acknowledgement records the denial id in `asset_ref` instead of
+  `request_id`.
 - The operator console's queue report no longer fails once a sync or
   reconcile job exists. PostgreSQL 14 and later return `numeric` for the
   oldest-job age, which the store decoded as a float; the age is now cast to

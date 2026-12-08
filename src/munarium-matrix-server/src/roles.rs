@@ -21,6 +21,12 @@
 //!   one misconfigured source must not stop every other source from syncing.
 //! - **The run row closes before the checkpoint moves.** An operator reading
 //!   `matrix.sync_runs` must never see a window no run row covers.
+//! - **Every refused job is journaled, and its job row says why** (1.6.0).
+//!   A refusal raised before a run starts (the source is gone, the class does
+//!   not exist) used to leave no journal row, and the message went into the
+//!   job's `run_id`. Now the loop journals any refusal the job did not
+//!   journal itself, and the job row keeps the code and message in
+//!   `error_code` and `error_message`, with `run_id` naming only a run.
 
 use crate::runtime;
 use crate::state::AppState;
@@ -122,6 +128,45 @@ fn identity_for(class: &munarium_matrix_workers::ResolvedClass) -> EffectiveIden
     }
 }
 
+/// What a job leaves for its loop to record: the run it opened, if it got
+/// that far, and whether it already journaled its own refusal.
+#[derive(Debug, Default)]
+pub(crate) struct JobTrace {
+    pub run_id: Option<String>,
+    pub journaled: bool,
+}
+
+/// The journal kind for a claimed job's outcome.
+fn job_kind(job: &ClaimedJob, reconcile: bool) -> &'static str {
+    if reconcile {
+        "reconcile"
+    } else if job.is_query_document {
+        "query_document_run"
+    } else if job.is_document {
+        "document_sync"
+    } else {
+        "sync"
+    }
+}
+
+/// Journal a refused job the job itself did not journal. Best-effort, like
+/// every journal write a worker makes: a journal that cannot be written must
+/// not leave the job unfinished.
+async fn journal_job_refusal(state: &AppState, job: &ClaimedJob, reconcile: bool, r: &Refusal) {
+    let rec = JournalRecord::new(job_kind(job, reconcile), "refused")
+        .via("scheduler")
+        .refused(r);
+    // A sync names its source; the others name the asset they ran.
+    let rec = if job.is_query_document || reconcile {
+        rec.asset(&job.target)
+    } else {
+        rec.source(&job.target)
+    };
+    if let Err(e) = state.store.journal(&job.tenant_id, rec).await {
+        tracing::warn!(job = %job.id, error = %e, "could not journal a refused job");
+    }
+}
+
 /// Pick the class this job runs as.
 ///
 /// The job's `entity` field carries the class name selected when the job was
@@ -186,45 +231,7 @@ async fn sync_loop(state: Arc<AppState>) {
             return;
         }
         match state.store.claim_sync_job(&worker, job_lease_secs()).await {
-            Ok(Some(job)) => {
-                let id = job.id.clone();
-                let outcome = if job.is_query_document {
-                    crate::query_documents::run_job(&state, &job).await
-                } else if job.is_document {
-                    crate::document_sources::run_job(&state, &job).await
-                } else {
-                    run_one_sync(&state, &job).await
-                };
-                let (status, detail) = match &outcome {
-                    Ok(()) => ("done", None),
-                    Err(r) => {
-                        // A refusal is the system working. Warn, not error: an
-                        // operator scanning for errors should find broken
-                        // things, not correctly-refused ones.
-                        tracing::warn!(
-                            job = %id, source = %job.target,
-                            class = %r.class.as_str(), code = %r.code,
-                            "sync job refused: {}", r.message
-                        );
-                        ("failed", Some(r.message.as_str()))
-                    }
-                };
-                let finish = if job.is_query_document {
-                    state
-                        .store
-                        .finish_query_document_job(&job, outcome.as_ref().err())
-                        .await
-                        .map(|_| ())
-                } else {
-                    state.store.finish_sync_job(&id, status, detail).await
-                };
-                if let Err(e) = finish {
-                    // The one genuinely bad case: we cannot record what
-                    // happened, so the job may be re-claimed after its lease
-                    // expires. Say so loudly.
-                    tracing::error!(job = %id, error = %e, "could not finish a claimed sync job");
-                }
-            }
+            Ok(Some(job)) => handle_sync_job(&state, job).await,
             Ok(None) => tokio::time::sleep(IDLE_POLL).await,
             Err(e) => {
                 tracing::warn!(worker = %worker, error = %e, "could not claim a sync job");
@@ -234,7 +241,57 @@ async fn sync_loop(state: Arc<AppState>) {
     }
 }
 
-async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Refusal> {
+/// Run one claimed sync, document or query-document job and finish it.
+pub(crate) async fn handle_sync_job(state: &Arc<AppState>, job: ClaimedJob) {
+    let id = job.id.clone();
+    let mut trace = JobTrace::default();
+    let outcome = if job.is_query_document {
+        crate::query_documents::run_job(state, &job).await
+    } else if job.is_document {
+        crate::document_sources::run_job(state, &job).await
+    } else {
+        run_one_sync(state, &job, &mut trace).await
+    };
+    let refusal = outcome.as_ref().err();
+    if let Some(r) = refusal {
+        // A refusal is the system working. Warn, not error: an
+        // operator scanning for errors should find broken
+        // things, not correctly-refused ones.
+        tracing::warn!(
+            job = %id, source = %job.target,
+            class = %r.class.as_str(), code = %r.code,
+            "sync job refused: {}", r.message
+        );
+        if !trace.journaled {
+            journal_job_refusal(state, &job, false, r).await;
+        }
+    }
+    let status = if outcome.is_ok() { "done" } else { "failed" };
+    let finish = if job.is_query_document {
+        state
+            .store
+            .finish_query_document_job(&job, refusal)
+            .await
+            .map(|_| ())
+    } else {
+        state
+            .store
+            .finish_sync_job(&id, status, trace.run_id.as_deref(), refusal)
+            .await
+    };
+    if let Err(e) = finish {
+        // The one genuinely bad case: we cannot record what
+        // happened, so the job may be re-claimed after its lease
+        // expires. Say so loudly.
+        tracing::error!(job = %id, error = %e, "could not finish a claimed sync job");
+    }
+}
+
+async fn run_one_sync(
+    state: &Arc<AppState>,
+    job: &ClaimedJob,
+    trace: &mut JobTrace,
+) -> Result<(), Refusal> {
     let tenant = &job.tenant_id;
     let source = runtime::load_data_source(state, tenant, &job.target).await?;
     require_single_sync_destination(&source.spec.authorization)?;
@@ -291,6 +348,7 @@ async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Ref
         )
         .await
         .map_err(|e| Refusal::source_unavailable(format!("could not open a run row: {e}")))?;
+    trace.run_id = Some(run_id.clone());
 
     let req = SyncRequest {
         tenant,
@@ -396,6 +454,7 @@ async fn run_one_sync(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Ref
                 .finish_sync_run(&run_id, "refused", 0, 0, 0, 0, 0, None, None, Some(r))
                 .await;
             let _ = state.store.journal(tenant, base.refused(r)).await;
+            trace.journaled = true;
         }
     }
     let outcome = outcome?;
@@ -438,23 +497,7 @@ async fn reconcile_loop(state: Arc<AppState>) {
             .claim_mapping_job(&worker, job_lease_secs())
             .await
         {
-            Ok(Some(job)) => {
-                let id = job.id.clone();
-                let outcome = run_one_reconcile(&state, &job).await;
-                let (status, detail) = match &outcome {
-                    Ok(()) => ("done", None),
-                    Err(r) => {
-                        tracing::warn!(
-                            job = %id, mapping = %job.target, code = %r.code,
-                            "reconcile job refused: {}", r.message
-                        );
-                        ("failed", Some(r.message.as_str()))
-                    }
-                };
-                if let Err(e) = state.store.finish_mapping_job(&id, status, detail).await {
-                    tracing::error!(job = %id, error = %e, "could not finish a claimed mapping job");
-                }
-            }
+            Ok(Some(job)) => handle_mapping_job(&state, job).await,
             Ok(None) => tokio::time::sleep(IDLE_POLL).await,
             Err(e) => {
                 tracing::warn!(worker = %worker, error = %e, "could not claim a mapping job");
@@ -464,13 +507,42 @@ async fn reconcile_loop(state: Arc<AppState>) {
     }
 }
 
+/// Run one claimed mapping job and finish it.
+pub(crate) async fn handle_mapping_job(state: &Arc<AppState>, job: ClaimedJob) {
+    let id = job.id.clone();
+    let mut trace = JobTrace::default();
+    let outcome = run_one_reconcile(state, &job, &mut trace).await;
+    let refusal = outcome.as_ref().err();
+    if let Some(r) = refusal {
+        tracing::warn!(
+            job = %id, mapping = %job.target, code = %r.code,
+            "reconcile job refused: {}", r.message
+        );
+        if !trace.journaled {
+            journal_job_refusal(state, &job, true, r).await;
+        }
+    }
+    let status = if outcome.is_ok() { "done" } else { "failed" };
+    if let Err(e) = state
+        .store
+        .finish_mapping_job(&id, status, trace.run_id.as_deref(), refusal)
+        .await
+    {
+        tracing::error!(job = %id, error = %e, "could not finish a claimed mapping job");
+    }
+}
+
 /// One mapping pass: read → observe → seal → compare.
 ///
 /// The seal happens BEFORE the comparison, and that ordering is the point. A
 /// discrepancy finding cites the observation batch it came from; if the batch
 /// were sealed afterwards, a crash between comparing and sealing would leave
 /// findings pointing at evidence that does not exist.
-async fn run_one_reconcile(state: &Arc<AppState>, job: &ClaimedJob) -> Result<(), Refusal> {
+async fn run_one_reconcile(
+    state: &Arc<AppState>,
+    job: &ClaimedJob,
+    trace: &mut JobTrace,
+) -> Result<(), Refusal> {
     // TEST HOOK, off unless set: hold the job here for a while so a live
     // check can restart the container mid-run and prove the lease re-claims
     // it. A sub-second pass cannot be aimed into a restart; this makes the
@@ -507,6 +579,7 @@ async fn run_one_reconcile(state: &Arc<AppState>, job: &ClaimedJob) -> Result<()
         .start_mapping_run(tenant, &job.target, &class.name)
         .await
         .map_err(|e| Refusal::source_unavailable(format!("could not open a run row: {e}")))?;
+    trace.run_id = Some(run_id.clone());
 
     let result = reconcile_pass(
         state,
@@ -556,6 +629,22 @@ async fn run_one_reconcile(state: &Arc<AppState>, job: &ClaimedJob) -> Result<()
                 .finish_mapping_run(&run_id, "refused", 0, 0, 0, 0, None, 0, 0)
                 .await;
         }
+    }
+    // Every pass is journaled with its outcome (1.6.0). Before, a reconcile
+    // left no journal row at all, so "what did the mapping last do" was a
+    // question for the run table only.
+    let base = JournalRecord::new("reconcile", if result.is_ok() { "ok" } else { "refused" })
+        .asset(&job.target)
+        .via("scheduler");
+    let rec = match &result {
+        Ok(o) => base
+            .evidence(o.batch_evidence_id.clone())
+            .rows(o.observations as usize),
+        Err(r) => base.refused(r),
+    };
+    match state.store.journal(tenant, rec).await {
+        Ok(_) => trace.journaled = true,
+        Err(e) => tracing::warn!(job = %job.id, error = %e, "could not journal a reconcile pass"),
     }
     result.map(|_| ())
 }

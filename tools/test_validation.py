@@ -170,6 +170,11 @@ function Invoke-MatrixTests {
             $script:Validation.Current['fixture_arguments'] = @($Arguments)
             return
         }
+        if ($Arguments -contains 'refusal_journal') {
+            if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost refusal database' }
+            $script:Validation.Current['fixture_filter'] = 'refusal_journal'
+            return
+        }
         if ($Arguments -contains 'class_connections_use_their_own_postgres_principals') {
             if ($env:MUNARIUM_MATRIX_TEST_DATABASE_URL -ne 'fictional-database') { throw 'lost class database' }
             $script:Validation.Current['fixture_filter'] = 'class_connections_use_their_own_postgres_principals'
@@ -235,6 +240,7 @@ Add-MatrixValidationTiers $true $false $false $false $false
             "reports::",
             "query_document",
             "operator_writes_are_journaled_as_the_operator",
+            "refusal_journal",
             "class_connections_use_their_own_postgres_principals",
             "class_state_backfills_once_and_keeps_checkpoints_separate",
             "two_classes_use_their_own_rows_and_evidence",

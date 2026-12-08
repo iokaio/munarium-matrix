@@ -514,13 +514,25 @@ pub async fn handle(
                 return rpc_error(id, INVALID_PARAMS, "tools/call needs a tool name");
             };
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+            let request_id = crate::rest::request_id(&headers);
+            // A call refused before execution is journaled as an `execute`
+            // row (1.6.0), like an early refusal on the other planes. The
+            // protocol answer is unchanged.
+            let refuse = |asset: String, r: munarium_matrix_core::Refusal| {
+                let (state, caller, request_id) = (&state, &caller, request_id.clone());
+                async move {
+                    crate::execute::refuse_early(state, caller, &asset, request_id, "mcp", r).await
+                }
+            };
             let tools = tools_for(&state, &caller.tenant).await;
             let Some(tool) = tools.iter().find(|t| t.name == name) else {
-                return rpc_error(
-                    id,
-                    INVALID_PARAMS,
-                    format!("no tool named '{name}' is declared for this tenant"),
-                );
+                let message = format!("no tool named '{name}' is declared for this tenant");
+                refuse(
+                    name.to_string(),
+                    munarium_matrix_core::Refusal::contract_not_found(name),
+                )
+                .await;
+                return rpc_error(id, INVALID_PARAMS, message);
             };
 
             // Parameter types come from the asset, so a value crosses as the
@@ -535,19 +547,38 @@ pub async fn handle(
                             .iter()
                             .map(|(k, v)| (k.clone(), v.ty))
                             .collect(),
-                        Err(r) => return rpc_error(id, INVALID_PARAMS, r.message),
+                        Err(r) => {
+                            let message = r.message.clone();
+                            refuse(tool.asset.clone(), r).await;
+                            return rpc_error(id, INVALID_PARAMS, message);
+                        }
                     }
                 }
                 _ => Default::default(),
             };
+            // Arguments that do not bind are refused with the code a REST
+            // execute uses for a parameter that does not bind.
+            let unbound = |e: String| {
+                munarium_matrix_core::Refusal::new(
+                    munarium_matrix_core::RefusalClass::Invalid,
+                    "not_covered",
+                    e,
+                )
+            };
             let intent_json = match intent_for(tool, &arguments, &caller, &contract_types) {
                 Ok(v) => v,
-                Err(e) => return rpc_error(id, INVALID_PARAMS, e),
+                Err(e) => {
+                    refuse(tool.asset.clone(), unbound(e.clone())).await;
+                    return rpc_error(id, INVALID_PARAMS, e);
+                }
             };
             let intent: munarium_matrix_types::contract::QueryIntent =
                 match serde_json::from_value(intent_json) {
                     Ok(i) => i,
-                    Err(e) => return rpc_error(id, INVALID_PARAMS, e.to_string()),
+                    Err(e) => {
+                        refuse(tool.asset.clone(), unbound(e.to_string())).await;
+                        return rpc_error(id, INVALID_PARAMS, e.to_string());
+                    }
                 };
 
             match crate::execute::execute_intent(
@@ -555,7 +586,7 @@ pub async fn handle(
                 &caller,
                 &tool.asset,
                 &intent,
-                None,
+                request_id.clone(),
                 "mcp",
                 |_| {},
             )
