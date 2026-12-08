@@ -411,6 +411,71 @@ mod tests {
     }
 
     #[test]
+    fn management_schemas_reject_null_for_omitted_fields() {
+        let doc = document();
+        let schemas = &doc["components"]["schemas"];
+        let refusal = &schemas["QueryDocumentSliceStatus"]["properties"]["refusal"];
+        for (name, schema, fields) in [
+            ("AssetSummary", &schemas["AssetSummary"], &["source"][..]),
+            ("Finding", &schemas["Finding"], &["line"]),
+            (
+                "VerifyResponse",
+                &schemas["VerifyResponse"],
+                &["fingerprint"],
+            ),
+            (
+                "VerifiedQuestionResult",
+                &schemas["VerifiedQuestionResult"],
+                &["rows", "logical_result_hash"],
+            ),
+            (
+                "PromotionStatus",
+                &schemas["PromotionStatus"],
+                &[
+                    "promoted_version",
+                    "decision_id",
+                    "promoted_at",
+                    "gates",
+                    "latest_run",
+                ],
+            ),
+            ("MappingRun", &schemas["MappingRun"], &["ended_at"]),
+            (
+                "QueryDocumentSliceStatus.refusal",
+                refusal,
+                &["source_id", "retry_after_seconds"],
+            ),
+        ] {
+            let required = schema["required"].as_array().expect(name);
+            for field in fields {
+                assert!(
+                    !required.contains(&json!(field)),
+                    "{name}.{field} must be optional"
+                );
+                let property = &schema["properties"][field];
+                let definition = match property["$ref"].as_str() {
+                    Some(reference) => doc
+                        .pointer(reference.strip_prefix('#').expect("local schema reference"))
+                        .expect(reference),
+                    None => property,
+                };
+                // Utoipa emits a type array or a oneOf with a null branch for Option.
+                assert!(
+                    definition["type"]
+                        .as_str()
+                        .is_some_and(|kind| kind != "null"),
+                    "{name}.{field} must have a non-null type: {property}"
+                );
+            }
+        }
+        // Refusal.detail can be Some(Value::Null).
+        assert!(!refusal["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("detail")));
+    }
+
+    #[test]
     fn management_success_schemas_match_serialized_responses() {
         let doc = document();
         let check = |method: &str, path: &str, status: &str, body: Value| {
