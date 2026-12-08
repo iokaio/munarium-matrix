@@ -106,6 +106,8 @@ def certify(arch, audit_dir, output, pulled_image=None):
         docker('run', '-d', '--name', app, '--platform', 'linux/' + arch, '--network', network,
                '-p', '127.0.0.1::8180', '-p', '127.0.0.1::9190',
                '-e', 'MUNARIUM_MATRIX_ROLE=all', '-e', 'MUNARIUM_MATRIX_GRPC_ADDR=disabled',
+               # Plain HTTP on loopback, by explicit setting (1.6.0 serves TLS by default).
+               '-e', 'MUNARIUM_MATRIX_TLS=disabled',
                '-e', f'MUNARIUM_MATRIX_DATABASE_URL=postgres://matrix_owner:local-owner@{pg}:5432/publication',
                '-e', 'MUNARIUM_MATRIX_AUTH_MODE=static',
                '-e', 'MUNARIUM_MATRIX_STATIC_TOKENS=publication-rw:publication:rw,publication-mgmt:publication:mgmt',

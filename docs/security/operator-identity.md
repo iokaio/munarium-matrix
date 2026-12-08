@@ -150,7 +150,9 @@ the application (`groupMembershipClaims=ApplicationGroup`) or app roles
 | `MUNARIUM_MATRIX_OPERATOR_JWKS_URL` | discovery | The key-set URL, for an issuer without OpenID discovery. Otherwise Matrix reads `jwks_uri` from `<issuer>/.well-known/openid-configuration`. |
 
 Startup fails (exit 2) if `oidc` is set and a required value is missing, a
-URL is not `https` (plain `http` is accepted only for a loopback host), or
+URL is not `https://` while `MUNARIUM_MATRIX_OUTBOUND_TLS` is `required` (the
+default; `optional` accepts `http://`, see
+[transport security](transport.md)), or
 the mapping file cannot be read or parsed.
 
 ## The issuer's keys

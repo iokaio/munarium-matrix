@@ -320,6 +320,7 @@ mod tests {
             admin_enabled: true,
             boot_secret: "test-boot-secret".into(),
             operator: None,
+            transport: crate::tls::Transport::plaintext(),
         }
     }
 

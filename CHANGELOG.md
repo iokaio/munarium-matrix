@@ -2,7 +2,32 @@
 
 ## Unreleased
 
+### Breaking deployment change: HTTPS by default
+
+Matrix now serves TLS on its REST and gRPC listeners and calls Munarium
+Server and the operator issuer over verified HTTPS only. A 1.5 configuration
+(no certificate, an `http://` Server address) stops at startup with exit
+status 2, naming the missing setting and the opt-out; nothing is bound and no
+job is claimed. Supply a certificate and key, or set the explicit opt-outs
+`MUNARIUM_MATRIX_TLS=disabled` and `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`.
+See [transport security](docs/security/transport.md).
+
 ### Added
+
+- **Transport security.** Five settings, read at startup:
+  `MUNARIUM_MATRIX_TLS` (`enabled` by default, or `disabled`),
+  `MUNARIUM_MATRIX_TLS_CERT_FILE`, `MUNARIUM_MATRIX_TLS_KEY_FILE`,
+  `MUNARIUM_MATRIX_OUTBOUND_TLS` (`required` by default, or `optional`) and
+  `MUNARIUM_MATRIX_CA_BUNDLE_FILE`. REST offers `h2` and `http/1.1` by ALPN,
+  gRPC `h2`; plain HTTP to a TLS port is not answered. A missing, unreadable,
+  non-PEM or mismatched file, an unknown value, or `disabled` together with a
+  certificate setting is a startup error naming the setting. The Server
+  client, the startup version check and the issuer key fetch trust the
+  built-in public roots plus the bundle, refuse `http://` addresses unless
+  `optional`, and never retry in plaintext. Each opt-out logs one startup
+  warning. The ops port (9190) stays plain HTTP. The Helm chart gains
+  `transport.*` values, mounts the certificate Secret and the bundle, and
+  switches its probes to HTTPS.
 
 - **Operator identity.** With `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`, a `/v1`
   request may carry an operator's OIDC ID token in
@@ -41,6 +66,27 @@
 
 ### Changed
 
+- **Behaviour change:** `MUNARIUM_MATRIX_OPERATOR_ISSUER` and
+  `MUNARIUM_MATRIX_OPERATOR_JWKS_URL` follow `MUNARIUM_MATRIX_OUTBOUND_TLS`:
+  `http://` is refused under `required`, loopback included, and accepted to
+  any host under `optional`. The earlier loopback exception is removed.
+- Over `https://`, the Server client negotiates HTTP/2 by ALPN instead of
+  assuming it by prior knowledge. `HttpServerClient::new` and `new_http1`
+  take the outbound rule (`OutboundTls`) as a fourth argument.
+- **Security:** the Server client, and so the startup version check and
+  every role that seals, no longer follows redirects. Under `optional` a
+  same-host redirect from `https://` to `http://` would have resent the
+  Server bearer in plaintext; a `3xx` answer is now an error and the token
+  goes only to `MUNARIUM_MATRIX_SERVER_URL`.
+- A discovered `jwks_uri` that is not a URL, or has a scheme other than
+  `https`/`http`, is refused with its own reason instead of "is not https".
+- The compose stacks, the fixture scripts, release certification and CI's
+  client job set `MUNARIUM_MATRIX_TLS=disabled` (and
+  `MUNARIUM_MATRIX_OUTBOUND_TLS=optional` where they call a plain HTTP
+  Server) explicitly.
+- New dependencies: `tokio-rustls` and `rustls-pki-types` (already in the
+  graph through reqwest and tonic) as direct dependencies, and `rcgen` 0.13
+  (ring backend) for tests only.
 - Update `serde_json` to 1.0.157.
 - **Behaviour change:** with `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`,
   `PromoteRequest.actor` is ignored for every caller; the promotion records

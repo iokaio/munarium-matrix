@@ -157,32 +157,44 @@ pub struct Config {
     /// an operator's ID token beside its service token, and Matrix verifies
     /// and maps it itself. `None` (the default) behaves as 1.5.
     pub operator: Option<crate::operator::OperatorSettings>,
+    /// Transport security (1.6.0): the listeners' TLS and the outbound rule
+    /// for calls to Server and the operator issuer. See [`crate::tls`].
+    pub transport: crate::tls::Transport,
 }
 
 const DEFAULT_TARGET_SERVER_VERSION: &str = "1.5.2";
 
-fn env(key: &str) -> Option<String> {
+fn process_env(key: &str) -> Option<String> {
     std::env::var(format!("MUNARIUM_MATRIX_{key}"))
         .ok()
         .filter(|v| !v.trim().is_empty())
 }
 
-fn env_or(key: &str, default: &str) -> String {
-    env(key).unwrap_or_else(|| default.to_string())
-}
-
-fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> Result<T, String>
-where
-    T::Err: fmt::Display,
-{
-    match env(key) {
-        None => Ok(default),
-        Some(v) => v.parse().map_err(|e| format!("MUNARIUM_MATRIX_{key}: {e}")),
-    }
-}
-
 impl Config {
     pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(&process_env)
+    }
+
+    /// As [`Self::from_env`], reading each `MUNARIUM_MATRIX_<key>` through
+    /// `env`, which takes the key without the prefix and returns `None` for
+    /// an unset or blank value. Lets startup rules be tested without touching
+    /// the process environment.
+    pub fn from_lookup(env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let env_or = |key: &str, default: &str| env(key).unwrap_or_else(|| default.to_string());
+        fn env_parse<T: std::str::FromStr>(
+            env: &dyn Fn(&str) -> Option<String>,
+            key: &str,
+            default: T,
+        ) -> Result<T, String>
+        where
+            T::Err: fmt::Display,
+        {
+            match env(key) {
+                None => Ok(default),
+                Some(v) => v.parse().map_err(|e| format!("MUNARIUM_MATRIX_{key}: {e}")),
+            }
+        }
+
         let role: Role = env_or("ROLE", "all").parse()?;
 
         let auth = match env_or("AUTH_MODE", "static").to_lowercase().as_str() {
@@ -236,7 +248,18 @@ impl Config {
             }
         };
 
-        let operator = operator_settings(&auth, env)?;
+        // Transport first among the checks that read files: a listener that
+        // cannot serve TLS, or a peer address the outbound rule refuses, stops
+        // the process here, before a port is bound or a worker claims a job.
+        let transport = crate::tls::Transport::from_lookup(env)?;
+        let server_url = env("SERVER_URL");
+        if let Some(url) = &server_url {
+            transport
+                .outbound
+                .check_url("MUNARIUM_MATRIX_SERVER_URL", url)?;
+        }
+
+        let operator = operator_settings(&auth, &transport.outbound, env)?;
 
         let database_url = env("DATABASE_URL");
         // Every role except a bare `query` needs the store, and a query role
@@ -248,7 +271,7 @@ impl Config {
             );
         }
 
-        let db_max_conns = env_parse("DB_MAX_CONNS", 10u32)?;
+        let db_max_conns = env_parse(env, "DB_MAX_CONNS", 10u32)?;
         validate_pool_size(role, db_max_conns)?;
 
         Ok(Config {
@@ -262,11 +285,19 @@ impl Config {
             database_url,
             db_max_conns,
             auth,
-            server_url: env("SERVER_URL"),
+            server_url,
             server_token_ref: env("SERVER_TOKEN_REF"),
             target_server_version: env_or("TARGET_SERVER_VERSION", DEFAULT_TARGET_SERVER_VERSION),
-            promotion_min_identity_precision: env_parse("PROMOTION_MIN_IDENTITY_PRECISION", 0.95)?,
-            promotion_min_value_conformance: env_parse("PROMOTION_MIN_VALUE_CONFORMANCE", 0.99)?,
+            promotion_min_identity_precision: env_parse(
+                env,
+                "PROMOTION_MIN_IDENTITY_PRECISION",
+                0.95,
+            )?,
+            promotion_min_value_conformance: env_parse(
+                env,
+                "PROMOTION_MIN_VALUE_CONFORMANCE",
+                0.99,
+            )?,
             admin_enabled: match env_or("ADMIN", "enabled").as_str() {
                 "enabled" => true,
                 "disabled" => false,
@@ -277,7 +308,7 @@ impl Config {
                 }
             },
             boot_secret: uuid::Uuid::new_v4().to_string(),
-            max_concurrency: env_parse("MAX_CONCURRENCY", 64usize)?,
+            max_concurrency: env_parse(env, "MAX_CONCURRENCY", 64usize)?,
             egress_default_deny: env_or("EGRESS_DEFAULT_DENY", "true") != "false",
             log_format_json: env_or("LOG_FORMAT", "plain") == "json",
             instance_id: env_or(
@@ -286,6 +317,7 @@ impl Config {
             ),
             file_root: env("FILE_ROOT"),
             operator,
+            transport,
         })
     }
 }
@@ -294,6 +326,7 @@ impl Config {
 /// told to verify operators that cannot is refused before a port is bound.
 fn operator_settings(
     auth: &AuthMode,
+    outbound: &munarium_matrix_server_client::OutboundTls,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<crate::operator::OperatorSettings>, String> {
     let mode = env("OPERATOR_AUTH").unwrap_or_else(|| "disabled".into());
@@ -317,12 +350,13 @@ fn operator_settings(
             let map_file = required("OPERATOR_MAP_FILE")?;
             let map_text = std::fs::read_to_string(&map_file)
                 .map_err(|e| format!("MUNARIUM_MATRIX_OPERATOR_MAP_FILE {map_file}: {e}"))?;
-            crate::operator::OperatorSettings::new(
+            crate::operator::OperatorSettings::new_with_outbound(
                 &issuer,
                 &audience,
                 env("OPERATOR_JWKS_URL").as_deref(),
                 &map_file,
                 &map_text,
+                outbound.clone(),
             )
             .map(Some)
         }
@@ -444,6 +478,7 @@ mod tests {
         )
         .unwrap();
         let map_path = map.to_string_lossy().to_string();
+        let required = munarium_matrix_server_client::OutboundTls::required();
         let vars = |pairs: &[(&str, &str)]| {
             let owned: Vec<(String, String)> = pairs
                 .iter()
@@ -452,12 +487,15 @@ mod tests {
             move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
         };
 
-        assert_eq!(operator_settings(&statics, vars(&[])).unwrap(), None);
         assert_eq!(
-            operator_settings(&statics, vars(&[("OPERATOR_AUTH", "disabled")])).unwrap(),
+            operator_settings(&statics, &required, vars(&[])).unwrap(),
             None
         );
-        assert!(operator_settings(&statics, vars(&[("OPERATOR_AUTH", "jwt")])).is_err());
+        assert_eq!(
+            operator_settings(&statics, &required, vars(&[("OPERATOR_AUTH", "disabled")])).unwrap(),
+            None
+        );
+        assert!(operator_settings(&statics, &required, vars(&[("OPERATOR_AUTH", "jwt")])).is_err());
 
         let full = [
             ("OPERATOR_AUTH", "oidc"),
@@ -465,7 +503,9 @@ mod tests {
             ("OPERATOR_AUDIENCE", "client-id"),
             ("OPERATOR_MAP_FILE", map_path.as_str()),
         ];
-        let ok = operator_settings(&statics, vars(&full)).unwrap().unwrap();
+        let ok = operator_settings(&statics, &required, vars(&full))
+            .unwrap()
+            .unwrap();
         assert_eq!(ok.audience, "client-id");
         assert_eq!(ok.map.matrix_rules(), 1);
         assert!(ok.jwks_url.is_none());
@@ -477,17 +517,17 @@ mod tests {
                 .copied()
                 .filter(|(k, _)| *k != missing)
                 .collect();
-            let err = operator_settings(&statics, vars(&partial)).unwrap_err();
+            let err = operator_settings(&statics, &required, vars(&partial)).unwrap_err();
             assert!(err.contains(missing), "{err}");
         }
         // An unreadable or unparseable map is a startup error too.
         let mut bad = full;
         bad[3] = ("OPERATOR_MAP_FILE", "Z:/no/such/map.yaml");
-        assert!(operator_settings(&statics, vars(&bad)).is_err());
+        assert!(operator_settings(&statics, &required, vars(&bad)).is_err());
         std::fs::write(&map, "version: 1\noperators: [ {").unwrap();
-        assert!(operator_settings(&statics, vars(&full)).is_err());
+        assert!(operator_settings(&statics, &required, vars(&full)).is_err());
         // And operator auth needs a service token to stand beside.
-        let err = operator_settings(&AuthMode::Disabled, vars(&full)).unwrap_err();
+        let err = operator_settings(&AuthMode::Disabled, &required, vars(&full)).unwrap_err();
         assert!(err.contains("AUTH_MODE=static"), "{err}");
         assert!(
             !err.contains("  "),

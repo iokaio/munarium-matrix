@@ -155,6 +155,7 @@ async fn two_classes_use_their_own_rows_and_evidence() {
         admin_enabled: false,
         boot_secret: "fixture".into(),
         operator: None,
+        transport: crate::tls::Transport::plaintext(),
     };
     let state = AppState::new(config, store.clone());
     let caller = Caller::new(tenant.clone(), "rw");

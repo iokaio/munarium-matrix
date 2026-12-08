@@ -19,6 +19,18 @@ lifts it into a single local.
 - { name: MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY, value: {{ .Values.egressDefaultDeny | quote }} }
 - { name: MUNARIUM_MATRIX_ADMIN, value: {{ .Values.admin | quote }} }
 - { name: MUNARIUM_MATRIX_LOG, value: info }
+{{- if eq .Values.transport.tls "enabled" }}
+- { name: MUNARIUM_MATRIX_TLS_CERT_FILE, value: {{ printf "/etc/munarium-matrix/tls/%s" .Values.transport.certKey | quote }} }
+- { name: MUNARIUM_MATRIX_TLS_KEY_FILE, value: {{ printf "/etc/munarium-matrix/tls/%s" .Values.transport.keyKey | quote }} }
+{{- else if eq .Values.transport.tls "disabled" }}
+- { name: MUNARIUM_MATRIX_TLS, value: disabled }
+{{- else }}
+{{- fail "transport.tls must be enabled or disabled" }}
+{{- end }}
+- { name: MUNARIUM_MATRIX_OUTBOUND_TLS, value: {{ .Values.transport.outboundTls | quote }} }
+{{- if or .Values.transport.caBundle.secretName .Values.transport.caBundle.configMapName }}
+- { name: MUNARIUM_MATRIX_CA_BUNDLE_FILE, value: {{ printf "/etc/munarium-matrix/ca/%s" .Values.transport.caBundle.key | quote }} }
+{{- end }}
 {{- if .Values.operatorIdentity.enabled }}
 - { name: MUNARIUM_MATRIX_OPERATOR_AUTH, value: oidc }
 - { name: MUNARIUM_MATRIX_OPERATOR_ISSUER, value: {{ required "operatorIdentity.issuer is required when operatorIdentity.enabled" .Values.operatorIdentity.issuer | quote }} }
@@ -96,19 +108,49 @@ spec:
             {{- end }}
             {{- include "munarium-matrix.env" $ | nindent 12 }}
           resources: {{- toYaml $.Values.resources | nindent 12 }}
+          {{- $tls := eq $.Values.transport.tls "enabled" }}
+          {{- $ca := or $.Values.transport.caBundle.secretName $.Values.transport.caBundle.configMapName }}
+          # The probes use the REST port, so they follow its scheme. A probe
+          # does not verify the certificate; kubelet only needs the answer.
           livenessProbe:
-            httpGet: { path: /healthz, port: 8180 }
+            httpGet: { path: /healthz, port: 8180, scheme: {{ ternary "HTTPS" "HTTP" $tls }} }
           readinessProbe:
-            httpGet: { path: /readyz, port: 8180 }
-          {{- if $.Values.operatorIdentity.enabled }}
+            httpGet: { path: /readyz, port: 8180, scheme: {{ ternary "HTTPS" "HTTP" $tls }} }
+          {{- if or $.Values.operatorIdentity.enabled $tls $ca }}
           volumeMounts:
+            {{- if $.Values.operatorIdentity.enabled }}
             - { name: operator-map, mountPath: /etc/munarium-matrix/operators, readOnly: true }
+            {{- end }}
+            {{- if $tls }}
+            - { name: tls, mountPath: /etc/munarium-matrix/tls, readOnly: true }
+            {{- end }}
+            {{- if $ca }}
+            - { name: ca-bundle, mountPath: /etc/munarium-matrix/ca, readOnly: true }
+            {{- end }}
           {{- end }}
-      {{- if $.Values.operatorIdentity.enabled }}
+      {{- if or $.Values.operatorIdentity.enabled $tls $ca }}
       volumes:
+        {{- if $.Values.operatorIdentity.enabled }}
         - name: operator-map
           configMap:
             name: {{ required "operatorIdentity.mapConfigMap is required when operatorIdentity.enabled" $.Values.operatorIdentity.mapConfigMap | quote }}
+        {{- end }}
+        {{- if $tls }}
+        - name: tls
+          secret:
+            secretName: {{ required "transport.secretName is required while transport.tls is enabled: name a Secret holding the certificate and key, or set transport.tls=disabled to serve plain HTTP explicitly" $.Values.transport.secretName | quote }}
+            # Readable by the container's user only.
+            defaultMode: 0400
+        {{- end }}
+        {{- if $.Values.transport.caBundle.secretName }}
+        - name: ca-bundle
+          secret:
+            secretName: {{ $.Values.transport.caBundle.secretName | quote }}
+        {{- else if $.Values.transport.caBundle.configMapName }}
+        - name: ca-bundle
+          configMap:
+            name: {{ $.Values.transport.caBundle.configMapName | quote }}
+        {{- end }}
       {{- end }}
 {{- end }}
 {{- if .Values.workloadIdentity.clientId }}

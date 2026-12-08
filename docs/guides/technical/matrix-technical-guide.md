@@ -1374,17 +1374,22 @@ from a secret provider; this table names references and nonsecret controls.
 | `MUNARIUM_MATRIX_HTTP_ADDR` | `0.0.0.0:8180` | REST/MCP/admin listener. |
 | `MUNARIUM_MATRIX_OPS_ADDR` | `0.0.0.0:9190` | Metrics/liveness/readiness listener. |
 | `MUNARIUM_MATRIX_GRPC_ADDR` | `0.0.0.0:50151`; `disabled` supported | Execute gRPC listener. |
+| `MUNARIUM_MATRIX_TLS` | `enabled` | REST and gRPC serve TLS (1.6.0). `disabled` is the explicit plaintext opt-out. See [transport security](../../security/transport.md). |
+| `MUNARIUM_MATRIX_TLS_CERT_FILE` | Required while TLS is enabled | PEM certificate chain, leaf first. |
+| `MUNARIUM_MATRIX_TLS_KEY_FILE` | Required while TLS is enabled | PEM private key matching the leaf. |
+| `MUNARIUM_MATRIX_OUTBOUND_TLS` | `required` | The Server URL and the operator issuer must be `https://`; `optional` accepts `http://`. |
+| `MUNARIUM_MATRIX_CA_BUNDLE_FILE` | None | Extra PEM trust anchors for calls to Server and the issuer, added to the built-in public roots. |
 | `MUNARIUM_MATRIX_DATABASE_URL` | Required | Matrix PostgreSQL connection. |
 | `MUNARIUM_MATRIX_DB_MAX_CONNS` | `10` | Store pool ceiling per process. Matrix 1.5 requires at least 2 for `sync` and 3 for `all`. |
 | `MUNARIUM_MATRIX_AUTH_MODE` | `static` | `static` or development-only `disabled`. |
 | `MUNARIUM_MATRIX_STATIC_TOKENS` | Required in static mode unless a token file is set | Comma-separated `token:tenant:role` entries. Roles are `ro`, `rw` and `mgmt`. |
 | `MUNARIUM_MATRIX_STATIC_TOKEN_FILE` | Used when `MUNARIUM_MATRIX_STATIC_TOKENS` is unset or blank | Path to a file with the same comma-separated entries. |
 | `MUNARIUM_MATRIX_OPERATOR_AUTH` | `disabled` | `oidc` verifies operator ID tokens sent by Server's console in `X-Munarium-Operator-Token`. Requires `AUTH_MODE=static`. See [operator identity](../../security/operator-identity.md). |
-| `MUNARIUM_MATRIX_OPERATOR_ISSUER` | Required with `oidc` | The exact `iss`; `https` (plain `http` only for loopback). |
+| `MUNARIUM_MATRIX_OPERATOR_ISSUER` | Required with `oidc` | The exact `iss`; `https://` unless `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`. |
 | `MUNARIUM_MATRIX_OPERATOR_AUDIENCE` | Required with `oidc` | The exact `aud`: the proxy's client id. |
 | `MUNARIUM_MATRIX_OPERATOR_MAP_FILE` | Required with `oidc` | YAML mapping of `subject`, `oid`, `group` or `role` to a tenant and Matrix roles. Read at startup. |
 | `MUNARIUM_MATRIX_OPERATOR_JWKS_URL` | Discovery | Key-set URL for an issuer without OpenID discovery. |
-| `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server. |
+| `MUNARIUM_MATRIX_SERVER_URL` | Optional by role; required to seal/write Server | Base URL of Munarium Server; `https://` unless `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`. |
 | `MUNARIUM_MATRIX_SERVER_TOKEN_REF` | Optional reference | Server bearer secret reference. |
 | `MUNARIUM_MATRIX_TARGET_SERVER_VERSION` | `1.5.2` | Lockstep target. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | `64` | Process work ceiling. |

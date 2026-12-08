@@ -11,6 +11,8 @@ description = "Thin client for munarium-server: evidence sealing, bulk upload, l
 munarium-matrix-core = { workspace = true }
 munarium-matrix-types = { workspace = true }
 reqwest = { workspace = true }
+# PEM parsing for the CA bundle; already in the graph under rustls.
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

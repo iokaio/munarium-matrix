@@ -20,8 +20,14 @@ async fn landing_upload_replay_and_count_evidence_survive_a_real_peer() {
     let other_token =
         std::env::var("MUNARIUM_MATRIX_LIVE_OTHER_TENANT_TOKEN").expect("other tenant credential");
     let tenant = std::env::var("MUNARIUM_MATRIX_LIVE_TENANT").expect("test tenant");
-    let peer = HttpServerClient::new_http1(&url, &token, Duration::from_secs(30)).unwrap();
-    let other = HttpServerClient::new_http1(&url, &other_token, Duration::from_secs(30)).unwrap();
+    // The tester's URL as given: `optional` accepts a plain HTTP test Server
+    // and still verifies an https:// one in full.
+    let transport = munarium_matrix_server_client::OutboundTls::optional();
+    let peer =
+        HttpServerClient::new_http1(&url, &token, Duration::from_secs(30), &transport).unwrap();
+    let other =
+        HttpServerClient::new_http1(&url, &other_token, Duration::from_secs(30), &transport)
+            .unwrap();
     let Asset::DataSource(source) = parse_asset(include_str!(
         "../../../fixtures/clearview/landing/public.source.yaml"
     ))

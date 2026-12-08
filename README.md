@@ -331,6 +331,10 @@ Live analytics tiers belong to Munarium Matrix Enterprise.
 | `MUNARIUM_MATRIX_ROLE` | `control` \| `query` \| `sync` \| `reconcile` \| `all` |
 | `MUNARIUM_MATRIX_HTTP_ADDR` / `_OPS_ADDR` | listeners; default `0.0.0.0:8180` / `0.0.0.0:9190` |
 | `MUNARIUM_MATRIX_GRPC_ADDR` | query-role listener; default `0.0.0.0:50151`; `disabled` turns it off |
+| `MUNARIUM_MATRIX_TLS` | REST and gRPC serve TLS (default `enabled`, 1.6.0); `disabled` is the explicit plaintext opt-out. See [transport security](docs/security/transport.md). |
+| `MUNARIUM_MATRIX_TLS_CERT_FILE` / `_TLS_KEY_FILE` | PEM certificate chain and key; required while TLS is enabled |
+| `MUNARIUM_MATRIX_OUTBOUND_TLS` | `required` (default): Server and issuer URLs must be `https://`; `optional` accepts `http://` |
+| `MUNARIUM_MATRIX_CA_BUNDLE_FILE` | extra PEM trust anchors for calls to Server and the issuer |
 | `MUNARIUM_MATRIX_DATABASE_URL` | schema `matrix`, role `matrix_owner` |
 | `MUNARIUM_MATRIX_DB_MAX_CONNS` | Max PostgreSQL connections per process. Default 10. Minimum 2 for `sync` and 3 for `all`. |
 | `MUNARIUM_MATRIX_AUTH_MODE` | `static` (default) \| `disabled` |

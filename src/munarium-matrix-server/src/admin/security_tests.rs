@@ -38,6 +38,7 @@ fn config(role: Role, auth: AuthMode, admin_enabled: bool) -> Config {
         admin_enabled,
         boot_secret: "test-boot-secret".into(),
         operator: None,
+        transport: crate::tls::Transport::plaintext(),
     }
 }
 

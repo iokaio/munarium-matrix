@@ -52,6 +52,7 @@ fn config(auth: AuthMode, operator: Option<super::OperatorSettings>) -> Config {
         admin_enabled: false,
         boot_secret: "test-boot-secret".into(),
         operator,
+        transport: crate::tls::Transport::plaintext(),
     }
 }
 

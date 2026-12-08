@@ -48,9 +48,15 @@ split, not an operator's environment.
   `credentialRef` name to a key of an existing Secret; the variable Matrix
   reads (`MUNARIUM_MATRIX_SECRET_<REF>`) is populated from that Secret at pod
   start and never appears in the rendered manifest.
-- **It does not front the gRPC plane with TLS.** The query role's Service
-  exposes `50151` as h2c inside the cluster; a Gateway or ingress terminates
-  TLS the way an Azure Container Apps `http2` ingress does.
+- **It does not issue certificates.** From 1.6.0 the REST and gRPC ports
+  serve TLS by default from a Secret you name in `transport.secretName`
+  (`tls.crt` and `tls.key`, as a `kubernetes.io/tls` Secret holds them);
+  `helm install` refuses without one. `transport.caBundle` mounts the CA that
+  signs Server's certificate, the probes switch to `scheme: HTTPS`, and an
+  ingress in front re-encrypts and verifies the certificate.
+  `transport.tls: disabled` and `transport.outboundTls: optional` are the
+  explicit plaintext opt-outs, and `server.url` defaults to `https://`. See
+  [transport security](../../../docs/security/transport.md).
 
 ## Composition with the server chart
 
