@@ -26,6 +26,21 @@
   `actor_display` column (migration 0017) holds an operator's display name.
   The `via` values `server-console` and `server-console-shared` raise the
   "drifted from git" flag as `admin-ui` does.
+- **Management reads** for Server's unified console and `mxctl`, on the
+  `control` role, each needing `mgmt` and answering for the caller's tenant
+  only: `GET /v1/reports/queues`, `/activity`, `/refusals`, `/budgets`,
+  `/sync-runs`, `/checkpoints`, `/verifications` and `/drift`;
+  `GET /v1/jobs` (sync, document, query-document and mapping jobs, with
+  `queue`, `kind`, `state` and `source` filters and a keyset cursor) and
+  `GET /v1/jobs/{id}`; and `GET /v1/config/effective`, every setting with
+  its value, default and source, secrets reported only as present or
+  absent. A malformed parameter is the new
+  `management_parameter_invalid` refusal. The Rust client gains a method
+  for each. See [the REST reference](docs/api/rest.md#management--control-mgmt).
+- `GET /version` adds `capabilities`, the management features the process
+  serves, and `server_configured`, whether `MUNARIUM_MATRIX_SERVER_URL` is
+  set, so `server_compatibility: unknown` can be told apart from "no Server
+  configured".
 
 ### Changed
 

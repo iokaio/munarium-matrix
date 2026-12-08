@@ -154,6 +154,8 @@ async fn version(State(state): State<Arc<AppState>>) -> Json<VersionResponse> {
         server_version: state.server_version.clone(),
         server_compatibility: Some(state.server_compatibility.as_str().to_string()),
         uptime_seconds: state.uptime_seconds(),
+        capabilities: crate::management::capabilities(state.role()),
+        server_configured: state.config.server_url.is_some(),
     })
 }
 
@@ -1934,7 +1936,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route("/v1/mappings/{name}/gate-history", get(gate_history))
             .route("/v1/mappings/{name}/promote", post(promote_mapping))
             .route("/v1/mappings/{name}/demote", post(demote_mapping))
-            .route("/v1/mappings/{name}/rollback", post(rollback_mapping));
+            .route("/v1/mappings/{name}/rollback", post(rollback_mapping))
+            // Reports, jobs and the effective configuration (1.6.0).
+            .merge(crate::management::routes());
 
         // Mounted only here, and only when enabled: a query, sync or
         // reconcile container 404s on /admin because the routes are ABSENT,

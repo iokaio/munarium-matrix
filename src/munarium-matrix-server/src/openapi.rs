@@ -60,6 +60,28 @@ fn schemas() -> serde_json::Value {
         PlannerAskRequest,
         PlannerAskResponse,
         Finding,
+        QueueReport,
+        QueueDepthRow,
+        ActivityReport,
+        ActivityRow,
+        RefusalReport,
+        RefusalCountRow,
+        BudgetReport,
+        BudgetLedgerRow,
+        SyncRunsReport,
+        SyncRunRow,
+        CheckpointsReport,
+        CheckpointRow,
+        VerificationsReport,
+        VerificationRow,
+        DriftReport,
+        DriftedAssetRow,
+        JobListResponse,
+        JobRow,
+        EffectiveConfigResponse,
+        EffectiveSetting,
+        SecretReferenceStatus,
+        AmbientCredential,
     );
     serde_json::Value::Object(map)
 }
@@ -86,7 +108,7 @@ pub fn document() -> serde_json::Value {
       "paths": {
         "/healthz": { "get": { "summary": "Liveness", "security": [], "responses": { "200": { "description": "alive" } } } },
         "/readyz":  { "get": { "summary": "Readiness (store probe; 503 while draining)", "security": [], "responses": { "200": { "description": "ready" }, "503": { "description": "not ready or draining" } } } },
-        "/version": { "get": { "summary": "Build, role and contract version", "security": [], "responses": { "200": { "description": "version" } } } },
+        "/version": { "get": { "summary": "Build, role and contract version; from 1.6.0 the management capabilities this process serves and whether a Server is configured", "security": [], "responses": { "200": { "description": "version", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VersionResponse" } } } } } } },
         "/openapi.json": { "get": { "summary": "This document", "security": [], "responses": { "200": { "description": "spec" } } } },
         "/docs": { "get": { "summary": "Human landing page", "security": [], "responses": { "200": { "description": "html" } } } },
         "/v1/whoami": { "get": {
@@ -102,6 +124,17 @@ pub fn document() -> serde_json::Value {
             "403": { "description": "operator_not_mapped, operator_groups_overage, operator_mapping_ambiguous or operator_tenant_mismatch" }
           }
         } },
+        "/v1/reports/queues": { "get": { "summary": "Job counts by queue and state, with the oldest job's age (control role, mgmt)", "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueueReport" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/reports/activity": { "get": { "summary": "Journal rows by kind in a window, total and refused (control role, mgmt)", "parameters": [{ "name": "hours", "in": "query", "required": false, "description": "Window in hours, 1 to 720; default 24", "schema": { "type": "integer", "minimum": 1, "maximum": 720 } }], "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActivityReport" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/reports/refusals": { "get": { "summary": "Refusals by code in a window, most frequent first, at most 25 (control role, mgmt)", "parameters": [{ "name": "hours", "in": "query", "required": false, "description": "Window in hours, 1 to 720; default 24", "schema": { "type": "integer", "minimum": 1, "maximum": 720 } }], "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RefusalReport" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/reports/budgets": { "get": { "summary": "The budget ledger for the current hour window (control role, mgmt)", "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BudgetReport" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/reports/sync-runs": { "get": { "summary": "Recent sync runs, newest first (control role, mgmt)", "parameters": [{ "name": "source", "in": "query", "required": false, "description": "Source name", "schema": { "type": "string" } }, { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } }], "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SyncRunsReport" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/reports/checkpoints": { "get": { "summary": "Stored sync checkpoints (control role, mgmt)", "parameters": [{ "name": "source", "in": "query", "required": false, "description": "Source name", "schema": { "type": "string" } }], "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CheckpointsReport" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/reports/verifications": { "get": { "summary": "The latest verification per query contract, metric view and data view (control role, mgmt)", "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VerificationsReport" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/reports/drift": { "get": { "summary": "Assets applied in place from an operator console and not applied again since (control role, mgmt)", "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DriftReport" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/jobs": { "get": { "summary": "Sync, document, query-document and mapping jobs, newest first, one keyset page (control role, mgmt)", "parameters": [{ "name": "queue", "in": "query", "required": false, "schema": { "type": "string", "enum": ["sync", "reconcile"] } }, { "name": "kind", "in": "query", "required": false, "schema": { "type": "string", "enum": ["sync", "document", "query-document", "mapping"] } }, { "name": "state", "in": "query", "required": false, "schema": { "type": "string", "enum": ["queued", "running", "done", "failed", "refused"] } }, { "name": "source", "in": "query", "required": false, "description": "Source, document source, query document or mapping name, with or without @version", "schema": { "type": "string" } }, { "name": "cursor", "in": "query", "required": false, "description": "next_cursor from the previous page", "schema": { "type": "string" } }, { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } }], "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobListResponse" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
+        "/v1/jobs/{id}": { "get": { "summary": "One job (control role, mgmt). Another tenant's job is the same 404 as a missing one.", "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "description": "the job", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobRow" } } } }, "401": { "description": "no valid token" }, "403": { "description": "management role required" }, "404": { "description": "not found" } } } },
+        "/v1/config/effective": { "get": { "summary": "Every setting with its value, default and source; secrets as present or absent only; secret references from this tenant's assets (control role, mgmt)", "responses": { "200": { "description": "the report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EffectiveConfigResponse" } } } }, "400": { "description": "management_parameter_invalid" }, "401": { "description": "no valid token" }, "403": { "description": "management role required" } } } },
         "/healthdata": { "get": { "summary": "Per-source health (control role)", "responses": { "200": { "description": "sources" } } } },
         // One path, one verb, because JSON-RPC puts the method in the body.
         // Describing the individual MCP methods here would be inventing an
@@ -254,7 +287,10 @@ mod tests {
 #[cfg(test)]
 mod drift {
     fn served_paths() -> Vec<String> {
-        include_str!("rest.rs")
+        // The management reads are mounted from their own module by one
+        // merge line in the router.
+        [include_str!("rest.rs"), include_str!("management.rs")]
+            .concat()
             .split(".route(")
             .skip(1)
             .filter_map(|args| args.trim_start().strip_prefix('"'))

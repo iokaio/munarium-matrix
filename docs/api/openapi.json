@@ -1,6 +1,77 @@
 {
   "components": {
     "schemas": {
+      "ActivityReport": {
+        "description": "`GET /v1/reports/activity`: journal rows per kind in the window.",
+        "properties": {
+          "hours": {
+            "description": "The window used, in hours: the `hours` parameter, or 24.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "kinds": {
+            "items": {
+              "$ref": "#/components/schemas/ActivityRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "hours",
+          "kinds"
+        ],
+        "type": "object"
+      },
+      "ActivityRow": {
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "refused": {
+            "description": "Rows that carry a refusal code.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "total",
+          "refused"
+        ],
+        "type": "object"
+      },
+      "AmbientCredential": {
+        "properties": {
+          "present": {
+            "type": "boolean"
+          },
+          "provider": {
+            "description": "`aws` or `azure`.",
+            "type": "string"
+          },
+          "used_by": {
+            "description": "The adapters and connectors that may read it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "variable": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "variable",
+          "present",
+          "used_by"
+        ],
+        "type": "object"
+      },
       "ApplyResponse": {
         "properties": {
           "asset_ref": {
@@ -74,6 +145,103 @@
           "version",
           "kind",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "BudgetLedgerRow": {
+        "properties": {
+          "held": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "released": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "settled": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "held",
+          "settled",
+          "released"
+        ],
+        "type": "object"
+      },
+      "BudgetReport": {
+        "description": "`GET /v1/reports/budgets`: the budget ledger for the current hour window,\nthe window the ceiling is enforced over.",
+        "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetLedgerRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources"
+        ],
+        "type": "object"
+      },
+      "CheckpointRow": {
+        "properties": {
+          "entity": {
+            "type": "string"
+          },
+          "event_position": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "watermark": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source",
+          "entity",
+          "version",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "CheckpointsReport": {
+        "description": "`GET /v1/reports/checkpoints`: the stored sync checkpoints.",
+        "properties": {
+          "checkpoints": {
+            "items": {
+              "$ref": "#/components/schemas/CheckpointRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "checkpoints"
         ],
         "type": "object"
       },
@@ -163,6 +331,130 @@
           "assetRef",
           "itemId",
           "serverPath"
+        ],
+        "type": "object"
+      },
+      "DriftReport": {
+        "description": "`GET /v1/reports/drift`: assets whose latest successful apply came from an\noperator console and that have not been applied again since.",
+        "properties": {
+          "assets": {
+            "items": {
+              "$ref": "#/components/schemas/DriftedAssetRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "assets"
+        ],
+        "type": "object"
+      },
+      "DriftedAssetRow": {
+        "properties": {
+          "applied_at": {
+            "type": "string"
+          },
+          "asset_ref": {
+            "type": "string"
+          },
+          "request_id": {
+            "description": "The request id of the in-place apply: the decision id the console\nrecorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "asset_ref",
+          "applied_at"
+        ],
+        "type": "object"
+      },
+      "EffectiveConfigResponse": {
+        "description": "`GET /v1/config/effective`: what this process runs with.\n\nNo secret value appears here. A secret setting is reported as `present`\nor `absent`; a file setting as its path and whether the file exists; a\nsecret reference as its form and whether it resolves now.",
+        "properties": {
+          "ambient_credentials": {
+            "description": "Ambient cloud credentials, by variable name, present or absent.",
+            "items": {
+              "$ref": "#/components/schemas/AmbientCredential"
+            },
+            "type": "array"
+          },
+          "secret_references": {
+            "description": "Secret references named by this tenant's applied assets.",
+            "items": {
+              "$ref": "#/components/schemas/SecretReferenceStatus"
+            },
+            "type": "array"
+          },
+          "secret_references_unavailable": {
+            "description": "Set when the asset references could not be read; the settings above\nare still complete.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings": {
+            "items": {
+              "$ref": "#/components/schemas/EffectiveSetting"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "description": "Test hooks and other settings that should not be set in production.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "settings",
+          "secret_references",
+          "ambient_credentials",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "EffectiveSetting": {
+        "properties": {
+          "class": {
+            "description": "`deploy` (read at startup), `secret` or `file`.",
+            "type": "string"
+          },
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The variable name without the `MUNARIUM_MATRIX_` prefix.",
+            "type": "string"
+          },
+          "source": {
+            "description": "`environment` when the variable is set, otherwise `default`.",
+            "type": "string"
+          },
+          "value": {
+            "description": "The effective value. For a secret, `present` or `absent`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "source",
+          "class"
         ],
         "type": "object"
       },
@@ -357,6 +649,113 @@
           "accepted",
           "jobs",
           "detail"
+        ],
+        "type": "object"
+      },
+      "JobListResponse": {
+        "description": "`GET /v1/jobs`: one page of jobs from the sync and reconcile queues.",
+        "properties": {
+          "jobs": {
+            "items": {
+              "$ref": "#/components/schemas/JobRow"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page. Absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "type": "object"
+      },
+      "JobRow": {
+        "description": "One sync, document, query-document or mapping job.",
+        "properties": {
+          "age_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "attempts": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "claimed_by": {
+            "description": "The worker instance holding or last holding the lease.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "entity": {
+            "description": "The sync entity, the query document's slice, or the mapping's\nauthorization class; empty when there is none.",
+            "type": "string"
+          },
+          "error_code": {
+            "description": "The refusal code a finished job recorded, where its table holds one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`sync`, `document`, `query-document` or `mapping`.",
+            "type": "string"
+          },
+          "queue": {
+            "description": "`sync` or `reconcile`, the names `/v1/reports/queues` uses.",
+            "type": "string"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheduled_at": {
+            "type": "string"
+          },
+          "state": {
+            "description": "`queued`, `running`, `done`, `failed` or `refused`.",
+            "type": "string"
+          },
+          "target": {
+            "description": "The source, document source or query document (`name@version` for\nthe last two), or the mapping.",
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "queue",
+          "kind",
+          "target",
+          "entity",
+          "state",
+          "attempts",
+          "created_at",
+          "updated_at",
+          "scheduled_at",
+          "age_seconds"
         ],
         "type": "object"
       },
@@ -843,6 +1242,91 @@
         ],
         "type": "object"
       },
+      "QueueDepthRow": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "oldest_age_seconds": {
+            "description": "Age of the oldest job in this state, in seconds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "queue": {
+            "description": "`sync` or `reconcile`.",
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "queue",
+          "state",
+          "count"
+        ],
+        "type": "object"
+      },
+      "QueueReport": {
+        "description": "`GET /v1/reports/queues`: job counts by queue and state.",
+        "properties": {
+          "queues": {
+            "items": {
+              "$ref": "#/components/schemas/QueueDepthRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "queues"
+        ],
+        "type": "object"
+      },
+      "RefusalCountRow": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "The journal kind the refusals were recorded under.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "kind",
+          "count"
+        ],
+        "type": "object"
+      },
+      "RefusalReport": {
+        "description": "`GET /v1/reports/refusals`: refusals by code in the window, most frequent\nfirst, at most 25.",
+        "properties": {
+          "hours": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "refusals": {
+            "items": {
+              "$ref": "#/components/schemas/RefusalCountRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "hours",
+          "refusals"
+        ],
+        "type": "object"
+      },
       "RolePostureReport": {
         "description": "Each check is reported individually. A single boolean would hide *which*\nrequirement failed, and \"your role is wrong\" is not an actionable message.",
         "properties": {
@@ -901,6 +1385,31 @@
           "skipped_no_prior",
           "already_rolled_back",
           "disputed"
+        ],
+        "type": "object"
+      },
+      "SecretReferenceStatus": {
+        "properties": {
+          "assets": {
+            "description": "The assets (`kind/name@version`) that name it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reference": {
+            "description": "The reference as written in the asset, for example `env:CRM_RO`.",
+            "type": "string"
+          },
+          "resolves": {
+            "description": "Whether it resolves in this process now. The value is never read\ninto the response.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "reference",
+          "assets",
+          "resolves"
         ],
         "type": "object"
       },
@@ -990,6 +1499,96 @@
         ],
         "type": "object"
       },
+      "SyncRunRow": {
+        "properties": {
+          "documents_skipped": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "documents_uploaded": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entity": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "records_excluded": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "records_read": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "records_rendered": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "refusal": {
+            "description": "The refusal's message when the run stopped on one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "watermark": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "entity",
+          "state",
+          "mode",
+          "records_read",
+          "records_rendered",
+          "records_excluded",
+          "documents_uploaded",
+          "documents_skipped",
+          "started_at"
+        ],
+        "type": "object"
+      },
+      "SyncRunsReport": {
+        "description": "`GET /v1/reports/sync-runs`: recent sync runs, newest first.",
+        "properties": {
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/SyncRunRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "runs"
+        ],
+        "type": "object"
+      },
       "TableInfo": {
         "properties": {
           "columns": {
@@ -1024,6 +1623,55 @@
         },
         "required": [
           "valid"
+        ],
+        "type": "object"
+      },
+      "VerificationRow": {
+        "properties": {
+          "failed": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`QueryContract`, `MetricView` or `DataView`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "passed": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "verified_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "fingerprint",
+          "passed",
+          "failed",
+          "verified_at"
+        ],
+        "type": "object"
+      },
+      "VerificationsReport": {
+        "description": "`GET /v1/reports/verifications`: the latest verification on record per\nquery contract, metric view and data view.",
+        "properties": {
+          "verifications": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "verifications"
         ],
         "type": "object"
       },
@@ -1063,6 +1711,13 @@
       },
       "VersionResponse": {
         "properties": {
+          "capabilities": {
+            "description": "The management features this process serves (1.6.0), for example\n`reports`, `jobs` and `config-effective`. A Matrix that predates the\nfield omits it; a client reads its absence as \"1.5.x, none\".",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "contract_version": {
             "type": "string"
           },
@@ -1074,6 +1729,10 @@
               "string",
               "null"
             ]
+          },
+          "server_configured": {
+            "description": "Whether `MUNARIUM_MATRIX_SERVER_URL` is set (1.6.0). With `false`,\n`server_compatibility: unknown` means \"no Server configured\" rather\nthan \"Server did not answer\".",
+            "type": "boolean"
           },
           "server_version": {
             "type": [
@@ -1262,6 +1921,32 @@
           }
         },
         "summary": "Validate without applying — the same validators mxctl uses"
+      }
+    },
+    "/v1/config/effective": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectiveConfigResponse"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "Every setting with its value, default and source; secrets as present or absent only; secret references from this tenant's assets (control role, mgmt)"
       }
     },
     "/v1/contracts": {
@@ -1727,6 +2412,140 @@
         "summary": "Enqueue document sync (rw)"
       }
     },
+    "/v1/jobs": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "queue",
+            "required": false,
+            "schema": {
+              "enum": [
+                "sync",
+                "reconcile"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "enum": [
+                "sync",
+                "document",
+                "query-document",
+                "mapping"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "queued",
+                "running",
+                "done",
+                "failed",
+                "refused"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Source, document source, query document or mapping name, with or without @version",
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "next_cursor from the previous page",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobListResponse"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "Sync, document, query-document and mapping jobs, newest first, one keyset page (control role, mgmt)"
+      }
+    },
+    "/v1/jobs/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRow"
+                }
+              }
+            },
+            "description": "the job"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          },
+          "404": {
+            "description": "not found"
+          }
+        },
+        "summary": "One job (control role, mgmt). Another tenant's job is the same 404 as a missing one."
+      }
+    },
     "/v1/journal": {
       "get": {
         "responses": {
@@ -1975,6 +2794,273 @@
         "summary": "List declared slice and publication statuses"
       }
     },
+    "/v1/reports/activity": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Window in hours, 1 to 720; default 24",
+            "in": "query",
+            "name": "hours",
+            "required": false,
+            "schema": {
+              "maximum": 720,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityReport"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "Journal rows by kind in a window, total and refused (control role, mgmt)"
+      }
+    },
+    "/v1/reports/budgets": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetReport"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "The budget ledger for the current hour window (control role, mgmt)"
+      }
+    },
+    "/v1/reports/checkpoints": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Source name",
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckpointsReport"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "Stored sync checkpoints (control role, mgmt)"
+      }
+    },
+    "/v1/reports/drift": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriftReport"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "Assets applied in place from an operator console and not applied again since (control role, mgmt)"
+      }
+    },
+    "/v1/reports/queues": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReport"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "Job counts by queue and state, with the oldest job's age (control role, mgmt)"
+      }
+    },
+    "/v1/reports/refusals": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Window in hours, 1 to 720; default 24",
+            "in": "query",
+            "name": "hours",
+            "required": false,
+            "schema": {
+              "maximum": 720,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusalReport"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "Refusals by code in a window, most frequent first, at most 25 (control role, mgmt)"
+      }
+    },
+    "/v1/reports/sync-runs": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Source name",
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncRunsReport"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "Recent sync runs, newest first (control role, mgmt)"
+      }
+    },
+    "/v1/reports/verifications": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerificationsReport"
+                }
+              }
+            },
+            "description": "the report"
+          },
+          "400": {
+            "description": "management_parameter_invalid"
+          },
+          "401": {
+            "description": "no valid token"
+          },
+          "403": {
+            "description": "management role required"
+          }
+        },
+        "summary": "The latest verification per query contract, metric view and data view (control role, mgmt)"
+      }
+    },
     "/v1/whoami": {
       "get": {
         "parameters": [
@@ -2026,11 +3112,18 @@
       "get": {
         "responses": {
           "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionResponse"
+                }
+              }
+            },
             "description": "version"
           }
         },
         "security": [],
-        "summary": "Build, role and contract version"
+        "summary": "Build, role and contract version; from 1.6.0 the management capabilities this process serves and whether a Server is configured"
       }
     }
   },

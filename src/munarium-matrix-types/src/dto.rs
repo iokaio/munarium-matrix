@@ -360,6 +360,16 @@ pub struct VersionResponse {
     /// a deployment behaves as though it restarted.
     #[serde(default)]
     pub uptime_seconds: i64,
+    /// The management features this process serves (1.6.0), for example
+    /// `reports`, `jobs` and `config-effective`. A Matrix that predates the
+    /// field omits it; a client reads its absence as "1.5.x, none".
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Whether `MUNARIUM_MATRIX_SERVER_URL` is set (1.6.0). With `false`,
+    /// `server_compatibility: unknown` means "no Server configured" rather
+    /// than "Server did not answer".
+    #[serde(default)]
+    pub server_configured: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -589,4 +599,256 @@ pub struct RollbackResponse {
     pub skipped_no_prior: u64,
     pub already_rolled_back: u64,
     pub disputed: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Management reads (1.6.0): reports, jobs and the effective configuration.
+// Every one is tenant-scoped and needs the `mgmt` role.
+// ---------------------------------------------------------------------------
+
+/// `GET /v1/reports/queues`: job counts by queue and state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct QueueReport {
+    pub queues: Vec<QueueDepthRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct QueueDepthRow {
+    /// `sync` or `reconcile`.
+    pub queue: String,
+    pub state: String,
+    pub count: i64,
+    /// Age of the oldest job in this state, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_age_seconds: Option<i64>,
+}
+
+/// `GET /v1/reports/activity`: journal rows per kind in the window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ActivityReport {
+    /// The window used, in hours: the `hours` parameter, or 24.
+    pub hours: i64,
+    pub kinds: Vec<ActivityRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ActivityRow {
+    pub kind: String,
+    pub total: i64,
+    /// Rows that carry a refusal code.
+    pub refused: i64,
+}
+
+/// `GET /v1/reports/refusals`: refusals by code in the window, most frequent
+/// first, at most 25.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RefusalReport {
+    pub hours: i64,
+    pub refusals: Vec<RefusalCountRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RefusalCountRow {
+    pub code: String,
+    /// The journal kind the refusals were recorded under.
+    pub kind: String,
+    pub count: i64,
+}
+
+/// `GET /v1/reports/budgets`: the budget ledger for the current hour window,
+/// the window the ceiling is enforced over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BudgetReport {
+    pub sources: Vec<BudgetLedgerRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BudgetLedgerRow {
+    pub source: String,
+    pub held: i64,
+    pub settled: i64,
+    pub released: i64,
+}
+
+/// `GET /v1/reports/sync-runs`: recent sync runs, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SyncRunsReport {
+    pub runs: Vec<SyncRunRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SyncRunRow {
+    pub id: String,
+    pub source: String,
+    pub entity: String,
+    pub state: String,
+    pub mode: String,
+    pub records_read: i64,
+    pub records_rendered: i64,
+    pub records_excluded: i64,
+    pub documents_uploaded: i64,
+    pub documents_skipped: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<String>,
+    /// The refusal's message when the run stopped on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+/// `GET /v1/reports/checkpoints`: the stored sync checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CheckpointsReport {
+    pub checkpoints: Vec<CheckpointRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CheckpointRow {
+    pub source: String,
+    pub entity: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_position: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_fingerprint: Option<String>,
+    pub updated_at: String,
+}
+
+/// `GET /v1/reports/verifications`: the latest verification on record per
+/// query contract, metric view and data view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct VerificationsReport {
+    pub verifications: Vec<VerificationRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct VerificationRow {
+    /// `QueryContract`, `MetricView` or `DataView`.
+    pub kind: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub passed: i32,
+    pub failed: i32,
+    pub verified_at: String,
+}
+
+/// `GET /v1/reports/drift`: assets whose latest successful apply came from an
+/// operator console and that have not been applied again since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DriftReport {
+    pub assets: Vec<DriftedAssetRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DriftedAssetRow {
+    pub asset_ref: String,
+    /// The request id of the in-place apply: the decision id the console
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub applied_at: String,
+}
+
+/// `GET /v1/jobs`: one page of jobs from the sync and reconcile queues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct JobListResponse {
+    pub jobs: Vec<JobRow>,
+    /// Pass as `cursor` for the next page. Absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// One sync, document, query-document or mapping job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct JobRow {
+    pub id: String,
+    /// `sync` or `reconcile`, the names `/v1/reports/queues` uses.
+    pub queue: String,
+    /// `sync`, `document`, `query-document` or `mapping`.
+    pub kind: String,
+    /// The source, document source or query document (`name@version` for
+    /// the last two), or the mapping.
+    pub target: String,
+    /// The sync entity, the query document's slice, or the mapping's
+    /// authorization class; empty when there is none.
+    pub entity: String,
+    /// `queued`, `running`, `done`, `failed` or `refused`.
+    pub state: String,
+    pub attempts: i32,
+    /// The worker instance holding or last holding the lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// The refusal code a finished job recorded, where its table holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub scheduled_at: String,
+    pub age_seconds: i64,
+}
+
+/// `GET /v1/config/effective`: what this process runs with.
+///
+/// No secret value appears here. A secret setting is reported as `present`
+/// or `absent`; a file setting as its path and whether the file exists; a
+/// secret reference as its form and whether it resolves now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EffectiveConfigResponse {
+    pub settings: Vec<EffectiveSetting>,
+    /// Secret references named by this tenant's applied assets.
+    pub secret_references: Vec<SecretReferenceStatus>,
+    /// Set when the asset references could not be read; the settings above
+    /// are still complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_references_unavailable: Option<String>,
+    /// Ambient cloud credentials, by variable name, present or absent.
+    pub ambient_credentials: Vec<AmbientCredential>,
+    /// Test hooks and other settings that should not be set in production.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EffectiveSetting {
+    /// The variable name without the `MUNARIUM_MATRIX_` prefix.
+    pub name: String,
+    /// The effective value. For a secret, `present` or `absent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// `environment` when the variable is set, otherwise `default`.
+    pub source: String,
+    /// `deploy` (read at startup), `secret` or `file`.
+    pub class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecretReferenceStatus {
+    /// The reference as written in the asset, for example `env:CRM_RO`.
+    pub reference: String,
+    /// The assets (`kind/name@version`) that name it.
+    pub assets: Vec<String>,
+    /// Whether it resolves in this process now. The value is never read
+    /// into the response.
+    pub resolves: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AmbientCredential {
+    /// `aws` or `azure`.
+    pub provider: String,
+    pub variable: String,
+    pub present: bool,
+    /// The adapters and connectors that may read it.
+    pub used_by: Vec<String>,
 }

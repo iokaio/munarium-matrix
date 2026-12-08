@@ -31,6 +31,7 @@ pub mod config;
 pub mod document_sources;
 pub mod execute;
 pub mod grpc;
+pub mod management;
 pub mod mcp;
 pub mod metrics;
 pub mod openapi;
