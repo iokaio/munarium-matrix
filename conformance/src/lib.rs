@@ -15,6 +15,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod admin_tier;
+mod author_tier;
 pub mod identity_tier;
 #[cfg(test)]
 mod landing;
@@ -368,6 +369,12 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         guarantee: "-",
         phase: "7",
         tier: "postgres",
+    },
+    ScenarioInfo {
+        name: "author.seed_validate_and_apply_over_http",
+        guarantee: "-",
+        phase: "7",
+        tier: "http",
     },
     ScenarioInfo {
         name: "journal.a_refused_write_is_visible_with_its_code",
@@ -893,6 +900,7 @@ mod tests {
             include_str!("landing.rs"),
             include_str!("admin_tier.rs"),
             include_str!("identity_tier.rs"),
+            include_str!("author_tier.rs"),
             include_str!("lib.rs"),
         );
         let dynamodb_src = include_str!("../../src/munarium-matrix-adapter-dynamodb/src/tests.rs");

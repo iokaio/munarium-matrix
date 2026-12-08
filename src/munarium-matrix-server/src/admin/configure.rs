@@ -321,7 +321,7 @@ pub async fn draft(
         .await;
         return match report {
             Ok(r) => {
-                let yaml = seed_contract(&r);
+                let yaml = crate::author::seed_contract(&r);
                 render(
                     &admin,
                     "author",
@@ -453,53 +453,6 @@ pub async fn draft(
 
 /// A contract draft seeded from a live introspect.
 ///
-/// Deliberately incomplete: the statement, the parameters and the verified
-/// questions are the author's, and generating a plausible-looking statement
-/// would be the console asserting it knows what the contract means. What it
-/// CAN supply without guessing is exactly what the source reported — the
-/// tables and the columns, as the effective principal sees them.
-fn seed_contract(r: &munarium_matrix_types::dto::IntrospectResponse) -> String {
-    let mut out = String::from(
-        "apiVersion: munarium.ioka.io/v1\nkind: QueryContract\nmetadata:\n  name: CHANGE-ME\n  version: 1\nspec:\n",
-    );
-    out.push_str(&format!("  source: {}\n", r.source));
-    out.push_str("  description: >-\n    CHANGE-ME: what this answers, and what its words mean.\n");
-    out.push_str("  parameters: {}\n");
-    out.push_str(
-        "  statementByDialect:\n    # CHANGE-ME: one SELECT per dialect, :named parameters only.\n",
-    );
-    out.push_str("  reads:\n    tables: [");
-    out.push_str(
-        &r.tables
-            .iter()
-            .map(|t| t.name.clone())
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
-    out.push_str("]\n    columns:\n");
-    for t in &r.tables {
-        for c in &t.columns {
-            match &c.logical_type {
-                // A column canon@1 does not model is listed and commented out
-                // rather than omitted: silence would look like the column does
-                // not exist, and an author would go looking for it in the
-                // source instead of learning it cannot be used.
-                None => out.push_str(&format!(
-                    "      # {}.{}  — source type {} maps to no canon@1 type; it cannot be read\n",
-                    t.name, c.name, c.source_type
-                )),
-                Some(lt) => out.push_str(&format!(
-                    "      - {}  # {}.{} {}\n",
-                    c.name, t.name, c.name, lt
-                )),
-            }
-        }
-    }
-    out.push_str("  result:\n    columns: {}\n    columnOrder: []\n    orderBy: []\n");
-    out.push_str("  policy:\n    authorization: source_native\n");
-    out
-}
-
 fn posture_panel(r: &munarium_matrix_types::dto::IntrospectResponse) -> String {
     let rows: Vec<Vec<String>> = r
         .posture

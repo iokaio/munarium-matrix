@@ -84,13 +84,32 @@ for history, authorization and immutable-path limits.
 | Route | |
 |---|---|
 | `POST /v1/datasources/{name}/probe` | Check reachability using the DataSource principal. A refusal is an **answer** here — `reachable: false` with a typed reason — not a 5xx. |
-| `POST /v1/datasources/{name}/introspect` | Prove the role posture and read the schema as the DataSource principal sees it. Refuses a superuser, an owner, or a role holding DML: the posture is read from the catalog, never taken on trust from the asset. |
+| `POST /v1/datasources/{name}/introspect` | Prove the role posture and read the schema as the DataSource principal sees it. Refuses a superuser, an owner, or a role holding DML. Add `?draft=contract` to seed a contract draft from that schema. |
 | `POST /v1/datasources/{name}/sync` | **Enqueue** a materialization run for a single-class source. Multi-class sources are refused when distinct destinations cannot be verified. |
 | `POST /v1/datasources/{name}/planner/ask` | Ask a [conversational planner](planner.md). Executes nothing. |
 
 `/healthdata` reports **registration, not connectivity**. Probing every source
 on a health call would turn a health endpoint into an outbound-traffic
 amplifier, which is why reachability is the explicit per-source act above.
+
+### Authoring a contract from introspection
+
+On `control` and `all`, `GET /version` advertises `author-seed`. Call
+`POST /v1/datasources/{name}/introspect?draft=contract` with an `rw` credential.
+The successful response adds `draft_contract_yaml` to the posture and schema
+report. Omit `draft` for the original report.
+
+The draft is a starting point for the author to complete. It parses as
+`QueryContract` YAML. Submit it to `POST /v1/assets/validate` and the unedited
+draft returns two findings, `contract.no-statement` and
+`result.not-identifiable`. Each includes a one-based `line` in the submitted
+YAML, for the statement and result columns respectively. Supply the
+statement and an identifiable result schema, then validate again before
+applying.
+
+A successful console apply appears in `GET /v1/reports/drift`. A later
+successful API apply of the same asset version clears that entry, including
+when the same bytes are reapplied.
 
 ## Document sources and denials — `control`, Matrix 1.5+
 

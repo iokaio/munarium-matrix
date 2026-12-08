@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The author loop over the live REST API, using the PostgreSQL CRM fixture.
+
+#![cfg(test)]
+
+use munarium_matrix_types::dto::{ApplyResponse, DriftReport, ValidateResponse};
+use munarium_matrix_types::{parse_asset, Asset};
+use reqwest::{Client, StatusCode};
+use serde_json::Value;
+
+#[tokio::test]
+#[ignore = "needs the HTTP tier with the PostgreSQL CRM fixture"]
+async fn author_seed_validate_and_apply_over_http() {
+    let crate::Tier::Http { url, token, .. } = crate::tier() else {
+        println!("SKIPPED: MUNARIUM_MATRIX_TEST_HTTP is not set.");
+        return;
+    };
+    let rw = token.unwrap_or_else(|| "mxdev".into());
+    let mgmt = std::env::var("MUNARIUM_MATRIX_TEST_MGMT_TOKEN").unwrap_or_else(|_| "mxmgmt".into());
+    let host = std::env::var("MUNARIUM_MATRIX_TEST_AUTHOR_SOURCE_HOST")
+        .unwrap_or_else(|_| "postgres".into());
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let source = format!("author-source-{run}");
+    let asset = format!("author-contract-{run}");
+    let datasource = include_str!("../../fixtures/assets/valid/datasource.crm.yaml")
+        .replace("name: crm", &format!("name: {source}"))
+        .replace("crm.internal.example.com", &host)
+        .replace("database: crm", "database: matrix\n    schema: crm")
+        .replace("sslmode: verify-full", "sslmode: disable");
+    let client = Client::new();
+    let apply_url = format!("{url}/v1/assets");
+    client
+        .post(&apply_url)
+        .bearer_auth(&rw)
+        .body(datasource)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let introspect = format!("{url}/v1/datasources/{source}/introspect");
+    let seed = format!("{introspect}?draft=contract");
+    let report: Value = client
+        .post(&introspect)
+        .bearer_auth(&rw)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(report.get("draft_contract_yaml").is_none());
+    let mut seeded: Value = client
+        .post(&seed)
+        .bearer_auth(&rw)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft = seeded
+        .as_object_mut()
+        .unwrap()
+        .remove("draft_contract_yaml")
+        .expect("draft field");
+    assert_eq!(
+        seeded, report,
+        "requesting a draft only adds the YAML field"
+    );
+    let draft = draft.as_str().unwrap();
+    assert!(
+        matches!(parse_asset(draft).unwrap(), Asset::QueryContract(contract) if contract.spec.source == source)
+    );
+    let refused = client.post(&seed).bearer_auth(&mgmt).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refusal: Value = refused.json().await.unwrap();
+    assert!(refusal.get("draft_contract_yaml").is_none());
+    if let Ok(other_rw) = std::env::var("MUNARIUM_MATRIX_TEST_AUTHOR_OTHER_TOKEN") {
+        let response = client
+            .post(&seed)
+            .bearer_auth(other_rw)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let problem: Value = response.json().await.unwrap();
+        assert!(problem.get("draft_contract_yaml").is_none());
+        assert_eq!(problem["refusal"]["code"], "not_covered");
+    }
+
+    let validate = |yaml: String| {
+        let request = client
+            .post(format!("{url}/v1/assets/validate"))
+            .bearer_auth(&rw)
+            .body(yaml);
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<ValidateResponse>()
+                .await
+                .unwrap()
+        }
+    };
+    let result = validate(draft.to_owned()).await;
+    assert!(!result.valid);
+    let findings: Vec<_> = result
+        .findings
+        .iter()
+        .map(|finding| {
+            let line = finding.line.expect("the finding must point to a YAML line");
+            (
+                finding.code.as_str(),
+                draft.lines().nth(line as usize - 1).unwrap().trim(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("contract.no-statement", "statementByDialect: {}"),
+            ("result.not-identifiable", "columns: {}"),
+        ]
+    );
+    let complete = draft
+        .replace(
+            "statementByDialect: {}",
+            "statementByDialect:\n    postgres:\n      inline: SELECT id FROM opportunities",
+        )
+        .replace(
+            "columns: {}",
+            "columns:\n      id: {type: int64, key: true}",
+        );
+    let result = validate(complete.clone()).await;
+    assert!(result.valid, "{:?}", result.findings);
+    assert!(result.findings.is_empty());
+
+    let complete = complete.replace("name: change-me", &format!("name: {asset}"));
+    let apply = || {
+        client
+            .post(&apply_url)
+            .bearer_auth(&rw)
+            .body(complete.clone())
+    };
+    let decision = format!("author-decision-{run}");
+    let console_apply: ApplyResponse = apply()
+        .header("x-munarium-console-session", "legacy")
+        .header("x-munarium-request-id", &decision)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!console_apply.unchanged);
+    let drift = || {
+        let request = client
+            .get(format!("{url}/v1/reports/drift"))
+            .bearer_auth(&mgmt);
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<DriftReport>()
+                .await
+                .unwrap()
+        }
+    };
+    let report = drift().await;
+    let row = report
+        .assets
+        .iter()
+        .find(|row| row.asset_ref == console_apply.asset_ref)
+        .expect("console apply raises drift");
+    assert_eq!(row.request_id.as_deref(), Some(decision.as_str()));
+    let api_apply: ApplyResponse = apply()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(api_apply.unchanged);
+    assert_eq!(api_apply.asset_ref, console_apply.asset_ref);
+    assert!(!drift()
+        .await
+        .assets
+        .iter()
+        .any(|row| row.asset_ref == api_apply.asset_ref));
+}
