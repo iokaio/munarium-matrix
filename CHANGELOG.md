@@ -17,6 +17,12 @@ See [transport security](docs/security/transport.md).
 
 ### Added
 
+- **Journal filters and paging.** `GET /v1/journal` accepts `from`, `to`,
+  `asset`, `request_id` and `cursor`. Control roles advertise
+  `journal-filters` in `/version`. The filters are available in the Rust
+  client and in `mxctl journal`. Migration 0019 adds an index for asset
+  lookups. See the [REST reference](docs/api/rest.md#audit--mgmt).
+
 - **Direct Matrix operation with `mxctl`.** Probe and introspect sources,
   seed contract drafts, and read jobs, reports, identity and effective
   configuration over HTTPS. Apply accepts `--request-id` for journal

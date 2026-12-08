@@ -471,8 +471,8 @@ pub async fn journal(
         kind: q.kind.clone(),
         source_name: q.source.clone(),
         refusals_only,
-        before: None,
         limit: 200,
+        ..Default::default()
     };
     let entries = match state.store.list_journal(&admin.caller.tenant, &query).await {
         Ok(e) => e,

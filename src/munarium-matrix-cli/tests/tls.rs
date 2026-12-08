@@ -326,6 +326,20 @@ async fn fallback_commands_use_verified_https_and_preserve_outcomes() {
             r#"{"entries":[]}"#,
         ),
         (
+            &[
+                "journal", "--json", "--from", "2026-12-07T00:00:00Z", "--to",
+                "2026-12-08T00:00:00Z", "--asset", "crm@1", "--request-id", "r1",
+                "--cursor", "last.page", "--refusals", "--limit", "1",
+            ],
+            "GET /v1/journal?limit=1&refusals=true&from=2026-12-07T00%3A00%3A00Z&to=2026-12-08T00%3A00%3A00Z&asset=crm%401&request_id=r1&cursor=last.page",
+            r#"{"entries":[],"next_before":"next.page"}"#,
+        ),
+        (
+            &["journal", "--cursor", "last.page"],
+            "GET /v1/journal?limit=20&cursor=last.page",
+            r#"{"entries":[],"next_before":"next.page"}"#,
+        ),
+        (
             &["verify-view", "shared", "--kind", "dataviews"],
             "POST /v1/dataviews/shared/verify",
             r#"{"contract":"shared","passed":0,"failed":0}"#,
@@ -359,6 +373,14 @@ async fn fallback_commands_use_verified_https_and_preserve_outcomes() {
         );
         if args == ["introspect", "crm", "--draft"] {
             assert_eq!(output.stdout, b"kind: QueryContract\n");
+        }
+        if args[0] == "journal" && args.contains(&"--cursor") {
+            if args.contains(&"--json") {
+                let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(page["next_before"], "next.page");
+            } else {
+                assert_eq!(output.stdout, b"Next page: --cursor next.page\n");
+            }
         }
     }
     let apply = exchange_command(

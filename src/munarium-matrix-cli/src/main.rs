@@ -8,7 +8,7 @@
 //! `mxctl validate` runs locally. Matrix's `/v1/assets/validate` uses the same
 //! validators from `munarium-matrix-types` for remote callers.
 
-use munarium_matrix_client::{JobFilter, MatrixClient, Result as ClientResult};
+use munarium_matrix_client::{JobFilter, JournalFilter, MatrixClient, Result as ClientResult};
 use munarium_matrix_core::artifact_hash;
 use munarium_matrix_types::{parse_asset, validate};
 use serde::Serialize;
@@ -29,7 +29,9 @@ COMMANDS
   list <kind> [--all]        datasources | document-sources | contracts | query-documents
                             | metricviews | dataviews | mappings
   info <kind> <name>         Print the applied YAML, verbatim
-  journal [--limit N] [--kind <kind>] [--source <name>] [--refusals] [--json]
+  journal [--limit N] [--from TIME] [--to TIME] [--asset REF]
+          [--request-id ID] [--cursor CURSOR] [--kind KIND] [--source SOURCE]
+          [--refusals] [--json]  Journal entries (mgmt token, RFC 3339 timestamps)
   health                     Per-source health
   version [--json]           Server build, role and contract version
   ready                      Matrix readiness
@@ -885,22 +887,36 @@ this command to see which past runs                              the new number 
         }
 
         "journal" => {
-            let limit = flag(args, "--limit")
-                .and_then(|l| l.parse().ok())
-                .unwrap_or(20);
             let options = argument!(Options::parse(
                 &args[1..],
-                &["--limit", "--kind", "--source"],
+                &[
+                    "--limit",
+                    "--kind",
+                    "--source",
+                    "--from",
+                    "--to",
+                    "--asset",
+                    "--request-id",
+                    "--cursor",
+                ],
                 &["--refusals", "--json"],
             ));
-            let result = matrix_client!()
-                .journal_filtered(
-                    limit,
-                    options.get("--kind"),
-                    options.get("--source"),
-                    options.get("--refusals").is_some(),
-                )
-                .await;
+            let filter = JournalFilter {
+                limit: Some(
+                    argument!(options.number("--limit", 500))
+                        .unwrap_or(20)
+                        .into(),
+                ),
+                kind: options.get("--kind"),
+                source: options.get("--source"),
+                refusals: options.get("--refusals").map(|_| true),
+                from: options.get("--from"),
+                to: options.get("--to"),
+                asset: options.get("--asset"),
+                request_id: options.get("--request-id"),
+                cursor: options.get("--cursor"),
+            };
+            let result = matrix_client!().journal_page(&filter).await;
             if options.get("--json").is_some() {
                 return json_result(result);
             }
@@ -917,6 +933,9 @@ this command to see which past runs                              the new number 
                                 .map(|c| format!("  [{c}]"))
                                 .unwrap_or_default()
                         );
+                    }
+                    if let Some(cursor) = r.next_before {
+                        println!("Next page: --cursor {cursor}");
                     }
                     0
                 }
@@ -994,6 +1013,21 @@ fn print_findings(findings: &[validate::Finding]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn journal_cursor_requires_a_value() {
+        assert_eq!(run(&["journal".into(), "--cursor".into()]).await, 2);
+    }
+
+    #[tokio::test]
+    async fn journal_rejects_invalid_limits() {
+        for value in ["0", "501", "bad"] {
+            assert_eq!(
+                run(&["journal".into(), "--limit".into(), value.into()]).await,
+                2
+            );
+        }
+    }
 
     #[test]
     fn matrix_url_defaults_to_https_and_honors_an_explicit_http_url() {

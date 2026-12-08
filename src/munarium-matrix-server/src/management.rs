@@ -36,6 +36,7 @@ pub const CAP_CONFIG_EFFECTIVE: &str = "config-effective";
 /// Refusals are journaled (M-02): `GET /v1/journal?refusals=true` returns
 /// them, and jobs carry `error_code` and `error_message`.
 pub const CAP_JOURNAL_REFUSALS: &str = "journal-refusals";
+pub const CAP_JOURNAL_FILTERS: &str = "journal-filters";
 
 /// The capabilities this process serves.
 ///
@@ -49,6 +50,7 @@ pub fn capabilities(role: Role) -> Vec<String> {
             CAP_AUTHOR_SEED,
             CAP_CONFIG_EFFECTIVE,
             CAP_JOBS,
+            CAP_JOURNAL_FILTERS,
             CAP_JOURNAL_REFUSALS,
             CAP_REPORTS,
         ]);
@@ -83,7 +85,7 @@ async fn manager(state: &AppState, headers: &HeaderMap, kind: &str) -> Result<Ca
     Ok(caller)
 }
 
-fn bad_parameter(message: impl Into<String>) -> ApiError {
+pub(crate) fn bad_parameter(message: impl Into<String>) -> ApiError {
     ApiError::from(Refusal::invalid(
         "management_parameter_invalid",
         message.into(),
@@ -92,7 +94,7 @@ fn bad_parameter(message: impl Into<String>) -> ApiError {
 
 /// A query parameter that is absent or empty is `None`: a cleared form field
 /// must not change the answer.
-fn present(value: &Option<String>) -> Option<&str> {
+pub(crate) fn present(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
@@ -126,7 +128,13 @@ fn one_of(param: &str, value: &Option<String>, allowed: &[&str]) -> Result<Optio
     }
 }
 
-fn integer(param: &str, value: &Option<String>, default: i64, min: i64, max: i64) -> Result<i64> {
+pub(crate) fn integer(
+    param: &str,
+    value: &Option<String>,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64> {
     let Some(v) = present(value) else {
         return Ok(default);
     };
@@ -356,11 +364,11 @@ struct JobParams {
 
 /// The keyset cursor, `<created_us>.<id>`: opaque to a client, which passes
 /// back what `next_cursor` gave it.
-fn encode_cursor(created_us: i64, id: &str) -> String {
+pub(crate) fn encode_cursor(created_us: i64, id: &str) -> String {
     format!("{created_us}.{id}")
 }
 
-fn decode_cursor(value: &Option<String>) -> Result<Option<(i64, String)>> {
+pub(crate) fn decode_cursor(value: &Option<String>) -> Result<Option<(i64, String)>> {
     let Some(v) = present(value) else {
         return Ok(None);
     };

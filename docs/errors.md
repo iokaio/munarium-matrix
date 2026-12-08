@@ -240,7 +240,7 @@ These answer the 1.6.0 management reads in the
 
 | Code | Class | HTTP | Meaning, and what to do |
 |---|---|---|---|
-| `management_parameter_invalid` | invalid | 400 | A query parameter is outside what the route accepts: `hours` or `limit` out of range or not an integer, a `queue`, `kind` or `state` that is not one of the listed values, a `source` with characters a name cannot have, or a `cursor` this server did not issue. The message names the parameter and the accepted values. Start paging again from the first page after a cursor refusal. |
+| `management_parameter_invalid` | invalid | 400 | A query parameter is outside what the route accepts. Examples include a non-integer or out-of-range report `hours` or job `limit`, an unknown job `queue`, `kind` or `state`, a `source` with invalid characters, an invalid `cursor`, and a malformed or reversed journal time range. Start paging again from the first page after a cursor refusal. |
 
 ### Document sync and asset errors
 

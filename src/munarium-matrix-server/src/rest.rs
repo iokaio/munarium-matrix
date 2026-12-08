@@ -28,7 +28,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use munarium_matrix_core::Refusal;
-use munarium_matrix_store::journal::{JournalQuery, JournalRecord};
+use munarium_matrix_store::journal::{
+    JournalCursor, JournalQuery, JournalRecord, JOURNAL_PAGE_MAX,
+};
 use munarium_matrix_types::dto::*;
 use munarium_matrix_types::{parse_asset, validate};
 use std::sync::Arc;
@@ -568,31 +570,104 @@ pub struct GateHistoryParams {
 pub struct JournalParams {
     kind: Option<String>,
     source: Option<String>,
-    #[serde(default)]
-    refusals: bool,
+    refusals: Option<String>,
     limit: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    asset: Option<String>,
+    request_id: Option<String>,
+    cursor: Option<String>,
+}
+
+fn journal_time(
+    param: &str,
+    value: &Option<String>,
+) -> ApiResult<Option<chrono::DateTime<chrono::Utc>>> {
+    crate::management::present(value)
+        .map(|value| {
+            let time = chrono::DateTime::parse_from_rfc3339(value)
+                .ok()
+                .filter(|time| {
+                    let nanos = time.timestamp_subsec_nanos();
+                    nanos < 1_000_000_000 && nanos.is_multiple_of(1_000)
+                })
+                .ok_or_else(|| {
+                    crate::management::bad_parameter(format!(
+                        "{param} must be an RFC 3339 timestamp representable to microsecond precision"
+                    ))
+                })?;
+            Ok(time.to_utc())
+        })
+        .transpose()
+}
+
+fn journal_text(param: &str, value: Option<String>) -> ApiResult<Option<String>> {
+    if value
+        .as_ref()
+        .is_some_and(|value| value.chars().any(char::is_control))
+    {
+        return Err(crate::management::bad_parameter(format!(
+            "{param} must not contain control characters"
+        )));
+    }
+    let value = crate::management::present(&value);
+    if value.is_some_and(|value| value.len() > 200) {
+        return Err(crate::management::bad_parameter(format!(
+            "{param} must be at most 200 bytes"
+        )));
+    }
+    Ok(value.map(String::from))
 }
 
 async fn list_journal(
     State(state): State<Arc<AppState>>,
-    Query(p): Query<JournalParams>,
     headers: HeaderMap,
+    params: Result<Query<JournalParams>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<Json<JournalListResponse>> {
+    use crate::management::{bad_parameter, decode_cursor, encode_cursor, integer, present};
+
     let caller = auth(&state, &headers).await?;
     let rec = op_record("read_journal", request_id(&headers), VIA_API);
     checked(&state, &caller, caller.require_mgmt(), rec).await?;
-    let q = JournalQuery {
-        kind: p.kind,
-        source_name: p.source,
-        refusals_only: p.refusals,
-        before: None,
-        // Text, then parsed: a cleared `?limit=` in a form must not 422.
-        limit: p.limit.and_then(|l| l.trim().parse().ok()).unwrap_or(100),
+    let Query(p) = params.map_err(|_| bad_parameter("invalid journal query parameters"))?;
+    let refusals_only = match present(&p.refusals) {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err(bad_parameter("refusals must be true or false")),
     };
-    let entries = state.store.list_journal(&caller.tenant, &q).await?;
+    let from = journal_time("from", &p.from)?;
+    let to = journal_time("to", &p.to)?;
+    if matches!((from, to), (Some(from), Some(to)) if from > to) {
+        return Err(bad_parameter("from must be at or before to"));
+    }
+    let cursor = decode_cursor(&p.cursor)?
+        .map(|(micros, id)| {
+            if !id.strip_prefix("jrn-").is_some_and(|suffix| {
+                suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                return Err(bad_parameter("cursor must name a journal row"));
+            }
+            let created_at = chrono::DateTime::from_timestamp_micros(micros)
+                .ok_or_else(|| bad_parameter("cursor timestamp is out of range"))?;
+            Ok::<_, ApiError>(JournalCursor { created_at, id })
+        })
+        .transpose()?;
+    let q = JournalQuery {
+        kind: journal_text("kind", p.kind)?,
+        source_name: journal_text("source", p.source)?,
+        refusals_only,
+        from,
+        to,
+        asset_ref: journal_text("asset", p.asset)?,
+        request_id: journal_text("request_id", p.request_id)?,
+        cursor,
+        limit: integer("limit", &p.limit, 100, 1, JOURNAL_PAGE_MAX)?,
+        ..Default::default()
+    };
+    let (entries, next) = state.store.list_journal_page(&caller.tenant, &q).await?;
     Ok(Json(JournalListResponse {
         entries,
-        next_before: None,
+        next_before: next.map(|key| encode_cursor(key.created_at.timestamp_micros(), &key.id)),
     }))
 }
 

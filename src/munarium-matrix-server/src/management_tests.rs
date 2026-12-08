@@ -140,12 +140,23 @@ async fn version_lists_capabilities_by_role_and_whether_a_server_is_configured()
             "author-seed",
             "config-effective",
             "jobs",
+            "journal-filters",
             "journal-refusals",
             "operator-identity",
             "reports"
         ])
     );
     assert_eq!(body["server_configured"], false);
+
+    for role in [Role::Control, Role::Query, Role::Sync, Role::Reconcile] {
+        let (_, body) = get(state(role), "/version", None).await;
+        let advertised = body["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cap| cap == "journal-filters");
+        assert_eq!(advertised, role.serves_control(), "{role:?}");
+    }
 
     // A query container serves whoami and none of the management reads.
     let (_, body) = get(state(Role::Query), "/version", None).await;
@@ -160,6 +171,50 @@ async fn version_lists_capabilities_by_role_and_whether_a_server_is_configured()
     let (_, body) = get(configured, "/version", None).await;
     assert_eq!(body["server_configured"], true);
     assert_eq!(body["server_compatibility"], "unknown");
+}
+
+#[tokio::test]
+async fn journal_rejects_invalid_filters_after_authentication() {
+    for query in [
+        "from=2026-12-07",
+        "to=bad",
+        "from=2026-12-07T00:00:00.0000001Z",
+        "from=2026-12-08T00:00:00Z&to=2026-12-07T00:00:00Z",
+        "asset=bad%00ref",
+        "request_id=bad%0Aid",
+        "kind=bad%00kind",
+        "source=%00",
+        "refusals=yes",
+        "limit=0",
+        "limit=501",
+        "limit=bad",
+        "cursor=garbage",
+        "cursor=1.sjb-123",
+        "cursor=9223372036854775807.jrn-00000000000000000000000000000001",
+        "request_id=one&request_id=two",
+    ] {
+        let path = format!("/v1/journal?{query}");
+        let (status, body) = get(state(Role::Control), &path, Some(MGMT)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["refusal"]["code"], "management_parameter_invalid");
+    }
+    for name in ["kind", "source", "asset", "request_id"] {
+        let path = format!("/v1/journal?{name}={}", "x".repeat(201));
+        let (status, body) = get(state(Role::Control), &path, Some(MGMT)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["refusal"]["code"], "management_parameter_invalid");
+    }
+    let path = "/v1/journal?cursor=garbage";
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(RO), StatusCode::FORBIDDEN),
+        (Some(RW), StatusCode::FORBIDDEN),
+    ] {
+        let (status, _) = get(state(Role::Control), path, token).await;
+        assert_eq!(status, expected);
+    }
+    let (status, _) = get(state(Role::Query), path, Some(MGMT)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
