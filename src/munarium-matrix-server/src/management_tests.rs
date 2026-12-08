@@ -65,8 +65,6 @@ fn config(role: Role, auth: AuthMode) -> Config {
         static_token_file: None,
         promotion_min_identity_precision: 0.95,
         promotion_min_value_conformance: 0.99,
-        admin_enabled: false,
-        boot_secret: "test-boot-secret".into(),
         operator: None,
         transport: crate::tls::Transport::plaintext(),
     }
@@ -1071,6 +1069,7 @@ async fn jobs_and_reports(store: MatrixStore, tenant: String, other: String) {
     assert_eq!(body["entries"][0]["kind"], "apply");
     let (_, body) = call("/v1/journal?asset=legacy@1".into(), MGMT).await;
     assert_eq!(body["entries"][0]["asset_ref"], "legacy@1");
+    assert_eq!(body["entries"][0]["via"], "admin-ui");
     assert!(body["entries"][0].get("asset_kind").is_none());
 
     for (reference, outcome) in [

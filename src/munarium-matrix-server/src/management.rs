@@ -862,18 +862,6 @@ async fn effective_config(
         Some("0.99"),
     ));
     settings.push(deploy(
-        "ADMIN",
-        Some(
-            if cfg.admin_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
-            .into(),
-        ),
-        Some("enabled"),
-    ));
-    settings.push(deploy(
         "EGRESS_DEFAULT_DENY",
         Some(cfg.egress_default_deny.to_string()),
         Some("true"),

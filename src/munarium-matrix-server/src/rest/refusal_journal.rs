@@ -73,8 +73,6 @@ fn state(store: MatrixStore, tenant: &str, other: &str) -> Arc<AppState> {
         static_token_file: None,
         promotion_min_identity_precision: 0.95,
         promotion_min_value_conformance: 0.99,
-        admin_enabled: false,
-        boot_secret: "test-boot-secret".into(),
         operator: None,
         transport: crate::tls::Transport::plaintext(),
     };

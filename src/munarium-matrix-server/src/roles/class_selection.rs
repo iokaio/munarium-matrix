@@ -236,8 +236,6 @@ async fn classes_tied_at_the_highest_level_are_refused_before_the_source_is_reac
         static_token_file: None,
         promotion_min_identity_precision: 0.95,
         promotion_min_value_conformance: 0.99,
-        admin_enabled: false,
-        boot_secret: "fixture".into(),
         operator: None,
         transport: crate::tls::Transport::plaintext(),
     };

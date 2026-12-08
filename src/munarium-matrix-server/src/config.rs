@@ -14,7 +14,7 @@ use std::fmt;
 /// Which role this process runs. One binary, one selected role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Registry, validation, journal, reports, scheduler. Serves `/admin`.
+    /// Registry, validation, journal, reports, scheduler.
     Control,
     /// Short-lived, deadline-bounded `execute` work.
     Query,
@@ -151,17 +151,6 @@ pub struct Config {
     /// canon rewritten under a machine's name.
     pub promotion_min_identity_precision: f64,
     pub promotion_min_value_conformance: f64,
-    /// Whether `/admin` is served at all. Default enabled on the
-    /// roles that could serve it; a hardened deployment sets
-    /// `MUNARIUM_MATRIX_ADMIN=disabled` and the routes are not mounted —
-    /// not hidden behind a check, absent, so there is nothing to
-    /// misconfigure back on.
-    pub admin_enabled: bool,
-    /// A random per-process secret. Two things derive from it and neither is
-    /// a stored credential: the admin CSRF token, and nothing else. Rotating
-    /// on restart is the point — a synchronizer token from a previous process
-    /// is stale, and a stale form is refused rather than replayed.
-    pub boot_secret: String,
     /// Operator identity (1.6.0). `Some` when
     /// `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc`: Server's console may then send
     /// an operator's ID token beside its service token, and Matrix verifies
@@ -323,16 +312,6 @@ impl Config {
                 "PROMOTION_MIN_VALUE_CONFORMANCE",
                 0.99,
             )?,
-            admin_enabled: match env_or("ADMIN", "enabled").as_str() {
-                "enabled" => true,
-                "disabled" => false,
-                other => {
-                    return Err(format!(
-                        "MUNARIUM_MATRIX_ADMIN must be 'enabled' or 'disabled', not '{other}'"
-                    ))
-                }
-            },
-            boot_secret: uuid::Uuid::new_v4().to_string(),
             max_concurrency: env_parse(env, "MAX_CONCURRENCY", 64usize)?,
             egress_default_deny: env_or("EGRESS_DEFAULT_DENY", "true") != "false",
             log_format_json: env_or("LOG_FORMAT", "plain") == "json",

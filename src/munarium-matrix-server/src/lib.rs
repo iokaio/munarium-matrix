@@ -27,7 +27,6 @@
 #![allow(clippy::result_large_err)]
 
 pub mod adapters;
-pub mod admin;
 mod author;
 #[cfg(test)]
 mod bulk_upload_tests;
@@ -121,6 +120,10 @@ pub async fn run() {
         sub.json().init();
     } else {
         sub.init();
+    }
+
+    if std::env::var_os("MUNARIUM_MATRIX_ADMIN").is_some() {
+        tracing::warn!("MUNARIUM_MATRIX_ADMIN is ignored: the Matrix console was removed in 1.6.0; use the Server console or mxctl");
     }
 
     // Step 3: configuration. Exit 2 means nothing was touched.

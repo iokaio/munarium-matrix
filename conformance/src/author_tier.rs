@@ -167,6 +167,24 @@ async fn author_seed_validate_and_apply_over_http() {
         .await
         .unwrap();
     assert!(!console_apply.unchanged);
+    let journal: Value = client
+        .get(format!("{url}/v1/journal"))
+        .query(&[("request_id", &decision)])
+        .bearer_auth(&mgmt)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = journal["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{journal}");
+    assert_eq!(entries[0]["asset_ref"], console_apply.asset_ref);
+    assert_eq!(entries[0]["via"], "server-console-shared");
+    assert_eq!(entries[0]["request_id"], decision);
+
     let drift = || {
         let request = client
             .get(format!("{url}/v1/reports/drift"))

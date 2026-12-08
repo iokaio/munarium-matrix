@@ -86,6 +86,7 @@ services:
       # the compose tier measures the same restricted view a live deployment does.
       MUNARIUM_MATRIX_SECRET_MATRIX_CRM: postgres://matrix_reader:matrix-reader-dev@postgres:5432/matrix
     ports:
+      # REST and MCP. Use Server for the operator console.
       - "${MUNARIUM_MATRIX_HOST_HTTP:-8180}:8180"
       - "${MUNARIUM_MATRIX_HOST_OPS:-9190}:9190"
       # The gRPC data plane. h2c here, by the opt-out above.

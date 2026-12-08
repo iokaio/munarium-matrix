@@ -114,22 +114,15 @@ is a claim with no test.
 | `authority.rollback_supersedes_with_origin` | G1 | 5 | offline |
 | `authority.rollback_of_a_chain_restores_the_original` | G1 | 5 | offline |
 | `authority.a_rollback_claim_holds_under_document_precedence` | G7 | 5 | offline |
-| `admin.every_read_page_renders_without_script` | - | 7 | http |
-| `admin.is_mgmt_only_over_the_wire` | G6 | 7 | http |
-| `admin.a_write_without_a_csrf_token_is_refused` | G6 | 7 | http |
-| `admin.an_action_needs_the_rw_credential_not_the_admins_own` | G6 | 7 | http |
-| `admin.an_exported_draft_applies_identically_to_applying_in_place` | - | 7 | http |
-| `admin.a_console_write_is_journaled_as_admin_ui` | G3 | 7 | http |
-| `admin.the_drift_flag_sets_on_apply_in_place_and_clears_when_the_bundle_lands` | - | 7 | http |
 
 ## Guarantee coverage
 
 - **G1**: 15 scenario(s)
 - **G2**: 4 scenario(s)
-- **G3**: 9 scenario(s)
+- **G3**: 8 scenario(s)
 - **G4**: 19 scenario(s)
 - **G5**: 4 scenario(s)
-- **G6**: 22 scenario(s)
+- **G6**: 19 scenario(s)
 - **G7**: 27 scenario(s)
 
 ## Tiers, and whether they have ever run
@@ -138,7 +131,7 @@ is a claim with no test.
 |---|---|---|
 | `dynamodb-fake` | 4 | local AWS protocol fake — adapter and workspace tests, $0 |
 | `grpc` | 8 | yes — compose, $0 |
-| `http` | 11 | yes — compose, $0 |
+| `http` | 4 | yes — compose, $0 |
 | `mysql` | 8 | yes — compose, $0, behind a profile and a variable |
 | `offline` | 55 | yes — every push, $0 |
 | `postgres` | 22 | yes — compose, $0 |

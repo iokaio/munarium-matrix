@@ -70,9 +70,6 @@ egressDefaultDeny: true
 workloadIdentity:
   clientId: ""
 
-# The operator console on the control role. `disabled` unmounts it.
-admin: enabled
-
 # Transport security (1.6.0). See docs/security/transport.md.
 transport:
   # REST and gRPC serve TLS from a certificate and key held in an existing

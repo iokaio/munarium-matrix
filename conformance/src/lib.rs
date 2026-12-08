@@ -14,7 +14,6 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::result_large_err)]
 
-pub mod admin_tier;
 mod author_tier;
 pub mod identity_tier;
 #[cfg(test)]
@@ -775,51 +774,6 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         phase: "5",
         tier: "offline",
     },
-    // The operator console, over real HTTP. The unit properties
-    // (role gating, CSRF, Origin, the header set) live in the server crate at
-    // the assembled router; these are the ones that need a real service.
-    ScenarioInfo {
-        name: "admin.every_read_page_renders_without_script",
-        guarantee: "-",
-        phase: "7",
-        tier: "http",
-    },
-    ScenarioInfo {
-        name: "admin.is_mgmt_only_over_the_wire",
-        guarantee: "G6",
-        phase: "7",
-        tier: "http",
-    },
-    ScenarioInfo {
-        name: "admin.a_write_without_a_csrf_token_is_refused",
-        guarantee: "G6",
-        phase: "7",
-        tier: "http",
-    },
-    ScenarioInfo {
-        name: "admin.an_action_needs_the_rw_credential_not_the_admins_own",
-        guarantee: "G6",
-        phase: "7",
-        tier: "http",
-    },
-    ScenarioInfo {
-        name: "admin.an_exported_draft_applies_identically_to_applying_in_place",
-        guarantee: "-",
-        phase: "7",
-        tier: "http",
-    },
-    ScenarioInfo {
-        name: "admin.a_console_write_is_journaled_as_admin_ui",
-        guarantee: "G3",
-        phase: "7",
-        tier: "http",
-    },
-    ScenarioInfo {
-        name: "admin.the_drift_flag_sets_on_apply_in_place_and_clears_when_the_bundle_lands",
-        guarantee: "-",
-        phase: "7",
-        tier: "http",
-    },
 ];
 
 /// Render `SCENARIOS.md`. Called by a test so the committed file cannot drift.
@@ -907,7 +861,6 @@ mod tests {
         let src = concat!(
             include_str!("scenarios.rs"),
             include_str!("landing.rs"),
-            include_str!("admin_tier.rs"),
             include_str!("identity_tier.rs"),
             include_str!("author_tier.rs"),
             include_str!("lib.rs"),

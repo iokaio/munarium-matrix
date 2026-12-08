@@ -3,9 +3,8 @@ target/
 *.tfstate
 *.tfstate.*
 .terraform/
-# Not part of the image: the client libraries, the browser smoke's packages,
-# and local run residue. The workspace members are src/* and conformance/.
+# The workspace members are src/* and conformance/. Exclude client libraries
+# and local run residue.
 clients/
-ui-smoke/node_modules/
 scratch/
 artifacts/

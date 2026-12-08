@@ -33,8 +33,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 REPO = ROOT
 
 # The documents the rules cover: everything Markdown in the repository (skipping
-# untracked dependency and build trees — ui-smoke's node_modules carries
-# hundreds of package READMEs).
+# untracked dependency and build trees).
 _SKIP_DIRS = {"node_modules", "target"}
 SOURCES = sorted(p for p in ROOT.rglob("*.md") if not _SKIP_DIRS & set(p.parts))
 RESULTS = ROOT / "conformance" / "results"

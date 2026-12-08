@@ -64,7 +64,10 @@ function Start-MatrixValidationPostgres {
         if ($path -notmatch '^fixtures/t0/sql/[^/]+\.sql$') { throw 'malformed_output' }
         Copy-Item -LiteralPath (Join-Path $script:Validation.Root $path) -Destination $fixture
     }
-    $name = 'munarium-matrix-validation-' + $script:Validation.Receipt.run_id
+    $prefix = $env:MUNARIUM_MATRIX_VALIDATION_CONTAINER_PREFIX
+    if (-not $prefix) { $prefix = 'munarium-matrix-validation-' }
+    if ($prefix -cnotmatch '^[a-z0-9][a-z0-9-]*-$') { throw 'malformed_input' }
+    $name = $prefix + $script:Validation.Receipt.run_id
     $port = if ($script:MatrixValidationPostgresPort) { $script:MatrixValidationPostgresPort } else { '' }
     $id = (Invoke-ValidationCommand docker @('create','--rm','--name',$name,'--label',"munarium.validation=$name",'--publish',"127.0.0.1:${port}:5432",'--mount',"type=bind,source=$fixture,target=/docker-entrypoint-initdb.d,readonly",'-e','POSTGRES_USER=matrix','-e','POSTGRES_PASSWORD=matrix-dev','-e','POSTGRES_DB=matrix',$image,'postgres','-c','wal_level=logical') -Capture) -join ''
     if ($id -notmatch '^[a-f0-9]{64}$') { throw 'malformed_output' }
@@ -91,7 +94,7 @@ function Invoke-MatrixPostgresTests {
 }
 
 function Add-MatrixValidationTiers {
-    param([bool]$Postgres, [bool]$BlackBox, [bool]$Gates, [bool]$Browser, [bool]$MySql, [int]$PostgresPort)
+    param([bool]$Postgres, [bool]$BlackBox, [bool]$Gates, [bool]$MySql, [int]$PostgresPort)
     $script:MatrixValidationPostgresPort = $PostgresPort
     $script:MatrixPython = 'munarium-unavailable-python'
     foreach ($candidate in 'py','python3','python') {
@@ -228,13 +231,5 @@ function Add-MatrixValidationTiers {
             Assert-MatrixEnvironment @('MUNARIUM_MATRIX_TEST_MYSQL')
             Invoke-MatrixTests @('test','-p','munarium-matrix-conformance','scenarios::mysql::','--','--ignored','--nocapture')
         } -Requires cargo
-    }
-    if ($Browser) {
-        Add-ValidationStep 'matrix.browser' {
-            Assert-MatrixEnvironment @('MUNARIUM_MATRIX_TEST_URL','MUNARIUM_MATRIX_TEST_TOKEN','MUNARIUM_MATRIX_TEST_MGMT_TOKEN')
-            Invoke-ValidationEnvironment @{MUNARIUM_MATRIX_SHOTS=(Join-Path $script:Validation.Directory 'browser-shots')} {
-                Invoke-ValidationCommand node @('ui-smoke/smoke.mjs')
-            }
-        } -Requires node
     }
 }

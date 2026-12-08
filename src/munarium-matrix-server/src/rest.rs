@@ -129,7 +129,6 @@ pub(crate) async fn auth(state: &AppState, headers: &HeaderMap) -> ApiResult<Cal
 /// `server-console` and `server-console-shared`, replace this parameter when
 /// the caller authenticated that way ([`Caller::stamp`]).
 pub(crate) const VIA_API: &str = "api";
-pub(crate) const VIA_ADMIN_UI: &str = "admin-ui";
 
 pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
     headers
@@ -297,7 +296,7 @@ async fn apply_asset(
         .map(Json)
 }
 
-/// The body `/v1` and the admin console share. See [`op_probe`].
+/// The REST request body. See [`op_probe`].
 ///
 /// `request_id` doubles as the console's DECISION id on an apply-in-place: it
 /// is the operator's record of why the repository was not the thing that
@@ -868,7 +867,7 @@ pub(crate) fn journal_failure(rec: JournalRecord, err: &ApiError) -> JournalReco
 /// `rec` describes the operation (kind, source or asset, request id, `via`);
 /// its outcome is replaced by [`journal_failure`]. Every `op_*` wraps its body
 /// in this, so a refusal raised anywhere before the operation's own journal
-/// call still leaves a row, and the console and `/v1` journal it alike.
+/// call still leaves a row in the journal.
 pub(crate) async fn journal_on_error<T>(
     state: &AppState,
     caller: &Caller,
@@ -1093,7 +1092,7 @@ async fn verify_contract(
         .map(Json)
 }
 
-/// The body `/v1` and the admin console share. See [`op_probe`].
+/// The REST request body. See [`op_probe`].
 ///
 /// Note where this is mounted: verification is a QUERY-plane act, so a
 /// control-only container does not serve it and the console renders the
@@ -1230,7 +1229,7 @@ async fn probe_source(
         .map(Json)
 }
 
-/// The body `/v1` and the admin console share.
+/// The REST request body.
 ///
 /// Lifted out rather than copied, for the reason `execute.rs` was: the console
 /// must not be a second implementation of a policy. `via` is a PARAMETER and
@@ -1333,7 +1332,7 @@ struct IntrospectQuery {
     draft: Option<String>,
 }
 
-/// The body `/v1` and the admin console share. See [`op_probe`].
+/// The REST request body. See [`op_probe`].
 pub(crate) async fn op_introspect(
     state: &Arc<AppState>,
     caller: &Caller,
@@ -1437,7 +1436,7 @@ async fn enqueue_sync(
         .map(Json)
 }
 
-/// The body `/v1` and the admin console share. See [`op_probe`].
+/// The REST request body. See [`op_probe`].
 pub(crate) async fn op_enqueue_sync(
     state: &Arc<AppState>,
     caller: &Caller,
@@ -1685,7 +1684,7 @@ async fn enqueue_mapping(
         .map(Json)
 }
 
-/// The body `/v1` and the admin console share. See [`op_probe`].
+/// The REST request body. See [`op_probe`].
 pub(crate) async fn op_enqueue_mapping(
     state: &Arc<AppState>,
     caller: &Caller,
@@ -1778,7 +1777,7 @@ async fn promotion_status(
     op_promotion_status(&state, &caller, &name).await.map(Json)
 }
 
-/// The body `/v1` and the admin console share. A read, so it takes no `via`:
+/// The REST request body. A read, so it takes no `via`:
 /// reads are not journaled, and journaling a console poll would bury the
 /// writes an auditor came for.
 pub(crate) async fn op_promotion_status(
@@ -1903,7 +1902,7 @@ async fn promote_mapping(
         .map(Json)
 }
 
-/// The body `/v1` and the admin console share. See [`op_probe`]. Every gate is
+/// The REST request body. See [`op_probe`]. Every gate is
 /// checked in here, so the console cannot promote past one.
 pub(crate) async fn op_promote(
     state: &Arc<AppState>,
@@ -2070,7 +2069,7 @@ async fn demote_mapping(
         .map(Json)
 }
 
-/// The body `/v1` and the admin console share. See [`op_probe`].
+/// The REST request body. See [`op_probe`].
 pub(crate) async fn op_demote(
     state: &Arc<AppState>,
     caller: &Caller,
@@ -2298,13 +2297,6 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route("/v1/mappings/{name}/rollback", post(rollback_mapping))
             // Reports, jobs and the effective configuration (1.6.0).
             .merge(crate::management::routes());
-
-        // Mounted only here, and only when enabled: a query, sync or
-        // reconcile container 404s on /admin because the routes are ABSENT,
-        // not because a guard turned them down.
-        if state.config.admin_enabled {
-            app = app.merge(crate::admin::routes());
-        }
     }
 
     // The query plane is the turn path and lives on the query role. A control
@@ -2361,8 +2353,6 @@ mod tests {
             static_token_file: None,
             promotion_min_identity_precision: 0.95,
             promotion_min_value_conformance: 0.99,
-            admin_enabled: true,
-            boot_secret: "test-boot-secret".into(),
             operator: None,
             transport: crate::tls::Transport::plaintext(),
         };
@@ -2540,6 +2530,43 @@ mod tests {
                 body.contains(role.as_str()),
                 "{role:?} version must name its role: {body}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn former_console_routes_return_404_on_every_role() {
+        for role in [
+            Role::All,
+            Role::Control,
+            Role::Query,
+            Role::Sync,
+            Role::Reconcile,
+        ] {
+            let app = router(state_with_role(role));
+            for (method, uri) in [
+                ("GET", "/admin"),
+                ("GET", "/admin/login"),
+                ("GET", "/admin/sources"),
+                ("POST", "/admin/login"),
+                ("POST", "/admin/sources/crm/probe"),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::NOT_FOUND,
+                    "{role:?} {method} {uri}"
+                );
+            }
         }
     }
 
@@ -3040,15 +3067,6 @@ mod tests {
         const EXEMPT: &[(&str, usize, &str)] = &[
             // The definitions of `require_rw` and `require_mgmt`.
             ("state.rs", 2, "the role checks themselves"),
-            // `admin_auth` and the login form: a missing mgmt role there is
-            // an authentication failure that redirects to the login page,
-            // like a 401. The rw-token form field is a credential the
-            // console asks for, and its refusal is shown on the form.
-            (
-                "admin/mod.rs",
-                3,
-                "console sign-in and its rw credential field",
-            ),
             // Return a typed refusal that their callers journal:
             // `enqueue_slice` journals the enqueue, and the query-document
             // worker journals a refused job.

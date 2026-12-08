@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [switch]$Postgres, [switch]$BlackBox, [switch]$Gates,
-    [switch]$Browser, [switch]$MySql, [switch]$All, [string]$ReceiptPath,
+    [switch]$MySql, [switch]$All, [string]$ReceiptPath,
     [ValidateRange(0, 65535)][int]$PostgresPort
 )
 $ErrorActionPreference = 'Stop'
@@ -12,14 +12,14 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/tools/validation-tiers.ps1"
 if ($All) { $Postgres = $BlackBox = $Gates = $MySql = $true }
 $selected = @('matrix.offline'); $notRequested = @('measurement')
-foreach ($tier in 'Postgres','BlackBox','Gates','Browser','MySql') {
+foreach ($tier in 'Postgres','BlackBox','Gates','MySql') {
     if ((Get-Variable $tier).Value) { $selected += $tier.ToLowerInvariant() }
     else { $notRequested += $tier.ToLowerInvariant() }
 }
 Push-Location $PSScriptRoot
 try {
     New-ValidationRun ($selected -join '+') $PSScriptRoot $ReceiptPath -NotRequested $notRequested
-    Add-MatrixValidationTiers $Postgres $BlackBox $Gates $Browser $MySql $PostgresPort
+    Add-MatrixValidationTiers $Postgres $BlackBox $Gates $MySql $PostgresPort
     $code = Invoke-ValidationRun
 } catch {
     Write-Error 'Matrix validation could not initialize; no successful receipt.' -ErrorAction Continue
