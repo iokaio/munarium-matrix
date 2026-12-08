@@ -225,7 +225,26 @@ pub fn document() -> serde_json::Value {
           "post": { "summary": "Apply a ClaimMapping", "responses": { "200": { "description": "applied" } } }
         },
         "/v1/mappings/{name}": { "get": { "summary": "The applied YAML, verbatim", "responses": { "200": { "description": "yaml" } } } },
-        "/v1/journal": { "get": { "summary": "The journal (mgmt role; redacted by default)", "responses": { "200": { "description": "entries" } } } },
+        "/v1/journal": { "get": {
+          "summary": "The authenticated tenant's journal (mgmt role on control and all)",
+          "parameters": [
+            { "name": "kind", "in": "query", "schema": { "type": "string" }, "description": "Exact journal kind." },
+            { "name": "source", "in": "query", "schema": { "type": "string" }, "description": "Exact source name or document source reference." },
+            { "name": "refusals", "in": "query", "schema": { "type": "boolean", "default": false }, "description": "Return only rows with a refusal code when true." },
+            { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }, "description": "Page size. Out-of-range integers are clamped." },
+            { "name": "from", "in": "query", "schema": { "type": "string", "format": "date-time" }, "description": "Inclusive lower time bound at microsecond precision." },
+            { "name": "to", "in": "query", "schema": { "type": "string", "format": "date-time" }, "description": "Inclusive upper time bound at microsecond precision." },
+            { "name": "asset", "in": "query", "schema": { "type": "string" }, "description": "Exact recorded asset_ref, such as crm@1." },
+            { "name": "request_id", "in": "query", "schema": { "type": "string" }, "description": "Exact request_id recorded from X-Munarium-Request-Id." },
+            { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "Opaque next_before returned by the preceding page with the same filters." }
+          ],
+          "responses": {
+            "200": { "description": "Journal entries, newest first, with next_before when more entries match.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JournalListResponse" } } } },
+            "400": { "description": "Invalid filter or cursor (management_parameter_invalid)." },
+            "401": { "description": "Missing or invalid credentials." },
+            "403": { "description": "The caller lacks the mgmt role." }
+          }
+        } },
         "/v1/datasources/{name}/probe": { "post": { "summary": "Probe a source's reachability now (rw). A refusal is an ANSWER — reachable:false with a typed reason, not a 5xx.", "responses": { "200": { "description": "probe result", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProbeResponse" } } } }, "404": { "description": "no such source" } } } },
         "/v1/datasources/{name}/introspect": { "post": { "summary": "Prove the role posture and read the schema (rw). Refuses a superuser, owner, or DML-holding role.", "parameters": [{ "name": "draft", "in": "query", "required": false, "description": "Set to contract to include editable QueryContract YAML in draft_contract_yaml.", "schema": { "type": "string", "example": "contract" } }], "responses": { "200": { "description": "posture and schema, with an optional contract draft", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IntrospectResponse" } } } }, "403": { "description": "the role posture is not permitted" } } } },
         "/v1/datasources/{name}/sync": { "post": { "summary": "Enqueue a sync run, one job per authorization class (control role)", "responses": { "200": { "description": "queued job ids" }, "422": { "description": "the source declares no sync block" } } } },
@@ -259,6 +278,38 @@ mod tests {
             serde_json::json!([])
         );
         assert!(d["paths"]["/v1/journal"]["get"]["security"].is_null());
+    }
+
+    #[test]
+    fn journal_describes_filters_and_the_page_response() {
+        let d = super::document();
+        let get = &d["paths"]["/v1/journal"]["get"];
+        let parameters = get["parameters"].as_array().unwrap();
+        for name in [
+            "kind",
+            "source",
+            "refusals",
+            "limit",
+            "from",
+            "to",
+            "asset",
+            "request_id",
+            "cursor",
+        ] {
+            assert!(parameters
+                .iter()
+                .any(|p| p["name"] == name && p["in"] == "query"));
+        }
+        assert_eq!(
+            get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/JournalListResponse"
+        );
+        let page = &d["components"]["schemas"]["JournalListResponse"]["properties"];
+        assert_eq!(
+            page["entries"]["items"]["$ref"],
+            "#/components/schemas/JournalEntry"
+        );
+        assert!(page["next_before"].is_object());
     }
 
     #[test]

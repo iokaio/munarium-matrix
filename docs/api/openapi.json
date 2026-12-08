@@ -901,6 +901,7 @@
             "type": "array"
           },
           "next_before": {
+            "description": "Opaque cursor for the next page. Omitted when no further rows match.",
             "type": [
               "string",
               "null"
@@ -2569,12 +2570,108 @@
     },
     "/v1/journal": {
       "get": {
+        "parameters": [
+          {
+            "description": "Exact journal kind.",
+            "in": "query",
+            "name": "kind",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact source name or document source reference.",
+            "in": "query",
+            "name": "source",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return only rows with a refusal code when true.",
+            "in": "query",
+            "name": "refusals",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Page size. Out-of-range integers are clamped.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Inclusive lower time bound at microsecond precision.",
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive upper time bound at microsecond precision.",
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact recorded asset_ref, such as crm@1.",
+            "in": "query",
+            "name": "asset",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact request_id recorded from X-Munarium-Request-Id.",
+            "in": "query",
+            "name": "request_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque next_before returned by the preceding page with the same filters.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "entries"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JournalListResponse"
+                }
+              }
+            },
+            "description": "Journal entries, newest first, with next_before when more entries match."
+          },
+          "400": {
+            "description": "Invalid filter or cursor (management_parameter_invalid)."
+          },
+          "401": {
+            "description": "Missing or invalid credentials."
+          },
+          "403": {
+            "description": "The caller lacks the mgmt role."
           }
         },
-        "summary": "The journal (mgmt role; redacted by default)"
+        "summary": "The authenticated tenant's journal (mgmt role on control and all)"
       }
     },
     "/v1/mappings": {

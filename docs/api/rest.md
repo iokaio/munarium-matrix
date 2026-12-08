@@ -33,7 +33,7 @@ Ops (`/metrics`, liveness) is on **9190**, its own listener.
 |---|---|
 | `GET /healthz` | Liveness. Unauthenticated. |
 | `GET /readyz` | Readiness; 503 while draining, so a load balancer stops routing before in-flight work finishes. |
-| `GET /version` | Build, role, contract version — and the **lockstep** answer: `server_version`, `target_server_version`, `server_compatibility`. Anything but `exact` means an evidence id minted here may not resolve there. From 1.6.0 it adds `server_configured`, false when `MUNARIUM_MATRIX_SERVER_URL` is unset (then `unknown` means "no Server configured", not "Server did not answer"), and `capabilities`, the management features this process serves: `operator-identity` on every role, and `reports`, `jobs`, `config-effective` and `journal-refusals` (refusals are journaled and jobs carry their errors) on `control` and `all`. A Matrix without the field is 1.5.x. |
+| `GET /version` | Build, role, contract version — and the **lockstep** answer: `server_version`, `target_server_version`, `server_compatibility`. Anything but `exact` means an evidence id minted here may not resolve there. From 1.6.0 it adds `server_configured`, false when `MUNARIUM_MATRIX_SERVER_URL` is unset (then `unknown` means "no Server configured", not "Server did not answer"), and `capabilities`, the management features this process serves: `operator-identity` on every role, and `reports`, `jobs`, `config-effective`, `journal-refusals` (refusals are journaled and jobs carry their errors) and `journal-filters` on `control` and `all`. A Matrix without the field is 1.5.x. |
 | `GET /openapi.json`, `GET /docs` | This surface, machine- and human-readable. |
 
 ## Identity
@@ -232,7 +232,26 @@ are not Matrix's own (see *Where the time went* above).
 | `kind` | One journal kind, such as `apply`, `probe`, `execute` or `reconcile`. |
 | `source` | One source name, or a document source's `name@version`. |
 | `refusals` | `true` returns only rows with a refusal code. |
+| `from` | Inclusive lower bound on `created_at`. Use an RFC 3339 timestamp with an offset or `Z`. |
+| `to` | Inclusive upper bound on `created_at`, in the same format as `from`. |
+| `asset` | Exact recorded `asset_ref`, such as `crm@1` or the bare name on a refusal. |
+| `request_id` | Exact recorded request ID. Use the operation's `X-Munarium-Request-Id` to find its journal entries, including refusals. |
+| `cursor` | Opaque `next_before` token from the preceding page. |
 | `limit` | 1 to 500; default 100. |
+
+The journal is served over REST on `control` and `all`. It combines the
+filters and returns only the caller's tenant. Time bounds support microseconds.
+URL-encode the plus sign in an offset as `%2B`. A malformed filter or cursor,
+or a `from` later than `to`, returns `400 management_parameter_invalid`.
+
+The response contains `entries`, newest first, with descending journal ID
+breaking timestamp ties. It includes `next_before` only when another row
+matches. To continue, send that value as `cursor` with the same filters.
+
+The Rust client supports filters through `MatrixClient::journal_page`.
+With `mxctl journal`, use `--from`, `--to`, `--asset`, `--request-id` and
+`--cursor`. The command prints the continuation flag when another page is
+available.
 
 **Refusals are journaled** from 1.6.0. A write refused before or after it
 started leaves a row with `outcome = refused`, its class and its

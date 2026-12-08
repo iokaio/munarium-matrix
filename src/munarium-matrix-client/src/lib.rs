@@ -83,6 +83,24 @@ pub struct JobFilter<'a> {
     pub limit: Option<u16>,
 }
 
+/// Filters for [`MatrixClient::journal_page`]. Every field is optional.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct JournalFilter<'a> {
+    pub kind: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub refusals: Option<bool>,
+    /// Inclusive RFC 3339 lower bound.
+    pub from: Option<&'a str>,
+    /// Inclusive RFC 3339 upper bound.
+    pub to: Option<&'a str>,
+    /// Exact asset reference as recorded in the journal.
+    pub asset: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    /// The previous page's `next_before`, with the same filters.
+    pub cursor: Option<&'a str>,
+    pub limit: Option<usize>,
+}
+
 pub struct MatrixClient {
     base_url: String,
     token: Option<String>,
@@ -576,6 +594,11 @@ impl MatrixClient {
         }
     }
 
+    /// A page of the authenticated tenant's journal (mgmt token).
+    pub async fn journal_page(&self, filters: &JournalFilter<'_>) -> Result<JournalListResponse> {
+        Self::send(self.req(reqwest::Method::GET, "/v1/journal").query(filters)).await
+    }
+
     pub async fn healthdata(&self) -> Result<HealthDataResponse> {
         Self::send(self.req(reqwest::Method::GET, "/healthdata")).await
     }
@@ -808,6 +831,38 @@ mod tests {
             lines
         });
         (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn journal_calls_encode_filters_and_decode_the_next_cursor() {
+        let (url, server) = stub(vec![
+            r#"{"entries":[],"next_before":"next.page"}"#,
+            r#"{"entries":[]}"#,
+        ]);
+        let c = MatrixClient::new(&url, Some("t"));
+        let page = c
+            .journal_page(&JournalFilter {
+                kind: Some("verify"),
+                source: Some("crm"),
+                refusals: Some(true),
+                from: Some("2026-12-07T00:00:00+01:00"),
+                to: Some("2026-12-07T00:00:00Z"),
+                asset: Some("crm@1"),
+                request_id: Some("request&exact=1"),
+                cursor: Some("last.page"),
+                limit: Some(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.next_before.as_deref(), Some("next.page"));
+        assert!(c.journal(20).await.unwrap().next_before.is_none());
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "GET /v1/journal?kind=verify&source=crm&refusals=true&from=2026-12-07T00%3A00%3A00%2B01%3A00&to=2026-12-07T00%3A00%3A00Z&asset=crm%401&request_id=request%26exact%3D1&cursor=last.page&limit=1 HTTP/1.1",
+                "GET /v1/journal?limit=20 HTTP/1.1",
+            ]
+        );
     }
 
     #[tokio::test]

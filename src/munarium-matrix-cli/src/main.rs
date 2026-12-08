@@ -8,7 +8,7 @@
 //! `mxctl validate` runs locally. Matrix's `/v1/assets/validate` uses the same
 //! validators from `munarium-matrix-types` for remote callers.
 
-use munarium_matrix_client::MatrixClient;
+use munarium_matrix_client::{JournalFilter, MatrixClient};
 use munarium_matrix_types::{parse_asset, validate};
 
 const DEFAULT_URL: &str = "https://localhost:8180";
@@ -24,7 +24,9 @@ COMMANDS
   validate -f <file>         Validate without applying (local when no server is set)
   list <kind> [--all]        kind: datasources | document-sources | contracts | query-documents | mappings
   info <kind> <name>         Print the applied YAML, verbatim
-  journal [--limit N]        Recent journal entries (mgmt token)
+  journal [--limit N] [--from TIME] [--to TIME] [--asset REF]
+          [--request-id ID] [--cursor CURSOR] [--kind KIND] [--source SOURCE]
+          [--refusals]       Journal entries (mgmt token, RFC 3339 timestamps)
   health                     Per-source health
   version                    Server build, role and contract version
 
@@ -77,6 +79,38 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 fn has(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
+}
+
+fn journal_filter(args: &[String]) -> Result<JournalFilter<'_>, String> {
+    let mut filter = JournalFilter {
+        limit: Some(20),
+        ..Default::default()
+    };
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        if flag == "--refusals" {
+            filter.refusals = Some(true);
+            continue;
+        }
+        let value = args
+            .next()
+            .filter(|value| !value.starts_with("--"))
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        match flag {
+            "--limit" => {
+                filter.limit = Some(value.parse().map_err(|_| "--limit requires an integer")?);
+            }
+            "--from" => filter.from = Some(value),
+            "--to" => filter.to = Some(value),
+            "--asset" => filter.asset = Some(value),
+            "--request-id" => filter.request_id = Some(value),
+            "--cursor" => filter.cursor = Some(value),
+            "--kind" => filter.kind = Some(value),
+            "--source" => filter.source = Some(value),
+            _ => return Err(format!("unknown journal option {flag}")),
+        }
+    }
+    Ok(filter)
 }
 
 fn matrix_url(lookup: impl FnOnce(&str) -> Option<String>) -> String {
@@ -608,10 +642,14 @@ this command to see which past runs                              the new number 
         }
 
         "journal" => {
-            let limit = flag(args, "--limit")
-                .and_then(|l| l.parse().ok())
-                .unwrap_or(20);
-            match matrix_client!().journal(limit).await {
+            let filter = match journal_filter(&args[1..]) {
+                Ok(filter) => filter,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return 2;
+                }
+            };
+            match matrix_client!().journal_page(&filter).await {
                 Ok(r) => {
                     for e in r.entries {
                         println!(
@@ -624,6 +662,9 @@ this command to see which past runs                              the new number 
                                 .map(|c| format!("  [{c}]"))
                                 .unwrap_or_default()
                         );
+                    }
+                    if let Some(cursor) = r.next_before {
+                        println!("Next page: --cursor {cursor}");
                     }
                     0
                 }
@@ -695,6 +736,43 @@ fn print_findings(findings: &[validate::Finding]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_options_are_forwarded_together() {
+        let args = [
+            "--from",
+            "2026-12-07T00:00:00Z",
+            "--to",
+            "2026-12-08T00:00:00Z",
+            "--asset",
+            "crm@1",
+            "--request-id",
+            "r1",
+            "--cursor",
+            "next",
+            "--source",
+            "crm",
+            "--kind",
+            "verify",
+            "--refusals",
+            "--limit",
+            "100",
+        ]
+        .map(String::from);
+        let filter = journal_filter(&args).unwrap();
+        assert_eq!(filter.from, Some("2026-12-07T00:00:00Z"));
+        assert_eq!(filter.to, Some("2026-12-08T00:00:00Z"));
+        assert_eq!(filter.asset, Some("crm@1"));
+        assert_eq!(filter.request_id, Some("r1"));
+        assert_eq!(filter.cursor, Some("next"));
+        assert_eq!(filter.source, Some("crm"));
+        assert_eq!(filter.kind, Some("verify"));
+        assert_eq!(filter.refusals, Some(true));
+        assert_eq!(filter.limit, Some(100));
+        assert_eq!(journal_filter(&[]).unwrap().limit, Some(20));
+        assert!(journal_filter(&["--cursor".into()]).is_err());
+        assert!(journal_filter(&["--limit".into(), "bad".into()]).is_err());
+    }
 
     #[test]
     fn matrix_url_defaults_to_https_and_honors_an_explicit_http_url() {

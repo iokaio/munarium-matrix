@@ -7,6 +7,8 @@
 //! only when the caller explicitly says the policy allows it.
 
 use crate::{new_id, MatrixStore, Result};
+use chrono::{DateTime, Utc};
+use munarium_matrix_types::dto::JournalEntry;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,8 +155,21 @@ pub struct JournalQuery {
     pub kind: Option<String>,
     pub source_name: Option<String>,
     pub refusals_only: bool,
-    pub before: Option<chrono::DateTime<chrono::Utc>>,
+    pub before: Option<DateTime<Utc>>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub asset_ref: Option<String>,
+    pub request_id: Option<String>,
+    pub cursor: Option<JournalCursor>,
     pub limit: i64,
+}
+
+pub const JOURNAL_PAGE_MAX: i64 = 500;
+
+#[derive(Debug, Clone)]
+pub struct JournalCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: String,
 }
 
 impl MatrixStore {
@@ -208,13 +223,37 @@ impl MatrixStore {
         Ok(id)
     }
 
-    #[allow(clippy::type_complexity)]
-    pub async fn list_journal(
+    pub async fn list_journal(&self, tenant: &str, q: &JournalQuery) -> Result<Vec<JournalEntry>> {
+        let limit = q.limit.clamp(1, JOURNAL_PAGE_MAX);
+        let rows = self.read_journal(tenant, q, limit).await?;
+        Ok(rows.into_iter().map(|(entry, _)| entry).collect())
+    }
+
+    pub async fn list_journal_page(
         &self,
         tenant: &str,
         q: &JournalQuery,
-    ) -> Result<Vec<munarium_matrix_types::dto::JournalEntry>> {
-        let limit = q.limit.clamp(1, 500);
+    ) -> Result<(Vec<JournalEntry>, Option<JournalCursor>)> {
+        let limit = q.limit.clamp(1, JOURNAL_PAGE_MAX);
+        let mut rows = self.read_journal(tenant, q, limit + 1).await?;
+        let next = if rows.len() as i64 > limit {
+            rows.pop();
+            rows.last().map(|(entry, created_at)| JournalCursor {
+                created_at: *created_at,
+                id: entry.id.clone(),
+            })
+        } else {
+            None
+        };
+        Ok((rows.into_iter().map(|(entry, _)| entry).collect(), next))
+    }
+
+    async fn read_journal(
+        &self,
+        tenant: &str,
+        q: &JournalQuery,
+        limit: i64,
+    ) -> Result<Vec<(JournalEntry, DateTime<Utc>)>> {
         // A named row rather than a tuple: sqlx implements `FromRow` for
         // tuples up to sixteen elements, and the timing columns (2026-08-30)
         // took this one to seventeen.
@@ -236,52 +275,69 @@ impl MatrixStore {
             evidence_id: Option<String>,
             redacted: bool,
             created_at: String,
+            cursor_at: DateTime<Utc>,
             source_ms: Option<i64>,
             seal_ms: Option<i64>,
         }
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, kind, source_name, asset_ref, request_id, actor, actor_display, via, outcome,
                     refusal_code, rows_out, bytes_out, duration_ms, evidence_id, redacted,
-                    created_at::text AS created_at, source_ms, seal_ms
+                    created_at::text AS created_at, created_at AS cursor_at, source_ms, seal_ms
                FROM matrix.journal
               WHERE tenant_id = $1
                 AND ($2::text IS NULL OR kind = $2)
                 AND ($3::text IS NULL OR source_name = $3)
                 AND (NOT $4 OR refusal_code IS NOT NULL)
                 AND ($5::timestamptz IS NULL OR created_at < $5)
-              ORDER BY created_at DESC LIMIT $6",
+                AND ($6::timestamptz IS NULL OR created_at >= $6)
+                AND ($7::timestamptz IS NULL OR created_at <= $7)
+                AND ($8::text IS NULL OR asset_ref = $8)
+                AND ($9::text IS NULL OR request_id = $9)
+                AND ($10::timestamptz IS NULL OR (created_at, id) < ($10, $11))
+              ORDER BY created_at DESC, id DESC LIMIT $12",
         )
         .bind(tenant)
         .bind(&q.kind)
         .bind(&q.source_name)
         .bind(q.refusals_only)
         .bind(q.before)
+        .bind(q.from)
+        .bind(q.to)
+        .bind(&q.asset_ref)
+        .bind(&q.request_id)
+        .bind(q.cursor.as_ref().map(|c| c.created_at))
+        .bind(q.cursor.as_ref().map(|c| c.id.as_str()))
         .bind(limit)
         .fetch_all(self.pool())
         .await?;
 
         Ok(rows
             .into_iter()
-            .map(|r| munarium_matrix_types::dto::JournalEntry {
-                id: r.id,
-                kind: r.kind,
-                tenant: tenant.to_string(),
-                source: r.source_name,
-                asset_ref: r.asset_ref,
-                request_id: r.request_id,
-                actor: r.actor,
-                actor_display: r.actor_display,
-                via: r.via,
-                outcome: r.outcome,
-                refusal_code: r.refusal_code,
-                rows: r.rows_out.map(|v| v as u64),
-                bytes: r.bytes_out.map(|v| v as u64),
-                duration_ms: r.duration_ms.map(|v| v as u64),
-                evidence_id: r.evidence_id,
-                created_at: r.created_at,
-                redacted: r.redacted,
-                source_ms: r.source_ms.map(|v| v as u64),
-                seal_ms: r.seal_ms.map(|v| v as u64),
+            .map(|r| {
+                (
+                    JournalEntry {
+                        id: r.id,
+                        kind: r.kind,
+                        tenant: tenant.to_string(),
+                        source: r.source_name,
+                        asset_ref: r.asset_ref,
+                        request_id: r.request_id,
+                        actor: r.actor,
+                        actor_display: r.actor_display,
+                        via: r.via,
+                        outcome: r.outcome,
+                        refusal_code: r.refusal_code,
+                        rows: r.rows_out.map(|v| v as u64),
+                        bytes: r.bytes_out.map(|v| v as u64),
+                        duration_ms: r.duration_ms.map(|v| v as u64),
+                        evidence_id: r.evidence_id,
+                        created_at: r.created_at,
+                        redacted: r.redacted,
+                        source_ms: r.source_ms.map(|v| v as u64),
+                        seal_ms: r.seal_ms.map(|v| v as u64),
+                    },
+                    r.cursor_at,
+                )
             })
             .collect())
     }
@@ -293,6 +349,136 @@ impl MatrixStore {
 /// reads as drift; the two `server-console` values are Server's unified
 /// console from 1.6.0, with and without a verified operator.
 pub const CONSOLE_VIAS: [&str; 3] = ["admin-ui", "server-console", "server-console-shared"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+    async fn journal_filters_and_pages_in_postgres() {
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL").unwrap();
+        let store = MatrixStore::connect(&url, 2).await.unwrap();
+        store.migrate().await.unwrap();
+        let tenant = new_id("journal-test");
+        let other = new_id("journal-test");
+        let at = |value: &str| value.parse::<DateTime<Utc>>().unwrap();
+        let early = at("2026-12-07T00:00:00Z");
+        let tied = at("2026-12-07T00:00:01.123456Z");
+        let late = at("2026-12-07T00:00:02Z");
+        let mut ids = Vec::new();
+        for (owner, time, asset, request) in [
+            (&tenant, early, "crm@1", "r1"),
+            (&tenant, tied, "crm@2", "r1"),
+            (&tenant, tied, "crm@2", "r2"),
+            (&tenant, late, "crm@3", "r2"),
+            (&other, tied, "crm@2", "r2"),
+        ] {
+            let id = store
+                .journal(
+                    owner,
+                    JournalRecord::new("verify", "ok")
+                        .asset(asset)
+                        .request(Some(request.into())),
+                )
+                .await
+                .unwrap();
+            sqlx::query("UPDATE matrix.journal SET created_at = $1 WHERE id = $2")
+                .bind(time)
+                .bind(&id)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let mut tied_ids = vec![ids[1].clone(), ids[2].clone()];
+        tied_ids.sort_unstable_by(|a, b| b.cmp(a));
+        let mut from_ids = vec![ids[3].clone()];
+        from_ids.extend(tied_ids.clone());
+        let mut to_ids = tied_ids.clone();
+        to_ids.push(ids[0].clone());
+        for (query, expected) in [
+            (
+                JournalQuery {
+                    from: Some(tied),
+                    ..Default::default()
+                },
+                from_ids,
+            ),
+            (
+                JournalQuery {
+                    to: Some(tied),
+                    ..Default::default()
+                },
+                to_ids,
+            ),
+            (
+                JournalQuery {
+                    asset_ref: Some("crm@2".into()),
+                    ..Default::default()
+                },
+                tied_ids.clone(),
+            ),
+            (
+                JournalQuery {
+                    request_id: Some("r2".into()),
+                    ..Default::default()
+                },
+                vec![ids[3].clone(), ids[2].clone()],
+            ),
+        ] {
+            let (entries, next) = store
+                .list_journal_page(&tenant, &JournalQuery { limit: 10, ..query })
+                .await
+                .unwrap();
+            assert_eq!(
+                entries.into_iter().map(|e| e.id).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(next.is_none());
+        }
+
+        let mut query = JournalQuery {
+            from: Some(tied),
+            to: Some(tied),
+            asset_ref: Some("crm@2".into()),
+            limit: 1,
+            ..Default::default()
+        };
+        let (first, cursor) = store.list_journal_page(&tenant, &query).await.unwrap();
+        assert_eq!(first[0].id, tied_ids[0]);
+        query.cursor = Some(cursor.expect("second matching row at the same timestamp"));
+        let (second, cursor) = store.list_journal_page(&tenant, &query).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, tied_ids[1]);
+        assert!(cursor.is_none());
+
+        // The lookahead still works when the requested page is at the maximum.
+        let bulk = new_id("journal-bulk");
+        sqlx::query(
+            "INSERT INTO matrix.journal (id, tenant_id, kind, outcome, created_at)
+             SELECT $1 || '-' || n, $1, 'verify', 'ok', $2
+             FROM generate_series(1, $3) AS n",
+        )
+        .bind(&bulk)
+        .bind(tied)
+        .bind(JOURNAL_PAGE_MAX as i32 + 1)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut query = JournalQuery {
+            limit: JOURNAL_PAGE_MAX,
+            ..Default::default()
+        };
+        let (first, cursor) = store.list_journal_page(&bulk, &query).await.unwrap();
+        assert_eq!(first.len() as i64, JOURNAL_PAGE_MAX);
+        query.cursor = Some(cursor.expect("one row beyond a full page"));
+        let (last, cursor) = store.list_journal_page(&bulk, &query).await.unwrap();
+        assert_eq!(last.len(), 1);
+        assert!(first.iter().all(|e| e.id != last[0].id));
+        assert!(cursor.is_none());
+    }
+}
 
 /// An asset whose LATEST successful apply came through an operator console
 ///: the deployment holds bytes the repository does not, until the

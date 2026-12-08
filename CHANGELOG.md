@@ -17,6 +17,11 @@ See [transport security](docs/security/transport.md).
 
 ### Added
 
+- **Journal filters and paging.** `GET /v1/journal` accepts `from`, `to`,
+  `asset`, `request_id` and `cursor`. Control roles advertise
+  `journal-filters` in `/version`. The filters are available in the Rust
+  client and in `mxctl journal`. See the [REST reference](docs/api/rest.md#audit--mgmt).
+
 - **Matrix caller trust.** Set `MUNARIUM_MATRIX_CA_BUNDLE_FILE` for `mxctl`
   or use `MatrixClient::with_ca_bundle_file` in Rust to add private PEM
   trust anchors. HTTPS verifies the certificate chain and host name.

@@ -131,6 +131,83 @@ fn row<'a>(rows: &'a [JournalEntry], kind: &str) -> &'a JournalEntry {
         .unwrap_or_else(|| panic!("no refused `{kind}` row in {rows:#?}"))
 }
 
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_filters_and_pages_correlated_rows_for_the_caller_only() {
+    let t = tenant("filters");
+    let other = tenant("filters-other");
+    let state = state(store().await, &t, &other);
+    let intent = include_str!("../../../../contract/examples/query-intent.structured.json");
+    for (path, body) in [
+        ("/v1/contracts/missing/verify", ""),
+        ("/v1/contracts/missing/execute", intent),
+        ("/v1/contracts/missing/verify", ""),
+    ] {
+        let (status, problem) = call(
+            &state,
+            "POST",
+            path,
+            Some(RO),
+            Some("application/json"),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {problem}");
+    }
+    // Same request id and asset, under a different tenant.
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/v1/contracts/missing/verify",
+        Some(OTHER_MGMT),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Also exclude a refusal with the same asset but a different request id.
+    state
+        .store
+        .journal(
+            &t,
+            munarium_matrix_store::journal::JournalRecord::new("verify", "refused")
+                .asset("missing")
+                .request(Some("unrelated".into()))
+                .refused_as("invalid", "asset_invalid"),
+        )
+        .await
+        .unwrap();
+    let path = "/v1/journal?request_id=rj-request&asset=missing&kind=verify&refusals=true&from=2000-01-01T00:00:00Z&to=2099-01-01T00:00:00Z&limit=1";
+    let (status, first) = call(&state, "GET", path, Some(MGMT), None, "").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let cursor = first["next_before"]
+        .as_str()
+        .expect("a second matching row");
+    let page_path = format!("{path}&cursor={cursor}");
+    let (status, second) = call(&state, "GET", &page_path, Some(MGMT), None, "").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    for page in [&first, &second] {
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["tenant"], t);
+        assert_eq!(entries[0]["request_id"], "rj-request");
+        assert_eq!(entries[0]["refusal_code"], "forbidden");
+    }
+    assert_ne!(first["entries"][0]["id"], second["entries"][0]["id"]);
+    assert!(second.get("next_before").is_none());
+    let (status, their_page) = call(&state, "GET", path, Some(OTHER_MGMT), None, "").await;
+    assert_eq!(status, StatusCode::OK, "{their_page}");
+    assert_eq!(their_page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(their_page["entries"][0]["tenant"], other);
+    assert!(their_page.get("next_before").is_none());
+
+    // A cursor copied from another tenant can restrict ordering only.
+    let (status, their_continuation) =
+        call(&state, "GET", &page_path, Some(OTHER_MGMT), None, "").await;
+    assert_eq!(status, StatusCode::OK, "{their_continuation}");
+    assert!(their_continuation["entries"].as_array().unwrap().is_empty());
+}
+
 /// Each write refused before its own journal call leaves a refused row with
 /// a code, and `GET /v1/journal?refusals=true` returns those rows and not the
 /// operations that succeeded.
