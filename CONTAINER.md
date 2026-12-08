@@ -242,6 +242,16 @@ has a complete PostgreSQL example.
 | `MUNARIUM_MATRIX_LOG`, `MUNARIUM_MATRIX_LOG_FORMAT` | Optional | Log level and format. |
 | `MUNARIUM_MATRIX_ADMIN` | Optional | `enabled` or `disabled`, for the `/admin` operator console on the control role. |
 
+**From 1.6.0 (not yet released), HTTPS is the default.** REST and gRPC serve
+TLS from `MUNARIUM_MATRIX_TLS_CERT_FILE` and `MUNARIUM_MATRIX_TLS_KEY_FILE`,
+and `MUNARIUM_MATRIX_SERVER_URL` must be `https://`, verified against the
+built-in public roots plus `MUNARIUM_MATRIX_CA_BUNDLE_FILE`. Without a
+certificate, a 1.6.0 container stops at startup and names the setting.
+`MUNARIUM_MATRIX_TLS=disabled` and `MUNARIUM_MATRIX_OUTBOUND_TLS=optional` are
+the explicit plaintext opt-outs; 1.5.x images ignore all five settings. Port
+9190 stays plain HTTP. See
+[transport security](https://github.com/iokaio/munarium-matrix/blob/main/docs/security/transport.md).
+
 Egress is an allow list declared in each source asset (`egress.allowHosts`).
 The compose file's tokens and passwords are development conveniences confined
 to loopback and the compose network. Do not carry them to production. Do not

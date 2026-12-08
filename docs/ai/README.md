@@ -21,6 +21,18 @@ selection that 1.5.2 resolved by declaration order is refused with
 and 1.5.0 are superseded. The Python, .NET and Java clients are published at
 1.5.3. The wire contract shared with the Server is unchanged at `0.1.0`.
 
+**Unreleased 1.6.0: HTTPS by default.** `main` after 1.5.3 changes transport
+security, and a 1.6.0 image will not start where 1.5.3 did unless it is
+configured for it. REST and gRPC serve TLS and need
+`MUNARIUM_MATRIX_TLS_CERT_FILE` and `MUNARIUM_MATRIX_TLS_KEY_FILE`, or
+`MUNARIUM_MATRIX_TLS=disabled` to serve plain HTTP as before. Matrix calls
+Munarium Server and the operator issuer only over verified `https://`, trusting
+the public roots plus `MUNARIUM_MATRIX_CA_BUNDLE_FILE`, unless
+`MUNARIUM_MATRIX_OUTBOUND_TLS=optional`. These outbound clients follow no
+redirect, and nothing turns certificate verification off. The ops port stays
+plain HTTP. The pages below still describe 1.5.3; read
+[transport security](../security/transport.md) for 1.6.0.
+
 ## Pages
 
 - [Overview](overview.md): what Matrix is, why it exists, the architecture, the
@@ -44,6 +56,7 @@ Use these when a task needs more detail than the pages above.
 - [REST reference](../api/rest.md) and the generated [OpenAPI document](../api/openapi.json).
 - [gRPC reference](../api/grpc.md) and [`matrix.proto`](../../proto/matrix/v1/matrix.proto).
 - [MCP reference](../api/mcp.md).
+- [Transport security](../security/transport.md): TLS listeners, outbound trust and the opt-outs, from 1.6.0.
 - [Refusal registry](../errors.md): every refusal class and code.
 - [Query documents](../guides/query-documents.md): declaration, runs, and the rules for past slices.
 - [Local folder source](../adapters/local-folder.md): mounting and syncing a read-only folder.

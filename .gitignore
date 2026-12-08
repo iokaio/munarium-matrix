@@ -4,6 +4,11 @@ target/
 .terraform/
 tfplan
 .mxtest-current.json
+# Generated TLS certificates and keys (1.6.0). Every test generates its own
+# set in a temporary directory, and a local stack keeps its set here; a key
+# must never be committed, and a certificate is environment-specific.
+/tls/
+*.key
 # Local Compose overlays contain host-specific mount paths.
 /compose.*.local.yaml
 # NOT `results/`. §18.3 is explicit: "Results files are committed (they are

@@ -237,6 +237,7 @@ async fn classes_tied_at_the_highest_level_are_refused_before_the_source_is_reac
         admin_enabled: false,
         boot_secret: "fixture".into(),
         operator: None,
+        transport: crate::tls::Transport::plaintext(),
     };
     let state = AppState::new(config, store.clone());
     let intent = |contract: &str, level: i32, compartments: &[&str]| json!({"contract_version":"0.1.0", "kind":"structured_query", "contract":contract, "parameters":{}, "authorization":{"tenant":tenant,"access_level":level,"compartments":compartments}, "limits":{"max_rows":100,"max_bytes":100000}});

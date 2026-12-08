@@ -23,6 +23,7 @@
 
 pub mod http;
 pub mod mock;
+pub mod transport;
 
 use async_trait::async_trait;
 use munarium_matrix_core::{Refusal, RefusalClass};
@@ -30,6 +31,7 @@ use munarium_matrix_types::contract::EvidenceManifest;
 
 pub use http::HttpServerClient;
 pub use mock::MockServer;
+pub use transport::{OutboundPolicy, OutboundTls};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ServerError {

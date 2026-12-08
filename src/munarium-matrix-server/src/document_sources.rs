@@ -320,11 +320,14 @@ pub(crate) async fn run_job(state: &AppState, job: &ClaimedJob) -> Result<(), Re
             let token = crate::config::resolve_secret(&target.credential_ref).map_err(|_| {
                 Refusal::policy_denied("the Server ingest credential could not be resolved")
             })?;
-            let client = HttpServerClient::new_http1(url, &token, Duration::from_secs(30))
-                .map_err(|_| {
-                    Refusal::source_unavailable("could not build the Server ingest client")
-                })?
-                .with_uid(&target.principal);
+            let client = HttpServerClient::new_http1(
+                url,
+                &token,
+                Duration::from_secs(30),
+                &state.config.transport.outbound,
+            )
+            .map_err(|_| Refusal::source_unavailable("could not build the Server ingest client"))?
+            .with_uid(&target.principal);
             clients.insert(class.clone(), Box::new(client));
         }
     }

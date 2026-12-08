@@ -238,11 +238,48 @@ impl MatrixQuery for MatrixQuerySvc {
 }
 
 /// The tonic server for this plane: the query service, health, reflection.
+///
+/// With `tls` it binds the port itself and serves only connections that
+/// completed a TLS handshake (ALPN `h2`); without it, plain HTTP/2 as in 1.5.
 pub async fn serve(
     state: Arc<AppState>,
     addr: std::net::SocketAddr,
+    tls: Option<Arc<rustls::ServerConfig>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> Result<(), tonic::transport::Error> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match tls {
+        Some(config) => {
+            let tcp = tokio::net::TcpListener::bind(addr).await?;
+            serve_tls_on(state, tcp, config, shutdown).await
+        }
+        None => {
+            router(state)
+                .await
+                .serve_with_shutdown(addr, shutdown)
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Serve TLS on a listener that is already bound, so a caller (a test) can
+/// bind port 0 and know the port without racing for a released one.
+pub(crate) async fn serve_tls_on(
+    state: Arc<AppState>,
+    tcp: tokio::net::TcpListener,
+    config: Arc<rustls::ServerConfig>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let incoming = crate::tls::TlsListener::new(tcp, config)?.into_incoming();
+    router(state)
+        .await
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await?;
+    Ok(())
+}
+
+/// The services the gRPC plane serves, transport aside.
+async fn router(state: Arc<AppState>) -> tonic::transport::server::Router {
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
         .set_serving::<MatrixQueryServer<MatrixQuerySvc>>()
@@ -263,8 +300,6 @@ pub async fn serve(
         .add_service(health_service)
         .add_service(reflection)
         .add_service(MatrixQuerySvc::server(state))
-        .serve_with_shutdown(addr, shutdown)
-        .await
 }
 
 #[cfg(test)]
@@ -295,6 +330,7 @@ mod query_document_tests {
             admin_enabled: true,
             boot_secret: "test-boot-secret".into(),
             operator: None,
+            transport: crate::tls::Transport::plaintext(),
         };
         MatrixQuerySvc {
             state: AppState::new(config, MatrixStore::disconnected_for_tests()),
