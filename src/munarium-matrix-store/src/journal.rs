@@ -17,6 +17,7 @@ pub struct JournalRecord {
     pub kind: String,
     pub source_name: Option<String>,
     pub asset_ref: Option<String>,
+    pub asset_kind: Option<String>,
     pub request_id: Option<String>,
     pub actor: Option<String>,
     /// The operator's display claim (1.6.0). `None` for a static caller.
@@ -49,6 +50,7 @@ impl JournalRecord {
             kind: kind.to_string(),
             source_name: None,
             asset_ref: None,
+            asset_kind: None,
             request_id: None,
             actor: None,
             actor_display: None,
@@ -71,8 +73,16 @@ impl JournalRecord {
         self.source_name = Some(s.into());
         self
     }
-    pub fn asset(mut self, s: impl Into<String>) -> Self {
-        self.asset_ref = Some(s.into());
+    pub fn asset(mut self, kind: &str, asset_ref: impl Into<String>) -> Self {
+        self.asset_kind = Some(kind.to_owned());
+        self.asset_ref = Some(asset_ref.into());
+        self
+    }
+
+    /// Preserve an audit reference whose asset kind is unknown or inapplicable.
+    pub fn untyped_ref(mut self, reference: impl Into<String>) -> Self {
+        self.asset_kind = None;
+        self.asset_ref = Some(reference.into());
         self
     }
     pub fn request(mut self, s: Option<String>) -> Self {
@@ -179,7 +189,7 @@ fn journal_select<'a>(
     limit: i64,
 ) -> QueryBuilder<'a, Postgres> {
     let mut sql = QueryBuilder::new(
-        "SELECT id, kind, source_name, asset_ref, request_id, actor, actor_display, via, outcome,
+        "SELECT id, kind, source_name, asset_ref, asset_kind, request_id, actor, actor_display, via, outcome,
                 refusal_code, rows_out, bytes_out, duration_ms, evidence_id, redacted,
                 j.created_at::text AS created_at, j.created_at AS cursor_at, source_ms, seal_ms
            FROM matrix.journal j WHERE j.tenant_id = ",
@@ -243,8 +253,8 @@ impl MatrixStore {
             "INSERT INTO matrix.journal
                (id, tenant_id, kind, source_name, asset_ref, request_id, actor, via, outcome,
                 refusal_class, refusal_code, rows_out, bytes_out, duration_ms, evidence_id,
-                payload_json, redacted, source_ms, seal_ms, actor_display)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
+                payload_json, redacted, source_ms, seal_ms, actor_display, asset_kind)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
         )
         .bind(&id)
         .bind(tenant)
@@ -266,6 +276,7 @@ impl MatrixStore {
         .bind(rec.source_ms)
         .bind(rec.seal_ms)
         .bind(&rec.actor_display)
+        .bind(&rec.asset_kind)
         .execute(self.pool())
         .await?;
         Ok(id)
@@ -311,6 +322,7 @@ impl MatrixStore {
             kind: String,
             source_name: Option<String>,
             asset_ref: Option<String>,
+            asset_kind: Option<String>,
             request_id: Option<String>,
             actor: Option<String>,
             actor_display: Option<String>,
@@ -342,6 +354,7 @@ impl MatrixStore {
                         tenant: tenant.to_string(),
                         source: r.source_name,
                         asset_ref: r.asset_ref,
+                        asset_kind: r.asset_kind,
                         request_id: r.request_id,
                         actor: r.actor,
                         actor_display: r.actor_display,
@@ -412,6 +425,59 @@ mod tests {
         let (second, next) = store.list_journal_page(&tenant, &query).await.unwrap();
         assert_eq!(second[0].id, ids[0]);
         assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+    async fn journal_drift_uses_the_kind_index_in_custom_and_generic_plans() {
+        use sqlx::Executor;
+
+        let url = std::env::var("MUNARIUM_MATRIX_TEST_DATABASE_URL").unwrap();
+        let store = MatrixStore::connect(&url, 1).await.unwrap();
+        store.migrate().await.unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        tx.execute(
+            "INSERT INTO matrix.journal
+                (id, tenant_id, kind, outcome, asset_ref, asset_kind, via, created_at)
+             SELECT 'explain-drift-' || n,
+                    CASE WHEN n <= 2000 THEN 'drift-plan' ELSE 'drift-' || (n % 100) END,
+                    CASE WHEN n <= 12000 THEN 'apply' ELSE 'verify' END, 'ok',
+                    'example@1', CASE WHEN n = 1 THEN 'DataSource' ELSE 'QueryDocument' END,
+                    CASE WHEN n = 1 THEN 'admin-ui' ELSE 'api' END,
+                    '2026-12-01T00:00:00Z'::timestamptz + n * INTERVAL '1 second'
+             FROM generate_series(1, 20000) AS n",
+        )
+        .await
+        .unwrap();
+        tx.execute("ANALYZE matrix.journal").await.unwrap();
+        tx.execute(format!("PREPARE drift_plan AS {DRIFT_QUERY}").as_str())
+            .await
+            .unwrap();
+        for mode in ["force_custom_plan", "force_generic_plan"] {
+            tx.execute(format!("SET LOCAL plan_cache_mode = {mode}").as_str())
+                .await
+                .unwrap();
+            let plan: Vec<String> = sqlx::query_scalar(
+                "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF)
+                 EXECUTE drift_plan('drift-plan', ARRAY['admin-ui', 'server-console', 'server-console-shared'])",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_journal_apply_asset_kind")
+                        && line.contains("loops=1")),
+                "{mode}: {plan:#?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("Index Cond:") && line.contains("tenant_id =")),
+                "{mode}: {plan:#?}"
+            );
+        }
+        tx.execute("DEALLOCATE drift_plan").await.unwrap();
+        tx.rollback().await.unwrap();
     }
 
     #[tokio::test]
@@ -526,7 +592,7 @@ mod tests {
                 .journal(
                     owner,
                     JournalRecord::new("verify", "ok")
-                        .asset(asset)
+                        .asset("DataSource", asset)
                         .request(Some(request.into())),
                 )
                 .await
@@ -633,6 +699,7 @@ mod tests {
 /// exported bundle lands and is applied from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriftedAsset {
+    pub kind: Option<String>,
     pub asset_ref: String,
     /// The decision id the operator gave the console, which the console
     /// records as the apply's request id.
@@ -640,35 +707,37 @@ pub struct DriftedAsset {
     pub applied_at: String,
 }
 
+// Compute both identities over successful applies before filtering to console
+// activity. Windowing the tenant's apply history avoids a separate history
+// lookup for each console row, including when many applies share a reference.
+const DRIFT_QUERY: &str = "SELECT asset_kind, asset_ref, request_id, created_at::text
+       FROM (
+             SELECT asset_kind, asset_ref, request_id, created_at, via,
+                    max(created_at) OVER (PARTITION BY asset_ref, asset_kind) AS latest_typed,
+                    max(created_at) OVER (PARTITION BY asset_ref) AS latest_untyped
+               FROM matrix.journal
+              WHERE tenant_id = $1 AND kind = 'apply' AND outcome = 'ok'
+                AND asset_ref IS NOT NULL
+            ) applies
+      WHERE via = ANY($2)
+        AND created_at = CASE WHEN asset_kind IS NULL THEN latest_untyped ELSE latest_typed END
+      ORDER BY applies.created_at DESC";
+
 impl MatrixStore {
-    /// Every asset drifted from git, newest first. Derived, not stored: the
-    /// journal already holds every apply with the plane it came in on, and a
-    /// second table saying the same thing would be a second thing to keep
-    /// true. The flag CLEARS when a later apply of the same `asset_ref` comes
-    /// in by any other plane — `mxctl` from the landed bundle, CI, the API —
-    /// which is the only observable form of "the bundle landed".
+    /// Console applies without a later successful apply for the same asset.
+    /// A legacy console apply can only be matched by reference, so any kind
+    /// clears it and the report retains its unknown kind until then.
     pub async fn drifted_assets(&self, tenant: &str) -> Result<Vec<DriftedAsset>> {
-        let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
-            "SELECT a.asset_ref, a.request_id, a.created_at::text
-               FROM matrix.journal a
-              WHERE a.tenant_id = $1
-                AND a.kind = 'apply' AND a.outcome = 'ok' AND a.via = ANY($2)
-                AND a.asset_ref IS NOT NULL
-                AND NOT EXISTS (
-                    SELECT 1 FROM matrix.journal b
-                     WHERE b.tenant_id = a.tenant_id
-                       AND b.kind = 'apply' AND b.outcome = 'ok'
-                       AND b.asset_ref = a.asset_ref
-                       AND b.created_at > a.created_at)
-              ORDER BY a.created_at DESC",
-        )
-        .bind(tenant)
-        .bind(&CONSOLE_VIAS[..])
-        .fetch_all(self.pool())
-        .await?;
+        let rows: Vec<(Option<String>, String, Option<String>, String)> =
+            sqlx::query_as(DRIFT_QUERY)
+                .bind(tenant)
+                .bind(&CONSOLE_VIAS[..])
+                .fetch_all(self.pool())
+                .await?;
         Ok(rows
             .into_iter()
-            .map(|(asset_ref, decision_id, applied_at)| DriftedAsset {
+            .map(|(kind, asset_ref, decision_id, applied_at)| DriftedAsset {
+                kind,
                 asset_ref,
                 decision_id,
                 applied_at,

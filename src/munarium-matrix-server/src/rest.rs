@@ -314,7 +314,7 @@ pub(crate) async fn op_apply_asset(
     // Name the asset on a refused row when the YAML parses far enough to say
     // which one; an apply that does not parse names none.
     if let Ok(asset) = parse_asset(yaml) {
-        rec = rec.asset(asset.asset_ref());
+        rec = rec.asset(asset.kind(), asset.asset_ref());
     }
     let result = apply_asset_inner(state, caller, yaml, request_id, via).await;
     journal_on_error(state, caller, rec, result).await
@@ -355,7 +355,7 @@ async fn apply_asset_inner(
             &caller.tenant,
             caller.stamp(
                 JournalRecord::new("apply", "ok")
-                    .asset(&outcome.asset_ref)
+                    .asset(&outcome.kind, &outcome.asset_ref)
                     .request(request_id)
                     .via(via),
             ),
@@ -912,7 +912,11 @@ async fn execute_contract(
     Json(intent): Json<munarium_matrix_types::contract::QueryIntent>,
 ) -> ApiResult<Response> {
     let caller = auth(&state, &headers).await?;
-    let rec = op_record("execute", request_id(&headers), VIA_API).asset(&name);
+    let rec = op_record("execute", request_id(&headers), VIA_API);
+    let rec = match crate::execute::structured_asset_kind(&intent) {
+        Some(kind) => rec.asset(kind, &name),
+        None => rec.untyped_ref(&name),
+    };
     checked(&state, &caller, caller.require_rw(), rec).await?;
     // The body lives in `execute.rs`, shared with the gRPC plane, so the two
     // cannot diverge. It journals its own refusals. REST has no progress to
@@ -970,7 +974,7 @@ async fn verify_semantic_view(
     kind: &str,
 ) -> ApiResult<Json<VerifyResponse>> {
     let caller = auth(&state, &headers).await?;
-    let rec = op_record("verify", request_id(&headers), VIA_API).asset(&name);
+    let rec = op_record("verify", request_id(&headers), VIA_API).asset(kind, &name);
     checked(&state, &caller, caller.require_rw(), rec.clone()).await?;
     let result = verify_semantic_view_inner(&state, &caller, &name, &headers, kind).await;
     journal_on_error(&state, &caller, rec, result).await
@@ -1042,7 +1046,7 @@ async fn verify_semantic_view_inner(
         state,
         caller,
         JournalRecord::new("verify", if failed == 0 { "ok" } else { "failed" })
-            .asset(view.asset_ref())
+            .asset(kind, view.asset_ref())
             .source(&wiring.source.metadata.name)
             .request(request_id(headers))
             .via("api")
@@ -1082,7 +1086,7 @@ async fn verify_contract(
 ) -> ApiResult<Json<VerifyResponse>> {
     let caller = auth(&state, &headers).await?;
     let rid = request_id(&headers);
-    let rec = op_record("verify", rid.clone(), VIA_API).asset(&name);
+    let rec = op_record("verify", rid.clone(), VIA_API).asset("QueryContract", &name);
     checked(&state, &caller, caller.require_rw(), rec).await?;
     op_verify_contract(&state, &caller, &name, rid, VIA_API)
         .await
@@ -1102,7 +1106,7 @@ pub(crate) async fn op_verify_contract(
     request_id: Option<String>,
     via: &str,
 ) -> ApiResult<VerifyResponse> {
-    let rec = op_record("verify", request_id.clone(), via).asset(name);
+    let rec = op_record("verify", request_id.clone(), via).asset("QueryContract", name);
     let result = verify_contract_inner(state, caller, name, request_id, via).await;
     journal_on_error(state, caller, rec, result).await
 }
@@ -1177,7 +1181,7 @@ async fn verify_contract_inner(
         state,
         caller,
         JournalRecord::new("verify", if failed == 0 { "ok" } else { "failed" })
-            .asset(contract.metadata.asset_ref())
+            .asset("QueryContract", contract.metadata.asset_ref())
             .source(&wiring.source.metadata.name)
             .request(request_id)
             .via(via)
@@ -1674,7 +1678,7 @@ async fn enqueue_mapping(
 ) -> ApiResult<Json<JobAccepted>> {
     let caller = auth(&state, &headers).await?;
     let rid = request_id(&headers);
-    let rec = op_record("schedule_reconcile", rid.clone(), VIA_API).asset(&name);
+    let rec = op_record("schedule_reconcile", rid.clone(), VIA_API).asset("ClaimMapping", &name);
     checked(&state, &caller, caller.require_rw(), rec).await?;
     op_enqueue_mapping(&state, &caller, &name, rid, VIA_API)
         .await
@@ -1689,7 +1693,7 @@ pub(crate) async fn op_enqueue_mapping(
     request_id: Option<String>,
     via: &str,
 ) -> ApiResult<JobAccepted> {
-    let rec = op_record("schedule_reconcile", request_id.clone(), via).asset(name);
+    let rec = op_record("schedule_reconcile", request_id.clone(), via).asset("ClaimMapping", name);
     let result = enqueue_mapping_inner(state, caller, name, request_id, via).await;
     journal_on_error(state, caller, rec, result).await
 }
@@ -1720,7 +1724,7 @@ async fn enqueue_mapping_inner(
         state,
         caller,
         JournalRecord::new("schedule_reconcile", "ok")
-            .asset(name)
+            .asset("ClaimMapping", name)
             .request(request_id)
             .via(via)
             .rows(jobs.len()),
@@ -1892,7 +1896,7 @@ async fn promote_mapping(
 ) -> ApiResult<Json<PromotionStatus>> {
     let caller = auth(&state, &headers).await?;
     let rid = request_id(&headers);
-    let rec = op_record("promote", rid.clone(), VIA_API).asset(&name);
+    let rec = op_record("promote", rid.clone(), VIA_API).asset("ClaimMapping", &name);
     checked(&state, &caller, caller.require_rw(), rec).await?;
     op_promote(&state, &caller, &name, &req, rid, VIA_API)
         .await
@@ -1909,7 +1913,7 @@ pub(crate) async fn op_promote(
     request_id: Option<String>,
     via: &str,
 ) -> ApiResult<PromotionStatus> {
-    let rec = op_record("promote", request_id.clone(), via).asset(name);
+    let rec = op_record("promote", request_id.clone(), via).asset("ClaimMapping", name);
     let result = promote_inner(state, caller, name, req, request_id, via).await;
     journal_on_error(state, caller, rec, result).await?;
     // Read back after the commit and outside the journaled body: the
@@ -2023,7 +2027,7 @@ async fn promote_inner(
         state,
         caller,
         JournalRecord::new("promote", "ok")
-            .asset(mapping.metadata.asset_ref())
+            .asset("ClaimMapping", mapping.metadata.asset_ref())
             .request(request_id)
             .actor(Some(actor))
             .via(via),
@@ -2059,7 +2063,7 @@ async fn demote_mapping(
 ) -> ApiResult<Json<PromotionStatus>> {
     let caller = auth(&state, &headers).await?;
     let rid = request_id(&headers);
-    let rec = op_record("demote", rid.clone(), VIA_API).asset(&name);
+    let rec = op_record("demote", rid.clone(), VIA_API).asset("ClaimMapping", &name);
     checked(&state, &caller, caller.require_rw(), rec).await?;
     op_demote(&state, &caller, &name, &req, rid, VIA_API)
         .await
@@ -2075,7 +2079,7 @@ pub(crate) async fn op_demote(
     request_id: Option<String>,
     via: &str,
 ) -> ApiResult<PromotionStatus> {
-    let rec = op_record("demote", request_id.clone(), via).asset(name);
+    let rec = op_record("demote", request_id.clone(), via).asset("ClaimMapping", name);
     let result = demote_inner(state, caller, name, req, request_id, via).await;
     journal_on_error(state, caller, rec, result).await?;
     // Read back after the commit and outside the journaled body: the
@@ -2111,7 +2115,7 @@ async fn demote_inner(
         state,
         caller,
         JournalRecord::new("demote", "ok")
-            .asset(&name)
+            .asset("ClaimMapping", &name)
             .request(request_id)
             .via(via),
     )
@@ -2130,7 +2134,7 @@ async fn rollback_mapping(
     Json(req): Json<DecisionRequest>,
 ) -> ApiResult<Json<RollbackResponse>> {
     let caller = auth(&state, &headers).await?;
-    let rec = op_record("rollback", request_id(&headers), VIA_API).asset(&name);
+    let rec = op_record("rollback", request_id(&headers), VIA_API).asset("ClaimMapping", &name);
     checked(&state, &caller, caller.require_rw(), rec.clone()).await?;
     let result = rollback_inner(&state, &caller, name, &headers, req).await;
     journal_on_error(&state, &caller, rec, result).await
@@ -2181,7 +2185,7 @@ async fn rollback_inner(
         state,
         caller,
         JournalRecord::new("rollback", "ok")
-            .asset(&mapping_ref)
+            .asset("ClaimMapping", &mapping_ref)
             .request(request_id(headers))
             .via("api")
             .rows(out.superseded as usize),

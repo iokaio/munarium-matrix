@@ -336,6 +336,7 @@ async fn report_drift(
         assets: rows
             .into_iter()
             .map(|r| DriftedAssetRow {
+                kind: r.kind,
                 asset_ref: r.asset_ref,
                 request_id: r.decision_id,
                 applied_at: r.applied_at,

@@ -173,7 +173,7 @@ async fn refusal_journal_filters_and_pages_correlated_rows_for_the_caller_only()
         .journal(
             &t,
             munarium_matrix_store::journal::JournalRecord::new("verify", "refused")
-                .asset("missing")
+                .asset("QueryContract", "missing")
                 .request(Some("unrelated".into()))
                 .refused_as("invalid", "asset_invalid"),
         )

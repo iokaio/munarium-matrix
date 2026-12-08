@@ -85,7 +85,7 @@ impl MatrixQuery for MatrixQuerySvc {
         let inner = req.into_inner();
         // The role check is journaled like REST's (1.6.0).
         let rec = crate::rest::op_record("enqueue_query_document", request_id.clone(), "grpc")
-            .asset(&inner.name);
+            .asset("QueryDocument", &inner.name);
         crate::rest::checked(&self.state, &caller, caller.require_rw(), rec)
             .await
             .map_err(|e| Status::permission_denied(e.0.detail))?;
@@ -200,8 +200,13 @@ impl MatrixQuery for MatrixQuerySvc {
 
         let inner = req.into_inner();
         // The role check is journaled like REST's (1.6.0).
-        let rec =
-            crate::rest::op_record("execute", request_id.clone(), "grpc").asset(&inner.contract);
+        let rec = crate::rest::op_record("execute", request_id.clone(), "grpc");
+        let rec = match &inner.intent {
+            Some(intent) if intent.kind() == pb::IntentKind::StructuredQuery => {
+                rec.asset("QueryContract", &inner.contract)
+            }
+            _ => rec.untyped_ref(&inner.contract),
+        };
         crate::rest::checked(&self.state, &caller, caller.require_rw(), rec)
             .await
             .map_err(|e| Status::permission_denied(e.0.detail))?;

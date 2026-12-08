@@ -1562,7 +1562,7 @@ spec:
         let t = tenant("operator-journal");
         let apply = |via: &str| {
             JournalRecord::new("apply", "ok")
-                .asset("contract/a@1")
+                .asset("QueryContract", "contract/a@1")
                 .via(via)
         };
         let drifted = |store: &MatrixStore, t: String| {

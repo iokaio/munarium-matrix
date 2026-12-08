@@ -307,7 +307,9 @@ pub async fn source(
         .await
         .unwrap_or_default()
         .into_iter()
-        .find(|d| d.asset_ref == asset.asset_ref())
+        .find(|d| {
+            d.kind.as_deref() == Some(asset.kind.as_str()) && d.asset_ref == asset.asset_ref()
+        })
     {
         body.push_str(&format!(
             r#"<div class="notice">{} applied in place from the console under decision <code>{}</code> — <strong>drifted from git</strong> until the exported bundle is applied from the repository.</div>"#,

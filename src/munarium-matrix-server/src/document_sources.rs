@@ -445,7 +445,7 @@ pub(crate) async fn acknowledge_denial(
 ) -> Result<Json<AcknowledgeResponse>, ApiError> {
     let caller = auth(&state, &headers).await?;
     let rid = crate::rest::request_id(&headers);
-    let rec = crate::rest::op_record("ack_document_denial", rid.clone(), "api").asset(&id);
+    let rec = crate::rest::op_record("ack_document_denial", rid.clone(), "api").untyped_ref(&id);
     crate::rest::checked(&state, &caller, caller.require_mgmt(), rec.clone()).await?;
     let result = acknowledge_inner(&state, &caller, id, rid).await;
     crate::rest::journal_on_error(&state, &caller, rec, result).await
@@ -475,7 +475,7 @@ async fn acknowledge_inner(
             &caller.tenant,
             caller.stamp(
                 JournalRecord::new("ack_document_denial", "ok")
-                    .asset(&id)
+                    .untyped_ref(&id)
                     .request(request_id)
                     .via("api"),
             ),

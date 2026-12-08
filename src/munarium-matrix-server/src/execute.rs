@@ -93,7 +93,16 @@ pub async fn execute_intent_timed(
             "the intent's authorization snapshot names tenant '{}' but this token is for '{}'",
             intent.authorization.tenant, caller.tenant
         ));
-        return Err(refuse_early(state, caller, name, request_id, via, refusal).await);
+        return Err(refuse_early(
+            state,
+            caller,
+            name,
+            structured_asset_kind(intent),
+            request_id,
+            via,
+            refusal,
+        )
+        .await);
     }
 
     // A semantic intent names a metric view, not a contract; the same
@@ -122,7 +131,16 @@ pub async fn execute_document_section(
     if intent.authorization.tenant != caller.tenant || intent.kind != IntentKind::StructuredQuery {
         let refusal =
             Refusal::policy_denied("query-document section has an invalid tenant or intent kind");
-        return Err(refuse_early(state, caller, name, None, "query-document", refusal).await);
+        return Err(refuse_early(
+            state,
+            caller,
+            name,
+            Some("QueryContract"),
+            None,
+            "query-document",
+            refusal,
+        )
+        .await);
     }
     execute_structured_intent(
         state,
@@ -184,7 +202,18 @@ async fn execute_structured_intent(
     .await;
     let (contract, class, wiring, dialect) = match prepared {
         Ok(p) => p,
-        Err(r) => return Err(refuse_early(state, caller, name, request_id, via, r).await),
+        Err(r) => {
+            return Err(refuse_early(
+                state,
+                caller,
+                name,
+                Some("QueryContract"),
+                request_id,
+                via,
+                r,
+            )
+            .await)
+        }
     };
     let domains = pinned_domains(state, &caller.tenant, &contract).await;
 
@@ -225,7 +254,16 @@ async fn execute_structured_intent(
         Ok(outcome) => outcome,
         Err(e) => {
             let r = Refusal::source_unavailable(format!("budget store: {e}"));
-            return Err(refuse_early(state, caller, name, request_id, via, r).await);
+            return Err(refuse_early(
+                state,
+                caller,
+                name,
+                Some("QueryContract"),
+                request_id,
+                via,
+                r,
+            )
+            .await);
         }
     };
     let reservation = match budget {
@@ -245,7 +283,7 @@ async fn execute_structured_intent(
                 state,
                 caller,
                 JournalRecord::new("execute", "refused")
-                    .asset(contract.metadata.asset_ref())
+                    .asset("QueryContract", contract.metadata.asset_ref())
                     .source(&wiring.source.metadata.name)
                     .request(request_id)
                     .via(via)
@@ -326,7 +364,7 @@ async fn execute_structured_intent(
     );
 
     let base = JournalRecord::new("execute", result)
-        .asset(contract.metadata.asset_ref())
+        .asset("QueryContract", contract.metadata.asset_ref())
         .source(&wiring.source.metadata.name)
         .request(request_id)
         .via(via)
@@ -490,24 +528,30 @@ async fn execute_metric_intent(
     via: &'static str,
     mut progress: impl FnMut(&'static str),
 ) -> Result<(EvidenceBlock, ExecuteReport), Refusal> {
+    progress("loading");
+    let doc = match crate::runtime::load_semantic_view(state, &caller.tenant, name, None).await {
+        Ok(doc) => doc,
+        Err(r) => return Err(refuse_early(state, caller, name, None, request_id, via, r).await),
+    };
+    let view = doc.as_view();
     let prepared = async {
-        progress("loading");
-        let doc = crate::runtime::load_semantic_view(state, &caller.tenant, name, None).await?;
         progress("wiring");
-        let source =
-            crate::runtime::load_data_source(state, &caller.tenant, doc.as_view().source()).await?;
+        let source = crate::runtime::load_data_source(state, &caller.tenant, view.source()).await?;
         let classes = munarium_matrix_workers::resolve_classes(&source.spec.authorization)?;
         let class = class_for_intent(&classes, &intent.authorization)?.clone();
         let wiring = crate::runtime::wire_for_class(state, source, &class).await?;
         let dialect = dialect_of(wiring.adapter.as_ref())?;
-        Ok::<_, Refusal>((doc, class, wiring, dialect))
+        Ok::<_, Refusal>((class, wiring, dialect))
     }
     .await;
-    let (doc, class, wiring, dialect) = match prepared {
+    let (class, wiring, dialect) = match prepared {
         Ok(p) => p,
-        Err(r) => return Err(refuse_early(state, caller, name, request_id, via, r).await),
+        Err(r) => {
+            return Err(
+                refuse_early(state, caller, name, Some(view.kind()), request_id, via, r).await,
+            )
+        }
     };
-    let view = doc.as_view();
     let domains = std::collections::BTreeMap::new();
 
     let ctx = munarium_matrix_workers::ExecuteContext {
@@ -542,7 +586,9 @@ async fn execute_metric_intent(
         Ok(v) => v.filter(|v| v.failed == 0).map(|v| v.fingerprint),
         Err(e) => {
             let r = Refusal::source_unavailable(format!("verification store: {e}"));
-            return Err(refuse_early(state, caller, name, request_id, via, r).await);
+            return Err(
+                refuse_early(state, caller, name, Some(view.kind()), request_id, via, r).await,
+            );
         }
     };
 
@@ -560,7 +606,9 @@ async fn execute_metric_intent(
         Ok(outcome) => outcome,
         Err(e) => {
             let r = Refusal::source_unavailable(format!("budget store: {e}"));
-            return Err(refuse_early(state, caller, name, request_id, via, r).await);
+            return Err(
+                refuse_early(state, caller, name, Some(view.kind()), request_id, via, r).await,
+            );
         }
     };
     let reservation = match budget {
@@ -580,7 +628,7 @@ async fn execute_metric_intent(
                 state,
                 caller,
                 JournalRecord::new("execute", "refused")
-                    .asset(view.asset_ref())
+                    .asset(view.kind(), view.asset_ref())
                     .source(&wiring.source.metadata.name)
                     .request(request_id)
                     .via(via)
@@ -627,7 +675,7 @@ async fn execute_metric_intent(
     );
 
     let base = JournalRecord::new("execute", result)
-        .asset(view.asset_ref())
+        .asset(view.kind(), view.asset_ref())
         .source(&wiring.source.metadata.name)
         .request(request_id)
         .via(via)
@@ -671,6 +719,11 @@ pub fn rows_of(block: &EvidenceBlock) -> usize {
     }
 }
 
+/// A semantic intent may refer to either of the two view kinds.
+pub(crate) fn structured_asset_kind(intent: &QueryIntent) -> Option<&'static str> {
+    (intent.kind == IntentKind::StructuredQuery).then_some("QueryContract")
+}
+
 /// Journal a refusal raised before the budget step and hand it back. The row
 /// names the contract or view as the caller asked for it, because the asset
 /// may not have loaded.
@@ -678,18 +731,20 @@ pub(crate) async fn refuse_early(
     state: &AppState,
     caller: &Caller,
     name: &str,
+    asset_kind: Option<&str>,
     request_id: Option<String>,
     via: &str,
     refusal: Refusal,
 ) -> Refusal {
+    let rec = JournalRecord::new("execute", "refused");
+    let rec = match asset_kind {
+        Some(kind) => rec.asset(kind, name),
+        None => rec.untyped_ref(name),
+    };
     journal(
         state,
         caller,
-        JournalRecord::new("execute", "refused")
-            .asset(name)
-            .request(request_id)
-            .via(via)
-            .refused(&refusal),
+        rec.request(request_id).via(via).refused(&refusal),
     )
     .await;
     refusal

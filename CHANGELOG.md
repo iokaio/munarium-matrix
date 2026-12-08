@@ -15,6 +15,15 @@ See [transport security](docs/security/transport.md).
 `mxctl` now defaults to `https://localhost:8180`. Set
 `MUNARIUM_MATRIX_URL` explicitly for a plaintext listener.
 
+### Fixed
+
+- **Kind-aware registry drift.** Console applies raise drift for the applied
+  kind, name and version. The drift report exposes `kind` and the journal
+  exposes `asset_kind` when known. Migration 0020 leaves older journal rows
+  unclassified. The report returns `kind: null` for those entries until a
+  later successful apply of the same reference clears them.
+  See the [REST reference](docs/api/rest.md#management--control-mgmt).
+
 ### Added
 
 - **Journal filters and paging.** `GET /v1/journal` accepts `from`, `to`,
