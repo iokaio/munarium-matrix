@@ -170,10 +170,7 @@ pub(crate) async fn enqueue_http(
     ))
 }
 
-#[derive(serde::Serialize)]
-pub struct SliceList {
-    pub slices: Vec<munarium_matrix_store::query_documents::QueryDocumentSliceStatus>,
-}
+pub use munarium_matrix_types::dto::QueryDocumentSlices as SliceList;
 
 pub(crate) async fn list_slices(
     state: &Arc<AppState>,

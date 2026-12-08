@@ -52,6 +52,7 @@ pub struct ApplyResponse {
     /// True when this apply changed nothing (byte-identical re-apply).
     pub unchanged: bool,
     #[serde(default)]
+    #[schema(required = true)]
     pub findings: Vec<crate::validate::Finding>,
 }
 
@@ -59,6 +60,7 @@ pub struct ApplyResponse {
 pub struct ValidateResponse {
     pub valid: bool,
     #[serde(default)]
+    #[schema(required = true)]
     pub findings: Vec<crate::validate::Finding>,
 }
 
@@ -70,6 +72,7 @@ pub struct AssetSummary {
     pub kind: String,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = String, required = false)]
     pub source: Option<String>,
 }
 
@@ -198,8 +201,10 @@ pub struct VerifyResponse {
     /// Metric views only: the fingerprint of the definition the questions
     /// ran under. Recorded by the server; what a later execute is held to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = String, required = false)]
     pub fingerprint: Option<String>,
     #[serde(default)]
+    #[schema(required = true)]
     pub questions: Vec<VerifiedQuestionResult>,
 }
 
@@ -208,10 +213,13 @@ pub struct VerifiedQuestionResult {
     pub question: String,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = usize, required = false)]
     pub rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = String, required = false)]
     pub logical_result_hash: Option<String>,
     #[serde(default)]
+    #[schema(required = true)]
     pub failures: Vec<String>,
 }
 
@@ -424,12 +432,15 @@ pub struct JobAccepted {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct QueryDocumentSliceStatus {
     pub slice: String,
+    #[schema(required = true)]
     pub job_id: Option<String>,
     pub state: String,
+    #[schema(required = true)]
     pub refusal: Option<serde_json::Value>,
+    #[schema(required = true)]
     pub path: Option<String>,
     pub published: bool,
 }
@@ -507,6 +518,7 @@ pub struct PromotionGates {
     pub min_identity_precision: f64,
     pub min_value_conformance: f64,
     pub observations: i64,
+    #[schema(required = true)]
     pub run_id: Option<String>,
 }
 
@@ -561,18 +573,23 @@ pub struct PromotionStatus {
     pub mode: String,
     pub promoted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = i32, required = false)]
     pub promoted_version: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = String, required = false)]
     pub decision_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = String, required = false)]
     pub promoted_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = PromotionGates, required = false)]
     pub gates: Option<PromotionGates>,
     pub authority_scopes: usize,
     /// The most recent reconcile pass, whatever its state — so an operator who
     /// just queued a pass can see whether it refused without reading the
     /// journal separately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = MappingRun, required = false)]
     pub latest_run: Option<MappingRun>,
 }
 
@@ -588,6 +605,7 @@ pub struct MappingRun {
     pub findings_filed: i64,
     pub proposals: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = String, required = false)]
     pub ended_at: Option<String>,
 }
 
