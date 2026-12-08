@@ -16,7 +16,6 @@ assumed:
 | `/healthz`, `/readyz`, `/version` on the control role | 200 · `{"ok":true}` · role `control`, `server_compatibility: unknown` |
 | the registry on the **query** role | **404** — role isolation is structural, not configuration |
 | `…/contracts/{name}/execute` on the **control** role | **404**; on the query role, a 422 naming the missing intent field |
-| the console on the control role | 303 to its login |
 | the sync and reconcile roles | `role loop starting` — the queues run where they should |
 | the query role's gRPC plane | listening on 50151; `grpcurl list` returns `matrix.v1.MatrixQuery` |
 | an unreachable server | a warn and a boot, not a crash: the lockstep verdict is `unknown` and the runtime fails closed later |
@@ -64,12 +63,10 @@ Install the two charts side by side. Supply images built for Matrix 1.5.3 and
 Munarium Server 1.5.2.
 
 ```
-# server release: where the turn path reaches Matrix, and where a browser
-# reaches its console (the /admin/matrix reciprocal link).
+# Server release: the turn path reaches the query role.
 helm upgrade --install munarium server/deploy/helm/munarium \
   --set image.repository=<your-server-image> --set image.tag=1.5.2 \
-  --set matrix.baseUrl=http://munarium-matrix-query:8180 \
-  --set matrix.adminUrl=https://matrix.example.com/admin
+  --set matrix.baseUrl=http://munarium-matrix-query:8180
 
 # matrix release: where Matrix seals evidence and reads the ledger.
 helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
@@ -99,7 +96,6 @@ With the default target, Matrix reports `exact` in `/version` for Server 1.5.x.
 | `credentials[]` | `[]` | Maps `{ref, secretName, key}` to `MUNARIUM_MATRIX_SECRET_<REF>` on each role. Matrix uppercases `ref` and replaces hyphens with underscores. |
 | `egressDefaultDeny` | `true` | Sets `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` for the runtime's DataSource egress checks. Document connectors, Cosmos DB and DynamoDB enforce their own asset allowlists. |
 | `workloadIdentity.clientId` | `""` | With a client ID, the chart configures the service account and `AZURE_CLIENT_ID` for the Azure workload identity webhook. |
-| `admin` | `enabled` | `MUNARIUM_MATRIX_ADMIN`; `disabled` unmounts the console |
 | `operatorIdentity.enabled` | `false` | Sets `MUNARIUM_MATRIX_OPERATOR_AUTH=oidc` so Matrix verifies operator tokens from Server's console (1.6.0). See [operator identity](../../../docs/security/operator-identity.md). |
 | `operatorIdentity.issuer` / `.audience` | `""` | `MUNARIUM_MATRIX_OPERATOR_ISSUER` / `_AUDIENCE`; required when enabled |
 | `operatorIdentity.jwksUrl` | `""` | `MUNARIUM_MATRIX_OPERATOR_JWKS_URL`, only for an issuer without discovery |

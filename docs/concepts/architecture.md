@@ -48,7 +48,7 @@ guard inside each handler and impossible to forget on a new route.
 
 | Role | Serves |
 |---|---|
-| `control` | Registry, validation, journal, reports, scheduler, `/admin` |
+| `control` | Registry, validation, journal, reports, scheduler |
 | `query` | `execute` / `verify`, the gRPC data plane, `/mcp` |
 | `sync` | Materialization jobs (mode A) |
 | `reconcile` | Observation → discrepancy passes (mode C) |
@@ -116,7 +116,7 @@ cannot be sealed at all.
 | `munarium-matrix-adapter-*` | One per engine. In this repository: postgres, landing, mysql, sqlserver. Databricks, BigQuery, Snowflake, Cube and dbt are Munarium Matrix Enterprise, registered through the same trait |
 | `munarium-matrix-store` | Postgres persistence, `matrix` schema, `matrix_owner` role |
 | `munarium-matrix-workers` | Mode A/B/C bodies |
-| `munarium-matrix-server` | REST 8180, ops 9190, gRPC 50151, `/admin` |
+| `munarium-matrix-server` | REST 8180, ops 9190, gRPC 50151 |
 | `munarium-matrix-proto` | The gRPC mirror of the contract, with a drift test |
 | `mxctl` | The CLI |
 
@@ -129,6 +129,6 @@ milliseconds.
 - [errors.md](../errors.md) — the refusal vocabulary
 - [api/rest.md](../api/rest.md) — the REST surface
 - [api/grpc.md](../api/grpc.md) · [api/mcp.md](../api/mcp.md) · [api/planner.md](../api/planner.md)
-- [guides/admin-ui.md](../guides/admin-ui.md) · [security/admin-ui.md](../security/admin-ui.md)
+- [Upgrade to 1.6](../ops/upgrade-1.6.md)
 - [adapters/build-matrix.md](../adapters/build-matrix.md) — what each adapter can actually do
 - [ops/runbooks.md](../ops/runbooks.md) — resnapshot, retention and legal holds, the circuit breaker

@@ -240,7 +240,6 @@ has a complete PostgreSQL example.
 | `MUNARIUM_MATRIX_FILE_ROOT` | `landing` exports | The mounted directory holding each export's `manifest.json` and data. |
 | `MUNARIUM_MATRIX_FOLDER_ROOT` | `folder` document sources | The absolute path of the read-only mount. Each folder asset names a relative directory inside it. |
 | `MUNARIUM_MATRIX_LOG`, `MUNARIUM_MATRIX_LOG_FORMAT` | Optional | Log level and format. |
-| `MUNARIUM_MATRIX_ADMIN` | Optional | `enabled` or `disabled`, for the `/admin` operator console on the control role. |
 
 **From 1.6.0 (not yet released), HTTPS is the default.** REST and gRPC serve
 TLS from `MUNARIUM_MATRIX_TLS_CERT_FILE` and `MUNARIUM_MATRIX_TLS_KEY_FILE`,

@@ -306,11 +306,7 @@ message in its own `error_code` and `error_message` columns rather than in
 
 ## Elsewhere
 
-`/admin` — the [operator console](../guides/admin-ui.md), `control` role only.
-`/mcp` — the [MCP toolset](mcp.md), `query` role only.
-
-`/admin` is **not** in the OpenAPI spec, deliberately: it is a human surface
-outside the API contract, like the server's own console.
+Matrix 1.6 removes the built-in console. See the [upgrade guide](../ops/upgrade-1.6.md).
 
 `/mcp` **is** in it, as one path with one verb — JSON-RPC puts the method in
 the body, and describing the individual MCP methods here would invent an

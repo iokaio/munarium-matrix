@@ -71,7 +71,7 @@ services:
       MUNARIUM_MATRIX_AUTH_MODE: static
       MUNARIUM_MATRIX_STATIC_TOKENS: "change-me-rw:tenant-default:rw,change-me-mgmt:tenant-default:mgmt"
     ports:
-      - "127.0.0.1:8180:8180"   # REST, /mcp, /admin
+      - "127.0.0.1:8180:8180"   # REST and /mcp
       - "127.0.0.1:50151:50151" # gRPC (h2c)
       - "127.0.0.1:9190:9190"   # ops: /healthz, /readyz, /metrics
 
@@ -112,7 +112,7 @@ With no Server configured, `/version` reports `"version":"1.5.3"`,
 
 | Port | Plane | Notes |
 |---|---|---|
-| 8180 | REST, `/mcp`, `/admin`, `/openapi.json`, `/docs` | `MUNARIUM_MATRIX_HTTP_ADDR` |
+| 8180 | REST, `/mcp`, `/openapi.json`, `/docs` | `MUNARIUM_MATRIX_HTTP_ADDR` |
 | 50151 | gRPC `matrix.v1.MatrixQuery`, health and reflection | Plain h2c up to 1.5.3; terminate TLS at an ingress. From 1.6.0 TLS by default (`MUNARIUM_MATRIX_TLS`). `MUNARIUM_MATRIX_GRPC_ADDR`. |
 | 9190 | Ops: `/healthz`, `/readyz`, `/metrics` (Prometheus text) | `MUNARIUM_MATRIX_OPS_ADDR` |
 
@@ -146,7 +146,7 @@ only for:
 - Every route except the meta routes takes `authorization: Bearer <token>`.
 - `MUNARIUM_MATRIX_STATIC_TOKENS` is a comma-separated list of
   `token:tenant:role`. Roles: `ro` reads, `rw` applies assets and executes,
-  `mgmt` reads the journal, signs in to `/admin` and manages document denials.
+  `mgmt` reads the journal and manages document denials.
 - `MUNARIUM_MATRIX_AUTH_MODE=disabled` makes every caller `rw` and `mgmt` on
   `tenant-default`. Development only.
 - The tokens `mxdev` and `mxmgmt` in the repository's `docker-compose.yml` are
@@ -182,7 +182,6 @@ port is bound. Defaults are from `src/munarium-matrix-server/src/config.rs`.
 | `MUNARIUM_MATRIX_FILE_ROOT` | none | Root mount for filesystem `landing` manifests and export files. |
 | `MUNARIUM_MATRIX_FOLDER_ROOT` | none | Absolute path of the allowlisted base directory for `folder` document sources. Each source names a directory relative to it. Added in 1.5.2. |
 | `MUNARIUM_MATRIX_DYNAMODB_LOCAL` | none | Set to `1` to allow a DataSource to use DynamoDB Local through `connection.emulatorEndpoint`. Development only. Added in 1.5.2. |
-| `MUNARIUM_MATRIX_ADMIN` | `enabled` | `disabled` removes every `/admin` route. |
 | `MUNARIUM_MATRIX_MAX_CONCURRENCY` | `64` | Per-role concurrency ceiling. |
 | `MUNARIUM_MATRIX_EGRESS_DEFAULT_DENY` | `true` | DataSource egress is denied unless allowed; only the literal `false` turns it off. |
 | `MUNARIUM_MATRIX_PROMOTION_MIN_IDENTITY_PRECISION` | `0.95` | Mode C promotion gate. |

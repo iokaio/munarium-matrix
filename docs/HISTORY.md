@@ -33,7 +33,7 @@ observations the Server reconciles. See the
 | Server client | `src/munarium-matrix-server-client` | A thin REST client for Munarium Server, with a mock. |
 | Store | `src/munarium-matrix-store` | PostgreSQL persistence in schema `matrix`; sixteen additive migrations. |
 | Workers | `src/munarium-matrix-workers` | The sync (mode A), query (mode B) and reconcile (mode C) roles, document sync and query-document capture. |
-| Service | `src/munarium-matrix-server` | The `munarium-matrix` binary: REST, gRPC, MCP, the operator console and the ops listener. |
+| Service | `src/munarium-matrix-server` | The `munarium-matrix` binary: REST, gRPC, MCP, and the ops listener. |
 | Rust client and CLI | `src/munarium-matrix-client`, `src/munarium-matrix-cli` | The Rust client and `mxctl`. |
 | Wire contract | `contract/` | JSON Schemas and examples shared with the Server; contract version `0.1.0`. |
 | Conformance | `conformance/` | The scenario registry; [SCENARIOS.md](../conformance/SCENARIOS.md) is generated from it. |
@@ -50,11 +50,11 @@ describes every document; the [move map](reorg-map.md) records what moved.
 |---|---|
 | `docs/README.md` | The index, with reading paths by role. |
 | `docs/getting-started/` | The user guide. |
-| `docs/guides/` | The use-case guide, the three mode guides, the query-document guides, the operator console guide and the technical guide. |
+| `docs/guides/` | The use-case guide, the three mode guides, the query-document guides, the console removal guide and the technical guide. |
 | `docs/concepts/` | The architecture. |
 | `docs/api/`, `docs/adapters/`, `docs/errors.md` | Reference: the API surfaces, the adapters and connectors, and the refusal registry. |
 | `docs/ops/` | Operations and release: runbooks, the upgrade guide and the image release guide. |
-| `docs/security/` | The operator console threat model. |
+| `docs/security/` | Operator identity and transport security. |
 | `docs/design/` | Design records: the ClearView transfer inventory and the query-document coordination note. |
 | `docs/ai/` | Pages written for AI agents, also indexed by the root `llms.txt`. |
 | `docs/HISTORY.md`, `docs/reorg-map.md` | This page and the move map. |

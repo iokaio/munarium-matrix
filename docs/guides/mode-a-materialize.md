@@ -43,7 +43,7 @@ mxctl sync <source>        # enqueues the source's sync job
 
 It **enqueues**. A sync takes minutes and must survive the caller hanging up,
 so the call returns job ids and the work happens on the `sync` role. Watch it
-on `/admin/runs` or `GET /v1/journal`.
+with `mxctl jobs` or `GET /v1/journal`.
 
 Each collection carries one authorization class. This release cannot verify
 distinct Server destinations for the classes of one source, so it refuses

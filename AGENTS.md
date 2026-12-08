@@ -44,9 +44,9 @@ substitute remembered behavior or assumptions about another checkout.
 - `conformance/`: the scenario registry that runs in-process and over HTTP.
   [SCENARIOS.md](conformance/SCENARIOS.md) is generated.
 - `clients/`: the Python, .NET and Java clients for Matrix's REST API.
-- `deploy/`, `fixtures/`, `docs/`, `scripts/`, `tools/`, `ui-smoke/`: the Helm
+- `deploy/`, `fixtures/`, `docs/`, `scripts/`, `tools/`: the Helm
   chart, the adversarial fixture, documentation, the boundary, documentation,
-  notices and validation-receipt tooling, and the browser smoke.
+  notices and validation-receipt tooling.
 
 ## Local tests before pull requests
 
@@ -253,7 +253,7 @@ checks are:
 | Scope | Checks |
 |---|---|
 | All contributions | From root: `py check_license.py`, `py scripts/private_material_scan.py`, `py scripts/doclint.py`, `py scripts/boundaries.py`, `gitleaks dir . --config .gitleaks.toml`, and `git diff --check` |
-| The service | `./test.ps1` (offline: unit tests, boundaries, contract checks, doclint); `-Gates` for fmt and clippy; `-Postgres`, `-BlackBox`, `-MySql`, `-Browser`, `-All` for the tiers that need Docker |
+| The service | `./test.ps1` (offline: unit tests, boundaries, contract checks, doclint); `-Gates` for fmt and clippy; `-Postgres`, `-BlackBox`, `-MySql`, `-All` for the tiers that need Docker |
 | Formatter, lints, tests | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; `cargo deny check` |
 | The contract | `python3 contract/publish.py --check <dir>` against the existing vendored contract directory |
 | Clients | `py clients/check_compatibility.py` and `py clients/check_license.py`; then the language's gates: `ruff check`, `ruff format --check`, `mypy`, `pytest` for Python; `dotnet build` (warnings are errors) and `dotnet test` for .NET; `./gradlew build` for Java |

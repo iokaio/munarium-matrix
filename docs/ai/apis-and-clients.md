@@ -9,7 +9,6 @@ Part of the [agent documentation](README.md). Describes Matrix 1.5.3.
 | REST | `http://<host>:8180/v1/...` | by route, see below | [REST reference](../api/rest.md), [openapi.json](../api/openapi.json), live at `GET /openapi.json` and `GET /docs` |
 | gRPC | `<host>:50151`, service `matrix.v1.MatrixQuery`: `Execute`, plus `RunQueryDocument` and `ListQueryDocumentSlices` | `Execute`: `query`, `all`. Query-document control: `control`, `all` | [gRPC reference](../api/grpc.md), [`matrix.proto`](../../proto/matrix/v1/matrix.proto) |
 | MCP | `POST http://<host>:8180/mcp`, JSON-RPC 2.0 | `query`, `all` | [MCP reference](../api/mcp.md) |
-| Operator console | `http://<host>:8180/admin` | `control`, `all` | [console guide](../guides/admin-ui.md) |
 | Ops | `http://<host>:9190/healthz`, `/readyz`, `/metrics` | every role | [REST reference](../api/rest.md) |
 
 All take `authorization: Bearer <token>` except the meta routes. Errors use

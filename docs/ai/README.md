@@ -21,7 +21,7 @@ selection that 1.5.2 resolved by declaration order is refused with
 and 1.5.0 are superseded. The Python, .NET and Java clients are published at
 1.5.3. The wire contract shared with the Server is unchanged at `0.1.0`.
 
-**Unreleased 1.6.0: HTTPS by default.** `main` after 1.5.3 changes transport
+**Unreleased 1.6.0: HTTPS by default and the Matrix console removed.** `main` after 1.5.3 changes transport
 security, and a 1.6.0 image will not start where 1.5.3 did unless it is
 configured for it. REST and gRPC serve TLS and need
 `MUNARIUM_MATRIX_TLS_CERT_FILE` and `MUNARIUM_MATRIX_TLS_KEY_FILE`, or

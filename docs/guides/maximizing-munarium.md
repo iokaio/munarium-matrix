@@ -668,7 +668,7 @@ cargo run -p munarium-matrix-cli -- sync allotments-public        # records, Mod
 ```
 
 `sync` needs Matrix `rw` and queues one job per authorization class. Watch
-`/admin/runs` or `mxctl journal` with Matrix `mgmt` (the Compose token is
+`mxctl journal` with Matrix `mgmt` (the Compose token is
 `mxmgmt`; switch `MUNARIUM_MATRIX_TOKEN` back to `mxdev` for `rw` operations).
 For a separately configured document asset, `mxctl sync-documents <name>` also
 needs `rw`. A source with a `sync.schedule` cron runs on that schedule.

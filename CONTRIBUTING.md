@@ -44,7 +44,7 @@ You must have the right to submit every file in the pull request.
 
 | Gate | Command |
 |---|---|
-| The tiered test ladder | `.\test.ps1` (offline: unit tests, boundaries, contract checks, doclint), `-Gates` for fmt and clippy, `-Postgres`, `-BlackBox`, `-MySql`, `-Browser`, `-All` |
+| The tiered test ladder | `.\test.ps1` (offline: unit tests, boundaries, contract checks, doclint), `-Gates` for fmt and clippy, `-Postgres`, `-BlackBox`, `-MySql`, `-All` |
 | Formatter and lints | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings` |
 | Dependency policy | `cargo deny check` |
 | License | `py check_license.py` — manifests, SPDX headers, license texts |

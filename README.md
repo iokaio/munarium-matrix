@@ -297,7 +297,7 @@ runner.
 |---|---|---|---|
 | offline | `./test.ps1` | $0 | every change |
 | PostgreSQL | `./test.ps1 -Postgres` | $0 | database changes |
-| HTTP/gRPC/admin/SQL Server | `./test.ps1 -BlackBox` | $0 for local fixtures | integration changes, and independently in CI |
+| HTTP/gRPC/SQL Server | `./test.ps1 -BlackBox` | $0 for local fixtures | integration changes, and independently in CI |
 
 `-Postgres` creates a UUID-named container from the pinned, already-loaded image,
 copies only tracked fixture SQL, publishes an ephemeral loopback port, and removes
@@ -310,8 +310,7 @@ variables for its children and restores the caller's values afterward.
 and `_SQLSERVER` (each with the `MUNARIUM_MATRIX_TEST` prefix). The database must
 contain the tracked `fixtures/t0/sql` schema and CDC fixtures; Matrix needs a
 Server peer for sealing. The runner does not provision or clean up that caller-owned
-stack. Register the wire tests' `crm` source before running the parallel
-admin scenarios. For source-native queries, use a source schema containing
+stack. For source-native queries, use a source schema containing
 only tables with row-level security. On a local fixture, the existing
 `crm.opportunities` table can be copied with its grants and row policy into a
 separate database for the source credential. Set `MUNARIUM_MATRIX_TEST_SOURCE_DB`
@@ -324,10 +323,7 @@ Existing CI provisions its own stack and retains its automatic test gates.
 
 `-MySql` explicitly selects the MySQL tier and requires
 `MUNARIUM_MATRIX_TEST_MYSQL`; an open local port no longer silently selects it.
-`-Browser` requires the URL and both tokens above, with Node/Playwright and Chromium
-installed ahead of time. It does not download dependencies. `-All` selects gates,
-PostgreSQL, black-box and MySQL; browser remains an explicit switch.
-Browser screenshots stay in the receipt directory. The optional measurement
+`-All` selects gates, PostgreSQL, black-box and MySQL. The optional measurement
 campaign is explicitly `not_requested`; run its separately frozen harness when
 its workload and environment are ready.
 Offline adapter controls: `py -m unittest discover -s tools -p test_validation.py`.
