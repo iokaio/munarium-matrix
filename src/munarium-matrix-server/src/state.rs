@@ -150,7 +150,6 @@ impl Caller {
 
 pub struct AppState {
     pub config: Config,
-    pub(crate) startup_file_settings: crate::management::StartupFileSettings,
     pub store: MatrixStore,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// The server version observed at startup, and what it means. Reported on
@@ -234,7 +233,6 @@ impl AppState {
             ))
         });
         Arc::new(Self {
-            startup_file_settings: crate::management::StartupFileSettings::capture(&config),
             config,
             store,
             started_at: chrono::Utc::now(),
@@ -317,6 +315,8 @@ mod tests {
             log_format_json: false,
             instance_id: "test".into(),
             file_root: None,
+            folder_root: None,
+            static_token_file: None,
             promotion_min_identity_precision: 0.95,
             promotion_min_value_conformance: 0.99,
             admin_enabled: true,

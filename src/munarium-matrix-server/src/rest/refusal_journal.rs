@@ -69,6 +69,8 @@ fn state(store: MatrixStore, tenant: &str, other: &str) -> Arc<AppState> {
         log_format_json: false,
         instance_id: "test".into(),
         file_root: None,
+        folder_root: None,
+        static_token_file: None,
         promotion_min_identity_precision: 0.95,
         promotion_min_value_conformance: 0.99,
         admin_enabled: false,

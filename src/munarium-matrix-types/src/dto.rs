@@ -816,9 +816,9 @@ pub struct JobRow {
 
 /// `GET /v1/config/effective`: what this process runs with.
 ///
-/// No secret value appears here. A secret setting is reported as `present`
-/// or `absent`; a file setting as its path and whether the file exists; a
-/// secret reference as its form and whether it resolves now.
+/// Secret settings show `present` or `absent`. File settings show their path
+/// and whether the file was readable at startup. Secret references show their
+/// form and whether they resolve now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EffectiveConfigResponse {
     pub settings: Vec<EffectiveSetting>,
