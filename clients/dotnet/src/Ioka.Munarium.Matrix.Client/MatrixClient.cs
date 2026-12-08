@@ -13,6 +13,9 @@
 // .NET has no such thing to offer.
 
 using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
@@ -22,7 +25,7 @@ namespace Ioka.Munarium.Matrix.Client;
 /// <summary>Connection options.</summary>
 public sealed record MatrixClientOptions
 {
-    /// <summary>Matrix's REST base URL (http://host:8180, or :443 behind a
+    /// <summary>Matrix's REST base URL (https://host:8180, or :443 behind a
     /// gateway). Not the gRPC endpoint — see <see cref="MatrixClient"/>.</summary>
     public required string Endpoint { get; init; }
 
@@ -41,6 +44,10 @@ public sealed record MatrixClientOptions
     /// contract's whole suite against a cold warehouse, short enough that a
     /// wedged call is not forever.</summary>
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Optional PEM file of additional trust anchors for the
+    /// transport that MatrixClient builds.</summary>
+    public string? CaBundleFile { get; init; }
 }
 
 /// <summary>The .NET client for Munarium Matrix, the structured-evidence
@@ -84,26 +91,79 @@ public sealed class MatrixClient : IDisposable
     public MatrixClient(MatrixClientOptions options, HttpClient? httpClient = null)
     {
         ArgumentNullException.ThrowIfNull(options);
+        if (httpClient is not null && options.CaBundleFile is not null)
+            throw new ArgumentException("Configure CA trust on the supplied HttpClient.", nameof(options));
         _ownsHttp = httpClient is null;
-        _http = httpClient ?? new HttpClient(new SocketsHttpHandler
-        {
-            ConnectTimeout = TimeSpan.FromSeconds(5),
-            // The client is explicitly long-lived; without a lifetime the pool
-            // pins retired IPs across a DNS cutover forever.
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-        })
-        {
-            // The per-request deadline rides the attempt token instead, so a
-            // deadline expiry can be typed as a transport failure rather than
-            // arriving as a bare TaskCanceledException.
-            Timeout = System.Threading.Timeout.InfiniteTimeSpan,
-        };
         _base = options.Endpoint.TrimEnd('/');
         _timeout = options.Timeout;
         _auth = options.Token is null
             ? null
             : new AuthenticationHeaderValue("Bearer", options.Token);
         _uid = options.Uid;
+        _http = httpClient ?? new HttpClient(CreateHandler(options.CaBundleFile))
+        {
+            // The per-request deadline rides the attempt token instead, so a
+            // deadline expiry can be typed as a transport failure rather than
+            // arriving as a bare TaskCanceledException.
+            Timeout = System.Threading.Timeout.InfiniteTimeSpan,
+        };
+    }
+
+    private static SocketsHttpHandler CreateHandler(string? caBundleFile)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(5),
+            // Refresh connections so the pool does not pin retired IPs across a DNS cutover.
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        };
+        if (caBundleFile is null) return handler;
+
+        var certificates = new X509Certificate2Collection();
+        try
+        {
+            certificates.ImportFromPemFile(caBundleFile);
+            if (certificates.Count == 0)
+                throw new CryptographicException("CA bundle contains no PEM certificates.");
+            var anchors = certificates.Select(certificate => certificate.RawData).ToArray();
+            handler.SslOptions.RemoteCertificateValidationCallback =
+                (_, certificate, chain, errors) => errors == SslPolicyErrors.None
+                    || (errors == SslPolicyErrors.RemoteCertificateChainErrors
+                        && certificate is X509Certificate2 leaf && chain is not null
+                        && VerifyAdditionalChain(leaf, chain, anchors));
+            return handler;
+        }
+        catch
+        {
+            handler.Dispose();
+            throw;
+        }
+        finally
+        {
+            foreach (var certificate in certificates) certificate.Dispose();
+        }
+    }
+
+    private static bool VerifyAdditionalChain(
+        X509Certificate2 leaf, X509Chain systemChain, byte[][] anchors)
+    {
+        using var chain = new X509Chain();
+        var policy = chain.ChainPolicy;
+        policy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        policy.RevocationMode = systemChain.ChainPolicy.RevocationMode;
+        policy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1")); // TLS server authentication
+        policy.ExtraStore.AddRange(systemChain.ChainPolicy.ExtraStore);
+        foreach (var element in systemChain.ChainElements) policy.ExtraStore.Add(element.Certificate);
+        try
+        {
+            foreach (var anchor in anchors)
+                policy.CustomTrustStore.Add(X509CertificateLoader.LoadCertificate(anchor));
+            return chain.Build(leaf);
+        }
+        finally
+        {
+            foreach (var anchor in policy.CustomTrustStore) anchor.Dispose();
+        }
     }
 
     /// <summary>Convenience over <see cref="MatrixClientOptions"/>.</summary>

@@ -170,6 +170,14 @@ where it calls Server) explicitly, and logs the warnings. They are local,
 loopback-only stacks. A deployment that copies one should supply
 certificates instead.
 
+## Callers and automation
+
+When upgrading a caller to use an HTTPS Matrix endpoint, use a URL whose host
+matches the listener certificate and configure the issuing CA in the caller.
+The [operator runbooks](../ops/runbooks.md#connect-to-matrix) show the settings
+for `mxctl`, SDKs and HTTP tools. To use an explicitly plaintext Matrix
+listener, set the caller's URL to `http://`.
+
 ## Related
 
 - [Operator identity](operator-identity.md): the issuer whose discovery and

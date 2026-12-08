@@ -1856,9 +1856,13 @@ dependencies = [
  "munarium-matrix-client",
  "munarium-matrix-core",
  "munarium-matrix-types",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

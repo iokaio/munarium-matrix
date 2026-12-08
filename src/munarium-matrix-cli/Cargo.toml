@@ -19,3 +19,9 @@ munarium-matrix-client = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { workspace = true }
+tempfile = "3"
+tokio-rustls = { workspace = true }

@@ -202,6 +202,7 @@ Run the service:
 
 ```powershell
 docker compose up -d --build  # REST :8180, gRPC :50151, ops :9190
+$env:MUNARIUM_MATRIX_URL = 'http://localhost:8180'
 $env:MUNARIUM_MATRIX_TOKEN = 'mxdev'
 cargo run -p munarium-matrix-cli -- version
 cargo run -p munarium-matrix-cli -- validate -f fixtures/assets/valid/datasource.crm.yaml

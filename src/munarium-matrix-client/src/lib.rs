@@ -103,8 +103,49 @@ impl MatrixClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             token: token.map(String::from),
-            http: reqwest::Client::new(),
+            http: Self::http_builder().build().expect("default HTTP client"),
         }
+    }
+
+    /// Trust the PEM certificates in this file in addition to the built-in
+    /// public roots. TLS still verifies the chain and the URL's host name.
+    pub fn with_ca_bundle_file(
+        base_url: &str,
+        token: Option<&str>,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self> {
+        let pem = std::fs::read(path)
+            .map_err(|error| ClientError::Transport(format!("CA bundle: {error}")))?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|error| ClientError::Transport(format!("CA bundle: {error}")))?;
+        if certificates.is_empty() {
+            return Err(ClientError::Transport(
+                "CA bundle contains no PEM certificates".into(),
+            ));
+        }
+        let mut builder = Self::http_builder();
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+        let http = builder
+            .build()
+            .map_err(|error| ClientError::Transport(format!("CA bundle: {error}")))?;
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token: token.map(String::from),
+            http,
+        })
+    }
+
+    fn http_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.url().scheme() == "http"
+                && attempt.previous().iter().any(|url| url.scheme() == "https")
+            {
+                return attempt.error("HTTPS to HTTP redirect");
+            }
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }))
     }
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {

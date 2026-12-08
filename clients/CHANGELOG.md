@@ -4,6 +4,15 @@ The Python, .NET and Java clients for Munarium Matrix. Releases before 1.5.0
 were cut from `iokaio/munarium`, where these clients lived beside the Server
 clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
+## Unreleased
+
+- The Rust, Python, .NET and Java clients can add a PEM CA bundle to their
+  default trust for HTTPS. Certificate chain and host name verification apply
+  to every HTTPS request.
+- `mxctl` defaults to `https://localhost:8180` and reads additional trust
+  anchors from `MUNARIUM_MATRIX_CA_BUNDLE_FILE`. Explicit HTTP URLs still
+  work for plaintext deployments.
+
 ## 1.5.3 — maintenance release, 2026-12-07
 
 Published to PyPI (`munarium-matrix`), NuGet (`Ioka.Munarium.Matrix.Client`)

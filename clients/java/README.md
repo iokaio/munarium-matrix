@@ -109,6 +109,23 @@ first about what a refusal means. A test asserts the two twins are
 **method-for-method** the same, because a method that exists on one and not the
 other is a trap for a caller porting between them.
 
+### Trust a private CA
+
+Starting in 1.6.0, both clients accept `withCaBundleFile(Path)` on their
+options. The PEM certificates extend the JVM's usual roots. The URL host must
+match the server certificate.
+
+```java
+var options = MatrixClientOptions.of("https://matrix.example")
+    .withCaBundleFile(java.nio.file.Path.of("ca.pem"));
+try (var mx = new MatrixClient(options)) {
+    System.out.println(mx.version());
+}
+```
+
+Pass the same options to `AsyncMatrixClient` for async calls. Use an explicit
+`http://` URL for a Matrix listener configured for plaintext.
+
 ### Query documents
 
 The [query-document example](examples/QueryDocumentExample.java) declares two

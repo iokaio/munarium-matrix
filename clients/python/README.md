@@ -54,6 +54,19 @@ async with AsyncMatrixClient("https://matrix.example", token="...") as mx:
     await mx.sync("crm")
 ```
 
+### Trust a private CA
+
+Starting in 1.6.0, both clients accept `ca_bundle_file` as a path to a PEM
+bundle. The certificates extend HTTPX's usual roots. The URL host must match
+the server certificate.
+
+```python
+with MatrixClient("https://matrix.example", ca_bundle_file="ca.pem") as mx:
+    print(mx.version())
+```
+
+Use an explicit `http://` URL for a Matrix listener configured for plaintext.
+
 ### Query documents
 
 The [query-document example](examples/query_document.py) declares ordered
@@ -84,10 +97,10 @@ source = FolderSource(
     include=("**/*.md",),
     exclude=("drafts/**",),
 )
-with MatrixClient("http://127.0.0.1:18190", token="rw-token") as mx:
+with MatrixClient("https://matrix.example", token="rw-token") as mx:
     mx.apply(source.to_json())
     mx.sync_documents("docs")
-with MatrixClient("http://127.0.0.1:18190", token="mgmt-token") as mx:
+with MatrixClient("https://matrix.example", token="mgmt-token") as mx:
     print(mx.document_status("docs", "report.md"))
     print(mx.document_skips("docs"))
 ```
