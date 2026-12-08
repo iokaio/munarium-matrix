@@ -144,6 +144,8 @@ Running, upgrading and recovering a deployment.
 |---|---|
 | [ClearView transfer inventory](design/clearview-transfer.md) | A pinned source inventory, the Matrix destinations and the remaining Server cutover evidence. |
 | [Query-document coordination design](design/query-document-design.md) | Declaration and history names shared with the NoSQL work. |
+| [Roadmap](roadmap.md) | Work planned after 1.6.0, starting with the 1.7 SAP connectors. |
+| [SAP connectors design note](design/sap-connectors.md) | How a read-only SAP OData adapter fits Matrix in 1.7, the HANA and ECC follow-on options, testing without a customer system, and the proposed work breakdown. |
 | [History](HISTORY.md) | The current state of the code and documentation, and each significant effort and release. |
 | [Reorganization map](reorg-map.md) | What moved in the December 2026 documentation reorganization, what stayed and why. |
 
