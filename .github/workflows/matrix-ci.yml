@@ -203,6 +203,16 @@ jobs:
           MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
         run: 'cargo test -p munarium-matrix-store --lib reports:: -- --ignored'
 
+      - name: operator journal (postgres)
+        env:
+          MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: 'cargo test -p munarium-matrix-server --lib operator_writes_are_journaled_as_the_operator -- --ignored'
+
+      - name: refusal journal (postgres)
+        env:
+          MUNARIUM_MATRIX_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
+        run: 'cargo test -p munarium-matrix-server --lib refusal_journal -- --ignored'
+
       - name: Confluence OAuth store (postgres)
         env:
           MUNARIUM_MATRIX_DOCSOURCE_TEST_DATABASE_URL: postgres://matrix_owner:matrix-owner-dev@127.0.0.1:5434/matrix
