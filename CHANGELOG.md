@@ -39,8 +39,14 @@ See [transport security](docs/security/transport.md) and the
 ### Added
 
 - Authenticated requests can send `X-Munarium-Expected-Tenant` to require a
-  tenant match on the same call. Management decision responses identify the
-  acting principal so consoles can send a typed credential once.
+  tenant match on the same call. Matrix returns `403 tenant_unverified` if
+  authentication is disabled. Management decision responses identify the acting
+  principal so consoles can send a typed credential once.
+- `GET /version` advertises `conditional-decisions`, `expected-tenant`,
+  `decision-id-correlation` and `query-document-runs` on the roles that serve
+  each feature.
+- Source probes and introspection, contract and view verification, and
+  queued sync, mapping and query-document runs return the acting principal.
 - Mapping decisions can pin the reviewed promotion or gate run. Document pass
   resets can pin the reviewed enumeration, and asset apply can pin the latest
   reviewed version or require an absent asset. A stale review returns

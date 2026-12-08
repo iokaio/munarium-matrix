@@ -44,11 +44,37 @@ async fn author_seed_validate_and_apply_over_http() {
         .error_for_status()
         .unwrap();
 
+    let principal: Value = client
+        .get(format!("{url}/v1/whoami"))
+        .bearer_auth(&rw)
+        .header("x-munarium-console-session", "legacy")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let probe: Value = client
+        .post(format!("{url}/v1/datasources/{source}/probe"))
+        .bearer_auth(&rw)
+        .header("x-munarium-console-session", "legacy")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe["principal"], principal);
     let introspect = format!("{url}/v1/datasources/{source}/introspect");
     let seed = format!("{introspect}?draft=contract");
     let report: Value = client
         .post(&introspect)
         .bearer_auth(&rw)
+        .header("x-munarium-console-session", "legacy")
         .send()
         .await
         .unwrap()
@@ -58,9 +84,11 @@ async fn author_seed_validate_and_apply_over_http() {
         .await
         .unwrap();
     assert!(report.get("draft_contract_yaml").is_none());
+    assert_eq!(report["principal"], principal);
     let mut seeded: Value = client
         .post(&seed)
         .bearer_auth(&rw)
+        .header("x-munarium-console-session", "legacy")
         .send()
         .await
         .unwrap()

@@ -1130,3 +1130,68 @@ async fn refusal_journal_apply_refuses_when_another_apply_created_the_reviewed_a
         1
     );
 }
+
+#[tokio::test]
+#[ignore = "needs MUNARIUM_MATRIX_TEST_DATABASE_URL for a disposable PostgreSQL database"]
+async fn refusal_journal_expected_tenant_requires_authentication() {
+    use munarium_matrix_proto::v1::{matrix_query_server::MatrixQuery, RunQueryDocumentRequest};
+
+    let tenant_id = "tenant-default";
+    let mut state = state(store().await, tenant_id, &tenant("unverified-other"));
+    Arc::get_mut(&mut state).unwrap().config.auth = AuthMode::Disabled;
+    let name = tenant("unverified");
+    let yaml = include_str!("../../../../fixtures/assets/valid/datasource.crm.yaml")
+        .replace("name: crm", &format!("name: {name}"));
+    let (status, body) = call_with_expected_tenant(
+        &state,
+        "POST",
+        "/v1/assets",
+        None,
+        None,
+        &yaml,
+        Some(tenant_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["refusal"]["code"], "tenant_unverified");
+    assert!(matches!(
+        state.store.get_asset(tenant_id, "DataSource", &name).await,
+        Err(munarium_matrix_store::StoreError::NotFound { .. })
+    ));
+
+    for (method, path, body) in [
+        ("GET", "/v1/whoami", ""),
+        (
+            "POST",
+            "/mcp",
+            r#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#,
+        ),
+    ] {
+        let (status, body) = call_with_expected_tenant(
+            &state,
+            method,
+            path,
+            None,
+            Some("application/json"),
+            body,
+            Some(tenant_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["refusal"]["code"], "tenant_unverified");
+    }
+
+    let grpc = crate::grpc::MatrixQuerySvc::new(state.clone());
+    let mut run = tonic::Request::new(RunQueryDocumentRequest::default());
+    run.metadata_mut().insert(
+        crate::operator::EXPECTED_TENANT_HEADER,
+        tonic::metadata::MetadataValue::from_static(tenant_id),
+    );
+    let refused = grpc.run_query_document(run).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    assert_eq!(refused.message(), "tenant_unverified");
+
+    let (status, body) = call(&state, "POST", "/v1/assets", None, None, &yaml).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["principal"]["auth_disabled"], true);
+}

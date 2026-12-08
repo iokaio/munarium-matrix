@@ -153,7 +153,7 @@ pub fn document() -> serde_json::Value {
         },
         "parameters": { "ExpectedTenant": {
           "name": "X-Munarium-Expected-Tenant", "in": "header", "required": false,
-          "description": "Refuse with 403 tenant_mismatch if the credential belongs to a different tenant.",
+          "description": "Requires authenticated credentials. Returns 403 tenant_mismatch for a different tenant or duplicate header, or tenant_unverified when authentication is disabled.",
           "schema": { "type": "string" }
         }, "ExpectedAssetVersion": {
           "name": "X-Munarium-Expected-Asset-Version", "in": "header", "required": false,
@@ -280,7 +280,7 @@ pub fn document() -> serde_json::Value {
           "post": { "summary": "Apply a QueryDocument", "responses": { "200": { "description": "applied" } } }
         },
         "/v1/query-documents/{name}": { "get": { "summary": "The applied query-document YAML", "responses": { "200": yaml_response() } } },
-        "/v1/query-documents/{name}/runs": { "post": { "summary": "Enqueue a query-document slice", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["slice"], "properties": { "slice": { "type": "string", "format": "date" } }, "additionalProperties": false } } } }, "responses": { "200": { "description": "queued job id" }, "400": { "description": "invalid slice or history declaration" } } } },
+        "/v1/query-documents/{name}/runs": { "post": { "summary": "Enqueue a query-document slice", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["slice"], "properties": { "slice": { "type": "string", "format": "date" } }, "additionalProperties": false } } } }, "responses": { "200": json_response("queued job id", "JobAccepted"), "400": { "description": "invalid slice or history declaration" } } } },
         "/v1/query-documents/{name}/slices": { "get": { "summary": "List declared slice and publication statuses", "responses": { "200": json_response("slice statuses", "QueryDocumentSlices") } } },
         "/v1/metricviews": {
           "get": { "summary": "List metric-view overlays", "responses": { "200": json_response("assets", "AssetListResponse") } },
@@ -356,6 +356,7 @@ pub fn document() -> serde_json::Value {
                 let post = spec.get_mut("post").expect("asset apply operation");
                 post["parameters"] =
                     json!([{ "$ref": "#/components/parameters/ExpectedAssetVersion" }]);
+                post["responses"]["200"] = json_response("applied", "ApplyResponse");
                 post["responses"]["409"] =
                     json!({ "description": "immutable version conflict or stale_review" });
             }
@@ -377,8 +378,8 @@ pub fn document() -> serde_json::Value {
                 if let Some(op) = spec.get_mut(method) {
                     let status = &mut op["responses"]["403"];
                     let description = status["description"].as_str().map_or_else(
-                        || "tenant_mismatch".into(),
-                        |text| format!("{text}; or tenant_mismatch"),
+                        || "tenant_mismatch or tenant_unverified".into(),
+                        |text| format!("{text}; or tenant_mismatch or tenant_unverified"),
                     );
                     status["description"] = json!(description);
                 }
@@ -589,14 +590,17 @@ mod tests {
             assert_shape(&doc, schema, &body, path);
         };
         check("get", "/readyz", "200", json!(ReadyResponse { ok: true }));
-        check(
-            "post",
-            "/v1/assets",
-            "200",
-            wire::<ApplyResponse>(json!({
-                "asset_ref": "demo@1", "kind": "QueryContract", "unchanged": false, "findings": []
-            })),
-        );
+        let principal = json!({
+            "tenant": "demo", "roles": ["rw"], "operator": true,
+            "issuer": "https://issuer.example", "subject": "demo-operator",
+            "display_name": "Demo Operator", "actor": "https://issuer.example#demo-operator",
+            "via": "server-console", "auth_disabled": false
+        });
+        let applied = wire::<ApplyResponse>(json!({
+            "asset_ref": "demo@1", "kind": "QueryContract", "unchanged": false, "findings": [],
+            "principal": principal
+        }));
+        check("post", "/v1/assets", "200", applied.clone());
         check(
             "post",
             "/v1/assets/validate",
@@ -627,13 +631,34 @@ mod tests {
         ] {
             let path = format!("/v1/{kind}");
             check("get", &path, "200", assets.clone());
+            check("post", &path, "200", applied.clone());
             let detail = format!("{path}/{{name}}");
             let content = &doc["paths"][&detail]["get"]["responses"]["200"]["content"];
             assert_eq!(content["text/yaml"]["schema"]["type"], "string", "{detail}");
         }
 
+        check(
+            "post",
+            "/v1/datasources/{name}/probe",
+            "200",
+            wire::<ProbeResponse>(json!({
+                "principal": principal, "source": "demo-db", "reachable": true, "breaker": "closed"
+            })),
+        );
+        check(
+            "post",
+            "/v1/datasources/{name}/introspect",
+            "200",
+            wire::<IntrospectResponse>(json!({
+                "principal": principal, "source": "demo-db",
+                "posture": {"ok": true, "principal": "source-reader", "checks": []},
+                "tables": []
+            })),
+        );
+
         let verified = wire::<VerifyResponse>(json!({
-            "contract": "demo@1", "passed": 1, "failed": 1, "fingerprint": "sha256:abc",
+            "principal": principal, "contract": "demo@1",
+            "passed": 1, "failed": 1, "fingerprint": "sha256:abc",
             "questions": [
                 {"question": "Count rows", "ok": true, "rows": 1, "logical_result_hash": "sha256:def", "failures": []},
                 {"question": "Count orders", "ok": false, "failures": ["unexpected result"]}
@@ -673,13 +698,21 @@ mod tests {
             "200",
             promotion.clone(),
         );
-        check("post", "/v1/mappings/{name}/promote", "200", promotion);
+        let mut promotion = promotion;
+        promotion["principal"] = principal.clone();
+        check(
+            "post",
+            "/v1/mappings/{name}/promote",
+            "200",
+            wire::<PromotionStatus>(promotion),
+        );
         check(
             "post",
             "/v1/mappings/{name}/demote",
             "200",
             wire::<PromotionStatus>(json!({
-                "mapping": "demo@1", "mode": "observe", "promoted": false, "authority_scopes": 0
+                "mapping": "demo@1", "mode": "observe", "promoted": false, "authority_scopes": 0,
+                "principal": principal
             })),
         );
         check(
@@ -688,7 +721,7 @@ mod tests {
             "200",
             wire::<RollbackResponse>(json!({
                 "mapping": "demo@1", "decision_id": "demo-decision", "superseded": 1,
-                "skipped_no_prior": 0, "already_rolled_back": 0, "disputed": 0
+                "skipped_no_prior": 0, "already_rolled_back": 0, "disputed": 0, "principal": principal
             })),
         );
 
@@ -708,8 +741,9 @@ mod tests {
                 ]
             })),
         );
-        let job =
-            wire::<JobAccepted>(json!({"accepted": 1, "jobs": ["demo-job"], "detail": "queued"}));
+        let job = wire::<JobAccepted>(json!({
+            "principal": principal, "accepted": 1, "jobs": ["demo-job"], "detail": "queued"
+        }));
         check("post", "/v1/datasources/{name}/sync", "200", job.clone());
         check(
             "post",
@@ -717,13 +751,23 @@ mod tests {
             "202",
             job.clone(),
         );
+        check(
+            "post",
+            "/v1/query-documents/{name}/runs",
+            "200",
+            job.clone(),
+        );
         check("post", "/v1/mappings/{name}/run", "200", job);
+        let whoami = serde_json::from_value::<WhoAmIResponse>(principal.clone()).unwrap();
         let reset = json!(ResetPassResponse {
             asset_ref: "demo@1".into(),
             reset: false,
-            principal: None,
+            principal: Some(whoami.clone()),
         });
-        assert_eq!(reset, json!({"assetRef": "demo@1", "reset": false}));
+        assert_eq!(
+            reset,
+            json!({"assetRef": "demo@1", "reset": false, "principal": principal})
+        );
         check(
             "post",
             "/v1/document-sources/{name}/reset-pass",
@@ -737,7 +781,7 @@ mod tests {
             json!(AcknowledgeResponse {
                 id: "demo-denial".into(),
                 acknowledged: true,
-                principal: None,
+                principal: Some(whoami),
             }),
         );
     }

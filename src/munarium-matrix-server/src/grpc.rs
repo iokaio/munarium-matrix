@@ -74,7 +74,7 @@ fn authenticate<T>(state: &AppState, req: &Request<T>) -> Result<crate::state::C
         .map_err(|p| Status::unauthenticated(p.detail))?;
     let headers = req.metadata().clone().into_headers();
     crate::operator::check_expected_tenant(&caller, &headers)
-        .map_err(|_| Status::permission_denied("tenant_mismatch"))?;
+        .map_err(|problem| Status::permission_denied(problem.slug().replace('-', "_")))?;
     Ok(caller.with_decision_id(crate::rest::decision_id(&headers)))
 }
 
@@ -445,6 +445,7 @@ mod query_document_tests {
             .oneshot(
                 HttpRequest::post("/v1/query-documents/fictional-pipeline/runs")
                     .header("authorization", "Bearer parity-fixture-token")
+                    .header("x-munarium-console-session", "legacy")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({"slice": today.to_string()}).to_string(),
@@ -453,12 +454,20 @@ mod query_document_tests {
             )
             .await
             .unwrap();
-        assert!(response.status().is_success());
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let accepted: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let rest_job = accepted["jobs"][0].as_str().unwrap();
+        let accepted: munarium_matrix_types::dto::JobAccepted =
+            serde_json::from_slice(&body).unwrap();
+        let actor = accepted
+            .principal
+            .expect("REST run returns an acting principal");
+        assert_eq!(actor.tenant, tenant);
+        assert_eq!(actor.roles, ["rw"]);
+        assert_eq!(actor.actor, format!("shared:{tenant}:rw"));
+        assert_eq!(actor.via, "server-console-shared");
+        let rest_job = accepted.jobs[0].as_str();
         let mut list = Request::new(pb::ListQueryDocumentSlicesRequest {
             name: "fictional-pipeline".into(),
         });

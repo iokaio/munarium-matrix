@@ -287,6 +287,7 @@ async fn healthdata(
     let rows = sources
         .into_iter()
         .map(|s| ProbeResponse {
+            principal: None,
             source: s.name,
             reachable: false,
             latency_ms: None,
@@ -1101,6 +1102,7 @@ async fn verify_semantic_view_inner(
     )
     .await;
     Ok(Json(VerifyResponse {
+        principal: Some(principal(caller, VIA_API)),
         contract: view.asset_ref(),
         passed,
         failed,
@@ -1236,6 +1238,7 @@ async fn verify_contract_inner(
     )
     .await;
     Ok(VerifyResponse {
+        principal: Some(principal(caller, via)),
         contract: contract.metadata.asset_ref(),
         passed,
         failed,
@@ -1312,8 +1315,10 @@ async fn probe_inner(
     let elapsed = started.elapsed().as_millis() as u64;
 
     let mut unreachable = None;
+    let acting_principal = principal(caller, via);
     let response = match result {
         Ok(p) => ProbeResponse {
+            principal: Some(acting_principal),
             source: name.clone(),
             reachable: p.reachable,
             latency_ms: Some(elapsed),
@@ -1325,6 +1330,7 @@ async fn probe_inner(
         // 503 would make a working probe look like a broken endpoint.
         Err(refusal) => {
             let response = ProbeResponse {
+                principal: Some(acting_principal),
                 source: name.clone(),
                 reachable: false,
                 latency_ms: Some(elapsed),
@@ -1457,6 +1463,7 @@ async fn introspect_inner(
     )
     .await;
     Ok(IntrospectResponse {
+        principal: Some(principal(caller, via)),
         source: name,
         posture,
         schema_fingerprint: Some(fingerprint.fingerprint.clone()),
@@ -1535,6 +1542,7 @@ async fn enqueue_sync_inner(
     )
     .await;
     Ok(JobAccepted {
+        principal: Some(principal(caller, via)),
         accepted: jobs.len(),
         jobs,
         detail: format!(
@@ -1778,6 +1786,7 @@ async fn enqueue_mapping_inner(
     )
     .await;
     Ok(JobAccepted {
+        principal: Some(principal(caller, via)),
         accepted: jobs.len(),
         jobs,
         detail: format!("queued reconcile passes for mapping '{name}'"),

@@ -36,6 +36,15 @@ Ops (`/metrics`, liveness) is on **9190**, its own listener.
 | `GET /version` | Build, role, contract version — and the **lockstep** answer: `server_version`, `target_server_version`, `server_compatibility`. Anything but `exact` means an evidence id minted here may not resolve there. From 1.6.0 it adds `server_configured`, false when `MUNARIUM_MATRIX_SERVER_URL` is unset (then `unknown` means "no Server configured", not "Server did not answer"), and `capabilities`, the management features this process serves: `operator-identity` on every role, and `reports`, `jobs`, `config-effective`, `journal-refusals` (refusals are journaled and jobs carry their errors) and `journal-filters` on `control` and `all`. A Matrix without the field is 1.5.x. |
 | `GET /openapi.json`, `GET /docs` | This surface, machine- and human-readable. |
 
+The capability list advertises these write and authentication features.
+
+| Capability | Roles | Client use |
+|---|---|---|
+| `conditional-decisions` | `control`, `all` | Send the reviewed promotion, gate run, document pass or latest asset version with a decision. |
+| `expected-tenant` | Every role | Require the credential to resolve to the expected tenant. |
+| `decision-id-correlation` | `control`, `query`, `all` | Send a decision ID alongside the request correlation ID. |
+| `query-document-runs` | `control`, `all` | Enqueue a declared query-document slice. |
+
 ## Identity
 
 From 1.6.0. See [operator identity](../security/operator-identity.md) for the
@@ -58,11 +67,17 @@ Plain identity headers (`X-Forwarded-User`, `X-Forwarded-Email`,
 
 Send `X-Munarium-Expected-Tenant` with an authenticated request to require the
 credential to belong to that tenant. Matrix compares the value exactly. A
-different tenant or multiple header values returns `403 tenant_mismatch`
-before the operation runs. A client can send the credential and the expected
-tenant directly on a write. Successful Tier C writes return a `principal`
-with the same fields as `GET /v1/whoami`, including `tenant`, `roles` and
-`subject` when there is a verified operator.
+different tenant or multiple header values returns `403 tenant_mismatch`.
+With authentication disabled, the header returns `403 tenant_unverified`.
+Both refusals occur before the operation runs. A client can send the
+credential and expected tenant directly on the action request.
+
+Successful responses for registry apply, mapping promotion, demotion and
+rollback, document pass reset and denial acknowledgement include a
+`principal` in the `GET /v1/whoami` shape. Source probes and introspection,
+contract and view verification, and queued sync, mapping and query-document
+runs also return the acting principal. The field is optional in the response
+schema for compatibility with older producers.
 
 ## Registry — `control`
 
