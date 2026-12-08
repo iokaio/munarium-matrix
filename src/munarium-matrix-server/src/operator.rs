@@ -454,24 +454,29 @@ pub trait KeySource: Send + Sync {
 
 /// Name resolution for the key fetch, by hickory rather than the C library.
 ///
-/// In a static musl image on an IPv4-only container network, musl's
-/// `getaddrinfo` was observed to return only IPv6 addresses for a major
-/// identity provider, so every fetch failed with "network unreachable".
-/// hickory asks for A and AAAA in parallel and lists IPv4 first; the
-/// connector then falls back across the list. Built on first use, because
-/// it reads the system's resolver configuration.
+/// On an IPv4-only network, musl's combined lookup can exhaust its
+/// 48-address limit on AAAA responses before it visits the A response.
+/// Hickory queries both families through system DNS. The connector can
+/// then fall back across the addresses without changing the TLS hostname.
 #[derive(Default)]
 struct HickoryResolver(std::sync::OnceLock<Result<hickory_resolver::TokioResolver, String>>);
 
 impl HickoryResolver {
+    fn build(
+        mut builder: hickory_resolver::ResolverBuilder<
+            hickory_resolver::net::runtime::TokioRuntimeProvider,
+        >,
+    ) -> Result<hickory_resolver::TokioResolver, String> {
+        builder.options_mut().ip_strategy = hickory_resolver::config::LookupIpStrategy::Ipv4AndIpv6;
+        builder.build().map_err(|e| format!("DNS resolver: {e}"))
+    }
+
     fn resolver(&self) -> Result<hickory_resolver::TokioResolver, String> {
         self.0
             .get_or_init(|| {
-                let mut builder = hickory_resolver::TokioResolver::builder_tokio()
+                let builder = hickory_resolver::TokioResolver::builder_tokio()
                     .map_err(|e| format!("DNS configuration: {e}"))?;
-                builder.options_mut().ip_strategy =
-                    hickory_resolver::config::LookupIpStrategy::Ipv4AndIpv6;
-                builder.build().map_err(|e| format!("DNS resolver: {e}"))
+                Self::build(builder)
             })
             .clone()
     }
@@ -522,12 +527,21 @@ impl HttpKeySource {
         connect: Duration,
         request: Duration,
     ) -> Self {
+        Self::with_resolver(settings, connect, request, HickoryResolver::default())
+    }
+
+    fn with_resolver(
+        settings: &OperatorSettings,
+        connect: Duration,
+        request: Duration,
+        resolver: HickoryResolver,
+    ) -> Self {
         // The outbound builder: the CA bundle, and HTTPS-only unless
         // MUNARIUM_MATRIX_OUTBOUND_TLS=optional.
         let client = settings
             .outbound
             .client_builder()
-            .dns_resolver(Arc::new(HickoryResolver::default()))
+            .dns_resolver(Arc::new(resolver))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(connect)
             .timeout(request)
