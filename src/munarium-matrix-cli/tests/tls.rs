@@ -31,22 +31,28 @@ async fn serve_version(mut stream: impl AsyncRead + AsyncWrite + Unpin, redirect
 }
 
 async fn mxctl(url: String, bundle: Option<&Path>) -> Output {
+    invoke(url, bundle, &["version"], None).await
+}
+
+async fn invoke(url: String, bundle: Option<&Path>, args: &[&str], token: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mxctl"));
     command
-        .arg("version")
+        .args(args)
         .env("MUNARIUM_MATRIX_URL", url)
         .env_remove("MUNARIUM_MATRIX_TOKEN")
         .env_remove("MUNARIUM_MATRIX_CA_BUNDLE_FILE");
     if let Some(path) = bundle {
         command.env("MUNARIUM_MATRIX_CA_BUNDLE_FILE", path);
     }
+    if let Some(token) = token {
+        command.env("MUNARIUM_MATRIX_TOKEN", token);
+    }
     tokio::task::spawn_blocking(move || command.output().unwrap())
         .await
         .unwrap()
 }
 
-#[tokio::test]
-async fn private_ca_requires_bundle_and_matching_host() {
+fn private_ca() -> (TlsAcceptor, String) {
     munarium_matrix_adapter::install_crypto_provider();
     let mut root = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -65,7 +71,12 @@ async fn private_ca_requires_bundle_and_matching_host() {
             leaf_key.serialize_der().try_into().unwrap(),
         )
         .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    (TlsAcceptor::from(Arc::new(config)), root.pem())
+}
+
+#[tokio::test]
+async fn private_ca_requires_bundle_and_matching_host() {
+    let (acceptor, root) = private_ca();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let plaintext_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -91,7 +102,7 @@ async fn private_ca_requires_bundle_and_matching_host() {
 
     let directory = tempfile::tempdir().unwrap();
     let bundle = directory.path().join("ca.pem");
-    std::fs::write(&bundle, root.pem()).unwrap();
+    std::fs::write(&bundle, root).unwrap();
     let url = format!("https://localhost:{port}");
     let wrong_host = format!("https://127.0.0.1:{port}");
 
@@ -128,6 +139,312 @@ async fn private_ca_requires_bundle_and_matching_host() {
     );
     server.abort();
     plaintext.abort();
+}
+
+struct Exchange<'a> {
+    request: &'a str,
+    status: &'a str,
+    body: &'a str,
+    yaml: Option<&'a str>,
+    request_id: Option<&'a str>,
+}
+
+async fn serve_exchange(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    token: &'static str,
+    exchange: Exchange<'static>,
+) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut stream = acceptor.accept(socket).await.unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(stream.read_u8().await.unwrap());
+    }
+    let header = String::from_utf8(request).unwrap();
+    let (request_line, fields) = header.split_once("\r\n").unwrap();
+    assert_eq!(request_line, format!("{} HTTP/1.1", exchange.request));
+    let fields = fields
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(fields["authorization"], format!("Bearer {token}"));
+    assert!(!fields.contains_key("x-munarium-console-session"));
+    assert!(!fields.contains_key("x-munarium-operator-token"));
+    assert_eq!(
+        fields.get("x-munarium-request-id").copied(),
+        exchange.request_id
+    );
+    if let Some(yaml) = exchange.yaml {
+        assert_eq!(fields["content-type"], "text/yaml");
+        let mut body = vec![0; fields["content-length"].parse().unwrap()];
+        stream.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, yaml.as_bytes());
+    }
+    let body = exchange.body;
+    let response = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        exchange.status,
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fallback_commands_use_verified_https_and_preserve_outcomes() {
+    let (acceptor, root) = private_ca();
+    let directory = tempfile::tempdir().unwrap();
+    let bundle = directory.path().join("ca.pem");
+    std::fs::write(&bundle, root).unwrap();
+    let fixture = directory.path().join("fixture.yaml");
+    let yaml = include_str!("../../../fixtures/assets/valid/datasource.crm.yaml");
+    std::fs::write(&fixture, yaml).unwrap();
+    let fixture = fixture.to_str().unwrap();
+    let exported = invoke(
+        "https://localhost:1".into(),
+        None,
+        &["export", "-f", fixture],
+        None,
+    )
+    .await;
+    assert_eq!(exported.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(exported.stdout).unwrap().trim_end(),
+        format!(
+            "{}  fixture.yaml",
+            munarium_matrix_core::artifact_hash(yaml.as_bytes())
+        )
+    );
+    let arguments: &[(&[&str], &str, &str)] = &[
+        (&["ready"], "GET /readyz", r#"{"ok":true}"#),
+        (
+            &["probe", "crm"],
+            "POST /v1/datasources/crm/probe",
+            r#"{"source":"crm","reachable":true,"breaker":"closed"}"#,
+        ),
+        (
+            &["introspect", "crm"],
+            "POST /v1/datasources/crm/introspect",
+            r#"{"source":"crm","posture":{"ok":true,"principal":"reader"}}"#,
+        ),
+        (
+            &["introspect", "crm", "--draft"],
+            "POST /v1/datasources/crm/introspect?draft=contract",
+            r#"{"source":"crm","posture":{"ok":true,"principal":"reader"},"draft_contract_yaml":"kind: QueryContract\n"}"#,
+        ),
+        (&["queues"], "GET /v1/reports/queues", r#"{"queues":[]}"#),
+        (
+            &["reports", "queues"],
+            "GET /v1/reports/queues",
+            r#"{"queues":[]}"#,
+        ),
+        (
+            &["reports", "activity", "--hours", "8"],
+            "GET /v1/reports/activity?hours=8",
+            r#"{"hours":8,"kinds":[]}"#,
+        ),
+        (
+            &["reports", "refusals", "--hours", "7"],
+            "GET /v1/reports/refusals?hours=7",
+            r#"{"hours":7,"refusals":[]}"#,
+        ),
+        (
+            &["reports", "budgets"],
+            "GET /v1/reports/budgets",
+            r#"{"sources":[]}"#,
+        ),
+        (
+            &["reports", "sync-runs", "--source", "crm", "--limit", "2"],
+            "GET /v1/reports/sync-runs?source=crm&limit=2",
+            r#"{"runs":[]}"#,
+        ),
+        (
+            &["reports", "checkpoints", "--source", "crm"],
+            "GET /v1/reports/checkpoints?source=crm",
+            r#"{"checkpoints":[]}"#,
+        ),
+        (
+            &["reports", "verifications"],
+            "GET /v1/reports/verifications",
+            r#"{"verifications":[]}"#,
+        ),
+        (
+            &["reports", "drift"],
+            "GET /v1/reports/drift",
+            r#"{"assets":[]}"#,
+        ),
+        (
+            &[
+                "jobs",
+                "list",
+                "--queue",
+                "sync",
+                "--kind",
+                "sync",
+                "--state",
+                "queued",
+                "--source",
+                "crm",
+                "--cursor",
+                "next+page",
+                "--limit",
+                "4",
+            ],
+            "GET /v1/jobs?queue=sync&kind=sync&state=queued&source=crm&cursor=next%2Bpage&limit=4",
+            r#"{"jobs":[],"next_cursor":"token"}"#,
+        ),
+        (
+            &["jobs", "get", "job-1"],
+            "GET /v1/jobs/job-1",
+            r#"{"id":"job-1","queue":"sync","kind":"sync","target":"crm","entity":"","state":"done","attempts":1,"created_at":"","updated_at":"","scheduled_at":"","age_seconds":0}"#,
+        ),
+        (
+            &["config"],
+            "GET /v1/config/effective",
+            r#"{"settings":[],"secret_references":[],"ambient_credentials":[],"warnings":[]}"#,
+        ),
+        (
+            &["whoami"],
+            "GET /v1/whoami",
+            r#"{"tenant":"one","roles":["mgmt"],"operator":false,"actor":"one:mgmt","via":"api"}"#,
+        ),
+        (
+            &["document-status", "files", "--item-id", "a/b"],
+            "GET /v1/document-sources/files/status?itemId=a%2Fb",
+            r#"{"assetRef":"files@1","itemId":"a/b","serverPath":"a/b"}"#,
+        ),
+        (
+            &["document-skips", "files", "--after", "one", "--limit", "2"],
+            "GET /v1/document-sources/files/skips?limit=2&after=one",
+            r#"{"items":[],"next":"two"}"#,
+        ),
+        (
+            &["journal", "--json", "--kind", "apply"],
+            "GET /v1/journal?limit=20&kind=apply",
+            r#"{"entries":[]}"#,
+        ),
+        (
+            &["verify-view", "shared", "--kind", "dataviews"],
+            "POST /v1/dataviews/shared/verify",
+            r#"{"contract":"shared","passed":0,"failed":0}"#,
+        ),
+        (
+            &["verify-view", "shared", "--kind", "metricviews"],
+            "POST /v1/metricviews/shared/verify",
+            r#"{"contract":"shared","passed":0,"failed":0}"#,
+        ),
+    ];
+    for &(args, request, body) in arguments {
+        let output = exchange_command(
+            &acceptor,
+            &bundle,
+            args,
+            "fixture-token",
+            Exchange {
+                request,
+                body,
+                status: "200 OK",
+                yaml: None,
+                request_id: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if args == ["introspect", "crm", "--draft"] {
+            assert_eq!(output.stdout, b"kind: QueryContract\n");
+        }
+    }
+    let apply = exchange_command(
+        &acceptor,
+        &bundle,
+        &["apply", "-f", fixture, "--request-id", "decision-42"],
+        "fixture-token",
+        Exchange {
+            request: "POST /v1/assets",
+            status: "200 OK",
+            yaml: Some(yaml),
+            request_id: Some("decision-42"),
+            body: r#"{"kind":"DataSource","asset_ref":"crm@1","unchanged":true}"#,
+        },
+    )
+    .await;
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let validation = exchange_command(
+        &acceptor,
+        &bundle,
+        &["validate", "-f", fixture, "--remote"],
+        "fixture-token",
+        Exchange {
+            request: "POST /v1/assets/validate",
+            status: "200 OK",
+            body: r#"{"valid":false,"findings":[{"code":"contract.no-statement","path":"spec.statement","message":"missing","line":12}]}"#,
+            yaml: Some(yaml),
+            request_id: None,
+        },
+    )
+    .await;
+    assert_eq!(validation.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&validation.stdout).contains("line 12 spec.statement"));
+    let refused = exchange_command(
+        &acceptor, &bundle, &["jobs", "get", "foreign-job"], "tenant-a",
+        Exchange { request: "GET /v1/jobs/foreign-job", status: "404 Not Found", yaml: None, request_id: None,
+            body: r#"{"type":"urn:munarium:job-not-found","title":"Not found","status":404,"detail":"job not found"}"# },
+    ).await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("job not found"));
+    let unreachable = exchange_command(
+        &acceptor,
+        &bundle,
+        &["probe", "crm"],
+        "fixture-token",
+        Exchange {
+            request: "POST /v1/datasources/crm/probe",
+            status: "200 OK",
+            yaml: None,
+            request_id: None,
+            body: r#"{"source":"crm","reachable":false,"breaker":"open","detail":"unreachable"}"#,
+        },
+    )
+    .await;
+    assert_eq!(unreachable.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&unreachable.stdout).unwrap()["reachable"],
+        false
+    );
+}
+
+async fn exchange_command(
+    acceptor: &TlsAcceptor,
+    bundle: &Path,
+    args: &[&str],
+    token: &'static str,
+    exchange: Exchange<'static>,
+) -> Output {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let server = tokio::spawn(serve_exchange(listener, acceptor.clone(), token, exchange));
+    let output = invoke(url, Some(bundle), args, Some(token)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&output.stderr)))
+        .unwrap();
+    output
 }
 
 #[tokio::test]

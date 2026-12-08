@@ -8,8 +8,11 @@
 //! `mxctl validate` runs locally. Matrix's `/v1/assets/validate` uses the same
 //! validators from `munarium-matrix-types` for remote callers.
 
-use munarium_matrix_client::MatrixClient;
+use munarium_matrix_client::{JobFilter, MatrixClient, Result as ClientResult};
+use munarium_matrix_core::artifact_hash;
 use munarium_matrix_types::{parse_asset, validate};
+use serde::Serialize;
+use std::collections::HashMap;
 
 const DEFAULT_URL: &str = "https://localhost:8180";
 const CA_BUNDLE_ENV: &str = "MUNARIUM_MATRIX_CA_BUNDLE_FILE";
@@ -20,18 +23,36 @@ USAGE
   mxctl <command> [args]
 
 COMMANDS
-  apply -f <file>            Apply an asset (including DataSource and DocumentSource)
-  validate -f <file>         Validate without applying (local when no server is set)
-  list <kind> [--all]        kind: datasources | document-sources | contracts | query-documents | mappings
+  apply -f <file> [--request-id <id>]  Apply an asset through the API
+  validate -f <file> [--remote]       Validate locally or ask Matrix
+  export -f <file>           Print a SHA-256 manifest entry for the local YAML
+  list <kind> [--all]        datasources | document-sources | contracts | query-documents
+                            | metricviews | dataviews | mappings
   info <kind> <name>         Print the applied YAML, verbatim
-  journal [--limit N]        Recent journal entries (mgmt token)
+  journal [--limit N] [--kind <kind>] [--source <name>] [--refusals] [--json]
   health                     Per-source health
-  version                    Server build, role and contract version
+  version [--json]           Server build, role and contract version
+  ready                      Matrix readiness
+  whoami                     Tenant, roles and journal identity
+  config                     Effective configuration (mgmt token)
+  queues                     Job counts by queue and state (mgmt token)
+  jobs [list] [--queue <queue>] [--kind <kind>] [--state <state>]
+              [--source <name>] [--cursor <cursor>] [--limit N]
+  jobs get <id>              Job detail (mgmt token)
+  reports <queues|activity|refusals|budgets|sync-runs|checkpoints|verifications|drift>
+                            activity/refusals: [--hours N]
+                            sync-runs/checkpoints: [--source <name>]
+                            sync-runs: [--limit N]
 
+  probe <source>             Check source reachability (exit 1 if unreachable)
+  introspect <source> [--draft]  Print the visible schema as JSON, or the contract draft as YAML
   verify <contract>          Run a contract's verified questions (exit 3 if any fail)
-  verify-view <view>         Run a metric view's questions and record its fingerprint (exit 3 if any fail)
+  verify-view <view> [--kind <metricviews|dataviews>]
+                            Verify a view and record its fingerprint (exit 3 if any fail)
   sync <source>              Enqueue a sync run, one job per authorization class
   sync-documents <source>    Enqueue a document-source sync
+  document-status <source> --item-id <id>  Last committed upload for a source item
+  document-skips <source> [--after <id>] [--limit N]  List skipped items (mgmt token)
   query-documents run <name> --slice <YYYY-MM-DD>  Enqueue a query-document slice
   query-documents slices <name>                    List slice statuses
   reset-document-pass <source>  Restart a stuck enumeration (Matrix mgmt token)
@@ -79,6 +100,82 @@ fn has(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
+#[derive(Default)]
+struct Options<'a>(HashMap<&'a str, &'a str>);
+
+impl<'a> Options<'a> {
+    fn parse(args: &'a [String], values: &[&str], switches: &[&str]) -> Result<Self, String> {
+        let mut options = HashMap::new();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(name) = args.next() {
+            let value = if values.contains(&name) {
+                args.next()
+                    .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| format!("{name} needs a value"))?
+            } else if switches.contains(&name) {
+                ""
+            } else {
+                return Err(format!("unexpected argument '{name}'"));
+            };
+            if options.insert(name, value).is_some() {
+                return Err(format!("{name} may only be given once"));
+            }
+        }
+        Ok(Self(options))
+    }
+
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.0.get(name).copied()
+    }
+
+    fn number(&self, name: &str, max: u16) -> Result<Option<u16>, String> {
+        self.get(name)
+            .map(|value| {
+                value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=max).contains(n))
+                    .ok_or_else(|| format!("{name} must be an integer from 1 to {max}"))
+            })
+            .transpose()
+    }
+}
+
+fn print_json(value: &impl Serialize) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("response serializes")
+    );
+}
+
+fn json_result(result: ClientResult<impl Serialize>) -> i32 {
+    match result {
+        Ok(value) => {
+            print_json(&value);
+            0
+        }
+        Err(error) => command_error(error),
+    }
+}
+
+fn command_error(error: impl std::fmt::Display) -> i32 {
+    eprintln!("{error}");
+    1
+}
+
+fn name_arg<'a>(arg: Option<&'a String>, label: &str) -> Result<&'a str, String> {
+    arg.map(String::as_str)
+        .filter(|name| {
+            !name.is_empty()
+                && !name.starts_with('-')
+                && !matches!(*name, "." | "..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        })
+        .ok_or_else(|| format!("expected a valid {label}"))
+}
+
 fn matrix_url(lookup: impl FnOnce(&str) -> Option<String>) -> String {
     lookup("MUNARIUM_MATRIX_URL").unwrap_or_else(|| DEFAULT_URL.to_string())
 }
@@ -124,7 +221,134 @@ async fn run(args: &[String]) -> i32 {
         };
     }
 
+    macro_rules! argument {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("{cmd}: {error}");
+                    return 2;
+                }
+            }
+        };
+    }
+
     match cmd {
+        "probe" | "introspect" => {
+            let source = argument!(name_arg(args.get(1), "data source name"));
+            let switches: &[&str] = if cmd == "introspect" {
+                &["--draft"]
+            } else {
+                &[]
+            };
+            let options = argument!(Options::parse(&args[2..], &[], switches));
+            let client = matrix_client!();
+            if cmd == "probe" {
+                return match client.probe(source).await {
+                    Ok(report) => {
+                        print_json(&report);
+                        i32::from(!report.reachable)
+                    }
+                    Err(error) => command_error(error),
+                };
+            }
+            if options.get("--draft").is_none() {
+                return json_result(client.introspect(source).await);
+            }
+            match client.introspect_contract_draft(source).await {
+                Ok(report) => match report.draft_contract_yaml {
+                    Some(yaml) => {
+                        print!("{yaml}");
+                        0
+                    }
+                    None => {
+                        eprintln!("Matrix returned no contract draft");
+                        1
+                    }
+                },
+                Err(error) => command_error(error),
+            }
+        }
+        "ready" | "queues" | "config" | "whoami" => {
+            argument!(Options::parse(&args[1..], &[], &[]));
+            let client = matrix_client!();
+            match cmd {
+                "ready" => json_result(client.readyz().await),
+                "queues" => json_result(client.report_queues().await),
+                "config" => json_result(client.config_effective().await),
+                _ => json_result(client.whoami().await),
+            }
+        }
+        "jobs" => {
+            let tail = match args.get(1).map(String::as_str) {
+                Some("get") => {
+                    let id = argument!(name_arg(args.get(2), "job ID"));
+                    argument!(Options::parse(&args[3..], &[], &[]));
+                    return json_result(matrix_client!().job(id).await);
+                }
+                Some("list") => &args[2..],
+                _ => &args[1..],
+            };
+            let options = argument!(Options::parse(
+                tail,
+                &["--queue", "--kind", "--state", "--source", "--cursor", "--limit"],
+                &[],
+            ));
+            let filter = JobFilter {
+                queue: options.get("--queue"),
+                kind: options.get("--kind"),
+                state: options.get("--state"),
+                source: options.get("--source"),
+                cursor: options.get("--cursor"),
+                limit: argument!(options.number("--limit", 200)),
+            };
+            json_result(matrix_client!().jobs(&filter).await)
+        }
+        "reports" => {
+            let report = argument!(name_arg(args.get(1), "report name"));
+            let flags: &[&str] = match report {
+                "activity" | "refusals" => &["--hours"],
+                "sync-runs" => &["--source", "--limit"],
+                "checkpoints" => &["--source"],
+                "queues" | "budgets" | "verifications" | "drift" => &[],
+                _ => {
+                    eprintln!("reports: unknown report '{report}'");
+                    return 2;
+                }
+            };
+            let options = argument!(Options::parse(&args[2..], flags, &[]));
+            let hours = argument!(options.number("--hours", 720));
+            let limit = argument!(options.number("--limit", 200));
+            let source = options.get("--source");
+            let client = matrix_client!();
+            match report {
+                "queues" => json_result(client.report_queues().await),
+                "activity" => json_result(client.report_activity(hours).await),
+                "refusals" => json_result(client.report_refusals(hours).await),
+                "budgets" => json_result(client.report_budgets().await),
+                "sync-runs" => json_result(client.report_sync_runs(source, limit).await),
+                "checkpoints" => json_result(client.report_checkpoints(source).await),
+                "verifications" => json_result(client.report_verifications().await),
+                "drift" => json_result(client.report_drift().await),
+                _ => unreachable!("report name was checked"),
+            }
+        }
+        "document-status" | "document-skips" => {
+            let source = argument!(name_arg(args.get(1), "document source name"));
+            if cmd == "document-status" {
+                let options = argument!(Options::parse(&args[2..], &["--item-id"], &[]));
+                let item = argument!(options.get("--item-id").ok_or("--item-id is required"));
+                json_result(matrix_client!().document_status(source, item).await)
+            } else {
+                let options = argument!(Options::parse(&args[2..], &["--after", "--limit"], &[]));
+                let limit = argument!(options.number("--limit", 200)).unwrap_or(100);
+                json_result(
+                    matrix_client!()
+                        .document_skips(source, options.get("--after"), limit)
+                        .await,
+                )
+            }
+        }
         "query-documents" => {
             let client = matrix_client!();
             match (args.get(1).map(String::as_str), args.get(2)) {
@@ -232,18 +456,51 @@ async fn run(args: &[String]) -> i32 {
             0
         }
 
-        "validate" => {
-            let Some(path) = flag(args, "-f").or_else(|| flag(args, "--file")) else {
-                eprintln!("validate needs -f <file>");
+        "validate" | "export" => {
+            let switches: &[&str] = if cmd == "validate" {
+                &["--remote"]
+            } else {
+                &[]
+            };
+            let options = argument!(Options::parse(&args[1..], &["-f", "--file"], switches));
+            let Some(path) = options.get("-f").or_else(|| options.get("--file")) else {
+                eprintln!("{cmd} needs -f <file>");
                 return 2;
             };
             let yaml = match std::fs::read_to_string(path) {
-                Ok(y) => y,
-                Err(e) => {
-                    eprintln!("{path}: {e}");
+                Ok(yaml) => yaml,
+                Err(error) => {
+                    eprintln!("{path}: {error}");
                     return 1;
                 }
             };
+            if cmd == "export" {
+                if let Err(error) = parse_asset(&yaml) {
+                    eprintln!("parse: {error}");
+                    return 3;
+                }
+                let filename = std::path::Path::new(path).file_name().expect("read a file");
+                println!(
+                    "{}  {}",
+                    artifact_hash(yaml.as_bytes()),
+                    filename.to_string_lossy()
+                );
+                return 0;
+            }
+            if options.get("--remote").is_some() {
+                return match matrix_client!().validate(&yaml).await {
+                    Ok(result) => {
+                        print_findings(&result.findings);
+                        if result.valid {
+                            println!("valid");
+                            0
+                        } else {
+                            3
+                        }
+                    }
+                    Err(error) => command_error(error),
+                };
+            }
             // Local validation by default: an operator editing a file should
             // not need a running server to find a typo.
             let findings = match parse_asset(&yaml) {
@@ -266,7 +523,17 @@ async fn run(args: &[String]) -> i32 {
         }
 
         "apply" => {
-            let Some(path) = flag(args, "-f").or_else(|| flag(args, "--file")) else {
+            let options = argument!(Options::parse(
+                &args[1..],
+                &["-f", "--file", "--request-id"],
+                &[]
+            ));
+            let request_id = options.get("--request-id");
+            if request_id.is_some_and(|id| !id.bytes().all(|byte| (b' '..=b'~').contains(&byte))) {
+                eprintln!("apply: --request-id must contain only printable ASCII");
+                return 2;
+            }
+            let Some(path) = options.get("-f").or_else(|| options.get("--file")) else {
                 eprintln!("apply needs -f <file>");
                 return 2;
             };
@@ -293,7 +560,10 @@ async fn run(args: &[String]) -> i32 {
                     return 3;
                 }
             }
-            match matrix_client!().apply(&yaml).await {
+            match matrix_client!()
+                .apply_with_request_id(&yaml, request_id)
+                .await
+            {
                 Ok(r) => {
                     println!(
                         "{} {} {}",
@@ -345,11 +615,18 @@ async fn run(args: &[String]) -> i32 {
         }
 
         "verify-view" => {
-            let Some(name) = args.get(1) else {
-                eprintln!("verify-view needs a metric view name");
-                return 2;
+            let name = argument!(name_arg(args.get(1), "view name"));
+            let options = argument!(Options::parse(&args[2..], &["--kind"], &[]));
+            let result = match options.get("--kind") {
+                Some("metricviews") => matrix_client!().verify_metric_view(name).await,
+                Some("dataviews") => matrix_client!().verify_data_view(name).await,
+                None => matrix_client!().verify_view(name).await,
+                Some(_) => {
+                    eprintln!("verify-view: --kind must be metricviews or dataviews");
+                    return 2;
+                }
             };
-            match matrix_client!().verify_view(name).await {
+            match result {
                 Ok(r) => {
                     for q in &r.questions {
                         println!("{:<6} {}", if q.ok { "ok" } else { "FAIL" }, q.question);
@@ -611,7 +888,23 @@ this command to see which past runs                              the new number 
             let limit = flag(args, "--limit")
                 .and_then(|l| l.parse().ok())
                 .unwrap_or(20);
-            match matrix_client!().journal(limit).await {
+            let options = argument!(Options::parse(
+                &args[1..],
+                &["--limit", "--kind", "--source"],
+                &["--refusals", "--json"],
+            ));
+            let result = matrix_client!()
+                .journal_filtered(
+                    limit,
+                    options.get("--kind"),
+                    options.get("--source"),
+                    options.get("--refusals").is_some(),
+                )
+                .await;
+            if options.get("--json").is_some() {
+                return json_result(result);
+            }
+            match result {
                 Ok(r) => {
                     for e in r.entries {
                         println!(
@@ -656,6 +949,10 @@ this command to see which past runs                              the new number 
             }
         },
 
+        "version" if args.get(1).is_some_and(|arg| arg == "--json") => {
+            argument!(Options::parse(&args[1..], &[], &["--json"]));
+            json_result(matrix_client!().version().await)
+        }
         "version" => match matrix_client!().version().await {
             Ok(v) => {
                 println!(
@@ -686,8 +983,10 @@ fn print_findings(findings: &[validate::Finding]) {
             "note "
         };
         println!("  {severity} {:<38} {}", f.code, f.message);
-        if !f.path.is_empty() {
-            println!("         at {}", f.path);
+        match f.line {
+            Some(line) => println!("         line {line} {}", f.path),
+            None if !f.path.is_empty() => println!("         at {}", f.path),
+            None => {}
         }
     }
 }
@@ -715,5 +1014,36 @@ mod tests {
             run(&["query-documents".into(), "run".into(), "report".into()]).await,
             2
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_commands_reject_invalid_arguments_before_connecting() {
+        for args in [
+            &["probe"][..],
+            &["probe", "-- draft"],
+            &["introspect", "crm", "--draft", "contract"],
+            &["introspect", "crm/../other", "--draft"],
+            &["jobs", "list", "--source", "--state", "queued"],
+            &["jobs", "get"],
+            &["jobs", "--limit", "201"],
+            &["reports"],
+            &["reports", "activity", "--hours", "0"],
+            &["reports", "drift", "--hours", "24"],
+            &["config", "--tenant", "other"],
+            &["apply", "-f", "draft.yaml", "--request-id"],
+            &["apply", "-f", "draft.yaml", "--request-id", "bad\nheader"],
+            &[
+                "apply",
+                "-f",
+                "draft.yaml",
+                "--via",
+                "server-console-shared",
+            ],
+            &["document-status", "files"],
+            &["verify-view", "pipeline", "--kind", "contract"],
+        ] {
+            let strings = args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
+            assert_eq!(run(&strings).await, 2, "{args:?}");
+        }
     }
 }

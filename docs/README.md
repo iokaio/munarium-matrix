@@ -113,7 +113,7 @@ Running, upgrading and recovering a deployment.
 | Document | What it covers |
 |---|---|
 | [Helm chart](../deploy/helm/munarium-matrix/README.md) | Deploy the roles beside Munarium Server; lockstep, credential references and egress. |
-| [Runbooks](ops/runbooks.md) | Resnapshot, retention and legal holds, and the circuit breaker, each with the reasoning that decides whether to act. |
+| [Runbooks](ops/runbooks.md) | Matrix console fallback commands, resnapshotting, retention and legal holds, and the circuit breaker. |
 | [Upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) | Migrations, pool sizing, Server lockstep, Confluence key rotation and operational changes. |
 | [Environment variables](../README.md#environment) | The configuration table in the repository README. |
 

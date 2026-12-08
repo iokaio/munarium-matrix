@@ -186,13 +186,28 @@ impl MatrixClient {
         Ok(v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false))
     }
 
+    pub async fn readyz(&self) -> Result<serde_json::Value> {
+        Self::send(self.req(reqwest::Method::GET, "/readyz")).await
+    }
+
     pub async fn apply(&self, yaml: &str) -> Result<ApplyResponse> {
-        Self::send(
-            self.req(reqwest::Method::POST, "/v1/assets")
-                .header("content-type", "text/yaml")
-                .body(yaml.to_string()),
-        )
-        .await
+        self.apply_with_request_id(yaml, None).await
+    }
+
+    /// Apply through the API with an optional journal correlation ID.
+    pub async fn apply_with_request_id(
+        &self,
+        yaml: &str,
+        request_id: Option<&str>,
+    ) -> Result<ApplyResponse> {
+        let mut request = self
+            .req(reqwest::Method::POST, "/v1/assets")
+            .header("content-type", "text/yaml")
+            .body(yaml.to_string());
+        if let Some(id) = request_id {
+            request = request.header("x-munarium-request-id", id);
+        }
+        Self::send(request).await
     }
 
     pub async fn validate(&self, yaml: &str) -> Result<ValidateResponse> {
@@ -255,22 +270,27 @@ impl MatrixClient {
     pub async fn verify_view(&self, view: &str) -> Result<VerifyResponse> {
         // A metric view first; a native data view when there is none by that
         // name. Any other failure is reported as it came.
-        match Self::send(self.req(
+        match self.verify_metric_view(view).await {
+            Ok(r) => Ok(r),
+            Err(e) if no_such_view(&e) => self.verify_data_view(view).await,
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn verify_metric_view(&self, view: &str) -> Result<VerifyResponse> {
+        Self::send(self.req(
             reqwest::Method::POST,
             &format!("/v1/metricviews/{view}/verify"),
         ))
         .await
-        {
-            Ok(r) => Ok(r),
-            Err(e) if no_such_view(&e) => {
-                Self::send(self.req(
-                    reqwest::Method::POST,
-                    &format!("/v1/dataviews/{view}/verify"),
-                ))
-                .await
-            }
-            Err(e) => Err(e),
-        }
+    }
+
+    pub async fn verify_data_view(&self, view: &str) -> Result<VerifyResponse> {
+        Self::send(self.req(
+            reqwest::Method::POST,
+            &format!("/v1/dataviews/{view}/verify"),
+        ))
+        .await
     }
 
     /// Enqueue a sync run, one job per authorization class.
@@ -461,7 +481,28 @@ impl MatrixClient {
     }
 
     pub async fn journal(&self, limit: usize) -> Result<JournalListResponse> {
-        Self::send(self.req(reqwest::Method::GET, &format!("/v1/journal?limit={limit}"))).await
+        self.journal_filtered(limit, None, None, false).await
+    }
+
+    pub async fn journal_filtered(
+        &self,
+        limit: usize,
+        kind: Option<&str>,
+        source: Option<&str>,
+        refusals: bool,
+    ) -> Result<JournalListResponse> {
+        let mut request = self
+            .req(reqwest::Method::GET, "/v1/journal")
+            .query(&[("limit", limit)]);
+        for (key, value) in [("kind", kind), ("source", source)] {
+            if let Some(value) = value {
+                request = request.query(&[(key, value)]);
+            }
+        }
+        if refusals {
+            request = request.query(&[("refusals", true)]);
+        }
+        Self::send(request).await
     }
 
     /// What Matrix resolved for this client's credentials: tenant, roles and
@@ -638,6 +679,18 @@ impl MatrixClient {
             reqwest::Method::POST,
             &format!("/v1/datasources/{source}/introspect"),
         ))
+        .await
+    }
+
+    /// Seed a contract from the schema the effective principal can see.
+    pub async fn introspect_contract_draft(&self, source: &str) -> Result<IntrospectResponse> {
+        Self::send(
+            self.req(
+                reqwest::Method::POST,
+                &format!("/v1/datasources/{source}/introspect"),
+            )
+            .query(&[("draft", "contract")]),
+        )
         .await
     }
 
