@@ -206,11 +206,18 @@ async fn enqueue_inner(
     ))
 }
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResetPassResponse {
+    pub(crate) asset_ref: String,
+    pub(crate) reset: bool,
+}
+
 pub(crate) async fn reset_pass(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<ResetPassResponse>, ApiError> {
     let caller = auth(&state, &headers).await?;
     let rid = crate::rest::request_id(&headers);
     let rec = crate::rest::op_record("reset_document_pass", rid.clone(), "api").source(&name);
@@ -224,7 +231,7 @@ async fn reset_pass_inner(
     caller: &crate::state::Caller,
     name: &str,
     request_id: Option<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<ResetPassResponse>, ApiError> {
     let asset = load_asset(state, &caller.tenant, name).await?;
     let key = DocumentSourceKey {
         tenant: caller.tenant.clone(),
@@ -245,9 +252,10 @@ async fn reset_pass_inner(
             )
             .await?;
     }
-    Ok(Json(
-        serde_json::json!({ "assetRef": key.asset_ref, "reset": reset }),
-    ))
+    Ok(Json(ResetPassResponse {
+        asset_ref: key.asset_ref,
+        reset,
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -424,11 +432,17 @@ pub(crate) async fn list_denials(
     Ok(Json(PendingDocumentDenials { events, next }))
 }
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct AcknowledgeResponse {
+    pub(crate) acknowledged: bool,
+    pub(crate) id: String,
+}
+
 pub(crate) async fn acknowledge_denial(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<AcknowledgeResponse>, ApiError> {
     let caller = auth(&state, &headers).await?;
     let rid = crate::rest::request_id(&headers);
     let rec = crate::rest::op_record("ack_document_denial", rid.clone(), "api").asset(&id);
@@ -442,7 +456,7 @@ async fn acknowledge_inner(
     caller: &crate::state::Caller,
     id: String,
     request_id: Option<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<AcknowledgeResponse>, ApiError> {
     if !id
         .strip_prefix("ddn-")
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
@@ -467,7 +481,10 @@ async fn acknowledge_inner(
             ),
         )
         .await?;
-    Ok(Json(serde_json::json!({ "id": id, "acknowledged": true })))
+    Ok(Json(AcknowledgeResponse {
+        id,
+        acknowledged: true,
+    }))
 }
 
 #[cfg(test)]

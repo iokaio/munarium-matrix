@@ -155,6 +155,10 @@ See [transport security](docs/security/transport.md).
 
 ### Fixed
 
+- The REST OpenAPI document now describes successful readiness, asset,
+  verification, promotion, rollback, enqueue, slice status and document
+  administration responses, including verbatim YAML on asset detail GETs.
+
 - A refused or failed job no longer stores its refusal message as its
   `run_id`; `run_id` names only the run the job opened. Migration 0018 moves
   messages that 1.5 wrote there into `error_message`.

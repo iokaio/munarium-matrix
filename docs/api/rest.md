@@ -58,6 +58,10 @@ Plain identity headers (`X-Forwarded-User`, `X-Forwarded-Email`,
 
 ## Registry — `control`
 
+Asset lists return JSON summaries. Asset detail GETs return the stored YAML
+verbatim as `text/yaml`. The OpenAPI document includes the response media types
+and JSON schemas for registry reads, apply and validation.
+
 Assets are **immutable once applied**. A correction is a new version; apply is
 idempotent by `name@version`, and re-applying identical bytes answers
 `unchanged: true` rather than minting a second version.

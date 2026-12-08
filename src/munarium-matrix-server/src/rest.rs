@@ -146,6 +146,11 @@ async fn healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true }))
 }
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct ReadyResponse {
+    pub(crate) ok: bool,
+}
+
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     if state.draining.load(std::sync::atomic::Ordering::Relaxed) {
         return (
@@ -156,7 +161,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     }
     // A role that owns no store work is still only ready when it can journal.
     if state.store.ready().await {
-        (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+        (StatusCode::OK, Json(ReadyResponse { ok: true })).into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,

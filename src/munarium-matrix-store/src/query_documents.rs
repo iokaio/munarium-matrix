@@ -2,6 +2,7 @@
 //! Durable, serialized reservations for query-document paths.
 
 use crate::{MatrixStore, Result, StoreError};
+pub use munarium_matrix_types::dto::QueryDocumentSliceStatus;
 
 /// The originally staged bytes and evidence metadata, kept across retries.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,16 +14,6 @@ pub struct StagedQueryDocument {
     pub fingerprint: String,
     pub body: Vec<u8>,
     pub metadata: serde_json::Value,
-    pub published: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct QueryDocumentSliceStatus {
-    pub slice: String,
-    pub job_id: Option<String>,
-    pub state: String,
-    pub refusal: Option<serde_json::Value>,
-    pub path: Option<String>,
     pub published: bool,
 }
 

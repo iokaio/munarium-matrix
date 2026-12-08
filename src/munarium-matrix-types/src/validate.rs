@@ -241,6 +241,7 @@ pub struct Finding {
     pub message: String,
     /// One-based YAML line, when the API can locate the finding in the input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = u64, required = false)]
     pub line: Option<u64>,
 }
 
