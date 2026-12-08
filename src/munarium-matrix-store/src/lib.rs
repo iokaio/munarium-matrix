@@ -41,6 +41,8 @@ pub enum StoreError {
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("{0}")]
     Conflict(String),
+    #[error("the reviewed state has changed")]
+    StaleReview,
     #[error("not found: {kind} '{id}'")]
     NotFound { kind: &'static str, id: String },
 }

@@ -125,17 +125,58 @@ impl MatrixStore {
     /// Abandon an active traversal without discarding item state or visit marks.
     /// The next traversal starts without a cursor and uses a fresh epoch.
     pub async fn reset_document_pass(&self, key: &DocumentSourceKey) -> Result<bool> {
+        self.reset_reviewed_pass(key, None).await
+    }
+
+    /// An optional enumeration id pins the reviewed traversal, even when a new
+    /// traversal has started for the same asset version.
+    pub async fn reset_reviewed_pass(
+        &self,
+        key: &DocumentSourceKey,
+        expected_id: Option<&str>,
+    ) -> Result<bool> {
+        let mut tx = self.pool().begin().await?;
+        if expected_id.is_some() {
+            let (name, version) = key.name_and_version()?;
+            lock_document_asset(&mut tx, &key.tenant, name).await?;
+            let latest = sqlx::query_scalar::<_, Option<i32>>(
+                "SELECT max(version) FROM matrix.assets
+                  WHERE tenant_id = $1 AND kind = 'DocumentSource' AND name = $2",
+            )
+            .bind(&key.tenant)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if latest != Some(version) {
+                return Ok(false);
+            }
+        }
         let affected = sqlx::query(
             "UPDATE matrix.document_source_cursors
              SET cursor = NULL, pending_cursor = NULL, enumeration_id = NULL, updated_at = now()
-             WHERE tenant_id = $1 AND asset_ref = $2 AND enumeration_id IS NOT NULL",
+             WHERE tenant_id = $1 AND asset_ref = $2 AND enumeration_id IS NOT NULL
+               AND ($3::text IS NULL OR enumeration_id = $3)",
         )
         .bind(&key.tenant)
         .bind(&key.asset_ref)
-        .execute(self.pool())
+        .bind(expected_id)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        tx.commit().await?;
         Ok(affected != 0)
+    }
+
+    pub async fn document_pass_id(&self, key: &DocumentSourceKey) -> Result<Option<String>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT enumeration_id FROM matrix.document_source_cursors
+              WHERE tenant_id = $1 AND asset_ref = $2",
+        )
+        .bind(&key.tenant)
+        .bind(&key.asset_ref)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.and_then(|(id,)| id))
     }
 
     /// Lock one asset version's checkpoint. This does not serialize against

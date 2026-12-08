@@ -117,18 +117,21 @@ fn view_only_requested(headers: &HeaderMap) -> bool {
 /// answer. A script reads the `Location` header and learns the same thing.
 fn admin_auth(state: &AppState, headers: &HeaderMap) -> Result<AdminCtx, Response> {
     let token = credential(headers);
-    match state.authenticate(token.as_deref()) {
-        Ok(caller) if caller.has_role("mgmt") || caller.disabled_mode => Ok(AdminCtx {
-            csrf: csrf_token(state, headers),
-            view_only: view_only_requested(headers),
-            caller,
-        }),
-        // `secure()` on the redirect too. A header set only on the pages that
-        // render is a header missing exactly where a redirect could be framed
-        // — found by the router-level test, which is why it is a router-level
-        // test.
-        _ => Err(secure(Redirect::to("/admin/login").into_response())),
+    // Apply the framing protection to authentication failures and redirects too.
+    let redirect = || secure(Redirect::to("/admin/login").into_response());
+    let caller = state
+        .authenticate(token.as_deref())
+        .map_err(|_| redirect())?;
+    crate::operator::check_expected_tenant(&caller, headers)
+        .map_err(|problem| secure(crate::rest::ApiError(problem).into_response()))?;
+    if !caller.has_role("mgmt") && !caller.disabled_mode {
+        return Err(redirect());
     }
+    Ok(AdminCtx {
+        csrf: csrf_token(state, headers),
+        view_only: view_only_requested(headers),
+        caller,
+    })
 }
 
 /// The **rw** credential an action form presents, per submission, never
@@ -419,6 +422,9 @@ async fn login_submit(
     }
     match state.authenticate(Some(form.token.trim())) {
         Ok(c) if c.has_role("mgmt") || c.disabled_mode => {
+            if let Err(problem) = crate::operator::check_expected_tenant(&c, &headers) {
+                return secure(crate::rest::ApiError(problem).into_response());
+            }
             // `Secure` is set when the request arrived over TLS. Behind ACA
             // ingress that is `X-Forwarded-Proto`, and behind nothing it is
             // absent — a `Secure` cookie on a plain-http loopback deployment

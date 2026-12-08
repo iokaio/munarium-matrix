@@ -10,7 +10,7 @@ use crate::{new_id, MatrixStore, Result};
 use chrono::{DateTime, Utc};
 use munarium_matrix_types::dto::JournalEntry;
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{PgExecutor, Postgres, QueryBuilder};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalRecord {
@@ -19,6 +19,10 @@ pub struct JournalRecord {
     pub asset_ref: Option<String>,
     pub asset_kind: Option<String>,
     pub request_id: Option<String>,
+    #[serde(default)]
+    pub decision_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
     pub actor: Option<String>,
     /// The operator's display claim (1.6.0). `None` for a static caller.
     #[serde(default)]
@@ -52,6 +56,8 @@ impl JournalRecord {
             asset_ref: None,
             asset_kind: None,
             request_id: None,
+            decision_id: None,
+            reason: None,
             actor: None,
             actor_display: None,
             via: None,
@@ -89,6 +95,12 @@ impl JournalRecord {
         self.request_id = s;
         self
     }
+    pub fn decision(mut self, id: &str, reason: Option<&str>) -> Self {
+        self.decision_id = Some(id.to_owned());
+        self.reason = reason.map(str::to_owned);
+        self
+    }
+
     pub fn actor(mut self, s: Option<String>) -> Self {
         self.actor = s;
         self
@@ -189,7 +201,7 @@ fn journal_select<'a>(
     limit: i64,
 ) -> QueryBuilder<'a, Postgres> {
     let mut sql = QueryBuilder::new(
-        "SELECT id, kind, source_name, asset_ref, asset_kind, request_id, actor, actor_display, via, outcome,
+        "SELECT id, kind, source_name, asset_ref, asset_kind, request_id, decision_id, reason, actor, actor_display, via, outcome,
                 refusal_code, rows_out, bytes_out, duration_ms, evidence_id, redacted,
                 j.created_at::text AS created_at, j.created_at AS cursor_at, source_ms, seal_ms
            FROM matrix.journal j WHERE j.tenant_id = ",
@@ -232,6 +244,14 @@ fn journal_select<'a>(
 
 impl MatrixStore {
     pub async fn journal(&self, tenant: &str, rec: JournalRecord) -> Result<String> {
+        Self::write_journal(self.pool(), tenant, rec).await
+    }
+
+    pub async fn write_journal<'e>(
+        executor: impl PgExecutor<'e>,
+        tenant: &str,
+        rec: JournalRecord,
+    ) -> Result<String> {
         let id = new_id("jrn");
         // Redaction describes request data. The console session reference
         // rides in the payload but is not request data, so it is decided
@@ -253,8 +273,8 @@ impl MatrixStore {
             "INSERT INTO matrix.journal
                (id, tenant_id, kind, source_name, asset_ref, request_id, actor, via, outcome,
                 refusal_class, refusal_code, rows_out, bytes_out, duration_ms, evidence_id,
-                payload_json, redacted, source_ms, seal_ms, actor_display, asset_kind)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
+                payload_json, redacted, source_ms, seal_ms, actor_display, asset_kind, decision_id, reason)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)",
         )
         .bind(&id)
         .bind(tenant)
@@ -277,7 +297,9 @@ impl MatrixStore {
         .bind(rec.seal_ms)
         .bind(&rec.actor_display)
         .bind(&rec.asset_kind)
-        .execute(self.pool())
+        .bind(&rec.decision_id)
+        .bind(&rec.reason)
+        .execute(executor)
         .await?;
         Ok(id)
     }
@@ -324,6 +346,8 @@ impl MatrixStore {
             asset_ref: Option<String>,
             asset_kind: Option<String>,
             request_id: Option<String>,
+            decision_id: Option<String>,
+            reason: Option<String>,
             actor: Option<String>,
             actor_display: Option<String>,
             via: Option<String>,
@@ -356,6 +380,8 @@ impl MatrixStore {
                         asset_ref: r.asset_ref,
                         asset_kind: r.asset_kind,
                         request_id: r.request_id,
+                        decision_id: r.decision_id,
+                        reason: r.reason,
                         actor: r.actor,
                         actor_display: r.actor_display,
                         via: r.via,

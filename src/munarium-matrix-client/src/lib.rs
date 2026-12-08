@@ -456,6 +456,7 @@ impl MatrixClient {
             )
             .json(&PromoteRequest {
                 decision_id: decision_id.to_string(),
+                expected_run: None,
                 actor: None,
                 reason: reason.map(str::to_string),
             }),
@@ -471,6 +472,8 @@ impl MatrixClient {
             )
             .json(&DecisionRequest {
                 decision_id: decision_id.to_string(),
+                reason: None,
+                expected_promotion: None,
             }),
         )
         .await
@@ -484,6 +487,8 @@ impl MatrixClient {
             )
             .json(&DecisionRequest {
                 decision_id: decision_id.to_string(),
+                reason: None,
+                expected_promotion: None,
             }),
         )
         .await

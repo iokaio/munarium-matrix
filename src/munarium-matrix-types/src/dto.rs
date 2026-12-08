@@ -46,6 +46,8 @@ impl Problem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ApplyResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<WhoAmIResponse>,
     /// `name@version`
     pub asset_ref: String,
     pub kind: String,
@@ -271,6 +273,10 @@ pub struct MappingRunResponse {
 /// explicit reveal is itself journaled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct JournalEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub id: String,
     pub kind: String,
     pub tenant: String,
@@ -504,15 +510,37 @@ pub struct DocumentSourceItemStatus {
 pub struct PromoteRequest {
     pub decision_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_run: Option<ExpectedPromotionRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Review the latest mapping version and completed run before promotion.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ExpectedPromotionRun {
+    pub mapping_version: i32,
+    pub run_id: String,
 }
 
 /// `POST /v1/mappings/{name}/demote` and `.../rollback`.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DecisionRequest {
     pub decision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_promotion: Option<ExpectedPromotion>,
+}
+
+/// Identity of the reviewed active row, scoped to the tenant and mapping.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ExpectedPromotion {
+    /// The promotion status response's promoted_version.
+    pub mapping_version: i32,
+    /// The promotion status response's promoted_at, copied verbatim.
+    pub promoted_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -573,6 +601,8 @@ pub struct GateHistory {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PromotionStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<WhoAmIResponse>,
     pub mapping: String,
     pub mode: String,
     pub promoted: bool,
@@ -615,6 +645,8 @@ pub struct MappingRun {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RollbackResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<WhoAmIResponse>,
     pub mapping: String,
     pub decision_id: String,
     pub superseded: u64,

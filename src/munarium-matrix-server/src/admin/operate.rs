@@ -317,6 +317,7 @@ pub async fn promote(
     let (admin, rw) = prepare!(state, headers, form, "mappings", "promote");
     let req = munarium_matrix_types::dto::PromoteRequest {
         decision_id: form.decision_id.trim().to_string(),
+        expected_run: None,
         reason: (!form.reason.trim().is_empty()).then(|| form.reason.trim().to_string()),
         actor: None,
     };
@@ -358,6 +359,8 @@ pub async fn demote(
     // system does not keep.
     let req = munarium_matrix_types::dto::DecisionRequest {
         decision_id: form.decision_id.trim().to_string(),
+        reason: None,
+        expected_promotion: None,
     };
     let panel = match crate::rest::op_demote(
         &state,

@@ -34,7 +34,11 @@ pub struct MatrixQuerySvc {
 
 impl MatrixQuerySvc {
     pub fn server(state: Arc<AppState>) -> MatrixQueryServer<Self> {
-        MatrixQueryServer::new(Self { state })
+        MatrixQueryServer::new(Self::new(state))
+    }
+
+    pub(crate) fn new(state: Arc<AppState>) -> Self {
+        Self { state }
     }
 }
 
@@ -63,6 +67,16 @@ fn metadata_str<'a, T>(req: &'a Request<T>, key: &str) -> Option<&'a str> {
     req.metadata().get(key).and_then(|v| v.to_str().ok())
 }
 
+fn authenticate<T>(state: &AppState, req: &Request<T>) -> Result<crate::state::Caller, Status> {
+    let bearer = metadata_str(req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
+    let caller = state
+        .authenticate(bearer)
+        .map_err(|p| Status::unauthenticated(p.detail))?;
+    crate::operator::check_expected_tenant(&caller, &req.metadata().clone().into_headers())
+        .map_err(|_| Status::permission_denied("tenant_mismatch"))?;
+    Ok(caller)
+}
+
 #[tonic::async_trait]
 impl MatrixQuery for MatrixQuerySvc {
     type ExecuteStream = Pin<Box<dyn Stream<Item = Result<ExecuteEvent, Status>> + Send>>;
@@ -76,11 +90,7 @@ impl MatrixQuery for MatrixQuerySvc {
                 "role does not serve query-document control",
             ));
         }
-        let bearer = metadata_str(&req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
-        let caller = self
-            .state
-            .authenticate(bearer)
-            .map_err(|p| Status::unauthenticated(p.detail))?;
+        let caller = authenticate(&self.state, &req)?;
         let request_id = metadata_str(&req, "x-munarium-request-id").map(String::from);
         let inner = req.into_inner();
         // The role check is journaled like REST's (1.6.0).
@@ -144,11 +154,7 @@ impl MatrixQuery for MatrixQuerySvc {
                 "role does not serve query-document control",
             ));
         }
-        let bearer = metadata_str(&req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
-        let caller = self
-            .state
-            .authenticate(bearer)
-            .map_err(|p| Status::unauthenticated(p.detail))?;
+        let caller = authenticate(&self.state, &req)?;
         let inner = req.into_inner();
         use pb::list_query_document_slices_response::Outcome;
         let outcome =
@@ -191,11 +197,7 @@ impl MatrixQuery for MatrixQuerySvc {
             )));
         }
 
-        let bearer = metadata_str(&req, "authorization").and_then(|v| v.strip_prefix("Bearer "));
-        let caller = self
-            .state
-            .authenticate(bearer)
-            .map_err(|p| Status::unauthenticated(p.detail))?;
+        let caller = authenticate(&self.state, &req)?;
         let request_id = metadata_str(&req, "x-munarium-request-id").map(String::from);
 
         let inner = req.into_inner();

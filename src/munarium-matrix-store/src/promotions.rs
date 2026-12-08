@@ -8,7 +8,8 @@
 //! run proposes nothing twice and a rollback knows what to restore.
 
 use crate::{MatrixStore, Result, StoreError};
-use sqlx::Row;
+use munarium_matrix_types::dto::ExpectedPromotion;
+use sqlx::{PgExecutor, Row};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Promotion {
@@ -87,7 +88,7 @@ impl MatrixStore {
                     proposals, nonconforming, ended_at::text
                FROM matrix.mapping_runs
               WHERE tenant_id = $1 AND mapping_name = $2 AND ended_at IS NOT NULL
-              ORDER BY ended_at DESC LIMIT 1",
+              ORDER BY ended_at DESC, id DESC LIMIT 1",
         )
         .bind(tenant)
         .bind(mapping)
@@ -172,12 +173,49 @@ impl MatrixStore {
         identity_precision: f64,
         value_conformance: f64,
     ) -> Result<()> {
+        self.promote_reviewed_mapping(
+            tenant,
+            mapping,
+            mapping_version,
+            decision_id,
+            actor,
+            reason,
+            identity_precision,
+            value_conformance,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_reviewed_mapping(
+        &self,
+        tenant: &str,
+        mapping: &str,
+        mapping_version: i32,
+        decision_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+        identity_precision: f64,
+        value_conformance: f64,
+        expected_run_id: Option<&str>,
+    ) -> Result<bool> {
         let r = sqlx::query(
             "INSERT INTO matrix.mapping_promotions
                (tenant_id, mapping_name, mapping_version, decision_id, actor, reason,
                 identity_precision, value_conformance)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-             ON CONFLICT DO NOTHING",
+             SELECT $1::text,$2::text,$3::integer,$4::text,$5::text,$6::text,$7::float8,$8::float8
+              WHERE $9::text IS NULL OR (
+                $3 = (SELECT max(version) FROM matrix.assets
+                       WHERE tenant_id = $1 AND kind = 'ClaimMapping' AND name = $2)
+                AND $9 = (SELECT id FROM matrix.mapping_runs
+                           WHERE tenant_id = $1 AND mapping_name = $2 AND ended_at IS NOT NULL
+                           ORDER BY ended_at DESC, id DESC LIMIT 1)
+                AND NOT EXISTS (SELECT 1 FROM matrix.mapping_promotions
+                                 WHERE tenant_id = $1 AND mapping_name = $2 AND demoted_at IS NULL)
+              )
+              ON CONFLICT DO NOTHING",
         )
         .bind(tenant)
         .bind(mapping)
@@ -187,10 +225,12 @@ impl MatrixStore {
         .bind(reason)
         .bind(identity_precision)
         .bind(value_conformance)
+        .bind(expected_run_id)
         .execute(self.pool())
         .await;
         match r {
-            Ok(res) if res.rows_affected() == 1 => Ok(()),
+            Ok(res) if res.rows_affected() == 1 => Ok(true),
+            Ok(_) if expected_run_id.is_some() => Ok(false),
             Ok(_) => Err(StoreError::Conflict(format!(
                 "mapping '{mapping}' already has an active promotion; demote it first"
             ))),
@@ -208,17 +248,53 @@ impl MatrixStore {
         mapping: &str,
         decision_id: &str,
     ) -> Result<bool> {
+        Self::close_promotion(self.pool(), tenant, mapping, decision_id, None).await
+    }
+
+    /// The update rechecks the reviewed row after waiting for any concurrent writer.
+    pub async fn close_promotion<'e>(
+        executor: impl PgExecutor<'e>,
+        tenant: &str,
+        mapping: &str,
+        decision_id: &str,
+        expected: Option<&ExpectedPromotion>,
+    ) -> Result<bool> {
         let r = sqlx::query(
             "UPDATE matrix.mapping_promotions
                 SET demoted_at = now(), demote_decision_id = $3
-              WHERE tenant_id = $1 AND mapping_name = $2 AND demoted_at IS NULL",
+              WHERE tenant_id = $1 AND mapping_name = $2 AND demoted_at IS NULL
+                AND ($4::integer IS NULL OR (mapping_version = $4 AND promoted_at::text = $5))",
         )
         .bind(tenant)
         .bind(mapping)
         .bind(decision_id)
-        .execute(self.pool())
+        .bind(expected.map(|p| p.mapping_version))
+        .bind(expected.map(|p| p.promoted_at.as_str()))
+        .execute(executor)
         .await?;
         Ok(r.rows_affected() == 1)
+    }
+
+    /// Hold the reviewed active row stable through the rollback and its journal write.
+    pub async fn lock_reviewed_promotion<'e>(
+        executor: impl PgExecutor<'e>,
+        tenant: &str,
+        mapping: &str,
+        expected: &ExpectedPromotion,
+    ) -> Result<bool> {
+        let matched = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM matrix.mapping_promotions
+              WHERE tenant_id = $1 AND mapping_name = $2 AND demoted_at IS NULL
+                AND mapping_version = $3 AND promoted_at::text = $4
+              FOR UPDATE",
+        )
+        .bind(tenant)
+        .bind(mapping)
+        .bind(expected.mapping_version)
+        .bind(&expected.promoted_at)
+        .fetch_optional(executor)
+        .await?;
+        Ok(matched.is_some())
     }
 
     pub async fn active_promotion(&self, tenant: &str, mapping: &str) -> Result<Option<Promotion>> {
@@ -248,17 +324,33 @@ impl MatrixStore {
     }
 
     pub async fn proposal_seen(&self, tenant: &str, key: &str) -> Result<Option<String>> {
+        Self::find_proposal(self.pool(), tenant, key).await
+    }
+
+    pub async fn find_proposal<'e>(
+        executor: impl PgExecutor<'e>,
+        tenant: &str,
+        key: &str,
+    ) -> Result<Option<String>> {
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT claim_id FROM matrix.claim_proposals WHERE tenant_id = $1 AND idempotency_key = $2",
         )
         .bind(tenant)
         .bind(key)
-        .fetch_optional(self.pool())
+        .fetch_optional(executor)
         .await?;
         Ok(row.map(|r| r.0))
     }
 
     pub async fn record_proposal(&self, tenant: &str, p: &ProposalRow) -> Result<()> {
+        Self::insert_proposal(self.pool(), tenant, p).await
+    }
+
+    pub async fn insert_proposal<'e>(
+        executor: impl PgExecutor<'e>,
+        tenant: &str,
+        p: &ProposalRow,
+    ) -> Result<()> {
         sqlx::query(
             "INSERT INTO matrix.claim_proposals
                (tenant_id, idempotency_key, mapping_ref, version_id, subject, property, value,
@@ -280,7 +372,7 @@ impl MatrixStore {
         .bind(&p.status)
         .bind(&p.row_key)
         .bind(&p.evidence_id)
-        .execute(self.pool())
+        .execute(executor)
         .await?;
         Ok(())
     }
@@ -288,6 +380,14 @@ impl MatrixStore {
     /// A mapping's proposals, oldest first — the input to a rollback.
     pub async fn proposals_for_mapping(
         &self,
+        tenant: &str,
+        mapping_ref: &str,
+    ) -> Result<Vec<ProposalRow>> {
+        Self::read_proposals(self.pool(), tenant, mapping_ref).await
+    }
+
+    pub async fn read_proposals<'e>(
+        executor: impl PgExecutor<'e>,
         tenant: &str,
         mapping_ref: &str,
     ) -> Result<Vec<ProposalRow>> {
@@ -301,7 +401,7 @@ impl MatrixStore {
         )
         .bind(tenant)
         .bind(mapping_ref)
-        .fetch_all(self.pool())
+        .fetch_all(executor)
         .await?;
         Ok(rows
             .into_iter()
@@ -330,6 +430,15 @@ impl MatrixStore {
         idempotency_key: &str,
         rollback_claim_id: &str,
     ) -> Result<()> {
+        Self::set_rolled_back(self.pool(), tenant, idempotency_key, rollback_claim_id).await
+    }
+
+    pub async fn set_rolled_back<'e>(
+        executor: impl PgExecutor<'e>,
+        tenant: &str,
+        idempotency_key: &str,
+        rollback_claim_id: &str,
+    ) -> Result<()> {
         sqlx::query(
             "UPDATE matrix.claim_proposals SET rolled_back_by = $3
               WHERE tenant_id = $1 AND idempotency_key = $2",
@@ -337,7 +446,7 @@ impl MatrixStore {
         .bind(tenant)
         .bind(idempotency_key)
         .bind(rollback_claim_id)
-        .execute(self.pool())
+        .execute(executor)
         .await?;
         Ok(())
     }

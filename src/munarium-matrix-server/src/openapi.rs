@@ -25,7 +25,7 @@ fn schemas() -> serde_json::Value {
             ); )*
         };
     }
-    use crate::document_sources::{AcknowledgeResponse, ResetPassResponse};
+    use crate::document_sources::{AcknowledgeResponse, DocumentPassStatus, ResetPassResponse};
     use crate::rest::ReadyResponse;
     use munarium_matrix_types::dto::*;
     use munarium_matrix_types::validate::Finding;
@@ -44,6 +44,7 @@ fn schemas() -> serde_json::Value {
         ReadyResponse,
         ResetPassResponse,
         AcknowledgeResponse,
+        DocumentPassStatus,
         QueryDocumentSlices,
         QueryDocumentSliceStatus,
         DocumentSourceItemStatus,
@@ -61,6 +62,10 @@ fn schemas() -> serde_json::Value {
         VersionResponse,
         WhoAmIResponse,
         PromotionGates,
+        PromoteRequest,
+        DecisionRequest,
+        ExpectedPromotion,
+        ExpectedPromotionRun,
         PromotionStatus,
         MappingRun,
         GateHistory,
@@ -124,8 +129,14 @@ fn yaml_response() -> serde_json::Value {
     })
 }
 
+fn json_request(schema: &str) -> serde_json::Value {
+    json!({ "required": true, "content": { "application/json": {
+        "schema": { "$ref": format!("#/components/schemas/{schema}") }
+    } } })
+}
+
 pub fn document() -> serde_json::Value {
-    json!({
+    let mut document = json!({
       "openapi": "3.1.0",
       "info": {
         "title": "munarium-matrix",
@@ -140,6 +151,15 @@ pub fn document() -> serde_json::Value {
         "securitySchemes": {
           "bearer": { "type": "http", "scheme": "bearer" }
         },
+        "parameters": { "ExpectedTenant": {
+          "name": "X-Munarium-Expected-Tenant", "in": "header", "required": false,
+          "description": "Refuse with 403 tenant_mismatch if the credential belongs to a different tenant.",
+          "schema": { "type": "string" }
+        }, "ExpectedAssetVersion": {
+          "name": "X-Munarium-Expected-Asset-Version", "in": "header", "required": false,
+          "description": "Latest reviewed version of the asset being applied. Use zero if absent.",
+          "schema": { "type": "integer", "format": "int32", "minimum": 0 }
+        } },
         "schemas": schemas()
       },
       "security": [{ "bearer": [] }],
@@ -214,9 +234,16 @@ pub fn document() -> serde_json::Value {
             "responses": { "200": { "description": "a page of skipped source items", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DocumentSkipPage" } } } }, "403": { "description": "management role required" } }
           }
         },
+        "/v1/document-sources/{name}/pass": {
+          "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+          "get": { "summary": "Read the active enumeration identity for a document source (mgmt)", "responses": { "200": json_response("active pass", "DocumentPassStatus") } }
+        },
         "/v1/document-sources/{name}/reset-pass": {
           "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
-          "post": { "summary": "Reset an active document enumeration pass (mgmt)", "responses": { "200": json_response("asset reference and whether an active pass was reset", "ResetPassResponse"), "403": { "description": "management role required" }, "404": { "description": "document source not found" } } }
+          "post": { "summary": "Reset an active document enumeration pass (mgmt)", "parameters": [
+              { "name": "expectedAssetRef", "in": "query", "schema": { "type": "string" } },
+              { "name": "expectedEnumerationId", "in": "query", "schema": { "type": "string" } }
+            ], "responses": { "200": json_response("asset reference and whether an active pass was reset", "ResetPassResponse"), "403": { "description": "management role required" }, "404": { "description": "document source not found" }, "409": { "description": "stale_review" } } }
         },
         "/v1/document-denials": {
           "get": { "summary": "List pending document denials (mgmt)",
@@ -290,16 +317,54 @@ pub fn document() -> serde_json::Value {
         "/v1/contracts/{name}/execute": { "post": { "summary": "Execute a verified query contract against a QueryIntent (query role). Returns an EvidenceBlock, or a typed Refusal as problem+json.", "responses": { "200": { "description": "evidence block" }, "403": { "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)" }, "422": { "description": "not covered: undeclared parameter, dialect or operation" }, "429": { "description": "budget exhausted" }, "503": { "description": "source unavailable" } } } },
         "/v1/mappings/{name}/promotion": { "get": { "summary": "Where a mapping stands against the promotion gates (control role)", "responses": { "200": json_response("status", "PromotionStatus") } } },
         "/v1/mappings/{name}/gate-history": { "get": { "summary": "Gate values per run over time, against the CURRENT thresholds (control role).", "responses": { "200": { "description": "gate history", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GateHistory" } } } } } } },
-        "/v1/mappings/{name}/promote": { "post": { "summary": "Promote a mapping to authoritative under a recorded decision; every gate is checked here (control role, rw)", "responses": { "200": json_response("promoted", "PromotionStatus"), "409": { "description": "already promoted" }, "422": { "description": "a gate did not clear; the refusal names it and the numbers" } } } },
-        "/v1/mappings/{name}/demote": { "post": { "summary": "Stop a mapping writing canon, effective on the next poll (control role, rw)", "responses": { "200": json_response("demoted", "PromotionStatus"), "422": { "description": "no active promotion" } } } },
-        "/v1/mappings/{name}/rollback": { "post": { "summary": "Supersede every claim the mapping proposed with its prior value, under a decision; append-only (control role, rw)", "responses": { "200": json_response("counts", "RollbackResponse") } } },
+        "/v1/mappings/{name}/promote": { "post": { "summary": "Promote a mapping to authoritative under a recorded decision; every gate is checked here (control role, rw)", "requestBody": json_request("PromoteRequest"), "responses": { "200": json_response("promoted", "PromotionStatus"), "409": { "description": "already promoted, or stale_review when expected_run is supplied" }, "422": { "description": "a gate did not clear; the refusal names it and the numbers" } } } },
+        "/v1/mappings/{name}/demote": { "post": { "summary": "Stop a mapping writing canon, effective on the next poll (control role, rw)", "requestBody": json_request("DecisionRequest"), "responses": { "200": json_response("demoted", "PromotionStatus"), "409": { "description": "stale_review" }, "422": { "description": "no active promotion" } } } },
+        "/v1/mappings/{name}/rollback": { "post": { "summary": "Supersede every claim the mapping proposed with its prior value, under a decision; append-only (control role, rw)", "requestBody": json_request("DecisionRequest"), "responses": { "200": json_response("counts", "RollbackResponse"), "409": { "description": "stale_review" } } } },
         "/v1/contracts/{name}/verify": { "post": { "summary": "Run the contract’s verified questions — its regression suite (query role)", "responses": { "200": json_response("per-question outcomes; `failed` is non-zero when any moved", "VerifyResponse"), "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } },
         "/v1/metricviews/{name}/execute": { "post": { "summary": "Execute a `kind: semantic` QueryIntent against a metric view (query role): MEASURE() SQL compiled from the asset’s closed lists, gated on the fingerprint the last passing verify recorded. Returns an EvidenceBlock, or a typed Refusal as problem+json.", "responses": { "200": { "description": "evidence block" }, "403": { "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)" }, "422": { "description": "metric_not_covered, or metric_view_changed / no passing verification on record" }, "429": { "description": "budget exhausted" }, "503": { "description": "source unavailable" } } } },
         "/v1/metricviews/{name}/verify": { "post": { "summary": "Run the metric view’s verified questions under the definition the source reports now, and record that definition’s fingerprint (rw)", "responses": { "200": json_response("per-question outcomes plus `fingerprint`; `failed` is non-zero when any moved", "VerifyResponse"), "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } },
         "/v1/dataviews/{name}/execute": { "post": { "summary": "Execute a `kind: semantic` QueryIntent against a native data view (query role): the declared aggregates over one fact table, gated on the table definition’s verified fingerprint.", "responses": { "200": { "description": "evidence block" }, "403": { "description": "the session dominates no authorization class, or the permitted classes tie at the highest access level (class_selection_ambiguous)" }, "422": { "description": "metric_not_covered, or metric_view_changed / no passing verification on record" }, "429": { "description": "budget exhausted" }, "503": { "description": "source unavailable" } } } },
         "/v1/dataviews/{name}/verify": { "post": { "summary": "Run the data view’s verified questions and record the table definition’s fingerprint (rw)", "responses": { "200": json_response("per-question outcomes plus `fingerprint`", "VerifyResponse"), "403": { "description": "the source’s authorization classes tie at the highest access level (class_selection_ambiguous), or no class can be used" } } } }
       }
-    })
+    });
+    for (path, spec) in document["paths"].as_object_mut().expect("paths object") {
+        if path.starts_with("/v1/") || path == "/mcp" {
+            let spec = spec.as_object_mut().expect("path object");
+            let parameters = spec.entry("parameters").or_insert_with(|| json!([]));
+            parameters
+                .as_array_mut()
+                .expect("path parameters")
+                .push(json!({ "$ref": "#/components/parameters/ExpectedTenant" }));
+            if matches!(
+                path.as_str(),
+                "/v1/assets"
+                    | "/v1/datasources"
+                    | "/v1/document-sources"
+                    | "/v1/contracts"
+                    | "/v1/query-documents"
+                    | "/v1/metricviews"
+                    | "/v1/dataviews"
+                    | "/v1/mappings"
+            ) {
+                let post = spec.get_mut("post").expect("asset apply operation");
+                post["parameters"] =
+                    json!([{ "$ref": "#/components/parameters/ExpectedAssetVersion" }]);
+                post["responses"]["409"] =
+                    json!({ "description": "immutable version conflict or stale_review" });
+            }
+            for method in ["get", "post"] {
+                if let Some(op) = spec.get_mut(method) {
+                    let status = &mut op["responses"]["403"];
+                    let description = status["description"].as_str().map_or_else(
+                        || "tenant_mismatch".into(),
+                        |text| format!("{text}; or tenant_mismatch"),
+                    );
+                    status["description"] = json!(description);
+                }
+            }
+        }
+    }
+    document
 }
 
 #[cfg(test)]
@@ -634,7 +699,8 @@ mod tests {
         check("post", "/v1/mappings/{name}/run", "200", job);
         let reset = json!(ResetPassResponse {
             asset_ref: "demo@1".into(),
-            reset: false
+            reset: false,
+            principal: None,
         });
         assert_eq!(reset, json!({"assetRef": "demo@1", "reset": false}));
         check(
@@ -649,7 +715,8 @@ mod tests {
             "200",
             json!(AcknowledgeResponse {
                 id: "demo-denial".into(),
-                acknowledged: true
+                acknowledged: true,
+                principal: None,
             }),
         );
     }

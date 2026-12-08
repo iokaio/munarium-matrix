@@ -76,6 +76,10 @@ Tool names are `<kind>.<asset name>` — `contract.open-pipeline-by-region`,
 an escaping rule, because an asset name is already lowercase with no dots and
 `metadata.name` enforces it.
 
+Set `X-Munarium-Expected-Tenant` to require an exact match with the credential's
+tenant. Matrix returns HTTP `403 tenant_mismatch` before dispatching the MCP
+method if the value differs or appears more than once.
+
 ## Use
 
 ```bash

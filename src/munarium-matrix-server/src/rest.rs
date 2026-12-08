@@ -66,6 +66,7 @@ impl From<munarium_matrix_store::StoreError> for ApiError {
                 Problem::new("not-found", 404, "not found", format!("{kind} '{id}'"))
             }
             E::Conflict(m) => Problem::new("conflict", 409, "conflict", m),
+            E::StaleReview => stale_review(),
             other => Problem::new("storage", 500, "storage error", other.to_string()),
         })
     }
@@ -90,6 +91,16 @@ impl From<Refusal> for ApiError {
         p.refusal = serde_json::to_value(&r).ok();
         ApiError(p)
     }
+}
+
+pub(crate) fn stale_review() -> Problem {
+    let mut error: ApiError = Refusal::invalid(
+        "stale_review",
+        "the reviewed state has changed; review the current state and try again",
+    )
+    .into();
+    error.0.status = 409;
+    error.0
 }
 
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -195,8 +206,12 @@ async fn whoami(
     headers: HeaderMap,
 ) -> ApiResult<Json<WhoAmIResponse>> {
     let caller = auth(&state, &headers).await?;
+    Ok(Json(principal(&caller, VIA_API)))
+}
+
+pub(crate) fn principal(caller: &Caller, via: &str) -> WhoAmIResponse {
     let via = caller
-        .stamp(JournalRecord::new("whoami", "ok").via(VIA_API))
+        .stamp(JournalRecord::new("whoami", "ok").via(via))
         .via
         .unwrap_or_else(|| VIA_API.to_string());
     let roles = if caller.disabled_mode {
@@ -204,7 +219,7 @@ async fn whoami(
     } else {
         caller.roles.iter().cloned().collect()
     };
-    Ok(Json(WhoAmIResponse {
+    WhoAmIResponse {
         tenant: caller.tenant.clone(),
         roles,
         operator: caller.operator.is_some(),
@@ -214,7 +229,7 @@ async fn whoami(
         actor: caller.actor(),
         via,
         auth_disabled: caller.disabled_mode,
-    }))
+    }
 }
 
 async fn openapi_json() -> Json<serde_json::Value> {
@@ -291,10 +306,34 @@ async fn apply_asset(
     let caller = auth(&state, &headers).await?;
     let rid = request_id(&headers);
     let rec = op_record("apply", rid.clone(), VIA_API);
-    checked(&state, &caller, caller.require_rw(), rec).await?;
-    op_apply_asset(&state, &caller, &yaml, rid, VIA_API)
+    checked(&state, &caller, caller.require_rw(), rec.clone()).await?;
+    let review = parse_expected_asset_version(&headers).map_err(ApiError::from);
+    let expected_version = journal_on_error(&state, &caller, rec, review).await?;
+    op_apply_asset(&state, &caller, &yaml, rid, VIA_API, expected_version)
         .await
         .map(Json)
+}
+
+pub(crate) const EXPECTED_ASSET_VERSION_HEADER: &str = "x-munarium-expected-asset-version";
+
+fn parse_expected_asset_version(headers: &HeaderMap) -> Result<Option<i32>, Problem> {
+    let mut values = headers.get_all(EXPECTED_ASSET_VERSION_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let parsed = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok());
+    match parsed {
+        Some(version) if version >= 0 && values.next().is_none() => Ok(Some(version)),
+        _ => Err(Problem::new(
+            "asset-invalid",
+            400,
+            "invalid expected asset version",
+            "X-Munarium-Expected-Asset-Version must be one nonnegative version number",
+        )),
+    }
 }
 
 /// The body `/v1` and the admin console share. See [`op_probe`].
@@ -309,6 +348,7 @@ pub(crate) async fn op_apply_asset(
     yaml: &str,
     request_id: Option<String>,
     via: &str,
+    expected_version: Option<i32>,
 ) -> ApiResult<ApplyResponse> {
     let mut rec = op_record("apply", request_id.clone(), via);
     // Name the asset on a refused row when the YAML parses far enough to say
@@ -316,7 +356,7 @@ pub(crate) async fn op_apply_asset(
     if let Ok(asset) = parse_asset(yaml) {
         rec = rec.asset(asset.kind(), asset.asset_ref());
     }
-    let result = apply_asset_inner(state, caller, yaml, request_id, via).await;
+    let result = apply_asset_inner(state, caller, yaml, request_id, via, expected_version).await;
     journal_on_error(state, caller, rec, result).await
 }
 
@@ -326,6 +366,7 @@ async fn apply_asset_inner(
     yaml: &str,
     request_id: Option<String>,
     via: &str,
+    expected_version: Option<i32>,
 ) -> ApiResult<ApplyResponse> {
     let yaml = yaml.to_string();
     let asset = parse_asset(&yaml)
@@ -347,7 +388,7 @@ async fn apply_asset_inner(
 
     let outcome = state
         .store
-        .apply_asset(&caller.tenant, &asset, &yaml)
+        .apply_reviewed_asset(&caller.tenant, &asset, &yaml, expected_version)
         .await?;
     let _ = state
         .store
@@ -366,6 +407,7 @@ async fn apply_asset_inner(
         &[("kind", asset.kind())],
     );
     Ok(ApplyResponse {
+        principal: Some(principal(caller, via)),
         asset_ref: outcome.asset_ref,
         kind: outcome.kind,
         unchanged: outcome.unchanged,
@@ -1790,6 +1832,7 @@ pub(crate) async fn op_promotion_status(
     let promotion = state.store.active_promotion(&caller.tenant, name).await?;
     let run = state.store.latest_mapping_run(&caller.tenant, name).await?;
     Ok(PromotionStatus {
+        principal: None,
         mapping: mapping.metadata.asset_ref(),
         mode: format!("{:?}", mapping.spec.mode).to_lowercase(),
         promoted: promotion
@@ -1919,7 +1962,9 @@ pub(crate) async fn op_promote(
     // Read back after the commit and outside the journaled body: the
     // promote is already journaled `ok`, so a failed read must not add a
     // `failed` row for the same operation.
-    op_promotion_status(state, caller, name).await
+    let mut status = op_promotion_status(state, caller, name).await?;
+    status.principal = Some(principal(caller, via));
+    Ok(status)
 }
 
 async fn promote_inner(
@@ -1939,6 +1984,13 @@ async fn promote_inner(
         .into());
     }
     let mapping = load_mapping(state, &caller.tenant, &name).await?;
+    if req
+        .expected_run
+        .as_ref()
+        .is_some_and(|expected| expected.mapping_version != mapping.metadata.version as i32)
+    {
+        return Err(stale_review().into());
+    }
     if mapping.spec.mode != munarium_matrix_types::assets::MappingMode::Authoritative {
         return Err(Refusal::not_covered(format!(
             "mapping '{}' declares mode {:?}; only an asset that declares \
@@ -1960,14 +2012,21 @@ async fn promote_inner(
     let run = state
         .store
         .latest_mapping_run(&caller.tenant, &name)
-        .await?
-        .ok_or_else(|| {
-            Refusal::not_covered(format!(
-                "mapping '{}' has no completed reconcile run; run it in shadow first so \
+        .await?;
+    if req
+        .expected_run
+        .as_ref()
+        .is_some_and(|expected| run.as_ref().is_none_or(|run| run.run_id != expected.run_id))
+    {
+        return Err(stale_review().into());
+    }
+    let run = run.ok_or_else(|| {
+        Refusal::not_covered(format!(
+            "mapping '{}' has no completed reconcile run; run it in shadow first so \
                  the gates have something to measure",
-                mapping.metadata.asset_ref()
-            ))
-        })?;
+            mapping.metadata.asset_ref()
+        ))
+    })?;
     if run.state != "ok" || run.observations == 0 {
         return Err(Refusal::not_covered(format!(
             "the latest run ({}) ended '{}' with {} observations; promotion needs a \
@@ -2010,9 +2069,9 @@ async fn promote_inner(
         .into());
     }
     let actor = promotion_actor(state.operator.is_some(), caller, req);
-    state
+    let promoted = state
         .store
-        .promote_mapping(
+        .promote_reviewed_mapping(
             &caller.tenant,
             &name,
             mapping.metadata.version as i32,
@@ -2021,12 +2080,19 @@ async fn promote_inner(
             req.reason.as_deref(),
             gates.identity_precision,
             gates.value_conformance,
+            req.expected_run
+                .as_ref()
+                .map(|expected| expected.run_id.as_str()),
         )
         .await?;
+    if !promoted {
+        return Err(stale_review().into());
+    }
     journal_outcome(
         state,
         caller,
         JournalRecord::new("promote", "ok")
+            .decision(&req.decision_id, req.reason.as_deref())
             .asset("ClaimMapping", mapping.metadata.asset_ref())
             .request(request_id)
             .actor(Some(actor))
@@ -2085,7 +2151,9 @@ pub(crate) async fn op_demote(
     // Read back after the commit and outside the journaled body: the
     // demote is already journaled `ok`, so a failed read must not add a
     // `failed` row for the same operation.
-    op_promotion_status(state, caller, name).await
+    let mut status = op_promotion_status(state, caller, name).await?;
+    status.principal = Some(principal(caller, via));
+    Ok(status)
 }
 
 async fn demote_inner(
@@ -2100,26 +2168,47 @@ async fn demote_inner(
     if req.decision_id.trim().is_empty() {
         return Err(Refusal::invalid("decision_required", "a demotion needs a decision id").into());
     }
-    load_mapping(state, &caller.tenant, &name).await?;
-    let closed = state
+    if req.expected_promotion.is_none() {
+        load_mapping(state, &caller.tenant, &name).await?;
+    }
+    let mut tx = state
         .store
-        .demote_mapping(&caller.tenant, &name, &req.decision_id)
-        .await?;
+        .pool()
+        .begin()
+        .await
+        .map_err(munarium_matrix_store::StoreError::from)?;
+    let closed = munarium_matrix_store::MatrixStore::close_promotion(
+        &mut *tx,
+        &caller.tenant,
+        &name,
+        &req.decision_id,
+        req.expected_promotion.as_ref(),
+    )
+    .await?;
     if !closed {
+        if req.expected_promotion.is_some() {
+            return Err(stale_review().into());
+        }
         return Err(Refusal::not_covered(format!(
             "mapping '{name}' has no active promotion to demote"
         ))
         .into());
     }
-    journal_outcome(
-        state,
-        caller,
-        JournalRecord::new("demote", "ok")
-            .asset("ClaimMapping", &name)
-            .request(request_id)
-            .via(via),
+    munarium_matrix_store::MatrixStore::write_journal(
+        &mut *tx,
+        &caller.tenant,
+        caller.stamp(
+            JournalRecord::new("demote", "ok")
+                .asset("ClaimMapping", &name)
+                .request(request_id)
+                .decision(&req.decision_id, req.reason.as_deref())
+                .via(via),
+        ),
     )
-    .await;
+    .await?;
+    tx.commit()
+        .await
+        .map_err(munarium_matrix_store::StoreError::from)?;
     Ok(())
 }
 
@@ -2150,48 +2239,94 @@ async fn rollback_inner(
     if req.decision_id.trim().is_empty() {
         return Err(Refusal::invalid("decision_required", "a rollback needs a decision id").into());
     }
-    let mapping = load_mapping(state, &caller.tenant, &name).await?;
+    use munarium_matrix_store::{MatrixStore, StoreError};
+
+    // Asset versions are immutable. Resolve the reviewed version before taking
+    // a connection for the row lock, and report stale first if the row changed.
+    let reviewed_ref = req
+        .expected_promotion
+        .as_ref()
+        .map(|expected| format!("{name}@{}", expected.mapping_version));
+    let mapping = load_mapping(
+        state,
+        &caller.tenant,
+        reviewed_ref.as_deref().unwrap_or(&name),
+    )
+    .await;
+    let mut tx = if let Some(expected) = &req.expected_promotion {
+        let mut review = state.store.pool().begin().await.map_err(StoreError::from)?;
+        if !MatrixStore::lock_reviewed_promotion(&mut *review, &caller.tenant, &name, expected)
+            .await?
+        {
+            return Err(stale_review().into());
+        }
+        Some(review)
+    } else {
+        None
+    };
+    let mapping = mapping?;
     let mapping_ref = mapping.metadata.asset_ref();
     let server = crate::runtime::open_server_client(state)?;
-    let rows = state
-        .store
-        .proposals_for_mapping(&caller.tenant, &mapping_ref)
-        .await?;
+    let rows = match &mut tx {
+        Some(tx) => MatrixStore::read_proposals(&mut **tx, &caller.tenant, &mapping_ref).await?,
+        None => {
+            state
+                .store
+                .proposals_for_mapping(&caller.tenant, &mapping_ref)
+                .await?
+        }
+    };
     let records: Vec<munarium_matrix_workers::ProposalRecord> = rows
         .iter()
         .filter(|r| r.rolled_back_by.is_none() && r.claim_type != "correction")
         .map(crate::proposals::to_record)
         .collect();
-    let ledger = crate::proposals::StoreLedger { state };
-    let out = munarium_matrix_workers::rollback(
-        server.as_ref(),
-        &munarium_matrix_workers::RollbackRequest {
-            tenant: &caller.tenant,
-            source_id: &mapping.spec.source,
-            mapping_ref: &mapping_ref,
-            decision_id: &req.decision_id,
-            proposals: &records,
-            ledger: &ledger,
-        },
-    )
-    .await?;
-    for (original_key, rollback_claim) in &out.items {
+    let out = {
+        let transaction = tx.as_mut().map(tokio::sync::Mutex::new);
+        let ledger = crate::proposals::StoreLedger {
+            state,
+            transaction: transaction.as_ref(),
+        };
+        munarium_matrix_workers::rollback(
+            server.as_ref(),
+            &munarium_matrix_workers::RollbackRequest {
+                tenant: &caller.tenant,
+                source_id: &mapping.spec.source,
+                mapping_ref: &mapping_ref,
+                decision_id: &req.decision_id,
+                proposals: &records,
+                ledger: &ledger,
+            },
+        )
+        .await?
+    };
+    let record = JournalRecord::new("rollback", "ok")
+        .asset("ClaimMapping", &mapping_ref)
+        .request(request_id(headers))
+        .decision(&req.decision_id, req.reason.as_deref())
+        .via(VIA_API)
+        .rows(out.superseded as usize);
+    if let Some(mut tx) = tx {
+        for (original_key, rollback_claim) in &out.items {
+            MatrixStore::set_rolled_back(&mut *tx, &caller.tenant, original_key, rollback_claim)
+                .await?;
+        }
+        MatrixStore::write_journal(&mut *tx, &caller.tenant, caller.stamp(record)).await?;
+        tx.commit().await.map_err(StoreError::from)?;
+    } else {
+        for (original_key, rollback_claim) in &out.items {
+            state
+                .store
+                .mark_rolled_back(&caller.tenant, original_key, rollback_claim)
+                .await?;
+        }
         state
             .store
-            .mark_rolled_back(&caller.tenant, original_key, rollback_claim)
+            .journal(&caller.tenant, caller.stamp(record))
             .await?;
     }
-    journal_outcome(
-        state,
-        caller,
-        JournalRecord::new("rollback", "ok")
-            .asset("ClaimMapping", &mapping_ref)
-            .request(request_id(headers))
-            .via("api")
-            .rows(out.superseded as usize),
-    )
-    .await;
     Ok(Json(RollbackResponse {
+        principal: Some(principal(caller, VIA_API)),
         mapping: mapping_ref,
         decision_id: req.decision_id,
         superseded: out.superseded,
@@ -2231,6 +2366,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 get(list_document_sources).post(apply_asset),
             )
             .route("/v1/document-sources/{name}", get(get_document_source))
+            .route(
+                "/v1/document-sources/{name}/pass",
+                get(crate::document_sources::pass_status),
+            )
             .route(
                 "/v1/document-sources/{name}/status",
                 get(crate::document_sources::item_status),
@@ -2484,6 +2623,7 @@ mod tests {
     fn a_promotion_by_an_operator_cannot_name_someone_else() {
         let req = PromoteRequest {
             decision_id: "d-1".into(),
+            expected_run: None,
             actor: Some("somebody-else".into()),
             reason: None,
         };
