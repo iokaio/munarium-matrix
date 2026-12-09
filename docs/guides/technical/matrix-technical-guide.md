@@ -905,6 +905,15 @@ negotiates TLS 1.2 with Microsoft SQL Server. See
 Use SQL Server `TrustServerCertificate` and warehouse settings that skip
 certificate verification only in isolated development.
 
+Matrix always verifies certificates on HTTPS connections to Server and the
+operator issuer. There is no setting to skip verification. Operators supply
+source connection strings, and Matrix passes certificate options such as
+`TrustServerCertificate=true` for SQL Server or a warehouse driver's
+skip-verification setting through to the driver unchanged. On 8 December 2026,
+the maintainer decided to keep these overrides available in 1.6.0. Use a trusted
+certificate or a private CA for the source. Any override is the operator's
+responsibility.
+
 ### 12.4 Evidence and refusal privacy
 
 Server deliberately does not forward Matrix's operator-oriented refusal detail

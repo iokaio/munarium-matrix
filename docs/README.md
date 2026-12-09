@@ -113,8 +113,8 @@ Running, upgrading and recovering a deployment.
 | Document | What it covers |
 |---|---|
 | [Helm chart](../deploy/helm/munarium-matrix/README.md) | Deploy the roles beside Munarium Server; lockstep, credential references and egress. |
-| [Upgrade to 1.6](ops/upgrade-1.6.md) | Server-first upgrade, console removal, and direct Matrix operation. |
 | [Runbooks](ops/runbooks.md) | Direct Matrix commands, resnapshotting, retention and legal holds, and the circuit breaker. |
+| [Upgrade from 1.5 to 1.6](ops/upgrade-1.6.md) | TLS by default, Server lockstep, database migrations, and the move to Server's console. |
 | [Upgrade from 1.0 to 1.5](ops/upgrade-1.5.md) | Migrations, pool sizing, Server lockstep, Confluence key rotation and operational changes. |
 | [Environment variables](../README.md#environment) | The configuration table in the repository README. |
 

@@ -13,6 +13,14 @@ job is claimed. Supply a certificate and key, or set the explicit opt-outs
 See [transport security](docs/security/transport.md) and the
 [1.6 upgrade guide](docs/ops/upgrade-1.6.md).
 
+Matrix verifies certificates on HTTPS connections to Server and the operator
+issuer without a verification override. Matrix passes certificate settings in
+operator-supplied source connection strings, such as SQL Server
+`TrustServerCertificate=true` or a warehouse driver's skip-verification
+setting, through to the driver unchanged. On 8 December 2026, the maintainer
+decided to keep these overrides available in 1.6.0. Use a trusted certificate
+or a private CA for the source. Any override is the operator's responsibility.
+
 `mxctl` now defaults to `https://localhost:8180`. Set
 `MUNARIUM_MATRIX_URL` explicitly for a plaintext listener.
 
