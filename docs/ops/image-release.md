@@ -48,8 +48,8 @@ The [release run](https://github.com/iokaio/munarium-matrix/actions/runs/4824608
 tag and signing identity. Pair Matrix with Server 1.6.0 using the
 [upgrade guide](upgrade-1.6.md).
 
-The [client release run](https://github.com/iokaio/munarium-clients-publish/actions/runs/48248921986) published the Python and .NET packages.
-The Java 1.6.0 package awaits the maintainer's publication in the Central Portal.
+The Python, .NET and Java 1.6.0 packages are available from PyPI, NuGet and
+Maven Central, respectively. [Client release run](https://github.com/iokaio/munarium-clients-publish/actions/runs/48248921986)
 
 ## Rehearse and publish
 

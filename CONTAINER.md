@@ -369,7 +369,7 @@ used `matrix-clients-v1.6.0` at the published Matrix revision.
 |---|---|---|
 | Python | [munarium-matrix on PyPI](https://pypi.org/project/munarium-matrix/1.6.0/) | Published |
 | .NET | [Ioka.Munarium.Matrix.Client on NuGet](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client/1.6.0) | Published |
-| Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | Awaits maintainer publication in the Central Portal |
+| Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client/1.6.0) | Published |
 
 The [clients page](https://github.com/iokaio/munarium-matrix/blob/6c1a506859f5e3fb2a67d5980fef319e44c227fd/clients/README.md) has build and compatibility notes.
 

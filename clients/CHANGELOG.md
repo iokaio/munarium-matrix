@@ -6,6 +6,9 @@ clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
 ## 1.6.0 — 2026-12-09
 
+Published to PyPI (`munarium-matrix`), NuGet (`Ioka.Munarium.Matrix.Client`)
+and Maven Central (`io.ioka.munarium:munarium-matrix-client`).
+
 - The Rust, Python, .NET and Java clients can add a PEM CA bundle to their
   default trust for HTTPS. Certificate chain and host name verification apply
   to every HTTPS request.

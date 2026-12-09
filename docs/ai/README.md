@@ -15,8 +15,8 @@ report the difference.
 
 **Versions.** These pages describe Matrix **1.6.0**, published on 2026-12-09
 from [`main` at `6c1a506`](https://github.com/iokaio/munarium-matrix/commit/6c1a506859f5e3fb2a67d5980fef319e44c227fd).
-The Python and .NET clients are published at 1.6.0. Java 1.6.0 awaits
-publication in the Central Portal. The Server wire contract remains `0.1.0`.
+The Python, .NET and Java clients are published at 1.6.0. The Server wire
+contract remains `0.1.0`.
 
 **HTTPS by default and console operations in Server.** Use Server's
 `/admin` for the console or `mxctl` for direct Matrix operation.

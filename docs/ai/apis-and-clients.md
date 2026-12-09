@@ -120,15 +120,14 @@ questions. Source: [user guide](../getting-started/user-guide.md#apply-it),
 ## Client libraries
 
 The checkout builds **1.6.0** REST clients for Matrix 1.6 and 1.5. The install
-examples use the published Python and .NET 1.6.0 packages. The Java
-1.6.0 package awaits publication in the Central Portal.
+examples use the published Python, .NET and Java 1.6.0 packages.
 See the [compatibility record](../../clients/compatibility.json).
 
 | Language | Package | Install |
 |---|---|---|
 | Python 3.10+ | [`munarium-matrix`](https://pypi.org/project/munarium-matrix/) (import `munarium_matrix`) | `python -m pip install munarium-matrix==1.6.0` |
 | .NET 10 | [`Ioka.Munarium.Matrix.Client`](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | `dotnet add package Ioka.Munarium.Matrix.Client --version 1.6.0` |
-| Java 21+ | [`io.ioka.munarium:munarium-matrix-client`](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | [Build 1.6.0 from source](../../clients/java/README.md#install-from-source) |
+| Java 21+ | [`io.ioka.munarium:munarium-matrix-client`](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client/1.6.0) | Gradle: `implementation("io.ioka.munarium:munarium-matrix-client:1.6.0")` |
 
 Python with a private CA on 1.6.0, from [`clients/python/README.md`](../../clients/python/README.md):
 

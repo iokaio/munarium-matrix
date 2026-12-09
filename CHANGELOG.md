@@ -2,6 +2,9 @@
 
 ## 1.6.0 — 2026-12-09
 
+The Python, .NET and Java clients are published at 1.6.0.
+[Client release notes](clients/CHANGELOG.md#160--2026-12-09)
+
 ### Breaking deployment change: HTTPS by default
 
 Matrix now serves TLS on its REST and gRPC listeners and calls Munarium

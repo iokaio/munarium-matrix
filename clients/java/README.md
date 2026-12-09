@@ -6,13 +6,13 @@ is *registering assets, running the three modes, and reading what happened*.
 
 ## Install
 
-Install [io.ioka.munarium:munarium-matrix-client from Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client)
+Install [io.ioka.munarium:munarium-matrix-client from Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client/1.6.0)
 in your application's Gradle build (Java 21+):
 
 ```kotlin
 // build.gradle.kts
 repositories { mavenCentral() }
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.3") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.6.0") }
 ```
 
 For Maven:
@@ -21,12 +21,11 @@ For Maven:
 <dependency>
   <groupId>io.ioka.munarium</groupId>
   <artifactId>munarium-matrix-client</artifactId>
-  <version>1.5.3</version>
+  <version>1.6.0</version>
 </dependency>
 ```
 
-Maven Central offers **1.5.3**. The 1.6.0 package awaits maintainer publication
-in the Central Portal. For 1.6.0, build from source. See the
+Maven Central serves **1.6.0**. See the
 [clients front door](../README.md#installation-and-publication) for all packages.
 
 ### Install from source
