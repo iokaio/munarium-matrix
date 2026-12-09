@@ -411,6 +411,104 @@ fn keys_json() -> serde_json::Value {
     json!({ "keys": [TestIssuer::new("k1").jwk] })
 }
 
+#[tokio::test]
+async fn discovery_and_keys_fall_back_when_ipv6_is_first() {
+    use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
+    use hickory_resolver::net::runtime::TokioRuntimeProvider;
+    use hickory_resolver::proto::{
+        op::Message,
+        rr::{
+            rdata::{A, AAAA},
+            RData, Record, RecordType,
+        },
+    };
+    use hickory_resolver::TokioResolver;
+    use reqwest::dns::Resolve as _;
+    use std::net::Ipv4Addr;
+
+    const NAME: &str = "matrix-issuer.test";
+    let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = dns.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut packet = [0; 4096];
+        loop {
+            let (size, peer) = dns.recv_from(&mut packet).await.unwrap();
+            let request = Message::from_vec(&packet[..size]).unwrap();
+            let query = &request.queries[0];
+            assert_eq!(query.name.to_ascii(), format!("{NAME}."));
+            let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
+            reply.add_query(query.clone());
+            match query.query_type {
+                RecordType::A => {
+                    for ip in [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::LOCALHOST] {
+                        reply.add_answer(Record::from_rdata(
+                            query.name.clone(),
+                            60,
+                            RData::A(A(ip)),
+                        ));
+                    }
+                }
+                RecordType::AAAA => {
+                    reply.add_answer(Record::from_rdata(
+                        query.name.clone(),
+                        60,
+                        RData::AAAA(AAAA("2001:db8::1".parse().unwrap())),
+                    ));
+                }
+                _ => panic!("unexpected DNS query"),
+            }
+            dns.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
+        }
+    });
+    let mut nameserver = NameServerConfig::udp(address.ip());
+    nameserver.connections[0].port = address.port();
+    let mut builder = TokioResolver::builder_with_config(
+        ResolverConfig::from_name_servers(vec![nameserver]),
+        TokioRuntimeProvider::default(),
+    );
+    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
+    let resolver = HickoryResolver(std::sync::OnceLock::from(Ok(builder.build().unwrap())));
+    let addresses: Vec<_> = resolver
+        .resolve(format!("{NAME}.").parse().unwrap())
+        .await
+        .unwrap()
+        .collect();
+    assert!(addresses[0].is_ipv6());
+    assert_eq!(addresses.iter().filter(|addr| addr.is_ipv4()).count(), 2);
+
+    let stub = Stub::start(|base, path| {
+        let base = base.replace("127.0.0.1", NAME);
+        match path {
+            "/iss/.well-known/openid-configuration" => json_reply(&json!({
+                "issuer": format!("{base}/iss"), "jwks_uri": format!("{base}/keys")
+            })),
+            "/keys" => json_reply(&keys_json()),
+            _ => panic!("unexpected issuer path"),
+        }
+    })
+    .await;
+    let settings = OperatorSettings::new_with_outbound(
+        &stub.issuer().replace("127.0.0.1", NAME),
+        AUDIENCE,
+        None,
+        "fixture",
+        MAP,
+        munarium_matrix_server_client::OutboundTls::optional(),
+    )
+    .unwrap();
+    let source = HttpKeySource::with_resolver(
+        &settings,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        resolver,
+    );
+    assert_eq!(fetch(&source).await.unwrap().keys.len(), 1);
+    assert_eq!(
+        stub.seen(),
+        ["/iss/.well-known/openid-configuration", "/keys"]
+    );
+}
+
 /// The happy path the refusals below are measured against: discovery names
 /// this issuer and a loopback `jwks_uri`, and the keys load.
 #[tokio::test]
