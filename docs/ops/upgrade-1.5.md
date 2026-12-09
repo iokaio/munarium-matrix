@@ -1,6 +1,7 @@
 # Upgrade Matrix from 1.0 to 1.5
 
-This page describes the 1.0 to 1.5 upgrade. The current release is Matrix
+This page describes the 1.0 to 1.5 upgrade. For the current release, see the
+[1.6 upgrade guide](upgrade-1.6.md). For an upgrade within this guide, use Matrix
 1.5.3: replace `1.5.0` with `1.5.3` in the steps below. Matrix 1.5.3 targets
 Server 1.5.2 by default and reports `exact` for any Server 1.5.x. Pull
 `docker.io/iokaio/munarium-matrix:1.5.3` and

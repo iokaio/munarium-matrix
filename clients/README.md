@@ -25,13 +25,13 @@ and query-document control; see the [gRPC reference](../docs/api/grpc.md).
 
 | Language | Published package | Latest verified version | Installation guide |
 |---|---|---|---|
-| Python | [munarium-matrix on PyPI](https://pypi.org/project/munarium-matrix/) | 1.5.3 | [Python](python/README.md#install) |
-| .NET | [Ioka.Munarium.Matrix.Client on NuGet](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | 1.5.3 | [.NET](dotnet/README.md#install) |
-| Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | 1.5.3 | [Java](java/README.md#install) |
+| Python | [munarium-matrix on PyPI](https://pypi.org/project/munarium-matrix/) | 1.6.0 | [Python](python/README.md#install) |
+| .NET | [Ioka.Munarium.Matrix.Client on NuGet](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | 1.6.0 | [.NET](dotnet/README.md#install) |
+| Java | [io.ioka.munarium:munarium-matrix-client on Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | 1.5.3 (1.6.0 awaits Central Portal publication) | [Java](java/README.md#install) |
 
-Registry versions were verified on **2026-12-07**. The source manifests here
-build **1.6.0**. The table records the published **1.5.3** packages. Each language
-README also shows how to build from this checkout.
+The [1.6.0 release run](https://github.com/iokaio/munarium-clients-publish/actions/runs/48248921986)
+published the Python and .NET packages. Each language README also shows how
+to build from the 1.6.0 source.
 
 For a local folder, use the typed helpers shown in the [Python](python/README.md#folder-documents),
 [.NET](dotnet/README.md#use) or [Java](java/README.md#use) guide. Rust callers

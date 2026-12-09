@@ -1,6 +1,6 @@
 # Munarium Matrix — release notes
 
-## 1.6.0 — pending publication
+## 1.6.0 — 2026-12-09
 
 ### Breaking deployment change: HTTPS by default
 

@@ -12,13 +12,11 @@ provider, never writes a server table, and never issues DDL or DML against a
 customer source.
 
 
-> **Status.** Munarium Matrix **1.5.3** was published on 2026-12-07 as
-> `docker.io/iokaio/munarium-matrix:1.5.3`; [CONTAINER.md](CONTAINER.md) records its
-> digest and signature check. It refuses a class selection that 1.5.2 resolved by
-> declaration order. Matrix 1.5.2 added a local folder source, dated query documents
-> and per-class source credentials to 1.5’s Mode A data sources and document sync
-> worker, alongside the `control`, `query`, `sync` and `reconcile` roles. See the
-> [release notes](CHANGELOG.md), [1.0 to 1.5 upgrade guide](docs/ops/upgrade-1.5.md)
+> **Status.** Munarium Matrix **1.6.0** was published on 2026-12-09 as
+> `docker.io/iokaio/munarium-matrix:1.6.0`. It serves HTTPS by default and moves
+> console operations to Munarium Server 1.6.0. Use `mxctl` for direct Matrix
+> operation. See the [image digest and signature check](CONTAINER.md#published-image-160),
+> [release notes](CHANGELOG.md), [1.5 to 1.6 upgrade guide](docs/ops/upgrade-1.6.md)
 > and [documentation index](docs/README.md).
 >
 > **What is validated, and how.** Every adapter row in
@@ -102,7 +100,7 @@ how to run its Docker image in another project.
   and [SharePoint Online and OneDrive](docs/adapters/msgraph.md) ship as unregistered libraries.
   Vendor-service validation remains open for the new cloud integrations.
 - [Document-source and denial REST operations](docs/api/rest.md#document-sources-and-denials--control-matrix-15)
-  and [Matrix 1.0 and 1.5 client compatibility](clients/README.md#compatibility).
+  and [Matrix client compatibility](clients/README.md#compatibility).
 
 ## About this repository
 
@@ -144,7 +142,7 @@ denied columns and typed refusals are the precedent for the narrow tools Gate
 will mediate.
 
 Three platform integrations are planned for Matrix and tracked in the hub, not
-capabilities of 1.5.x: registering its approved query capabilities with
+capabilities of 1.6.0: registering its approved query capabilities with
 Registry, accepting the platform's verified identity context, and assembling
 evidence packets for Council. A read's consequence will be classified by what it
 discloses, what it costs and where its output goes, not by the fact that the
@@ -215,11 +213,11 @@ source; building the container does not install that command on your host.
 Contracts and mappings must be applied before verification or reconciliation.
 See [the user guide](docs/getting-started/user-guide.md) for the full asset workflow.
 
-To exercise evidence sealing, build or supply a Munarium Server 1.6.0 image
-and configure Matrix's peer. Run from the repository root with your image tag.
+To exercise evidence sealing, configure Matrix's peer with the published
+Munarium Server 1.6.0 image. Run from the repository root.
 
 ```powershell
-$env:MUNARIUM_SERVER_IMAGE = '<your-server-image>:1.6.0'
+$env:MUNARIUM_SERVER_IMAGE = 'docker.io/iokaio/munarium:1.6.0@sha256:bf502a33eef289dc4bb8e53ceee0d748f25891d13c868a3afd60ad87f1565e36'
 $env:MUNARIUM_MATRIX_COMPOSE_SERVER_URL = 'http://munarium-server:8080'
 docker compose --profile server up -d --build
 ```
@@ -289,7 +287,7 @@ means every selected requirement passed; 1 means failure; 3 means required
 coverage was unavailable or the source changed. `-ReceiptPath` selects the output;
 otherwise it is under `scratch/validation/<run-id>/receipt.json`.
 Ignored and early-return scenarios never establish stateful coverage. The shared
-[receipt contract](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/validation.md#outcomes-and-receipts)
+[receipt contract](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/validation.md#outcomes-and-receipts)
 applies to Matrix too; `tools/validation.ps1` is this repository's copy of that
 runner.
 

@@ -68,9 +68,9 @@ retrieval, not the documents or their citations.
 
 Lens is distributed as images at `docker.io/iokaio/munarium-lens`. Its
 production qualification is pending. See
-[Lens `v1.5.2`](https://github.com/iokaio/munarium-lens/blob/v1.5.2/README.md),
+[Lens `v1.6.0`](https://github.com/iokaio/munarium-lens/blob/1f9e7fc2ba6c85313fc9d8b5930f02717770b468/README.md),
 the Server's
-[inference guide](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/inference-endpoints.md),
+[inference guide](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/inference-endpoints.md),
 and [Lens with Matrix documents](../guides/maximizing-munarium.md#lens-better-retrieval-over-matrix-documents).
 
 ## Matrix in the Munarium Governance Platform

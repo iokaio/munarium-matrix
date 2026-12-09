@@ -6,25 +6,21 @@
 > typed evidence behind an answer into Munarium Server. It answers anything it
 > cannot do with a typed refusal. From 1.5.2 it also syncs a mounted local
 > folder and publishes dated query documents. Published image:
-> `docker.io/iokaio/munarium-matrix:1.5.3`.
+> `docker.io/iokaio/munarium-matrix:1.6.0`.
 
 These pages are written for an AI agent that must use Matrix from another
 project or change this repository. They are short, factual and cite the file
 each claim comes from. Where a page and the code disagree, the code is right;
 report the difference.
 
-**Versions.** These pages describe the Matrix **1.6.0** checkout.
-Matrix 1.5.3 is the latest published release recorded here. It was published
-on 2026-12-07 from `main` at `a4ed512`. It differs from 1.5.2 in one behavior: a class
-selection that 1.5.2 resolved by declaration order is refused with
-`class_selection_ambiguous`
-([overview](overview.md#authorization-classes-and-credentials)). Matrix 1.5.1
-and 1.5.0 are superseded. The Python, .NET and Java clients are published at
-1.5.3. The wire contract shared with the Server is unchanged at `0.1.0`.
+**Versions.** These pages describe Matrix **1.6.0**, published on 2026-12-09
+from [`main` at `6c1a506`](https://github.com/iokaio/munarium-matrix/commit/6c1a506859f5e3fb2a67d5980fef319e44c227fd).
+The Python and .NET clients are published at 1.6.0. Java 1.6.0 awaits
+publication in the Central Portal. The Server wire contract remains `0.1.0`.
 
-**Unreleased 1.6.0: HTTPS by default and the Matrix console removed.** `main` after 1.5.3 changes transport
-security, and a 1.6.0 image will not start where 1.5.3 did unless it is
-configured for it. REST and gRPC serve TLS and need
+**HTTPS by default and console operations in Server.** Use Server's
+`/admin` for the console or `mxctl` for direct Matrix operation.
+REST and gRPC serve TLS and need
 `MUNARIUM_MATRIX_TLS_CERT_FILE` and `MUNARIUM_MATRIX_TLS_KEY_FILE`, or
 `MUNARIUM_MATRIX_TLS=disabled` to serve plain HTTP as before. Matrix calls
 Munarium Server and the operator issuer only over verified `https://`, trusting
@@ -38,7 +34,7 @@ plain HTTP. See the [upgrade guide](../ops/upgrade-1.6.md) and
 
 - [Overview](overview.md): what Matrix is, why it exists, the architecture, the
   data flow, the rules that never bend, and where each lives in the code.
-- [Run the Docker image](run-with-docker.md): image names and tags, a tested
+- [Run the Docker image](run-with-docker.md): image names and tags, a
   minimal Compose file, ports, volumes, health checks, authentication and every
   environment variable with its default.
 - [APIs, clients and common tasks](apis-and-clients.md): REST, gRPC and MCP entry

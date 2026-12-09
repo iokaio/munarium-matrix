@@ -1,8 +1,6 @@
 image:
-  # No default: there is no official public image location for the open
-  # edition, and a placeholder here fails at image-pull time with a confusing
-  # error. Left empty, `helm install` refuses immediately and says why.
-  repository: ""
+  # Published image. Override the repository to use a mirror or local build.
+  repository: "docker.io/iokaio/munarium-matrix"
   tag: "1.6.0"
 
 # One Deployment per role, or one `all` for a small install. A role that

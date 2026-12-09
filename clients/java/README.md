@@ -25,8 +25,8 @@ For Maven:
 </dependency>
 ```
 
-Maven Central had **1.5.3** as of 2026-12-07. Its API is the same as 1.5.2,
-which added folder-source and query-document helpers. See the
+Maven Central offers **1.5.3**. The 1.6.0 package awaits maintainer publication
+in the Central Portal. For 1.6.0, build from source. See the
 [clients front door](../README.md#installation-and-publication) for all packages.
 
 ### Install from source
@@ -37,7 +37,7 @@ Or use a composite build, adjusting the path for your checkout:
 // settings.gradle.kts
 includeBuild("path/to/munarium-matrix/clients/java")
 // build.gradle.kts
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.3") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.6.0") }
 ```
 
 **One runtime dependency: Jackson databind.** REST rides `java.net.http`,

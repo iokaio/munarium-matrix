@@ -120,16 +120,15 @@ questions. Source: [user guide](../getting-started/user-guide.md#apply-it),
 ## Client libraries
 
 The checkout builds **1.6.0** REST clients for Matrix 1.6 and 1.5. The install
-examples use the published packages at 1.5.3
-([clients/README.md](../../clients/README.md#installation-and-publication)).
-The clients use REST.
-Record: [`clients/compatibility.json`](../../clients/compatibility.json).
+examples use the published Python and .NET 1.6.0 packages. The Java
+1.6.0 package awaits publication in the Central Portal.
+See the [compatibility record](../../clients/compatibility.json).
 
 | Language | Package | Install |
 |---|---|---|
-| Python 3.10+ | [`munarium-matrix`](https://pypi.org/project/munarium-matrix/) (import `munarium_matrix`) | `python -m pip install munarium-matrix==1.5.3` |
-| .NET 10 | [`Ioka.Munarium.Matrix.Client`](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | `dotnet add package Ioka.Munarium.Matrix.Client --version 1.5.3` |
-| Java 21+ | [`io.ioka.munarium:munarium-matrix-client`](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | Gradle: `implementation("io.ioka.munarium:munarium-matrix-client:1.5.3")` |
+| Python 3.10+ | [`munarium-matrix`](https://pypi.org/project/munarium-matrix/) (import `munarium_matrix`) | `python -m pip install munarium-matrix==1.6.0` |
+| .NET 10 | [`Ioka.Munarium.Matrix.Client`](https://www.nuget.org/packages/Ioka.Munarium.Matrix.Client) | `dotnet add package Ioka.Munarium.Matrix.Client --version 1.6.0` |
+| Java 21+ | [`io.ioka.munarium:munarium-matrix-client`](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client) | [Build 1.6.0 from source](../../clients/java/README.md#install-from-source) |
 
 Python with a private CA on 1.6.0, from [`clients/python/README.md`](../../clients/python/README.md):
 
@@ -186,7 +185,7 @@ Run from a checkout of this repository unless noted. `py` may be `python` or
 | Check a source is reachable | `curl -X POST -H 'authorization: Bearer mxdev' http://localhost:8180/v1/datasources/crm/probe` |
 | Check a source role's posture | `curl -X POST -H 'authorization: Bearer mxdev' http://localhost:8180/v1/datasources/crm/introspect` |
 | Run a query-document slice | `cargo run -p munarium-matrix-cli -- query-documents run <name> --slice 2026-09-30`, then `... query-documents slices <name>` until it reports `published: true` |
-| Run the local folder example | The commands in [`fixtures/local-folder/README.md`](../../fixtures/local-folder/README.md); it pulls the published Matrix and Server 1.5.3 images |
+| Run the local folder example | The commands in [`fixtures/local-folder/README.md`](../../fixtures/local-folder/README.md); it pulls the published Matrix and Server 1.6.0 images |
 | Run the query-document example | The script described in [`fixtures/query-documents/README.md`](../../fixtures/query-documents/README.md) |
 | Add a real Server to the stack | Set `MUNARIUM_SERVER_IMAGE` and `MUNARIUM_MATRIX_COMPOSE_SERVER_URL=http://munarium-server:8080`, then `docker compose --profile server up -d --build` |
 | Offline tests | `./test.ps1` (PowerShell 7) |

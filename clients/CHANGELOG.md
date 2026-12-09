@@ -4,7 +4,7 @@ The Python, .NET and Java clients for Munarium Matrix. Releases before 1.5.0
 were cut from `iokaio/munarium`, where these clients lived beside the Server
 clients as `clients/matrix-{python,dotnet,java}`; their notes are carried here.
 
-## 1.6.0 — pending publication
+## 1.6.0 — 2026-12-09
 
 - The Rust, Python, .NET and Java clients can add a PEM CA bundle to their
   default trust for HTTPS. Certificate chain and host name verification apply
