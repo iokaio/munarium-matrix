@@ -18,7 +18,7 @@ Install [Ioka.Munarium.Matrix.Client from NuGet](https://www.nuget.org/packages/
 in your .NET 10 application:
 
 ```console
-dotnet add package Ioka.Munarium.Matrix.Client --version 1.5.3
+dotnet add package Ioka.Munarium.Matrix.Client --version 1.6.0
 ```
 
 ### Install from source
@@ -32,8 +32,7 @@ its project file:
 </ItemGroup>
 ```
 
-NuGet had **1.5.3** as of 2026-12-07. Its API is the same as 1.5.2, which added
-folder-source and query-document helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
+NuGet publishes **1.6.0**, including the folder-source and query-document helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
 ## Use
 

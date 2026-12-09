@@ -7,16 +7,16 @@ Part of the [agent documentation](README.md). Describes the Matrix 1.6.0 checkou
 | Fact | Value | Source |
 |---|---|---|
 | Repository | `docker.io/iokaio/munarium-matrix` | [image release guide](../ops/image-release.md) |
-| Latest published tag in this record | `1.5.3`, published 2026-12-07 | [CONTAINER.md](../../CONTAINER.md#published-image-153) |
-| Index digest | `sha256:87f90cd6e427bc3fa136209ec796925295df48925a57d2cae09c27d7bdb93c2a` | [CONTAINER.md](../../CONTAINER.md#published-image-153); the `1.5.3` tag resolved to it when pulled on 2026-12-07 |
-| Other tags | `1.5` and `latest` (both 1.5.3), `1.5.2` (the previous release), and `sha-<full commit>` per release. The `1.5.0` and `1.5.1` tags were removed on 2026-12-07. | [CONTAINER.md](../../CONTAINER.md#image-tags) |
+| Latest published tag | `1.6.0`, published 2026-12-09 | [CONTAINER.md](../../CONTAINER.md#published-image-160) |
+| Index digest | `sha256:6f059876fd1a4a0a3d37315babd754dc022d693e9a45c1d5fa74275360090907` | [CONTAINER.md](../../CONTAINER.md#published-image-160) |
+| Other tags | `1.6` and `latest` (both 1.6.0), plus `sha-<full commit>` per release | [CONTAINER.md](../../CONTAINER.md#image-tags) |
 | Platforms | `linux/amd64`, `linux/arm64` | `Dockerfile` |
 | Base | Distroless static, user `nonroot`. No shell, no `curl`. | `Dockerfile` |
 | Binaries | `/munarium-matrix` (entrypoint) and `/mxctl` | `Dockerfile` |
 | Exposed ports | 8180, 9190, 50151 | `Dockerfile` |
 | Licences | `/usr/share/licenses/munarium-matrix/` | `Dockerfile` |
 
-Pin `1.5.3` or the digest in anything you build; `latest` moves. To verify the
+Pin `1.6.0` or the digest in anything you build; `latest` moves. To verify the
 signature, follow [Verify an image signature](../ops/image-release.md#verify-an-image-signature);
 it needs cosign v3 or later. [CONTAINER.md](../../CONTAINER.md) is the page
 published on Docker Hub.
@@ -32,19 +32,13 @@ published on Docker Hub.
 4. **Optional: a Munarium Server** to seal evidence into. Without one Matrix
    starts, manages assets and validates; an execute that must seal is refused.
 
-## Published 1.5.3 Compose example
+## Published 1.6.0 Compose example
 
-This historical example uses the published plaintext image. For a 1.6.0 image,
-mount a listener certificate and key and use HTTPS for REST and gRPC, or set
-`MUNARIUM_MATRIX_TLS=disabled` for an explicitly plaintext development stack.
-For a plaintext Server peer, also set `MUNARIUM_MATRIX_OUTBOUND_TLS=optional`.
-
-This file was run against `iokaio/munarium-matrix:1.5.3` on 2026-12-07: the
-service started, migrated, and answered `/healthz`, `/readyz`, `/version`, an
-authenticated `GET /v1/datasources` and `GET /v1/query-documents`, an MCP
-`tools/list`, and `/mxctl version` inside the container. That run mapped the
-three ports to other host ports; the container ports were as written here. Replace every `change-me` value. Ports are bound to
-loopback on purpose.
+This standalone development example binds the ports to loopback and sets
+`MUNARIUM_MATRIX_TLS=disabled` for HTTP and h2c. Replace every `change-me`
+value. If host port 50151 is unavailable, set `MATRIX_GRPC_HOST_PORT` to an
+unused port before starting Compose. For a TLS deployment, mount a listener
+certificate and key as described in [transport security](../security/transport.md).
 
 `compose.yaml`:
 
@@ -66,18 +60,19 @@ services:
       retries: 20
 
   munarium-matrix:
-    image: docker.io/iokaio/munarium-matrix:1.5.3
+    image: docker.io/iokaio/munarium-matrix:1.6.0@sha256:6f059876fd1a4a0a3d37315babd754dc022d693e9a45c1d5fa74275360090907
     depends_on:
       matrix-db:
         condition: service_healthy
     environment:
+      MUNARIUM_MATRIX_TLS: disabled
       MUNARIUM_MATRIX_ROLE: all
       MUNARIUM_MATRIX_DATABASE_URL: postgres://matrix_owner:change-me-owner@matrix-db:5432/matrix
       MUNARIUM_MATRIX_AUTH_MODE: static
       MUNARIUM_MATRIX_STATIC_TOKENS: "change-me-rw:tenant-default:rw,change-me-mgmt:tenant-default:mgmt"
     ports:
       - "127.0.0.1:8180:8180"   # REST and /mcp
-      - "127.0.0.1:50151:50151" # gRPC (h2c)
+      - "127.0.0.1:${MATRIX_GRPC_HOST_PORT:-50151}:50151" # gRPC (h2c)
       - "127.0.0.1:9190:9190"   # ops: /healthz, /readyz, /metrics
 
 volumes:
@@ -107,11 +102,18 @@ curl -fsS http://127.0.0.1:8180/healthz     # {"ok":true}
 curl -fsS http://127.0.0.1:8180/version     # version, role, contract_version, server_compatibility
 export MUNARIUM_MATRIX_TOKEN=change-me-rw   # the rw token from MUNARIUM_MATRIX_STATIC_TOKENS
 curl -fsS -H "authorization: Bearer $MUNARIUM_MATRIX_TOKEN" http://127.0.0.1:8180/v1/datasources
-docker compose exec -e MUNARIUM_MATRIX_TOKEN="$MUNARIUM_MATRIX_TOKEN" munarium-matrix /mxctl version
+docker compose exec -e MUNARIUM_MATRIX_URL=http://127.0.0.1:8180 \
+  -e MUNARIUM_MATRIX_TOKEN="$MUNARIUM_MATRIX_TOKEN" munarium-matrix /mxctl version
 ```
 
-With no Server configured, `/version` reports `"version":"1.5.3"`,
+With no Server configured, `/version` reports `"version":"1.6.0"`,
 `"contract_version":"0.1.0"` and `"server_compatibility":"unknown"`.
+
+The previous example ran against `iokaio/munarium-matrix:1.5.3` on 2026-12-07.
+The service started, migrated, and answered `/healthz`, `/readyz`, `/version`,
+authenticated `GET /v1/datasources` and `GET /v1/query-documents`, MCP
+`tools/list`, and `/mxctl version` inside the container. It used different host
+ports with the same container ports.
 
 ## Ports
 

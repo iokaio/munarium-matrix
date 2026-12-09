@@ -38,17 +38,18 @@ create tags, or write release notes.
 5. Check the Docker Hub immutable-tag policy and README manually. Review the
    workflow and the evidence produced by a rehearsal before the first publish.
 
-## Prepare 1.6.0
+## Published 1.6.0
 
-The workspace, image build version, Helm app and image tag, and client
-manifests target 1.6.0. Prepare the Server 1.6.0 pairing before upgrading
-Matrix. [Upgrade guide](upgrade-1.6.md)
+Matrix 1.6.0 was published on 2026-12-09 from [`main` at `6c1a506`](https://github.com/iokaio/munarium-matrix/commit/6c1a506859f5e3fb2a67d5980fef319e44c227fd).
+The [release run](https://github.com/iokaio/munarium-matrix/actions/runs/48246083128) published
+`1.6.0`, `1.6` and `latest` at index digest
+`sha256:6f059876fd1a4a0a3d37315babd754dc022d693e9a45c1d5fa74275360090907`. The
+[container record](../../CONTAINER.md#published-image-160) lists the source
+tag and signing identity. Pair Matrix with Server 1.6.0 using the
+[upgrade guide](upgrade-1.6.md).
 
-The release workflow resolves the publishable digest from the audited build
-of the merged source. Once published, record that digest and the release run
-in CONTAINER.md, and pin its Matrix links to the merged release revision.
-Publish client packages through the client release repository after the
-Matrix and Server images are published.
+The Python, .NET and Java 1.6.0 packages are available from PyPI, NuGet and
+Maven Central, respectively. [Client release run](https://github.com/iokaio/munarium-clients-publish/actions/runs/48248921986)
 
 ## Rehearse and publish
 
@@ -92,11 +93,9 @@ Later images released by this workflow use:
 https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main
 ```
 
-Use cosign v3 or later; cosign v2 cannot read the signature format. Matrix
-1.5.3 was published on 2026-12-07 from `main` at `a4ed512` with index digest
-`sha256:87f90cd6e427bc3fa136209ec796925295df48925a57d2cae09c27d7bdb93c2a`. To
-check it yourself, resolve `docker.io/iokaio/munarium-matrix:1.5.3` and replace
-`<digest>` with the resolved digest:
+Use cosign v3 or later; cosign v2 cannot read the signature format. Resolve
+`docker.io/iokaio/munarium-matrix:1.6.0` and replace `<digest>` with the resolved
+digest. Compare it with the [published digest](../../CONTAINER.md#published-image-160):
 
 ```sh
 cosign verify --certificate-identity 'https://github.com/iokaio/munarium-matrix/.github/workflows/matrix-release.yml@refs/heads/main' \
@@ -104,6 +103,8 @@ cosign verify --certificate-identity 'https://github.com/iokaio/munarium-matrix/
   'docker.io/iokaio/munarium-matrix@<digest>'
 ```
 
+Matrix 1.5.3 was published on 2026-12-07 from `main` at `a4ed512` with index digest
+`sha256:87f90cd6e427bc3fa136209ec796925295df48925a57d2cae09c27d7bdb93c2a`.
 Matrix 1.5.1 and 1.5.0 are superseded. The legacy identity applies only to
 1.5.0; keep the legacy workflow history available for verification of existing
 signatures.

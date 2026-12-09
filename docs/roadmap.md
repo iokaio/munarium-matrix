@@ -27,3 +27,13 @@ The [SAP connector design note](design/sap-connectors.md) explains how the
 OData proof of concept fits Matrix's adapter interface, authentication,
 evidence and refusals, what the follow-on connectors would need, and the
 proposed work breakdown with open questions for the maintainer.
+
+### Token validation library update
+
+Move Matrix from `jsonwebtoken` 9.3.1 to the current 10.x release and require
+typed `exp` and `nbf` claims when validating operator ID tokens. Add tests
+that refuse wrongly typed time claims. Update the `rsa` crate used by the
+document-source connectors once a stable patched release exists.
+
+Server and Matrix are intended to run on private networks without public
+internet exposure. [Server roadmap](https://github.com/iokaio/munarium/blob/main/docs/roadmap.md)

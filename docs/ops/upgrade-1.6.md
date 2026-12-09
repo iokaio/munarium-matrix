@@ -23,9 +23,10 @@ path before changing the image tag.
 The separate ops listener on port 9190 serves `/healthz`, `/readyz` and
 `/metrics` over plain HTTP by design. Keep its probes and scrapes on HTTP.
 See [Matrix transport security](../security/transport.md) for certificate and
-client setup. Follow the [combined Server, Matrix and Lens upgrade guide](https://github.com/iokaio/munarium/blob/b260682b611353ccad70cdd9b118043128500752/server/docs/guides/server-1.6.md)
+client setup. Follow the [combined Server, Matrix and Lens upgrade guide](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/server-1.6.md)
 for the rollout order on either path. For staged version upgrades, upgrade
-Server before Matrix.
+Server before Matrix. Use the [Matrix and Server 1.6.0 image pins](../../CONTAINER.md#published-image-160)
+and the [Lens 1.6.0 image pins](../../CONTAINER.md#pair-it-with-lens).
 
 Matrix always verifies certificates on HTTPS connections to Server and the
 operator issuer. There is no setting to skip verification. Operators supply

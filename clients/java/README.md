@@ -6,13 +6,13 @@ is *registering assets, running the three modes, and reading what happened*.
 
 ## Install
 
-Install [io.ioka.munarium:munarium-matrix-client from Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client)
+Install [io.ioka.munarium:munarium-matrix-client from Maven Central](https://central.sonatype.com/artifact/io.ioka.munarium/munarium-matrix-client/1.6.0)
 in your application's Gradle build (Java 21+):
 
 ```kotlin
 // build.gradle.kts
 repositories { mavenCentral() }
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.3") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.6.0") }
 ```
 
 For Maven:
@@ -21,12 +21,11 @@ For Maven:
 <dependency>
   <groupId>io.ioka.munarium</groupId>
   <artifactId>munarium-matrix-client</artifactId>
-  <version>1.5.3</version>
+  <version>1.6.0</version>
 </dependency>
 ```
 
-Maven Central had **1.5.3** as of 2026-12-07. Its API is the same as 1.5.2,
-which added folder-source and query-document helpers. See the
+Maven Central serves **1.6.0**. See the
 [clients front door](../README.md#installation-and-publication) for all packages.
 
 ### Install from source
@@ -37,7 +36,7 @@ Or use a composite build, adjusting the path for your checkout:
 // settings.gradle.kts
 includeBuild("path/to/munarium-matrix/clients/java")
 // build.gradle.kts
-dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.5.3") }
+dependencies { implementation("io.ioka.munarium:munarium-matrix-client:1.6.0") }
 ```
 
 **One runtime dependency: Jackson databind.** REST rides `java.net.http`,

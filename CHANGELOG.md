@@ -1,6 +1,9 @@
 # Munarium Matrix — release notes
 
-## 1.6.0 — pending publication
+## 1.6.0 — 2026-12-09
+
+The Python, .NET and Java clients are published at 1.6.0.
+[Client release notes](clients/CHANGELOG.md#160--2026-12-09)
 
 ### Breaking deployment change: HTTPS by default
 

@@ -10,7 +10,7 @@ Install [munarium-matrix from PyPI](https://pypi.org/project/munarium-matrix/)
 with Python 3.10+:
 
 ```console
-python -m pip install munarium-matrix==1.5.3
+python -m pip install munarium-matrix==1.6.0
 ```
 
 Or install from the repository root:
@@ -19,8 +19,7 @@ Or install from the repository root:
 python -m pip install ./clients/python
 ```
 
-PyPI had **1.5.3** as of 2026-12-07. Its API is the same as 1.5.2, which added
-folder-source and query-document helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
+PyPI publishes **1.6.0**, including the folder-source and query-document helpers. Published versions are recorded in the [clients front door](../README.md#installation-and-publication).
 
 `httpx` supplies the synchronous and asynchronous HTTP transports. Starting
 in 1.6.0, `certifi` is also a direct dependency so connections using a private CA

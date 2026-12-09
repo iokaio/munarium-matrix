@@ -26,11 +26,13 @@ services:
       timeout: 3s
       retries: 30
   server:
-    image: ${SERVER_IMAGE:-iokaio/munarium:1.5.3}
+    image: ${SERVER_IMAGE:-docker.io/iokaio/munarium:1.6.0@sha256:bf502a33eef289dc4bb8e53ceee0d748f25891d13c868a3afd60ad87f1565e36}
     depends_on:
       server-db: {condition: service_healthy}
     environment:
       MUNARIUM_HTTP_ADDR: 0.0.0.0:8080
+      # Explicit plaintext listener for this loopback-only evaluation.
+      MUNARIUM_TLS: disabled
       MUNARIUM_GRPC_ADDR: disabled
       MUNARIUM_STORE: postgres
       MUNARIUM_SOURCE_STORE: pg
@@ -51,7 +53,7 @@ services:
       timeout: 5s
       retries: 40
   matrix:
-    image: ${MATRIX_IMAGE:-iokaio/munarium-matrix:1.5.3}
+    image: ${MATRIX_IMAGE:-docker.io/iokaio/munarium-matrix:1.6.0@sha256:6f059876fd1a4a0a3d37315babd754dc022d693e9a45c1d5fa74275360090907}
     depends_on:
       matrix-db: {condition: service_healthy}
       server: {condition: service_healthy}
@@ -66,8 +68,7 @@ services:
       FOLDER_SERVER_TOKEN: folder-server
       MUNARIUM_MATRIX_GRPC_ADDR: disabled
       # Plain HTTP between the two containers, by explicit setting: Matrix
-      # 1.6.0 serves TLS and requires https:// peers by default. Matrix 1.5.x
-      # ignores both. Loopback-only evaluation; see docs/security/transport.md.
+      # serves TLS and requires HTTPS peers by default. See docs/security/transport.md.
       MUNARIUM_MATRIX_TLS: disabled
       MUNARIUM_MATRIX_OUTBOUND_TLS: optional
     volumes:

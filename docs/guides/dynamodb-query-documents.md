@@ -19,7 +19,7 @@ flowchart LR
 The [local fixture](../../fixtures/dynamodb-query-document/README.md) has been
 run with the integrated query-document feature and a local Server 1.5.2 image.
 
-## From Docker Desktop to search
+## Reproduce the recorded Server 1.5.2 fixture run
 
 1. Start Docker Desktop in Linux-container mode. Install PowerShell 7, Python,
    Git and this repository's Rust toolchain. Check that Docker can start Linux

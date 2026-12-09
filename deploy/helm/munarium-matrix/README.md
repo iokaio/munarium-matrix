@@ -62,14 +62,14 @@ split, not an operator's environment.
 Install Server 1.6.0 first. Configure its Matrix base URL for the query
 role and its Matrix control URL for management pages. Use hostnames covered
 by the Matrix listener certificate, and configure Server to trust its CA.
-[Server operator guide](https://github.com/iokaio/munarium/blob/v1.6.0/server/docs/guides/console.md#matrix)
+[Server operator guide](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/console.md#matrix)
 
 With an existing Matrix listener TLS secret and a Server certificate trusted
 by Matrix, install the Matrix chart:
 
 ```sh
 helm upgrade --install munarium-matrix deploy/helm/munarium-matrix \
-  --set image.repository=docker.io/iokaio/munarium-matrix --set image.tag=1.6.0 \
+  --set-string image.tag='1.6.0@sha256:6f059876fd1a4a0a3d37315babd754dc022d693e9a45c1d5fa74275360090907' \
   --set transport.secretName=munarium-matrix-tls \
   --set server.url=https://munarium-server:8080 \
   --set database.secretName=munarium-matrix-db \
@@ -83,7 +83,7 @@ See the [transport guide](../../../docs/security/transport.md) for CA setup.
 
 | Key | Default | What it does |
 |---|---|---|
-| `image.repository` / `image.tag` | _(required)_ / `"1.6.0"` | Matrix image repository and tag |
+| `image.repository` / `image.tag` | `docker.io/iokaio/munarium-matrix` / `"1.6.0"` | Matrix image repository and tag. To pin the index, append `@sha256:<digest>` to the tag. |
 | `roles[]` | control 1 · query 2 (grpc) · sync 1 · reconcile 1 | one Deployment + Service each; `grpc: true` exposes 50151 on that role |
 | `database.secretName` / `.key` | `munarium-matrix-db` / `url` | `MUNARIUM_MATRIX_DATABASE_URL` from an existing Secret |
 | `server.url` | `https://munarium-server:8080` | `MUNARIUM_MATRIX_SERVER_URL` |

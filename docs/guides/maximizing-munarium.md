@@ -104,10 +104,10 @@ question. Materialization gives Server a **stable, named input** instead.
 | Property | What it means in practice | Where it comes from |
 |---|---|---|
 | **Reproducibility** | Identical input bytes produce identical documents: LF-only, declared field order, one `record-documents@1` rendering. Re-running an unchanged source uploads nothing | [`render.rs`](../../src/munarium-matrix-core/src/render.rs), manifest diff in [`sync.rs`](../../src/munarium-matrix-workers/src/sync.rs) |
-| **Citations** | An answer names its source paths, content hashes, index version and ledger watermark. Matrix evidence is cited by an evidence id | Server [architecture](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/architecture.md), [evidence manifest schema](../../contract/README.md) |
-| **Audit** | Every Matrix operation is journaled with redacted parameters. Server keeps an immutable per-user interaction audit and audits evidence access (uid, kind, outcome, never content) | [REST audit](../api/rest.md#audit--mgmt), Server [security posture](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/security-posture.md) |
-| **Stable answers while sources change** | Server serves the active, immutable index version. A changed source does not alter an answer until a new index version is built and activated | Server [architecture](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/architecture.md) (index versions, section 5.3) |
-| **"What did we know on date X?"** | A dated query document per time slice from Matrix, and four Server layers, each with its own scope. See [point in time](#what-point-in-time-means-end-to-end) | [Query documents](query-documents.md), Server [REST reference](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/api/rest.md#point-in-time-reads) |
+| **Citations** | An answer names its source paths, content hashes, index version and ledger watermark. Matrix evidence is cited by an evidence id | Server [architecture](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/concepts/architecture.md), [evidence manifest schema](../../contract/README.md) |
+| **Audit** | Every Matrix operation is journaled with redacted parameters. Server keeps an immutable per-user interaction audit and audits evidence access (uid, kind, outcome, never content) | [REST audit](../api/rest.md#audit--mgmt), Server [security posture](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/security-posture.md) |
+| **Stable answers while sources change** | Server serves the active, immutable index version. A changed source does not alter an answer until a new index version is built and activated | Server [architecture](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/concepts/architecture.md) (index versions, section 5.3) |
+| **"What did we know on date X?"** | A dated query document per time slice from Matrix, and four Server layers, each with its own scope. See [point in time](#what-point-in-time-means-end-to-end) | [Query documents](query-documents.md), Server [REST reference](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/api/rest.md#point-in-time-reads) |
 | **Honest incompleteness** | A result that cannot name its rows cannot be sealed. A partial read is a typed refusal and the checkpoint does not advance. Excluded records are reported, never folded into totals | [errors](../errors.md), [Mode A](mode-a-materialize.md) |
 
 Materialization is not free. It adds a sync to run, storage in Server and a lag
@@ -134,7 +134,7 @@ worth it, and when a sealed Mode B query is the better tool.
    a manifest of filename, sha256 and size, sends only the files Server reports
    as `needed` in chunks of at most 500, then completes the session. Server
    binds each file to a collection through a runbook `filenamePrefix`
-   ([Server: loading corpora](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/loading-corpora.md)).
+   ([Server: loading corpora](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/loading-corpora.md)).
    **Matrix does not create Server collections.** You bind a collection to the
    Matrix path prefix on the Server side.
 4. **Record coverage.** After a nonempty record upload, Matrix seals a count
@@ -228,9 +228,9 @@ different questions.
 
 | Layer | Question it answers | How to read it | Source |
 |---|---|---|---|
-| **Index version** | "What did the collection contain when this answer was given?" | Every answer carries `index_version`, source ids, paths and content hashes. Old versions are kept per retention policy | Server [architecture](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/architecture.md) |
-| **Governance publication and `effective_on`** | "What was the approved, business-effective version of this document on date X?" | `POST /v1.2/query` with `effective_on`. Publications carry `effective_from` and `effective_until` (start inclusive, end exclusive) and states `approved`, `superseded`, `withdrawn`. Future dates are rejected and earlier dates need historical clearance | Server [collection vocabularies](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/collection-vocabularies.md) |
-| **Ledger `as_of_seq`** | "What facts and claims were accepted at sequence N?" | `?as_of_seq=N` on ledger reads. Corrections are `SupersedeClaim`, never deletion. `as_of_date` on `ComposeContext` is declared but **not implemented** | Server [REST reference](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/api/rest.md#point-in-time-reads) |
+| **Index version** | "What did the collection contain when this answer was given?" | Every answer carries `index_version`, source ids, paths and content hashes. Old versions are kept per retention policy | Server [architecture](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/concepts/architecture.md) |
+| **Governance publication and `effective_on`** | "What was the approved, business-effective version of this document on date X?" | `POST /v1.2/query` with `effective_on`. Publications carry `effective_from` and `effective_until` (start inclusive, end exclusive) and states `approved`, `superseded`, `withdrawn`. Future dates are rejected and earlier dates need historical clearance | Server [collection vocabularies](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/collection-vocabularies.md) |
+| **Ledger `as_of_seq`** | "What facts and claims were accepted at sequence N?" | `?as_of_seq=N` on ledger reads. Corrections are `SupersedeClaim`, never deletion. `as_of_date` on `ComposeContext` is declared but **not implemented** | Server [REST reference](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/api/rest.md#point-in-time-reads) |
 | **Sealed evidence** | "Exactly which rows did this answer use?" | An evidence id resolves to the manifest and block: `logical_result_hash` (same answer?), `artifact_hash` (same bytes?), `snapshot_vector`, completeness and authorization class | [contract](../../contract/README.md), [Mode B](mode-b-query.md) |
 
 Matrix's contribution to each layer:
@@ -421,7 +421,7 @@ Cases 11 to 13 use what 1.5.2 added.
   `logical_result_hash` shows whether a re-run gives the same answer. Evidence
   is immutable while retained. Retention or deletion can expire its bytes, so
   a citation may resolve as `evidence-expired`, subject to legal hold
-  ([Server errors](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/api/errors.md#problem-evidence-expired)).
+  ([Server errors](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/api/errors.md#problem-evidence-expired)).
   Matrix refuses to seal a result that cannot name its rows.
 
 ### 5. Engineering docs, ADRs and runbooks
@@ -494,7 +494,7 @@ Cases 11 to 13 use what 1.5.2 added.
 - **Server uses it.** Two class prefixes bound to two collections with
   different compartments, much as Server's own due-diligence sample runbook
   binds `northgate/03_finance/` to its own collection
-  ([loading corpora](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/loading-corpora.md)).
+  ([loading corpora](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/loading-corpora.md)).
 - **You gain.** Provenance on each file and permanent denial when a grant is
   removed. Dropbox ACL lag and ACL-free stores are limits to read first in the
   [connector coverage table](../adapters/document-sources.md#connector-coverage).
@@ -622,10 +622,10 @@ with `source_unavailable`. Compose supplies a development Server token for
 [README quickstart](../../README.md#quickstart). The `/version` response reports
 `server_compatibility`; without a Server URL `unknown` is expected. Values
 other than `exact` mean compatibility is not established. See
-[the user guide](../getting-started/user-guide.md) and [upgrade notes](../ops/upgrade-1.5.md).
+[the user guide](../getting-started/user-guide.md) and [upgrade notes](../ops/upgrade-1.6.md).
 
 These commands build Matrix from the checkout. To run the published image
-instead, pull `docker.io/iokaio/munarium-matrix:1.5.3` and verify its
+instead, pull `docker.io/iokaio/munarium-matrix:1.6.0` and verify its
 signature as [CONTAINER.md](../../CONTAINER.md#verify-the-signature) describes.
 
 ### 2. Configure a source
@@ -656,8 +656,8 @@ matches the Matrix path (`allotments-public/allotments/` for this record source,
 or the class `pathPrefix` for document sources). Limit the ingest credential
 to its intended collection. Use Server `rw` to configure the collection and
 runbook, with the required user identity header. See
-[Server: loading corpora](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/loading-corpora.md)
-and [collection vocabularies](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/collection-vocabularies.md).
+[Server: loading corpora](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/loading-corpora.md)
+and [collection vocabularies](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/collection-vocabularies.md).
 Record sync reads its Server token from `MUNARIUM_MATRIX_SERVER_TOKEN_REF`;
 document-source classes use their configured ingest credentials.
 
@@ -680,7 +680,7 @@ A `schema_drift` refusal stops the run unless the asset opts in with
 ### 5. Verify in Server
 
 Check each of the following, using the
-[Server REST reference](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/api/rest.md):
+[Server REST reference](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/api/rest.md):
 
 - **Collection.** Check the collection and source count against the run's
   uploaded and skipped documents. With Server `rw`, request
@@ -767,19 +767,19 @@ itself needs no change: Lens works on the documents Server already indexes.
 
 ## Lens: better retrieval over Matrix documents
 
-[Munarium Lens](https://github.com/iokaio/munarium-lens/blob/v1.5.2/README.md)
+[Munarium Lens](https://github.com/iokaio/munarium-lens/blob/1f9e7fc2ba6c85313fc9d8b5930f02717770b468/README.md)
 serves embeddings and reranking over a loopback or private network endpoint.
 Lens is distributed only as images on Docker Hub, `docker.io/iokaio/munarium-lens`,
 in a CPU and a CUDA (`-cuda`) variant, with no GitHub releases, archives or GHCR
-images. Lens's own `v1.5.2` pages can still mention other channels.
+images. See the [1.6.0 CPU and CUDA digest pins](../../CONTAINER.md#pair-it-with-lens).
 Server calls it as an `openai-compatible` inference endpoint. Matrix never
 calls a model provider, so Lens affects only how Server retrieves from the
 documents Matrix delivered.
 
-| Capability | Server version | Lens |
+| Capability | Minimum Server version | Lens 1.6.0 |
 |---|---|---|
-| Reranking | 1.5.1 and later | 1.5.2: a reranker that returns a raw logit |
-| Embeddings at **768** dimensions | **1.5.2 or later** | 1.5.2: gte ModernBERT, normalized CLS |
+| Reranking | 1.5.1 and later | A reranker that returns a raw logit |
+| Embeddings at **768** dimensions | **1.5.2 or later** | gte ModernBERT, normalized CLS |
 
 Server 1.5.1 accepts embeddings at exactly 1,024 dimensions only, so a
 768-dimension Lens needs Server 1.5.2, which supports 64 to 4,096. A
@@ -788,14 +788,14 @@ rerank-only configuration is allowed on 1.5.1. Matrix 1.6.0 targets Server
 
 Steps (Server side, detail in the Server guide):
 
-1. Run Lens ([serving guide](https://github.com/iokaio/munarium-lens/blob/v1.5.2/docs/ops/serving.md),
-   [endpoint profile](https://github.com/iokaio/munarium-lens/blob/v1.5.2/docs/design/endpoint-profile.md)).
+1. Run Lens ([serving guide](https://github.com/iokaio/munarium-lens/blob/1f9e7fc2ba6c85313fc9d8b5930f02717770b468/docs/operations/serving.md),
+   [endpoint profile](https://github.com/iokaio/munarium-lens/blob/1f9e7fc2ba6c85313fc9d8b5930f02717770b468/docs/reference/endpoint-profile.md)).
    It listens on loopback by default.
 2. On Server set `MUNARIUM_INFERENCE=enabled`, with the PostgreSQL store and a
    builder process (`MUNARIUM_DATASTORE_BUILDER=enabled`).
 3. Apply an `openai-compatible` provider configuration, probe it, bind it to
    the collection, enroll, build the semantic index and verify, as in the
-   [Server inference guide](https://github.com/iokaio/munarium/blob/v1.5.2/server/docs/guides/inference-endpoints.md).
+   [Server inference guide](https://github.com/iokaio/munarium/blob/1a367596977d1bc71dabbc4a9f5d716da84479d7/server/docs/guides/inference-endpoints.md).
 4. For Lens's gte models, follow the Lens configuration in the same guide.
    Switching dimensions needs a new index version, and rollback needs a
    pre-upgrade backup.
@@ -833,7 +833,7 @@ qualification is pending, so treat it as a preview in production planning.
 - **One class per Mode A source.** A multi-class Mode A sync is refused.
 - **No explicit class selection.** A caller cannot name the class to read
   under. With several permitted classes at the same highest access level,
-  Matrix 1.5.3 refuses the request (`class_selection_ambiguous`); 1.5.2 picked
+  Matrix refuses the request (`class_selection_ambiguous`); 1.5.2 picked
   the first declared class. Give classes distinct access levels or declare
   them on separate DataSources.
 - **`effective_on` and publications are Server-side acts.** Matrix does not
