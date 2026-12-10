@@ -36,4 +36,4 @@ that refuse wrongly typed time claims. Update the `rsa` crate used by the
 document-source connectors once a stable patched release exists.
 
 Server and Matrix are intended to run on private networks without public
-internet exposure. [Server roadmap](https://github.com/iokaio/munarium/blob/main/docs/roadmap.md)
+internet exposure. [Server roadmap](https://github.com/iokaio/munarium/blob/5584c225bb15542d3983c1dd720d2d67d6fb54c6/docs/roadmap/README.md)
