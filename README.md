@@ -1,5 +1,11 @@
 # Munarium Matrix
 
+> [!IMPORTANT]
+> **Matrix development has moved to [iokaio/munarium](https://github.com/iokaio/munarium).**
+> Find the service, contract and clients in [`matrix/`](https://github.com/iokaio/munarium/tree/main/matrix).
+> Open new [issues](https://github.com/iokaio/munarium/issues) and [pull requests](https://github.com/iokaio/munarium/pulls) there.
+> This repository still hosts the Matrix image release workflow.
+
 The **structured-evidence plane** of Munarium: a separately deployed Rust
 service that registers formal data sources, materializes governed record
 collections from them, executes verified query contracts against them, seals
@@ -104,19 +110,13 @@ how to run its Docker image in another project.
 
 ## About this repository
 
-This repository holds Matrix, its contract, and its Python, .NET and Java
-clients ([clients/](clients/README.md)). They moved from
-[iokaio/munarium](https://github.com/iokaio/munarium) beside Munarium Server,
-which stays there. The service, container image, Helm app version and clients
-share one version. This checkout builds 1.6.0.
+This checkout builds Matrix 1.6.0. The service, container image, Helm app version
+and [clients](clients/README.md) share one version.
 
-`iokaio/munarium` includes this repository as a Git submodule at `matrix/`, so
-Server and Matrix can be read side by side from one checkout
-(`git clone --recurse-submodules https://github.com/iokaio/munarium.git`). The
-submodule is a pointer to a revision of this repository, not a copy: Matrix is
-still developed, reviewed, versioned and released here, under this repository's
-contribution rules and CI. Matrix and Server still share no crate or path
-dependency; they meet only at the versioned wire contract in [contract/](contract/).
+For current development, clone `https://github.com/iokaio/munarium.git` and work
+in `matrix/`. It is a regular directory, not a Git submodule. Matrix and Server
+still share no crate or path dependency; they meet only at the versioned
+wire contract in [contract/](contract/).
 
 Matrix 1.6.0 targets Server 1.6.0 by default and reports `exact` for
 Server 1.6.x. For transport and upgrade sequencing, see the
